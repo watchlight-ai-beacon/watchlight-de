@@ -39,13 +39,13 @@ class GovernanceState(TypedDict):
     """``"strong"`` / ``"degraded"`` / ``"unavailable"`` — governance posture."""
 
     session_id: Optional[str]
-    """APDP session UUID; ``None`` before any run starts."""
+    """The server session UUID; ``None`` before any run starts."""
 
     framework: str
     """Plugin framework name: ``"adk"`` / ``"langgraph"`` / ``"aws_bedrock"`` / ..."""
 
     manifest: Optional[Dict[str, Any]]
-    """``ConstraintManifest`` payload from APDP; ``None`` when fetch failed."""
+    """``ConstraintManifest`` payload from the server; ``None`` when fetch failed."""
 
     plan_validation: Optional[Dict[str, Any]]
     """``PlanValidationResult`` payload; ``None`` if no plan submitted yet."""

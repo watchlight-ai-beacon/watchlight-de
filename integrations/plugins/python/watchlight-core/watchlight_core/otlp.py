@@ -5,8 +5,8 @@
 Watchlight maintains two distinct event streams with **different audiences,
 different retention, and different IP boundaries**:
 
-1. **Watchlight lineage** — full canonical ``ExecutionEvent`` stream → APDP
-   ``/v1/events`` → NATS → ``wl-execution-graph``. Drives drift detection,
+1. **Watchlight lineage** — full canonical ``ExecutionEvent`` stream, sent to the
+   server. Drives drift detection,
    ABR enforcement, temporal-FSM policy evaluation, graduated containment,
    the hash-chained audit log. **This is the product.** The full event
    shape and all internal scoring details stay inside Watchlight.
@@ -397,7 +397,7 @@ def _event_otel_kind(event: Dict[str, Any]) -> str:
     Returns one of:
       * ``"span_root"``     — execution_started / completed / failed
       * ``"span_child"``    — tool_call_observed, api_request_observed,
-                              agent_spawn_observed
+                              and the sub-agent spawn event
       * ``"span_event"``    — policy_decision_made (attaches to parent)
       * ``"log"``           — anomaly events (severity-gated)
       * ``"none"``          — emitted by lineage but NOT by OTLP
@@ -728,7 +728,7 @@ class WatchlightOtlpExporter:
         elif event_type == _wire.EVENT_SPAWN_OBSERVED:
             attrs["wl.spawn.agent_id"] = str(payload.get("spawned_agent_id", ""))
             attrs["wl.spawn.principal"] = str(payload.get("spawned_principal", ""))
-            # A labelled sub-agent's label: evidence, set by wl-apdp.
+            # A labelled sub-agent's label: evidence, set by the server.
             if isinstance(payload.get("spawned_label"), str):
                 attrs["wl.spawn.label"] = payload["spawned_label"]
             span_name = "agent.spawn"

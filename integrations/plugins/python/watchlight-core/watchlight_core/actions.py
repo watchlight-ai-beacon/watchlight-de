@@ -1,6 +1,6 @@
 """Action verb resolution shared by every plugin.
 
-Maps a tool name to the Cedar action verb sent to wl-apdp, using an
+Maps a tool name to the Cedar action verb sent to the server, using an
 explicit override map first and name-prefix conventions second. The
 verb matters to authorization: intent validation checks it against the
 intent category, delegation scopes constrain ``allowed_actions``, and

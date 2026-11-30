@@ -1,7 +1,7 @@
 """Pydantic mirror of the canonical ``ExecutionEvent`` wire format.
 
-The authoritative schema lives in Rust at
-the wl-lineage event schema; this module reproduces it as
+The authoritative schema is the server's
+event schema; this module reproduces it as
 ``pydantic.BaseModel`` classes so Python plugin authors get:
 
   - **Typed construction** — `ExecutionEvent(event_id="evt_...", ...)`
@@ -12,9 +12,9 @@ the wl-lineage event schema; this module reproduces it as
     constants per package.
   - **JSON-serialisable** via pydantic's standard ``.model_dump()``
     / ``.model_dump_json()`` — what goes on the wire matches what
-    the receiving wl-execution-graph + APDP services deserialise.
+    the server deserialises.
 
-**Drift discipline**: when the wl-lineage event schema changes,
+**Drift discipline**: when the event schema changes,
 this file changes in the same PR. The cross-plugin conformance
 suite at ``tests/test_cross_plugin_conformance.py`` is the
 contract: anything that test asserts, this schema MUST allow; any
@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 __all__ = [
-    # Bounded-size constants (lockstep with wl-lineage::events)
+    # Bounded-size constants (lockstep with the event schema)
     "INPUT_SUMMARY_MAX_CHARS",
     "ERROR_MESSAGE_MAX_CHARS",
     "PLAN_RATIONALE_MAX_BYTES",
@@ -44,11 +44,11 @@ __all__ = [
     "PLAN_TOOL_NAME_RE",
     "EVENT_ID_PATTERN",
     "EVENT_ID_RE",
-    # Quarantine event constants (lockstep with wl-lineage::events)
+    # Quarantine event constants (lockstep with the event schema)
     "REASON_MAX_BYTES",
     "LIFT_REASON_MAX_BYTES",
     "MAX_CONTRIBUTING_FEATURES",
-    # Intent-provenance constant (lockstep with wl-lineage::events)
+    # Intent-provenance constant (lockstep with the event schema)
     "INTENT_OBJECTIVE_MAX_BYTES",
     # Enum types
     "EventType",
@@ -69,7 +69,7 @@ __all__ = [
     "ExecutionCompletedPayload",
     "ExecutionFailedPayload",
     "PlanObservedPayload",
-    # Quarantine payload mirrors (lockstep with wl-lineage::events)
+    # Quarantine payload mirrors (lockstep with the event schema)
     "FeatureContribution",
     "ExecutionQuarantinedPayload",
     "ExecutionResumedPayload",
@@ -90,8 +90,8 @@ __all__ = [
 ]
 
 
-# ─── Bounded-size constants (lockstep with wl-lineage::events) ────────
-# These mirror the Rust constants in the wl-lineage event schema.
+# ─── Bounded-size constants (lockstep with the event schema) ────────
+# These mirror the Rust constants in the event schema.
 # Changing one without the other splits the wire contract.
 
 #: Maximum chars in ``ToolCallObservedPayload.input_summary``. Defends
@@ -116,7 +116,7 @@ PLAN_RATIONALE_MAX_BYTES: int = 1024
 PLAN_INTENDED_TOOLS_MAX: int = 64
 
 #: Regex pattern for valid tool names in ``intended_tools``. Same
-#: charset the Rust side uses — see ``wl-lineage::events``.
+#: charset the Rust side uses — see the event schema.
 PLAN_TOOL_NAME_PATTERN: str = r"^[A-Za-z0-9_.\-]{1,128}$"
 PLAN_TOOL_NAME_RE = re.compile(PLAN_TOOL_NAME_PATTERN)
 
@@ -127,26 +127,26 @@ EVENT_ID_RE = re.compile(EVENT_ID_PATTERN)
 
 #: Maximum byte-length of the operator-readable summary in
 #: ``ExecutionQuarantinedPayload.reason``. Mirrors
-#: ``wl-lineage::events::REASON_MAX_BYTES``. Byte-counted (not char-
+#: the event schema's ``REASON_MAX_BYTES``. Byte-counted (not char-
 #: counted) so multi-byte UTF-8 doesn't blow past the cap.
 REASON_MAX_BYTES: int = 512
 
 #: Maximum byte-length of the operator-supplied lift reason
 #: in ``ExecutionResumedPayload.lift_reason``. Mirrors
-#: ``wl-lineage::events::LIFT_REASON_MAX_BYTES``. Larger than
+#: the event schema's ``LIFT_REASON_MAX_BYTES``. Larger than
 #: ``REASON_MAX_BYTES`` because operators tend to document false-
 #: positive lifts at greater length.
 LIFT_REASON_MAX_BYTES: int = 1024
 
 #: Maximum number of ``FeatureContribution`` entries allowed
 #: on a single ``execution_quarantined`` event. Mirrors
-#: ``wl-lineage::events::MAX_CONTRIBUTING_FEATURES``. Bounded against
+#: the event schema's ``MAX_CONTRIBUTING_FEATURES``. Bounded against
 #: an attacker padding the event to inflate downstream consumer load.
 MAX_CONTRIBUTING_FEATURES: int = 3
 
 #: Maximum byte length of
 #: ``ExecutionStartedPayload.intent_objective``. Mirrors
-#: ``wl-lineage::events::INTENT_OBJECTIVE_MAX_BYTES``. Byte-counted
+#: the event schema's ``INTENT_OBJECTIVE_MAX_BYTES``. Byte-counted
 #: (not char-counted) so multi-byte UTF-8 doesn't blow past the cap.
 #: Operator-legibility bound — longer prompts belong in trace
 #: exporters, not the audit event.
@@ -158,7 +158,7 @@ INTENT_OBJECTIVE_MAX_BYTES: int = 256
 
 class EventType(str, Enum):
     """Canonical event-type discriminator. Mirrors
-    ``wl-lineage::events::EventType``.
+    the event schema's ``EventType``.
 
     The ten values here are exhaustive. Plugins MUST NOT invent
     new event types — extend via ``metadata`` if you need more
@@ -167,7 +167,7 @@ class EventType(str, Enum):
     ``execution_quarantined`` and ``execution_resumed`` support the
     adaptive-authorization kill-switch flow. Plugins
     emit ``execution_quarantined`` when a ``BaseRunHandle``
-    transitions to the Quarantined state on a wl-apdp Quarantine
+    transitions to the Quarantined state on a server Quarantine
     decision; the dashboard emits ``execution_resumed`` when an
     operator lifts a quarantine.
     """
@@ -186,7 +186,7 @@ class EventType(str, Enum):
 
 class PlanKind(str, Enum):
     """How a plan was captured. Mirrors
-    ``wl-lineage::events::PlanKind`` — the correlator uses this to
+    the event schema's ``PlanKind`` — the correlator uses this to
     decide whether to treat the plan as authoritative
     (``upfront``) or to union with prior plans for the same
     execution (``incremental``).
@@ -199,7 +199,7 @@ class PlanKind(str, Enum):
 
 class IntentProvenance(str, Enum):
     """Provenance of ``ExecutionStartedPayload.intent_objective``.
-    Mirrors ``wl-lineage::events::IntentProvenance``.
+    Mirrors the event schema's ``IntentProvenance``.
 
     Cedar policies key on this for tier-graded enforcement: a
     Custodial agent in greenfield mode may require ``declared``
@@ -228,8 +228,8 @@ class IntentProvenance(str, Enum):
     #: ``event["inputText"]``, etc. Zero customer-code touch.
     PLUGIN_DERIVED = "plugin_derived"
 
-    #: wl-proxy ``IntentExtractingInterceptor`` parsed the request
-    #: body during MITM termination on the first LLM call.
+    #: The Watchlight proxy parsed the request
+    #: body on the first LLM call.
     #: Heuristic-only in v1.
     PROXY_INFERRED = "proxy_inferred"
 
@@ -245,7 +245,7 @@ class IntentProvenance(str, Enum):
 
 class PrincipalRef(BaseModel):
     """A reference to an agent or human principal. Mirrors
-    ``wl-lineage::types::PrincipalRef``.
+    the event schema's ``PrincipalRef``.
 
     ``principal_type`` is one of ``agent`` / ``human`` /
     ``service``. ``id`` is the canonical UUID. Optional ``idp``
@@ -266,8 +266,8 @@ class PrincipalRef(BaseModel):
     #: reviewer).
     role: Optional[str] = None
     #: Registry slug for the principal (``agent-data-collector``), and
-    #: its display name. wl-apdp's spawn handler populates both from
-    #: the resolved ``identity.agents`` row, so a canonical event can
+    #: its display name. The server populates both from
+    #: the agent's registry record, so a canonical event can
     #: carry them and the dashboard can label a UUID it has not cached.
     slug: Optional[str] = None
     name: Optional[str] = None
@@ -275,10 +275,10 @@ class PrincipalRef(BaseModel):
 
 class ResourceRef(BaseModel):
     """A reference to a tool or external resource. Mirrors
-    ``wl-lineage::types::ResourceRef``.
+    the event schema's ``ResourceRef``.
 
     The ``endpoint`` field carries the namespaced URI
-    (``<framework>://`` for plugins, ``mcp://`` for wl-proxy MCP).
+    (``<framework>://`` for plugins, ``mcp://`` for the Watchlight proxy MCP).
     Conformance invariant 4 (URI namespacing) is enforced on this
     field.
     """
@@ -287,7 +287,7 @@ class ResourceRef(BaseModel):
 
     resource_type: str
     identifier: str
-    #: FK to the wl-registry ``servers`` row, for an ``mcp_server``
+    #: FK to the agent registry ``servers`` row, for an ``mcp_server``
     #: resource.
     server_id: Optional[str] = None
     endpoint: Optional[str] = None
@@ -295,7 +295,7 @@ class ResourceRef(BaseModel):
 
 class ActionRef(BaseModel):
     """A reference to an action being performed. Mirrors
-    ``wl-lineage::types::ActionRef``.
+    the event schema's ``ActionRef``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -307,21 +307,21 @@ class ActionRef(BaseModel):
 
 class CredentialRef(BaseModel):
     """A reference to a credential used in a call. Mirrors
-    ``wl-lineage::types::CredentialRef``. Used in
+    the event schema's ``CredentialRef``. Used in
     ``ApiRequestObservedPayload`` to record which secret was
-    injected by WSB.
+    injected by the secrets broker.
 
     Names a credential; never carries one.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    #: Secret Capability Token id issued by WSB.
+    #: Secret Capability Token id issued by the secrets broker.
     sct_id: Optional[str] = None
     secret_ref: str
     #: Secret backend: ``openbao``, ``aws_secrets_manager``, ``env``.
     backend: Optional[str] = None
-    #: Decision ids for audit correlation — WSB's, and the APDP
+    #: Decision ids for audit correlation — the secrets broker's, and the server
     #: decision that authorized the credential.
     wsb_decision_id: Optional[str] = None
     apdp_decision_id: Optional[str] = None
@@ -332,7 +332,7 @@ class CredentialRef(BaseModel):
 
 class ExecutionStartedPayload(BaseModel):
     """Payload for ``EventType.EXECUTION_STARTED``. Mirrors
-    ``wl-lineage::events::ExecutionStartedPayload``.
+    the event schema's ``ExecutionStartedPayload``.
 
     The ``intent_provenance`` field records where the intent came
     from — see :class:`IntentProvenance`.
@@ -389,7 +389,7 @@ class ExecutionStartedPayload(BaseModel):
 
 class ToolCallObservedPayload(BaseModel):
     """Payload for ``EventType.TOOL_CALL_OBSERVED``. Mirrors
-    ``wl-lineage::events::ToolCallObservedPayload``.
+    the event schema's ``ToolCallObservedPayload``.
 
     ``input_summary`` is bounded to
     :data:`INPUT_SUMMARY_MAX_CHARS`; the pydantic validator enforces
@@ -407,7 +407,7 @@ class ToolCallObservedPayload(BaseModel):
     )
     #: Canonical argument-KEY summary for behavioural drift detection: the tool
     #: call's argument keys, sorted and comma-joined (no values), e.g.
-    #: ``"encoding,path"``. Mirrors ``wl-lineage`` and the wl-proxy MCP path so
+    #: ``"encoding,path"``. Mirrors the event schema and the Watchlight proxy MCP path so
     #: arg-shape drift works whether a call is SDK-emitted or proxy-observed.
     #: Absent ⇒ no arg-shape contribution.
     arg_key_summary: Optional[str] = Field(
@@ -418,8 +418,8 @@ class ToolCallObservedPayload(BaseModel):
 
 class ApiRequestObservedPayload(BaseModel):
     """Payload for ``EventType.API_REQUEST_OBSERVED``. Mirrors
-    ``wl-lineage::events::ApiRequestObservedPayload``. Emitted by
-    wl-proxy on every HTTP request through a configured route.
+    the event schema's ``ApiRequestObservedPayload``. Emitted by
+    the Watchlight proxy on every HTTP request through a configured route.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -436,9 +436,9 @@ class ApiRequestObservedPayload(BaseModel):
 
 class PolicyDecisionMadePayload(BaseModel):
     """Payload for ``EventType.POLICY_DECISION_MADE``. Mirrors
-    ``wl-lineage::events::PolicyDecisionMadePayload``. Emitted by
-    wl-apdp after Cedar evaluation. Plugins typically don't emit
-    this directly — APDP does.
+    the event schema's ``PolicyDecisionMadePayload``. Emitted by
+    the server after Cedar evaluation. Plugins typically don't emit
+    this directly — the server does.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -455,14 +455,14 @@ class PolicyDecisionMadePayload(BaseModel):
     delegation_chain_id: Optional[str] = None
     intent_aligned: Optional[bool] = None
     evaluation_ms: Optional[int] = None
-    # Where the decision was enforced (`gateway`, `secrets_broker`); wl-apdp
+    # Where the decision was enforced (`gateway`, `secrets_broker`); the server
     # derives it from the caller's verified credential. Absent when none.
     enforcement_point: Optional[str] = None
 
 
 class AgentSpawnObservedPayload(BaseModel):
-    """Payload for ``EventType.AGENT_SPAWN_OBSERVED``. Mirrors
-    ``wl-lineage::events::AgentSpawnObservedPayload``. Emitted by
+    """Payload for the sub-agent spawn event. Mirrors
+    the event schema's ``AgentSpawnObservedPayload``. Emitted by
     a parent agent's plugin when it spawns a sub-agent (the
     spawn-subagent primitive).
     """
@@ -473,7 +473,7 @@ class AgentSpawnObservedPayload(BaseModel):
     spawner: PrincipalRef
     child_execution_id: str
     delegation_scope: Optional[Dict[str, Any]] = None
-    #: The scope APDP granted the sub-agent at spawn time.
+    #: The scope the server granted the sub-agent at spawn time.
     #: Untyped here (the Rust side models it as ``GrantedScope``); the
     #: mirror only has to agree on the KEY so the payload round-trips.
     granted_scope: Optional[Dict[str, Any]] = None
@@ -481,29 +481,28 @@ class AgentSpawnObservedPayload(BaseModel):
     #: the parent's remaining time; ``granted_scope`` carries the resolved
     #: budget either way. Absent on events written before the field existed.
     time_budget_inherited: Optional[bool] = None
-    #: The child's intent and goal as wl-apdp validated them against the
+    #: The child's intent and goal as the server validated them against the
     #: parent's at the spawn (``SubagentDerivedIntent`` in Rust). Untyped here,
     #: like ``granted_scope``. Absent when the spawn declared no child intent.
     derived_intent: Optional[Dict[str, Any]] = None
     reason: Optional[str] = None
     #: The child's type or label (``spawn_subagent(child_label=...)``), set
-    #: by wl-apdp from the spawn it validated. Evidence only, never an
+    #: by the server from the spawn it validated. Evidence only, never an
     #: authority. Absent for a child spawned without a label.
     spawned_label: Optional[str] = None
 
 
 class ExecutionCompletedPayload(BaseModel):
     """Payload for ``EventType.EXECUTION_COMPLETED``. Mirrors
-    ``wl-lineage::events::ExecutionCompletedPayload``.
+    the event schema's ``ExecutionCompletedPayload``.
 
     **Not modelled here, deliberately**: the completing
     agent's tree ``depth`` and the id of the agent that spawned it.
     Two plugins used to put ``depth`` and ``spawned_by_agent_id`` on
-    this payload; the Rust struct models neither and does not set
-    ``deny_unknown_fields``, so serde accepted the event and silently
-    dropped both keys. The spawner belongs on the ENVELOPE's
-    ``parent_agent_id``; the depth is computed server-side by
-    wl-execution-graph and served on ``lineage.executions.depth``.
+    this payload; the event schema models neither, so the server
+    accepted the event and did not record either key. The spawner
+    belongs on the ENVELOPE's ``parent_agent_id``; the depth is
+    computed server-side.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -514,7 +513,7 @@ class ExecutionCompletedPayload(BaseModel):
     tools_used: List[str] = Field(default_factory=list)
     outcome: Optional[str] = None
     #: Response-scrubber accounting: the NAMES of the fields
-    #: wl-proxy removed and of the PII detectors that fired. Never a
+    #: the Watchlight proxy removed and of the PII detectors that fired. Never a
     #: field VALUE.
     scrubbing_fields_removed: List[str] = Field(default_factory=list)
     pii_patterns_redacted: List[str] = Field(default_factory=list)
@@ -522,7 +521,7 @@ class ExecutionCompletedPayload(BaseModel):
 
 class ExecutionFailedPayload(BaseModel):
     """Payload for ``EventType.EXECUTION_FAILED``. Mirrors
-    ``wl-lineage::events::ExecutionFailedPayload``.
+    the event schema's ``ExecutionFailedPayload``.
 
     ``error`` is bounded to :data:`ERROR_MESSAGE_MAX_CHARS`; the
     pydantic validator enforces it.
@@ -543,7 +542,7 @@ class ExecutionFailedPayload(BaseModel):
 
 class PlanObservedPayload(BaseModel):
     """Payload for ``EventType.PLAN_OBSERVED``. Mirrors
-    ``wl-lineage::events::PlanObservedPayload``.
+    the event schema's ``PlanObservedPayload``.
 
     Bounded by :data:`PLAN_INTENDED_TOOLS_MAX` (count of tool
     names) and :data:`PLAN_RATIONALE_MAX_BYTES` (rationale size).
@@ -580,24 +579,24 @@ class PlanObservedPayload(BaseModel):
 # ─── Quarantine payload mirrors ───────────────────────────────────────
 #
 # These mirror the Rust types in
-# ``wl-lineage::events::{FeatureContribution,
+# the event schema's ``{FeatureContribution,
 # ExecutionQuarantinedPayload, ExecutionResumedPayload}``. When
-# wl-apdp returns ``decision: "Quarantine"`` the SDK's
+# the server returns ``decision: "Quarantine"`` the SDK's
 # ``BaseRunHandle`` emits an ``execution_quarantined`` event using
 # ``ExecutionQuarantinedPayload`` so the dashboard and audit chain
 # carry the same anomaly-attribution context Cedar saw at decision
-# time. The dashboard emits ``execution_resumed`` (via wl-apdp's
+# time. The dashboard emits ``execution_resumed`` (via the server's
 # Lift endpoint) when an operator lifts the quarantine.
 
 
 class FeatureContribution(BaseModel):
     """Per-feature contribution to an IF anomaly score. Mirrors
-    ``wl-lineage::events::FeatureContribution``.
+    the event schema's ``FeatureContribution``.
 
     Surfaced on ``ExecutionQuarantinedPayload.contributing_features``
     so the dashboard can render "why was the agent quarantined" with
     the top contributors next to baseline percentiles, without a
-    follow-up query to wl-drift.
+    follow-up query.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -611,10 +610,10 @@ class FeatureContribution(BaseModel):
 
 class ExecutionQuarantinedPayload(BaseModel):
     """Payload for ``EventType.EXECUTION_QUARANTINED``. Mirrors
-    ``wl-lineage::events::ExecutionQuarantinedPayload``.
+    the event schema's ``ExecutionQuarantinedPayload``.
 
     Emitted when the plugin's ``BaseRunHandle`` flips to the
-    Quarantined state on a wl-apdp ``Quarantine`` decision. Carries
+    Quarantined state on a server ``Quarantine`` decision. Carries
     enough context for the dashboard
     quarantine card to render without a follow-up query.
 
@@ -631,9 +630,9 @@ class ExecutionQuarantinedPayload(BaseModel):
     anomaly_score: float = Field(..., ge=0.0, le=1.0)
     threshold: float = Field(..., ge=0.0, le=1.0)
     # Optional — a STRUCTURAL Cedar quarantine has no IF model. Mirrors
-    # wl-lineage (`Option<Uuid>`, absent on the wire when none); an empty
+    # the event schema (`Option<Uuid>`, absent on the wire when none); an empty
     # string is not a model version and is rejected here so the SDK never
-    # emits the shape wl-apdp used to refuse (422).
+    # emits the shape the server used to refuse (422).
     model_version: Optional[str] = None
     # either UUID or str at construction; we type as str because the
     # wire format is JSON and the receiving end stores it as text.
@@ -661,9 +660,9 @@ class ExecutionQuarantinedPayload(BaseModel):
 
 class ExecutionResumedPayload(BaseModel):
     """Payload for ``EventType.EXECUTION_RESUMED``. Mirrors
-    ``wl-lineage::events::ExecutionResumedPayload``.
+    the event schema's ``ExecutionResumedPayload``.
 
-    Emitted by wl-apdp (via the dashboard Lift endpoint) when
+    Emitted by the server (via the dashboard Lift endpoint) when
     an operator lifts a quarantine. The SDK re-exports this type so
     plugin authors and dashboard renderers can typecheck the payload
     after fetching audit events.
@@ -731,7 +730,7 @@ _EVENT_TYPE_TO_PAYLOAD: Dict[EventType, type] = {
 
 class EventEnvelope(BaseModel):
     """Common envelope fields. Mirrors
-    ``wl-lineage::events::EventEnvelope``.
+    the event schema's ``EventEnvelope``.
 
     The required set (event_id, event_type, timestamp,
     execution_id, agent_id) is enforced by pydantic field defaults
@@ -742,7 +741,7 @@ class EventEnvelope(BaseModel):
     in Rust also carries ``subject``, ``actor_chain``,
     ``entitlements``, ``application_id``, ``workload_ref``, ``signature`` and the
     ``extra`` catch-all. Every one of those is stamped SERVER-side by
-    wl-apdp from the verified run credential, or at ingest; none is an
+    the server from the verified run credential, or at ingest; none is an
     emitter's to set, and the delegation chain in particular is
     server-derived precisely so it cannot be asserted by the agent it
     describes. Modelling them here would invite a plugin to populate
@@ -772,17 +771,16 @@ class EventEnvelope(BaseModel):
 
 class ExecutionEvent(BaseModel):
     """The canonical wire format. Mirrors
-    ``wl-lineage::events::ExecutionEvent``.
+    the event schema's ``ExecutionEvent``.
 
     On the wire, the envelope fields are FLATTENED to the top
-    level (matching Rust's ``#[serde(flatten)]`` on the
-    ``envelope`` field). This pydantic model accepts that flat
+    level. This pydantic model accepts that flat
     shape natively because the envelope's optional fields and the
     ``payload`` field don't conflict.
 
     Construct via the typed initializer; serialize via
-    ``.model_dump()`` for a dict ready to POST to APDP's
-    ``/v1/events`` endpoint.
+    ``.model_dump()`` for a dict ready to POST to the server's
+    events endpoint.
     """
 
     # ``allow`` here is deliberate: the model accepts the flattened
@@ -836,13 +834,8 @@ class PayloadSchemaError(ValueError):
     """A built event's ``payload`` does not match the canonical
     payload struct its ``event_type`` selects.
 
-    This is the shape of bug that takes a whole lineage batch down:
-    wl-apdp's ``POST /v1/events`` dispatches the payload on
-    ``event_type`` and fails closed (``422 … did not match any variant
-    of untagged enum IngestExecutionEventsRequest``) when the payload
-    does not deserialize into that struct. A single malformed event
-    means NONE of the batch is written, so the whole run silently
-    vanishes from the execution-lineage view.
+    If an event does not match the event schema, the server rejects it
+    (``422``). Run the conformance suite to catch this before you ship.
 
     Raised by :func:`validate_event_payload`, and by
     :func:`payload_model_for` for an event type outside the canonical
@@ -878,7 +871,7 @@ def payload_model_for(event_type: Any) -> type:
 
 def validate_event_payload(event_type: Any, payload: Any) -> None:
     """Validate ``payload`` against the canonical struct ``event_type``
-    selects — the same dispatch wl-apdp's ``/v1/events`` performs.
+    selects — the same dispatch the events endpoint performs.
 
     This is the single enforcement point for the DESERIALIZATION
     contract on the Python side. Every plugin's built events flow
@@ -886,20 +879,20 @@ def validate_event_payload(event_type: Any, payload: Any) -> None:
     payload the server would reject fails loudly in its own test run
     rather than silently at runtime.
 
-    **Scope: what serde rejects, and nothing else.** Two classes of
+    **Scope: what the server rejects as malformed, and nothing else.** Two classes of
     error are deliberately excluded, because each is owned elsewhere and
     neither produces the 422:
 
     * ``value_error`` — this module's own ``@model_validator`` semantic
       rules (intent-provenance pairing, bounded sizes, plan tool-name
-      pattern). Rust keeps those in explicit ``validate()`` methods that
-      run separately from ``Deserialize``; on the Python side they are
+      pattern). The server checks those separately from the payload's
+      shape; on the Python side they are
       conformance invariants 6 and 12 (and #12 has an opt-out hatch this
       check must not bypass).
-    * ``extra_forbidden`` — an unknown payload key. Rust's payload
-      structs do not set ``deny_unknown_fields``, so serde accepts the
-      event and silently DROPS the key. That is a data-loss smell, not a
-      rejection; :func:`unknown_payload_keys` reports it separately.
+    * ``extra_forbidden`` — an unknown payload key. For these event
+      types the server accepts the event and the key is not recorded.
+      That is not a rejection; :func:`unknown_payload_keys` reports it
+      separately.
 
     Raises:
         PayloadSchemaError: when ``payload`` is not a mapping, when
@@ -943,9 +936,8 @@ def validate_event_payload(event_type: Any, payload: Any) -> None:
 def unknown_payload_keys(event_type: Any, payload: Any) -> List[str]:
     """Return the ``payload`` keys the server does not model, sorted.
 
-    Rust's payload structs do not set ``deny_unknown_fields``, so an
-    unknown key does NOT reject the event — serde drops it on the floor
-    and the value never reaches lineage. Every consumer downstream then
+    For these event types an unknown key does NOT reject the event: the
+    key is not recorded and the value never reaches lineage. Every consumer downstream then
     reads a field that is never there, which is how a "the dashboard
     surfaces this inline" comment stays true-looking for months while
     the value is discarded at the wire.
@@ -1008,7 +1000,7 @@ def redacted_arg_metadata(tool_args: Any) -> Dict[str, Any]:
     keys, or PII. Truncation is NOT redaction — a 200-char prefix can
     still capture a secret. This helper surfaces only the argument
     *shape* — key names, count, and value *types* — and NEVER a value.
-    The output is safe to send to wl-apdp as authorize ``context`` and to
+    The output is safe to send to the server as authorize ``context`` and to
     persist on an ``ExecutionEvent``.
 
     Non-dict args (a bare positional value the framework passed as a
@@ -1058,8 +1050,8 @@ def summarize_arg_keys(args: Any) -> Optional[str]:
     """Sorted, comma-joined argument KEYS of a tool call — never the
     values.
 
-    This is the privacy-safe behavioural feature wl-drift's arg-shape
-    scorer consumes. wl-drift builds a per-``(agent, tool)`` distribution
+    This is the privacy-safe behavioural feature drift detection's arg-shape
+    scorer consumes. It builds a per-``(agent, tool)`` distribution
     over the SHAPE of each call (which parameters were supplied, keyed by
     parameter NAME only) and scores divergence from the learned baseline.
     Argument *values* never leave the plugin process — only the set of
@@ -1068,7 +1060,7 @@ def summarize_arg_keys(args: Any) -> Optional[str]:
     Populates the dedicated ``arg_key_summary`` field on
     :class:`ToolCallObservedPayload` (NOT ``input_summary``, which carries
     a redacted/bounded rendering of the *values* for human/audit display).
-    Every SDK emitter and ``wl-proxy``'s MCP translator populate this field
+    Every SDK emitter and the Watchlight proxy's MCP translator populate this field
     identically so the two vantages produce comparable distributions.
 
     Accepts the structured tool arguments as a mapping (the common case:

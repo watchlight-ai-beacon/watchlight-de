@@ -2,9 +2,9 @@
 
 This module is the Python lane of the sub-agent scope request/response
 contract. The **canonical Rust shapes** for the cross-service scope
-types live in ``wl-lineage::events``. The wl-apdp endpoint envelope
+types live in the event schema. The server endpoint envelope
 types (``SpawnSubagentRequest`` / ``SpawnSubagentResponse``) and the
-reserved ``ParentSignature`` signing scaffolding live on the wl-apdp
+reserved ``ParentSignature`` signing scaffolding live on the server
 side. This mirror is wire-shape-equivalent across both banks.
 
 Mirror parity is load-bearing: every field name, every JSON encoding,
@@ -19,19 +19,19 @@ Public API:
 
 - :class:`RequestedScope` — what the parent declares at the call site.
   Empty defaults = zero privileges (locked fail-closed invariant).
-- :class:`GrantedScope` — server-attested response from APDP after
+- :class:`GrantedScope` — server-attested response from the server after
   strict-subset validation.
 - :class:`ResourceMatcher` — string-identifier resource matcher
-  (canonical wl-lineage shape).
+  (canonical event schema shape).
 - :class:`ParentSignature` — a signing envelope reserved for a future
   canonical ``GrantedScope`` extension. **Not present on the canonical
   wire ``GrantedScope`` today** — included here so SDK consumers can
   decode a future signature-enabled response without a schema
   migration.
 - :class:`SpawnSubagentRequest` / :class:`SpawnSubagentResponse` —
-  the bodies of ``POST /v1/spawn_subagent``.
+  the bodies of the spawn request.
 - :class:`ChildIntent` — the intent and goal a parent declares for the
-  child it spawns. REQUIRED on every spawn: wl-apdp
+  child it spawns. REQUIRED on every spawn: the server
   refuses a spawn without one (``CHILD_INTENT_REQUIRED``).
 - :func:`plugin_child_intent` — how a framework plugin derives a
   :class:`ChildIntent` from the framework's delegation signal.
@@ -83,9 +83,9 @@ __all__ = [
 
 @dataclass
 class ResourceMatcher:
-    """String-identifier resource matcher (canonical wl-lineage shape).
+    """String-identifier resource matcher (canonical event schema shape).
 
-    Mirrors ``wl_lineage::events::ResourceMatcher``. The ``matcher``
+    Mirrors the event schema's ``ResourceMatcher``. The ``matcher``
     field is a stable ``kind::pattern`` identifier — the ``kind`` half
     maps to a Cedar entity type; the ``pattern`` half is the literal /
     prefix match the strict-subset validator runs.
@@ -105,7 +105,7 @@ class ResourceMatcher:
 class RequestedScope:
     """Scope the parent declares to grant a sub-agent at spawn time.
 
-    Mirrors ``wl_lineage::events::RequestedScope``.
+    Mirrors the event schema's ``RequestedScope``.
 
     **Fail-closed default** (locked invariant): every list field
     defaults to an empty list, ``max_depth`` to ``0`` and the time
@@ -163,23 +163,23 @@ class RequestedScope:
 
 @dataclass
 class GrantedScope:
-    """Server-attested grant returned by APDP after the strict-subset
+    """Server-attested grant returned by the server after the strict-subset
     validator accepts a parent's :class:`RequestedScope`.
 
-    Mirrors ``wl_lineage::events::GrantedScope``.
+    Mirrors the event schema's ``GrantedScope``.
 
     Lives on the child's RunHandle, propagates onto every
-    ``agent_spawn_observed`` lineage event, and is rendered
+    sub-agent spawn lineage event, and is rendered
     as a node overlay on the dashboard lineage tree.
 
     The list + numeric fields equal the parent's request when the
     validator accepts (the validator accepts or denies whole; there
-    is no narrowing on the way in). APDP appends three resolved
+    is no narrowing on the way in). The server appends three resolved
     fields:
 
     - ``deadline`` — absolute UTC timestamp at which the child's
       RunHandle is invalidated. Optional because test fixtures
-      sometimes construct a ``GrantedScope`` without the APDP-side
+      sometimes construct a ``GrantedScope`` without the server-side
       data; the conformance suite asserts presence on every
       real spawn.
     - ``parent_run_handle_id`` — the parent's RunHandle ID so the
@@ -190,8 +190,8 @@ class GrantedScope:
     **Note on ``ParentSignature``** — the canonical wire shape does
     NOT carry a ``parent_signature`` field. The signing envelope is
     reserved as a future cutover target; today's deployments instead
-    have APDP sign the surrounding event envelope, with the parent's
-    identity riding in the ``agent_spawn_observed`` payload's
+    have the server sign the surrounding event envelope, with the parent's
+    identity riding in the sub-agent spawn event payload's
     ``spawner: PrincipalRef``.
     """
 
@@ -216,7 +216,7 @@ class ParentSignature:
     Carries the signing parameters but **does not appear on the
     canonical wire ``GrantedScope`` today** — current deployments use
     the envelope-signing fallback instead. The dataclass exists so SDK
-    consumers wiring to a future signature-enabled APDP can decode
+    consumers wiring to a future signature-enabled server can decode
     the field without a schema migration.
     """
 
@@ -228,10 +228,10 @@ class ParentSignature:
 
 # ─── ChildIntent ─────────────────────────────────────────────────
 
-#: The longest child intent category wl-apdp accepts, in bytes.
+#: The longest child intent category the server accepts, in bytes.
 CHILD_INTENT_CATEGORY_MAX_BYTES = 128
-#: The longest child objective wl-apdp accepts, in bytes
-#: (``wl_lineage::INTENT_OBJECTIVE_MAX_BYTES``).
+#: The longest child objective the server accepts, in bytes
+#: (the event schema).
 CHILD_INTENT_OBJECTIVE_MAX_BYTES = 256
 #: The category a framework plugin declares for a child when neither the
 #: plugin configuration nor the parent's own derived intent names one. A
@@ -245,8 +245,8 @@ DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY = "custom:delegated_task"
 class ChildIntent:
     """The intent and goal a parent declares for the child it spawns.
 
-    Sent as ``child_intent`` on ``POST /v1/spawn_subagent``. REQUIRED on
-    every spawn. wl-apdp accepts it only when:
+    Sent as ``child_intent`` on the spawn request. REQUIRED on
+    every spawn. The server accepts it only when:
 
     - ``category`` is one intent category (the ``IntentCategory`` wire form,
       such as ``research`` or ``custom:<name>``), never ``*``, and lies
@@ -300,7 +300,7 @@ def coerce_child_intent(value: Any) -> ChildIntent:
     """Accept a :class:`ChildIntent` or its dict form; refuse anything else.
 
     ``None`` is refused: a spawn always declares the child's intent. The
-    checks here are structural only; wl-apdp validates the derivation.
+    checks here are structural only; the server validates the derivation.
     """
     if value is None:
         raise ValueError(
@@ -345,7 +345,7 @@ def plugin_child_intent(
     Used by framework plugins that spawn a sub-agent on the framework's
     behalf (a ``Task`` tool call, an agent transfer, a collaborator
     invocation). The derived intent's provenance is at most
-    ``plugin_derived``; wl-apdp records it that way.
+    ``plugin_derived``; the server records it that way.
 
     - ``objective``: the task text the framework hands the child (its
       description or prompt), bounded to the wire limit. Blank: the
@@ -376,7 +376,7 @@ def plugin_child_intent(
 
 @dataclass
 class SpawnSubagentRequest:
-    """Body of a ``POST /v1/spawn_subagent`` call.
+    """Body of a spawn request call.
 
     Carries the parent's identity + RunHandle + the requested scope.
     The structural decode lives here; the strict-subset validator that
@@ -385,10 +385,10 @@ class SpawnSubagentRequest:
     Execution-lineage integrity. The former lineage
     fields (``child_execution_id`` / ``parent_execution_id`` /
     ``root_execution_id``) have been REMOVED: the child's tree position is
-    no longer client-supplied. wl-apdp authenticates the spawn with the
-    PARENT's ``sst_`` credential, derives the child's parent-exec + root
+    no longer client-supplied. The server authenticates the spawn with the
+    PARENT's run credential, derives the child's parent-exec + root
     from the parent's VERIFIED claims, and SERVER-mints the child
-    ``execution_id`` — returning it (plus the child ``sst_`` credential +
+    ``execution_id`` — returning it (plus the child run credential +
     the tree root) on :class:`SpawnSubagentResponse`. This closes the
     graft where a caller set ``root_execution_id`` to a victim run's root.
     """
@@ -407,16 +407,16 @@ class SpawnSubagentRequest:
     #: ``child_agent_id`` and ``child_label`` is set.
     child_label: Optional[str] = None
     # The child's own intent and goal, derived from the parent's. REQUIRED on
-    # the wire (wl-apdp refuses a spawn without it, ``CHILD_INTENT_REQUIRED``);
+    # the wire (the server refuses a spawn without it, ``CHILD_INTENT_REQUIRED``);
     # ``Optional`` here only so a decoder can report its absence.
     child_intent: Optional[ChildIntent] = None
 
 
 @dataclass
 class SpawnSubagentResponse:
-    """Successful response from ``POST /v1/spawn_subagent``.
+    """Successful response from the spawn request.
 
-    On a denial APDP responds with the standard error envelope
+    On a denial the server responds with the standard error envelope
     instead of this shape.
     """
 
@@ -432,7 +432,7 @@ class SpawnSubagentResponse:
     # ``session_id`` for the child run (canonical ``ses_<child-run-handle>``).
     # This is the SINGLE authoritative session id the child uses: it is the
     # ``sid`` claim inside the child's run credential AND the value the child
-    # handle stamps as ``envelope.session_id`` on every ``POST /v1/events``.
+    # handle stamps as ``envelope.session_id`` on every event publish request.
     # The child adopts this verbatim (rather than reconstructing it), which is
     # what makes the ingest binding gate's ``session_id == sid`` check hold —
     # fixing the v0.9.11 child-``execution_started`` 409 (the child used to
@@ -440,11 +440,11 @@ class SpawnSubagentResponse:
     child_session_id: Optional[str] = None
     # The child run's opaque reference, issued by the backend that ran the
     # spawn (``GovernanceBackend.spawn_subagent``). The child's own
-    # credentials (its ``sst_`` session token and its egress token)
+    # credentials (its run session token and its egress token)
     # stay inside that backend under this reference; the response the SDK
     # sees never carries them.
     child_run: Optional[str] = None
-    #: The agent the child runs as, as wl-apdp names it: the registered
+    #: The agent the child runs as, as the server names it: the registered
     #: agent requested, the agent an operator mapped the child's label to,
     #: or the parent's agent for an anonymous labelled child. ``None`` from
     #: a server that predates labelled spawns.
@@ -453,7 +453,7 @@ class SpawnSubagentResponse:
     child_label: Optional[str] = None
     #: ``"registered"``, ``"mapped"`` or ``"anonymous"``.
     child_identity: Optional[str] = None
-    # The child's intent and goal as wl-apdp validated them
+    # The child's intent and goal as the server validated them
     # (``SubagentDerivedIntent``): ``intent_category``, ``objective``,
     # ``max_actions``, ``parent_intent_categories``, ``parent_goal_id``,
     # ``sub_goal_id`` and ``provenance``. Kept as a dict, like the event
@@ -464,9 +464,8 @@ class SpawnSubagentResponse:
 # ─── JSON conversion helpers ─────────────────────────────────────
 #
 # We intentionally hand-roll the JSON conversion rather than reaching
-# for ``dataclasses.asdict`` so the wire-shape matches the Rust
-# ``#[serde(skip_serializing_if = "Option::is_none")]`` semantics on
-# the optional APDP-side fields of ``GrantedScope`` (``deadline``,
+# for ``dataclasses.asdict`` so the wire shape leaves out, when unset,
+# the optional server-side fields of ``GrantedScope`` (``deadline``,
 # ``parent_run_handle_id``) and on ``lineage_event_id``.
 
 
@@ -525,10 +524,10 @@ MAX_TIME_BUDGET_SECONDS = 2**32 - 1
 
 
 def time_budget_from_wire(value: Any) -> Optional[int]:
-    """A requested time budget as wl-apdp reads it: ``None`` (absent or
+    """A requested time budget as the server reads it: ``None`` (absent or
     ``null``) inherits the parent's remaining time; anything else must be
     an integer from 0 to 2**32 - 1. A float, a string or a bool is refused,
-    not coerced (wl-apdp answers 422), with :class:`ValueError`."""
+    not coerced (the server answers 422), with :class:`ValueError`."""
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
@@ -565,7 +564,7 @@ def requested_scope_from_dict(d: Dict[str, Any]) -> RequestedScope:
     """Decode a dict produced by :func:`requested_scope_to_dict` or
     by the canonical Rust serializer.
 
-    Every field is treated as ``#[serde(default)]`` — missing fields
+    Every field has a default — missing fields
     fall back to empty / 0, and a missing time budget to ``None``
     (inherit the parent's remaining time). This is the wire-side
     enforcement of locked invariant #2. A time budget that is present
@@ -635,7 +634,7 @@ def granted_scope_from_dict(d: Dict[str, Any]) -> GrantedScope:
 def spawn_subagent_request_to_dict(req: SpawnSubagentRequest) -> Dict[str, Any]:
     # Execution-lineage integrity. The request carries
     # ONLY the parent identity + handle + requested scope. The child's
-    # execution/parent/root ids are no longer client-supplied — wl-apdp
+    # execution/parent/root ids are no longer client-supplied — the server
     # derives them from the parent's VERIFIED credential + server-mints
     # the child id.
     if req.child_agent_id is None and req.child_label is None:

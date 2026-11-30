@@ -28,8 +28,8 @@ chosen by the BACKEND, which declares what it wants:
 
 Shaping is deliberately NOT done inside ``ApdpClient.authorize``. That is a
 published public method, and rewriting a caller's principal/action/resource
-inside it would change what wl-apdp evaluates for anyone calling it directly.
-wl-apdp gives a BARE term one fixed type for its position (a principal is a
+inside it would change what the server evaluates for anyone calling it directly.
+The server gives a BARE term one fixed type for its position (a principal is a
 ``User``, an action an ``Action``, a resource a ``Resource``), and takes a TYPED one at face value, so
 the rewrite can flip a decision. For example, a bare principal ``u1`` is
 ``User::"u1"``, while the wrapped default is ``Agent::"u1"``.

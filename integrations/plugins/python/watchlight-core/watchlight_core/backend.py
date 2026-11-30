@@ -77,7 +77,7 @@ Unsubscribe = Callable[[], None]
 
 
 #: The session-record fields a backend hands its caller in
-#: :attr:`SessionInfo.session`: wl-apdp's documented, non-secret
+#: :attr:`SessionInfo.session`: the server's documented, non-secret
 #: ``ExecutionSession`` fields. Anything else (an unknown or future field,
 #: a token, the caller's free-form ``metadata``, the subject identity, the
 #: plan body) is dropped.
@@ -101,9 +101,8 @@ PUBLIC_SESSION_KEYS = frozenset(
     }
 )
 
-#: Prefixes of the credentials Watchlight issues (run ``sst_`` tokens,
-#: agent ``wlapdp_`` keys, ``wlsa_`` service and ``wlpa_`` plugin keys) and
-#: of HTTP authorization values.
+#: Prefixes of the credentials Watchlight issues (run tokens, agent
+#: keys, service keys and plugin keys) and of HTTP authorization values.
 _CREDENTIAL_PREFIXES = (
     _wire.RUN_CREDENTIAL_PREFIX,
     _wire.ADMIN_CREDENTIAL_PREFIX,

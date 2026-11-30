@@ -6,12 +6,12 @@ agents in code:
 
 **A root run with no slug.** :func:`open_root_session` (and every backend's
 ``create_session(agent_id=None)``) opens the root run as the agent the
-caller's verified credential is bound to. wl-apdp decides which agent that
+caller's verified credential is bound to. The server decides which agent that
 is (an agent API key today, and an AWS workload role mapping once that lands
-in wl-apdp); the SDK adopts the agent the server names. A credential bound to
+in the server); the SDK adopts the agent the server names. A credential bound to
 no single agent is refused with :class:`~watchlight_core.CredentialBindsNoAgent`:
 nothing guesses and there is no default agent. Naming the agent is still
-supported as an optional override, and wl-apdp refuses it when it does not
+supported as an optional override, and the server refuses it when it does not
 match the credential's agent.
 
 **A sub-agent that is not a registered agent.**
@@ -26,7 +26,7 @@ operator may map a label to a registered agent for one tenant; the child
 then runs as that agent, still spawned and attenuated under its parent.
 Without a mapping the child runs as its parent's agent ("anonymous").
 
-The label rule is the one wl-apdp applies (``wl_core::subagent_label``), so
+The label rule is the one the server applies, so
 a label this module accepts is never refused for its shape by the server.
 """
 
@@ -49,10 +49,10 @@ __all__ = [
     "validate_child_label",
 ]
 
-#: The longest label accepted, in bytes (``wl_core::subagent_label::MAX_LABEL_BYTES``).
+#: The longest label accepted, in bytes (the server's bound).
 MAX_CHILD_LABEL_BYTES = 128
 
-#: The authorization-context key wl-apdp sets, from the child's verified run
+#: The authorization-context key the server sets, from the child's verified run
 #: credential, to the label of the sub-agent run that is acting.
 SUBAGENT_LABEL_CONTEXT_KEY = "subagent_label"
 
@@ -109,7 +109,7 @@ async def open_root_session(
 
     ``agent_slug`` (resolved through ``backend.resolve_agent``) or
     ``agent_id`` name the agent explicitly, as plugins did before. The
-    backend then confirms it: wl-apdp refuses a name that does not match an
+    backend then confirms it: the server refuses a name that does not match an
     agent-bound credential, and this function refuses a session that names
     any other agent than the one asked for.
 

@@ -1,14 +1,14 @@
 """In-process governance backend for the Watchlight Developer Edition.
 
 ``InProcessClient`` is a drop-in alternative to :class:`ApdpClient` that answers
-the same method surface — but instead of round-tripping to a networked WL-APDP,
+the same method surface — but instead of round-tripping to a networked server,
 it drives the **compiled** ``watchlight-engine`` policy engine *in-process* and
 writes execution lineage to a local JSONL file. No database, no network, no
 services.
 
 Both implement :class:`~watchlight_core.backend.GovernanceBackend` (re-exported
 here under its old import path), so a plugin constructed with an ``InProcessClient``
-behaves exactly like one talking to a networked APDP — the same
+behaves exactly like one talking to a networked server — the same
 ``authorize_action`` / ``preflight_step`` / lifecycle calls, the same decision
 shapes — only the transport differs. This is the "same code, one env var away"
 promise made real at the SDK layer.
@@ -16,11 +16,11 @@ promise made real at the SDK layer.
 Developer-Edition semantics (a deliberate subset of the governed platform):
 
 * **Lineage** is appended to ``.watchlight/audit.jsonl`` locally — NOT signed,
-  tamper-evident NATS lineage (that is the Enterprise control plane).
+  tamper-evident lineage (that is the Enterprise control plane).
 * **Agent resolution** is a local, deterministic identity map — there is no
   registry service. ``resolve_agent`` registers the agent's slug with the
   engine as its trusted ``name`` and ``slug``, so ``principal.name`` and
-  ``principal.slug`` are what wl-apdp reads from a registry record (the DE's
+  ``principal.slug`` are what the server reads from a registry record (the DE's
   name for an agent is its slug).
 * **Root identity.** There is no credential in-process, so "the agent the
   credential is bound to" is the process's configured identity: the
@@ -29,7 +29,7 @@ Developer-Edition semantics (a deliberate subset of the governed platform):
   ``create_session()`` with no agent opens the root run as that agent and
   raises :class:`~watchlight_core.CredentialBindsNoAgent` when none is
   configured. A named agent that differs from a configured identity is
-  refused, as wl-apdp refuses a name an agent-bound credential does not match.
+  refused, as the server refuses a name an agent-bound credential does not match.
   The configured identity and every ``subagent_agents`` slug are registered
   with the engine at construction, as ``resolve_agent`` registers a slug, so
   they decide with their trusted ``name`` and ``slug`` without a lookup.
@@ -148,10 +148,10 @@ def _session_agent_principal(agent_id: Optional[str]) -> Optional[str]:
 _AGENT_NS = uuid.UUID("6f9619ff-8b86-d011-b42d-00c04fc964ff")
 
 
-#: wl-apdp's default ``subagent_time_budget_threshold_seconds``: a root
+#: The server's default ``subagent_time_budget_threshold_seconds``: a root
 #: agent's time budget for its sub-agents when nothing configures one. The
 #: in-process root uses the same default, so a first-level sub-agent that
-#: names no budget inherits at most this, as it would against wl-apdp.
+#: names no budget inherits at most this, as it would against the server.
 DEFAULT_SUBAGENT_TIME_BUDGET_THRESHOLD_SECONDS = 3600
 
 #: The largest budget the engine's ``u32`` field holds.
@@ -161,7 +161,7 @@ _MAX_BUDGET_SECONDS = 2**32 - 1
 #: The lowest ``watchlight-engine`` this SDK runs against. 0.2.5 is the first
 #: engine with ``set_principal_attributes``: it takes the agent's name from
 #: the host, so a policy scoped by ``principal.name`` decides as it does on
-#: wl-apdp; an older engine would leave a name-scoped ``forbid`` silently
+#: the server; an older engine would leave a name-scoped ``forbid`` silently
 #: inapplicable. 0.2.4 checks a sub-agent's every call against the scope its
 #: spawn granted (``check_scope_membership``); 0.2.3 resolved a spawn
 #: that names no time budget and carries the reserved-context-key and
@@ -221,9 +221,9 @@ class InProcessClient:
         Where to append execution-lineage events (default ``.watchlight/audit.jsonl``).
         Set to ``None`` to disable local lineage.
     subagent_time_budget_threshold_seconds:
-        The root's own time budget for its sub-agents, as wl-apdp caps a root
+        The root's own time budget for its sub-agents, as the server caps a root
         agent with ``subagent_time_budget_threshold_seconds`` (default 3600,
-        wl-apdp's default). A first-level sub-agent that names no budget
+        the server's default). A first-level sub-agent that names no budget
         inherits this, so every sub-agent's time is bounded. Must be a
         positive integer.
     agent:
@@ -237,7 +237,7 @@ class InProcessClient:
         Optional ``{child_label: agent_slug}``: a sub-agent spawned with
         that label (and no ``child_agent_id``) runs as that agent instead of
         its parent's, still attenuated under its parent. The Developer
-        Edition equivalent of a tenant's label mapping in wl-admin.
+        Edition equivalent of a tenant's label mapping in Enterprise.
 
     Raises
     ------
@@ -341,7 +341,7 @@ class InProcessClient:
         # Live RunRef -> the sub-agent label it was spawned with. Set on the
         # child's decisions as ``context.subagent_label``.
         self._run_labels: Dict[RunRef, str] = {}
-        # Sub-agent run handle -> the reason it was invalidated. As wl-apdp
+        # Sub-agent run handle -> the reason it was invalidated. As the server
         # does, a scope violation on authorize invalidates the handle: every
         # later call on it, and on every handle spawned under it, is denied
         # (``run_handle_invalidated (<reason>)``), and it cannot spawn.
@@ -367,7 +367,7 @@ class InProcessClient:
         return agent_id
 
     async def resolve_agent(self, slug: str) -> Optional[Dict[str, Any]]:
-        # The engine has no registry: tell it what wl-apdp reads from the
+        # The engine has no registry: tell it what the server reads from the
         # registry record, so a policy on `principal.name` or
         # `principal.slug` decides here as it does on the server. The DE has
         # no other name for an agent, so its name is its slug (the `name`
@@ -391,7 +391,7 @@ class InProcessClient:
         declared_root: Optional[Sequence[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         if application_id is not None:
-            # Application attribution is decided by wl-apdp from the
+            # Application attribution is decided by the server from the
             # control plane's declared memberships; the in-process engine has
             # no application registry. Refuse rather than record an
             # attribution nothing verified.
@@ -432,7 +432,7 @@ class InProcessClient:
                 )
             agent_id = identity
         elif identity is not None and agent_id != identity:
-            # As wl-apdp refuses a name an agent-bound credential does not
+            # As the server refuses a name an agent-bound credential does not
             # match.
             raise GovernanceRefused(
                 "The run names another agent than this process's identity; refusing it.",
@@ -442,7 +442,7 @@ class InProcessClient:
         self._sessions[session_id] = agent_id
         run = self._new_run(session_id)
         self._run_agents[run] = agent_id
-        # The root run's handle, as wl-apdp mints one at session creation:
+        # The root run's handle, as the server mints one at session creation:
         # a spawn under this run must name it.
         root_handle = str(uuid.uuid4())
         self._run_handles[run] = root_handle
@@ -564,8 +564,8 @@ class InProcessClient:
         execution_id: Optional[str] = None,
         session_id: Optional[str] = None,
         intent: Optional[Dict[str, Any]] = None,
-        # DE runs the engine IN-PROCESS: no network, no wl-proxy, no
-        # wl-execution-graph, no lineage projection. The run reference only
+        # DE runs the engine IN-PROCESS: no network, no Watchlight proxy, no
+        # the lineage service, no lineage projection. The run reference only
         # binds a decision's lineage to a run OVER THE WIRE (Enterprise);
         # there is no wire and no lineage graph here. Accepted for
         # GovernanceBackend signature-compatibility; only checked: an
@@ -575,7 +575,7 @@ class InProcessClient:
     ) -> Dict[str, Any]:
         if run is not None and not self._live(run):
             return {"decision": "Deny", "reason": "unknown or ended run", "details": {}}
-        # A sub-agent's time budget is enforced here, as wl-apdp enforces it:
+        # A sub-agent's time budget is enforced here, as the server enforces it:
         # once its granted deadline has passed, every call it makes is denied.
         mismatch = self._handle_ownership_refusal(run, context)
         if mismatch is not None:
@@ -588,7 +588,7 @@ class InProcessClient:
         if _deadline_passed(scope, datetime.now(timezone.utc)):
             return {"decision": "Deny", "reason": "time_budget_exceeded", "details": {}}
         # A sub-agent may act only inside the scope its spawn granted (the
-        # tools, resources and intents), as wl-apdp's pre-Cedar
+        # tools, resources and intents), as the server's pre-Cedar
         # scope-membership check enforces it; checked by the engine. A
         # violation invalidates the handle, as on the server, but only a
         # handle bound to the calling run: a handle a call merely NAMES in
@@ -646,7 +646,7 @@ class InProcessClient:
         if _deadline_passed(scope, datetime.now(timezone.utc)):
             # As authorize: a sub-agent past its deadline is denied.
             return {"preflight": {"decision": "Deny", "reason": "time_budget_exceeded"}}
-        # As authorize, but a preview (as wl-apdp's preflight): a call outside
+        # As authorize, but a preview (as the server's preflight): a call outside
         # the grant is denied and the handle is NOT invalidated.
         refusal = self._scope_refusal(handle_id, action, resource, intent, preview=True)
         if refusal is not None:
@@ -691,7 +691,7 @@ class InProcessClient:
     def _handle_ownership_refusal(
         self, run: Optional[RunRef], context: Optional[Dict[str, Any]]
     ) -> Optional[str]:
-        """As wl-apdp, before any scope check: a ``run_handle_id`` in the
+        """As the server, before any scope check: a ``run_handle_id`` in the
         context that names no known handle is refused
         (``run_handle_not_found``), and a call on a run that names a handle
         that is not the run's own is refused
@@ -703,7 +703,7 @@ class InProcessClient:
         if not isinstance(named, str) or (
             named not in self._scopes and named not in self._root_handles
         ):
-            # As wl-apdp: a supplied handle with no record is a stale,
+            # As the server: a supplied handle with no record is a stale,
             # replayed or forged value, refused (run_handle_not_found).
             return "run_handle_not_found"
         if not isinstance(run, str) or self._run_handles.get(run) == named:
@@ -713,7 +713,7 @@ class InProcessClient:
     def _invalidation_refusal(self, handle_id: Optional[str]) -> Optional[str]:
         """The refusal for a call on an invalidated sub-agent handle, or on
         one spawned (at any depth) under an invalidated handle; ``None``
-        otherwise. The reasons are wl-apdp's."""
+        otherwise. The reasons are the server's."""
         current = handle_id
         own = True
         seen: Set[str] = set()
@@ -739,12 +739,12 @@ class InProcessClient:
         """Why a sub-agent's call falls outside its granted scope, or
         ``None`` when it is inside (or the call is not a sub-agent's).
 
-        The engine decides (``check_scope_membership``: wl-apdp's own
+        The engine decides (``check_scope_membership``: the server's own
         per-call check of the tool, resource, intent and deadline, with the
-        intent parsed by wl-apdp's own type, so the category comes only from
+        intent parsed by the server's own type, so the category comes only from
         the typed ``intent``, never from the context). Unless ``preview``,
         a violation invalidates the handle and is recorded in the local
-        audit as ``scope_violation_observed``, as wl-apdp does. Fail closed:
+        audit as ``scope_violation_observed``, as the server does. Fail closed:
         an engine without the check, or one that cannot read the grant,
         refuses the call."""
         scope = self._scopes.get(handle_id or "")
@@ -838,7 +838,7 @@ class InProcessClient:
             "resource": resource,
             # Cedar rejects JSON `null` in the context. The SDK auto-wires
             # optional fields (run_handle_id, tenant_id, …) that may be None;
-            # the networked apdp tolerates them, so drop nulls to match.
+            # the networked server tolerates them, so drop nulls to match.
             "context": _strip_nulls(context),
         }
         raw = json.loads(self._engine.authorize(json.dumps(request)))
@@ -891,7 +891,7 @@ class InProcessClient:
         UNSATISFIABLE_SCOPE``); a budget that is not an integer in range is
         refused as ``invalid_spawn_request``. Once the deadline passes,
         :meth:`authorize` and :meth:`preflight_step` deny every call the child
-        makes, as wl-apdp does.
+        makes, as the server does.
 
         Every run is bound to a handle: ``create_session`` mints the root
         run's handle and returns it as ``root_run_handle_id``, and a spawn
@@ -903,7 +903,7 @@ class InProcessClient:
 
         - ``parent_run_handle_id`` is missing or not a UUID;
         - it is not the parent run's own handle (an unknown handle is
-          refused for a root run too, as wl-apdp refuses it);
+          refused for a root run too, as the server refuses it);
         - the parent's scope cannot be established.
 
         Advisory boundary. This runs the engine's real strict-subset math, but
@@ -978,7 +978,7 @@ class InProcessClient:
                 agent=child_agent, tools=[], parent_id=parent_handle_id, depth=0,
             )
         # Every spawn declares the child's intent, as
-        # wl-apdp requires. The child is granted exactly that category: a
+        # the server requires. The child is granted exactly that category: a
         # requested intent list must be empty or exactly it.
         if request.child_intent is None:
             _refuse(
@@ -1038,7 +1038,7 @@ class InProcessClient:
         invalidated = self._invalidation_refusal(bound_handle)
         if invalidated is not None:
             _refuse(
-                # wl-apdp's spawn handler code for this refusal.
+                # The server's code for this refusal.
                 "parent_handle_invalidated",
                 f"spawn_subagent: the parent's run handle is invalidated ({invalidated}); "
                 "the sub-agent was not started",
@@ -1060,7 +1060,7 @@ class InProcessClient:
             )
         if is_root:
             # Root delegation: validated by the engine against the root's
-            # effective scope, as wl-apdp validates a root spawn (see
+            # effective scope, as the server validates a root spawn (see
             # docstring). The root holds the developer's full authority, so
             # the requested tools, resources, intents and depth are within it;
             # the time budget is checked like any other spawn's, so a child
@@ -1094,7 +1094,7 @@ class InProcessClient:
             )
         if raw.get("decision") != "Allow":
             reason = raw.get("reason") or "scope_attenuation_violation"
-            # The engine's refusal class, as wl-apdp reports it. An engine
+            # The engine's refusal class, as the server reports it. An engine
             # that predates the field is read from its message.
             engine_code = raw.get("reason_code") or (
                 "UNSATISFIABLE_SCOPE"
@@ -1234,7 +1234,7 @@ class InProcessClient:
         except OSError:  # pragma: no cover — best-effort local audit
             pass
 
-    # ── lineage (local JSONL, not signed NATS lineage) ───────────────
+    # ── lineage (local JSONL, not signed lineage) ────────────────────
 
     async def publish_events(
         self, run: Optional[RunRef], events: List[Dict[str, Any]]
@@ -1260,19 +1260,19 @@ def _root_effective_scope(
     requested: Dict[str, Any], root_handle_id: str, time_budget_seconds: int
 ) -> Dict[str, Any]:
     """The effective scope of a Developer Edition root run, for validating
-    its first delegation with the engine, as wl-apdp validates a root spawn
+    its first delegation with the engine, as the server validates a root spawn
     against the root agent's effective scope.
 
     The root holds the developer's full, undeclared authority, so the
     requested tools, resources and intents are within it (the scope names
     exactly them) and so is the requested depth. Its time budget is the
-    client's ``subagent_time_budget_threshold_seconds``, as wl-apdp caps a
+    client's ``subagent_time_budget_threshold_seconds``, as the server caps a
     root with the agent's or tenant's threshold. The engine sets the root's
     deadline to spawn time plus that budget, so a child that names no
     budget inherits it, a larger request is refused as a widening, and zero
-    is refused as unsatisfiable, as wl-apdp does.
+    is refused as unsatisfiable, as the server does.
 
-    One difference from wl-apdp: wl-apdp anchors the root's deadline at
+    One difference from the server: the server anchors the root's deadline at
     session creation (its TTL), so a child spawned late in a session gets
     only what is left of it. The in-process root is not time-bound, so its
     ceiling starts again at each first-level spawn. A child never gets more
@@ -1293,7 +1293,7 @@ def _deadline_passed(scope: Optional[Dict[str, Any]], now: datetime) -> bool:
     """True when a sub-agent's granted scope says its time is up. ``None``
     (not a sub-agent) has no deadline to pass. A granted scope with no
     deadline, or one that cannot be read, counts as passed (fail closed),
-    as wl-apdp's membership check treats it."""
+    as the server's membership check treats it."""
     if scope is None:
         return False
     raw = scope.get("deadline")

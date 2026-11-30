@@ -1,6 +1,6 @@
 """Plan-normalisation contract.
 
-Every framework plugin coerces its native plan shape into APDP's
+Every framework plugin coerces its native plan shape into the server's
 ``ProposedStep[]`` wire format here. The contract surface is
 deliberately narrow — two input shapes accepted, everything else
 raises ``TypeError``. Silent acceptance of unknown shapes would mask
@@ -15,7 +15,7 @@ logger = get_logger("watchlight_core.plan")
 
 
 def normalize_plan(plan: Any) -> List[Dict[str, Any]]:
-    """Coerce a framework-native plan into APDP ``ProposedStep[]`` shape.
+    """Coerce a framework-native plan into the server ``ProposedStep[]`` shape.
 
     Accepts:
 

@@ -1,6 +1,6 @@
 """Bounded retry and per-run delivery lanes for lineage and run-end reporting.
 
-wl-apdp answers ``503 Service Unavailable`` (with ``Retry-After``) when a
+The server answers ``503 Service Unavailable`` (with ``Retry-After``) when a
 replica cannot yet know a run's state (startup replay, store
 unavailable), and ``429 Too Many Requests`` when a run-end budget is
 spent. A gateway in front of it answers ``502`` / ``504`` while a
@@ -14,9 +14,7 @@ What is retried, and what is not:
 * Retried: ``429``, ``502``, ``503``, ``504`` and transport errors
   (connect failures, timeouts, a dropped connection). ``Retry-After`` is
   honoured, capped. A retried batch is idempotent: every event carries
-  its ``event_id``, which the event plane deduplicates (``Nats-Msg-Id``
-  within the JetStream duplicate window, ``ON CONFLICT (event_id)`` in
-  the consumers beyond it).
+  its ``event_id``, and the server deduplicates events by that id.
 * Never retried: any other status. A ``4xx`` other than ``429`` is the
   server's authoritative refusal (a ``403`` stays a ``403``). A ``500``
   is a server fault that the same request reproduces, not a "try
@@ -131,8 +129,8 @@ def lineage_direct_attempt() -> Iterator[None]:
     """Make publishes in this context one direct attempt.
 
     Used for the ``execution_started`` mint in front of ``authorize``,
-    which must be accepted before the decision may proceed (wl-apdp does
-    not check that ``execution_started`` exists, and wl-execution-graph
+    which must be accepted before the decision may proceed (the server does
+    not check that ``execution_started`` exists, and the lineage service
     drops an action whose execution was never started). The attempt
     bypasses the run's lane, so it never waits behind a retry, and is not
     retried inline. A transient failure also queues the batch for

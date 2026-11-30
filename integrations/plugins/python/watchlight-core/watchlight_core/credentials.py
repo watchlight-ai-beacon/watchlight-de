@@ -88,10 +88,10 @@ __all__ = [
 
 CredentialKind = Literal["plugin", "service", "run"]
 """Discriminator type alias matching the Rust ``CredentialKind`` enum, plus
-``"run"``: a run's own ``sst_`` credential used as the caller credential by
+``"run"``: a run's own credential used as the caller credential by
 a plugin inside a launcher-bound workload (see
 :class:`watchlight_core.run_grant.RunGrant`). Never loaded from the plugin
-token variables and never built from a ``wlpa_``/``wlsa_`` token."""
+token variables and never built from a plugin or service token."""
 
 
 logger = get_logger("watchlight_core.credentials")
@@ -224,9 +224,8 @@ class Credential:
 
     kind: CredentialKind
     """Discriminator: ``"plugin"`` or ``"service"``. Must match the
-    bearer token's prefix (``wlpa_`` for plugin, ``wlsa_`` for service)
-    — Beacon services validate this at the auth middleware
-    (kind-mismatch refusal at the network edge)."""
+    bearer token's prefix; the server refuses a credential whose
+    kind and prefix do not match."""
 
     identity_claims: Mapping[str, Any] = field(default_factory=dict)
     """Identity claims attached to the credential. Different shapes per
@@ -305,7 +304,7 @@ class Credential:
 
         Reads the canonical bearer-token variable
         ``{prefix}PLUGIN_TOKEN`` (the bearer token) and uses the
-        token's prefix (``wlpa_`` / ``wlsa_``) to determine kind.
+        token's prefix to determine kind.
 
         For backward compatibility, if ``{prefix}PLUGIN_TOKEN`` is
         unset the following **deprecated** aliases are read, in order,
@@ -629,7 +628,7 @@ class PluginCredential:
         """Construct a plugin credential.
 
         Validates token-prefix-vs-kind consistency: the bearer must
-        start with ``wlpa_`` (kind/prefix mismatch is rejected at
+        start with the plugin prefix (kind/prefix mismatch is rejected at
         construction so misconfigured clients fail at startup, not at
         every authentication probe).
         """

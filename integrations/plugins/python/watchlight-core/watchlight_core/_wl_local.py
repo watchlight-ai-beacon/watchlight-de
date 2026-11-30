@@ -82,7 +82,7 @@ ERROR_REASONS = frozenset(
         "terminated",
         "severed",
         "revoked",
-        # wl-apdp's typed trust refusal.
+        # The server's typed trust refusal.
         "agent_trust_revoked",
         "agent_quarantined",
         "agent_unverified",
@@ -229,7 +229,7 @@ def _shape_ok(v: Any, depth: int, count: List[int]) -> bool:
 
 
 def is_json_object(v: Any) -> bool:
-    """A JSON object passed through to wl-apdp: at most 32 levels deep and
+    """A JSON object passed through to the server: at most 32 levels deep and
     10,000 values in all (the connector's own bound)."""
     if not isinstance(v, dict) or not all(isinstance(k, str) for k in v):
         return False

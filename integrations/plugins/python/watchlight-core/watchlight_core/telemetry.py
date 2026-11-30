@@ -30,8 +30,8 @@ class GovernanceTelemetry:
     The seven attributes:
 
     - ``last_governance_mode`` — ``"strong"`` / ``"degraded"`` / ``"unavailable"``
-    - ``last_session_id`` — APDP session UUID for this run
-    - ``last_manifest`` — ``ConstraintManifest`` returned by APDP
+    - ``last_session_id`` — the server session UUID for this run
+    - ``last_manifest`` — ``ConstraintManifest`` returned by the server
     - ``last_plan_validation`` — ``PlanValidationResult`` payload
     - ``last_proposed_plan`` — the plan in ``ProposedStep[]`` shape
     - ``last_actions_allowed`` / ``last_actions_denied`` — counters
