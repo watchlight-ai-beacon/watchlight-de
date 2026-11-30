@@ -849,10 +849,31 @@ def _resolve_governing_handle(
     ``Agent.run``) always wins over a handle captured at decoration
     time. With neither, or when the governing handle has finished, the
     call is refused: a tool never runs ungoverned or on a stale run.
+
+    A handle captured at decoration time must belong to the same plugin as
+    the per-context handle; otherwise the call is refused, so a tool bound
+    to one plugin's run is never decided by another plugin's run.
     """
     from .instrumentation import current_handle
 
-    handle = current_handle() or fallback
+    current = current_handle()
+    if (
+        current is not None
+        and fallback is not None
+        and getattr(current, "_plugin", None) is not getattr(fallback, "_plugin", None)
+    ):
+        # The tool was bound to a run of one plugin and is being called
+        # inside a run another plugin opened. Neither run is used.
+        raise GovernanceUnavailable(
+            f"Watchlight AI Agent Runtime Governance refused tool "
+            f"{resource!r}: it was decorated on a run of one "
+            f"WatchlightPydanticAIPlugin and called inside an Agent run that "
+            f"a different plugin opened, so the tool was not run. One "
+            f"instrumenting plugin per process: call "
+            f"uninstall_instrumentation() first, then construct the plugin "
+            f"that should govern Agent runs."
+        )
+    handle = current or fallback
     if handle is None or getattr(handle, "_completed", False):
         raise GovernanceUnavailable(
             f"Watchlight AI Agent Runtime Governance refused tool "
@@ -946,11 +967,12 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
     workflow root, with each sub-agent's tool calls authorized
     against the sub-agent's own principal.
 
-    Construction is the one and only enable point. The patch is
-    idempotent — constructing the plugin a second time in the same
-    process does not double-wrap. Call
+    Construction is the one and only enable point. One instrumenting
+    plugin per process: the plugin that installed the patch opens every
+    ``Agent`` run, and constructing another one while it is installed
+    raises :class:`watchlight_core.GovernanceUnavailable`. Call
     :func:`watchlight_pydantic_ai.uninstall_instrumentation` to
-    explicitly remove the patch.
+    remove the patch, then construct the plugin that should govern.
     """
 
     def __init__(
@@ -967,6 +989,13 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         child_intent_category: Optional[str] = None,
     ):
         super().__init__()
+        if auto_instrument:
+            # One instrumenting plugin per process. Refused before any
+            # credential is loaded or client built; the install at the end
+            # of this constructor checks again under its lock.
+            from .instrumentation import _check_instrumentation_available
+
+            _check_instrumentation_available(self)
         # The intent category declared for the nested agents the
         # instrumentation spawns (``None``: the parent's own derived
         # category, else ``DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY``). The server
@@ -1091,16 +1120,28 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
 
         # Auto-install runtime instrumentation for nested
         # ``Agent.run()`` calls. See :mod:`.instrumentation` for the
-        # design. Idempotent — second-construct doesn't double-
-        # wrap. Customers who want to opt out (e.g. when running
-        # multiple isolated plugins in a single process and one
-        # of them shouldn't govern nested calls) pass
-        # ``auto_instrument=False``. The default reflects the
-        # zero-touch product principle.
+        # design. One instrumenting plugin per process: this raises
+        # ``GovernanceUnavailable`` while another plugin's
+        # instrumentation is installed. ``auto_instrument=False``
+        # builds a plugin that does not instrument ``Agent``: it
+        # opens runs only through ``start_run``, and ``Agent`` runs
+        # stay with the plugin that does instrument. The default
+        # reflects the zero-touch product principle.
         if auto_instrument:
             from .instrumentation import install_instrumentation
 
             install_instrumentation(self)
+        else:
+            from .instrumentation import _instrumented_by_another_plugin
+
+            if _instrumented_by_another_plugin(self):
+                logger.warning(
+                    "watchlight_pydantic_ai: this plugin was constructed "
+                    "with auto_instrument=False while another plugin "
+                    "instruments pydantic_ai.Agent. Agent runs in this "
+                    "process, and the guarded tools called in them, are "
+                    "governed by that plugin, not by this one."
+                )
 
     async def start_run(
         self,

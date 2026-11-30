@@ -10,6 +10,20 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-pydantic-ai`: one instrumenting plugin per process.** The plugin
+that instruments `pydantic_ai.Agent` opens every governed `Agent` run in the
+process. Constructing a second `WatchlightPydanticAIPlugin` while one is
+installed now raises `GovernanceUnavailable`, and so does
+`install_instrumentation` with a different plugin. Call
+`uninstall_instrumentation()` before you construct the next plugin: in the
+teardown of tests that each build one, and before you rebuild a plugin on a
+reload or a configuration change. A tool decorated with the deprecated
+`handle.guarded_tool()` of one plugin's run is refused with
+`GovernanceUnavailable` when it is called inside an `Agent` run that a
+different plugin opened; decorate tools with `guarded_tool()` instead. To run
+agents under different policies, tenants or applications at the same time, use
+separate processes. This only moves in the closed direction.
+
 **The SDK's test doubles move to `watchlight-agent-sdk-testing`.**
 `watchlight-agent-sdk` 0.10.2 no longer ships `watchlight_core.testing`
 (`MockApdpClient` and the other doubles) or `watchlight_core.conformance`,
