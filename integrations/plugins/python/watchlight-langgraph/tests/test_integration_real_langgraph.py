@@ -156,7 +156,7 @@ async def test_flush_after_real_invocation_translates_and_publishes(
     count = await handler.flush()
     assert count > 0, "flush emitted no canonical events from a real run"
 
-    # The stub APDP captured the batch.
+    # The stub governance client captured the batch.
     assert stub_apdp.publish_events.call_count == 1
     batch = stub_apdp.publish_events.call_args[0][1]
 

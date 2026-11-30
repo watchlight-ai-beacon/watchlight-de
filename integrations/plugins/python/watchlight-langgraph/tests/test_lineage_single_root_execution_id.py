@@ -1,8 +1,8 @@
 """Regression: a single governed LangGraph run materialises exactly ONE
 root execution — no orphaned duplicate.
 
-Bug (operator-reported, live governed stack): an ALLOWED run showed the
-root execution TWICE on the dashboard ``/lineage`` view — once as an
+Bug: an ALLOWED run showed the
+root execution TWICE in its lineage — once as an
 orphan carrying only the orchestrator node (root edge only), and once as
 a second root carrying the orchestrator PLUS the rest of the lineage
 (tool calls, sub-agents).
@@ -18,8 +18,8 @@ Root cause: two ``execution_started`` events landed under DIFFERENT
       stream's own ``execution_started`` + every ``tool_call_observed``
       landed under id A.
 
-The Watchlight lineage service mints one ``lineage.executions`` row
-per distinct ``execution_id``, so two root ids ⇒ two root rows ⇒ one
+Each distinct ``execution_id`` is recorded as one execution, so two
+root ids ⇒ two root executions ⇒ one
 orphan.
 
 Fix: ``callback_handler()`` defaults its ``execution_id`` to the handle's
@@ -113,8 +113,8 @@ async def test_single_root_execution_id_no_orphan_async():
     assert distinct_started == {root_id}, (
         "expected exactly one root execution_started id (the handle's own "
         f"execution_id={root_id!r}); got distinct ids {distinct_started!r}. "
-        "A divergent callback id would materialise a second, orphaned "
-        "root row in wl-execution-graph."
+        "A divergent callback id would record a second, orphaned "
+        "root execution."
     )
 
     # Every tool observation attaches to that same single root id.

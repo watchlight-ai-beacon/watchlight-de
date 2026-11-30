@@ -2,7 +2,7 @@
 
 Covers:
 
-* a configured wl-proxy URL with no issued proxy token refuses the run
+* a configured Watchlight proxy URL with no issued proxy token refuses the run
   (never silent direct egress), and the refused session is closed;
 * a failed wl-sidecar install refuses the run;
 * a session create the backend does not accept refuses the run;

@@ -2,7 +2,7 @@
 
 The plugin's ``RunHandle.spawn_subagent`` is the customer-facing
 surface that flows the canonical scope-attenuation kwargs through to
-wl-apdp's ``/v1/spawn_subagent`` handler. The override was migrated
+the spawn request. The override was migrated
 from the legacy ``delegation_scope`` dict to the canonical
 ``allowed_tools`` / ``allowed_resources`` / ``allowed_intents`` /
 ``max_depth`` / ``time_budget_seconds`` quintuple.
@@ -14,7 +14,7 @@ These tests lock the migration:
      maps onto the canonical kwargs (``allowed_actions`` →
      ``allowed_tools``).
   3. Mixing legacy + canonical raises ``ValueError``.
-  4. Tree-stamp telemetry + ``agent_spawn_observed`` events fire as
+  4. Tree-stamp telemetry + the child's lifecycle events fire as
      before (regression guard for the override's plugin-specific
      plumbing — workflow root, depth, parent linkage).
 """
@@ -39,7 +39,7 @@ _CHILD_UUID = "11111111-1111-4111-8111-bbbbbbbbbbbb"
 
 @pytest.fixture
 def plugin() -> WatchlightLangGraphPlugin:
-    """Plugin instance whose APDP client is a :class:`MockApdpClient`
+    """Plugin instance whose governance client is a :class:`MockApdpClient`
     with the parent + child slugs pre-registered."""
     plugin = WatchlightLangGraphPlugin(apdp_url="http://localhost")
     plugin.apdp = MockApdpClient()
@@ -231,11 +231,10 @@ async def test_child_handle_inherits_tree_linkage(
 async def test_spawn_emits_child_started_not_agent_spawn_observed(
     plugin: WatchlightLangGraphPlugin,
 ) -> None:
-    """The LangGraph override no longer publishes
-    ``agent_spawn_observed``: spawn attestation (with the server-validated
-    granted scope) is emitted by wl-apdp's spawn handler when it
-    processes the ``spawn_subagent`` round-trip, and the class is rejected
-    at ``/v1/events`` ingest. The plugin's on-wire spawn signal is now the
+    """The LangGraph override does not publish the sub-agent spawn
+    event: the server emits it (with the server-validated
+    granted scope) while it handles the spawn request, and rejects
+    one a plugin sends. The plugin's on-wire spawn signal is the
     CHILD's own ``execution_started``, carrying the parent + root linkage."""
     parent_handle = await plugin.start_run("parent-agent")
     parent_handle.root_execution_id = "exec_root"

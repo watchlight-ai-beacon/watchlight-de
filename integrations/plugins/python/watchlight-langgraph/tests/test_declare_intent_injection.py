@@ -12,16 +12,16 @@ Five load-bearing tests covering the synthetic-tool injection contract:
    invoking the bound tool mutates the handle's
    ``_intent_provenance`` to :attr:`IntentProvenance.DECLARED`.
 4. ``test_synthetic_tool_call_bypasses_authorize`` — no
-   ``apdp.authorize`` call fires for ``watchlight.declare_intent``
+   authorize call fires for ``watchlight.declare_intent``
    (the authorize-bypass carve-out).
 5. ``test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate``
    — integration: declare intent via the synthetic tool, then make a
-   normal ``authorize_action`` call, assert the APDP ``/authorize``
+   normal ``authorize_action`` call, assert the authorize request
    body carries ``intent={"objective": "..."}`` — which the Cedar
    intent projection treats as ``provenance: "declared"`` and the
    greenfield intent-declaration gate clears.
 
-These are pure-Python tests with mocked APDP I/O — they exercise
+These are pure-Python tests with mocked server I/O — they exercise
 the plugin's tool-translation layer against a scripted LangChain chat
 model, not a real LLM. The integration test against a live
 LangGraph + Claude model lives in
@@ -81,9 +81,9 @@ class _StubBoundChatModel:
 
 def _plugin_with_mode(mode: Optional[str]) -> WatchlightLangGraphPlugin:
     """Construct a plugin with the given enforcement mode + a fully
-    mocked APDP client.
+    mocked governance client.
 
-    All APDP wire calls are AsyncMocks so the tests never hit a real
+    All of its wire calls are AsyncMocks so the tests never hit a real
     network — and so test #4 (no ``authorize`` call fired on the
     synthetic tool invocation) can assert against the mock's call
     history.
@@ -281,7 +281,7 @@ async def test_synthetic_tool_call_bypasses_authorize(greenfield_handle):
     StructuredTool's ``func`` is a direct closure over
     :func:`handle_declare_intent_call`, never emitting an authorize
     call. This test asserts that mechanism end-to-end by checking
-    the mocked ``apdp.authorize`` has zero calls after the synthetic
+    the mocked ``authorize`` has zero calls after the synthetic
     tool fires.
     """
     plugin, handle = greenfield_handle
@@ -289,7 +289,7 @@ async def test_synthetic_tool_call_bypasses_authorize(greenfield_handle):
     handle.bind_tools(model, _customer_tools())
 
     # Reset call history — start_run may have already exercised some
-    # APDP calls but ``authorize`` should not have been called yet.
+    # client calls but ``authorize`` should not have been called yet.
     assert plugin.apdp.authorize.call_count == 0
 
     synthetic = next(
@@ -300,7 +300,7 @@ async def test_synthetic_tool_call_bypasses_authorize(greenfield_handle):
     synthetic.invoke({"objective": "audit Q3 invoices", "category": "data_analysis"})
 
     # Load-bearing assertion: the synthetic tool's invocation did
-    # NOT fire ``apdp.authorize``. The authorize-bypass carve-out holds.
+    # NOT fire ``authorize``. The carve-out holds.
     assert plugin.apdp.authorize.call_count == 0, (
         "watchlight.declare_intent MUST NOT round-trip to "
         "authorize_action — see the declare_intent carve-out."
@@ -332,8 +332,8 @@ async def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_
        StructuredTool) calls ``watchlight.declare_intent("...")``.
     3. The agent then calls a privileged action, which the
        customer's graph routes through ``handle.authorize_action``.
-       The APDP ``/authorize`` request body MUST carry
-       ``intent={"objective": "..."}`` — the wire shape that wl-apdp
+       The authorize request body MUST carry
+       ``intent={"objective": "..."}`` — the wire shape that the server
        stamps as ``provenance: "declared"`` and which clears the
        greenfield intent-declaration gate.
     """
@@ -358,14 +358,14 @@ async def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_
     allowed = await handle.authorize_action("read", "Document::ledger")
     assert allowed is True
 
-    # Step 3 — verify the APDP wire body carries declared intent.
+    # Step 3 — verify the authorize request body carries declared intent.
     call_kwargs = plugin.apdp.authorize.call_args.kwargs
     assert call_kwargs["intent"] == {
         "objective": "audit Q3 invoices and produce a summary",
         "category": "data_analysis",
     }, (
         "authorize_action after declare_intent MUST auto-inject the typed "
-        "intent={'objective', 'category'} into the APDP request "
+        "intent={'objective', 'category'} into the authorize request "
         "body — that is the wire shape the Cedar projection "
         "stamps as provenance=declared, clearing the greenfield-"
         "Custodial gate."
@@ -445,7 +445,7 @@ async def test_bind_tools_forwards_bind_kwargs(greenfield_handle):
     }
 
 
-# ─── Typed intent (wl-apdp requires objective AND category) ──────────
+# ─── Typed intent (the server requires objective AND category) ───────
 
 
 def _synthetic_tool(plugin, handle):
@@ -475,7 +475,7 @@ async def test_declare_without_a_valid_category_is_rejected_and_sends_no_intent(
     assert response["status"] == "rejected"
     assert handle.declared_intent_provenance is None
     await handle.authorize_action("read", "Document::ledger")
-    # wl-apdp answers a category-less intent with 422: none is sent.
+    # The server answers a category-less intent with 422: none is sent.
     assert plugin.apdp.authorize.call_args.kwargs["intent"] is None
 
 

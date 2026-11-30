@@ -22,7 +22,9 @@ classifiers = [
 # Floor 1.0.10: earlier langgraph releases carry CVE-2026-28277 (a
 # checkpoint store an attacker can write to deserializes arbitrary objects)
 # and CVE-2026-48776 (unsanitized identifiers in SDK request paths, fixed in
-# 0.3.15). Floors are audited in CI.
+# 0.3.15). CI runs the tests on the versions in the hash-pinned lock
+# (ci/plugins.txt), not on these floors; the publish workflow checks that
+# the watchlight-agent-sdk floor is on PyPI.
 # langchain-core 1.3.3: earlier releases carry known advisories (the last
 # one fixed is PYSEC-2026-2564).
 dependencies = [

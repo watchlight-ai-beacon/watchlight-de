@@ -311,7 +311,7 @@ def test_hook_is_registered_once_however_many_handles_attach():
     var, inheritable, handler_class, env_var = ours[0]
     # `inheritable` so tool calls nested under a node see it; `env_var`
     # None so langchain never tries to construct a handler itself (it
-    # could not — ours need an APDP client).
+    # could not — ours need a governance client).
     assert inheritable is True
     assert env_var is None
     assert handler_class is not None

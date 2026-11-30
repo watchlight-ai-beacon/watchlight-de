@@ -257,8 +257,8 @@ def test_agent_finish_emits_execution_completed():
 def test_agent_action_emits_plan_observed():
     """on_agent_action represents the plan-stage decision (agent
     decided to call tool). Emits a canonical PlanObserved event, kept
-    distinct from ToolCallObserved. The Watchlight lineage service's
-    plan-vs-act correlator unions these across the execution."""
+    distinct from ToolCallObserved. The plan set of an execution is
+    the union of these events."""
     result = translate_langgraph_event(
         event=_agent_action(tool="bank_transfer", tool_input="$10000"),
         execution_id="exec",
@@ -582,7 +582,7 @@ def test_event_ids_are_unique():
 def test_serializable_to_json():
     """Wire contract: every event must round-trip through JSON
     cleanly. If anything emits a non-JSON-serializable value,
-    the wl-apdp /v1/events POST will fail."""
+    the publish request will fail."""
     events = [
         _top_level_chain_start(),
         _tool_start("calc", "1+1"),

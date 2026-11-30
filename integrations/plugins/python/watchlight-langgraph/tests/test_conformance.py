@@ -6,10 +6,8 @@ LangGraph plugin — the same shape exercised by the
 pytest tests so failures land on the LangGraph plugin's own CI lane
 (not just the runner's CLI).
 
-Includes the scope-attenuation propagation assertion: the
-``spawn_subagent`` override emits an ``agent_spawn_observed`` event
-with a populated ``delegation_scope`` payload field, so a spawn is
-audited at every depth.
+Includes the scope-attenuation propagation assertion for the
+``spawn_subagent`` override.
 """
 
 from __future__ import annotations
@@ -58,11 +56,10 @@ def test_synthetic_lifecycle_passes_all_invariants() -> None:
 
 
 def test_spawn_emits_child_started_not_agent_spawn_observed() -> None:
-    """The LangGraph ``spawn_subagent`` override no longer emits
-    ``agent_spawn_observed``. Spawn attestation (carrying the
-    server-validated ``granted_scope``) is SERVER-emitted by wl-apdp's
-    spawn handler as it processes the ``POST /v1/spawn_subagent``
-    round-trip, and the class is REJECTED at ``/v1/events`` ingest. The
+    """The LangGraph ``spawn_subagent`` override does not emit the
+    sub-agent spawn event. The server emits it (carrying the
+    server-validated ``granted_scope``) while it handles the spawn
+    request, and rejects one a plugin sends. The
     plugin's on-wire signal for the spawn is now ONLY the child's own
     ``execution_started`` (server child execution_id + parent linkage),
     so the scope-attenuation propagation check passes VACUOUSLY — which

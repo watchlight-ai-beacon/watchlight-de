@@ -1,16 +1,16 @@
 """Governed-tool-call helper integrating LangGraph's ``interrupt`` /
-``Command`` primitives with Watchlight's APDP human-approval path.
+``Command`` primitives with Watchlight's human-approval path.
 
 The contract:
 
 * On Allow → invoke the tool implementation and return its result.
-* On Deny → raise :class:`ToolDenied` carrying APDP's reason string.
+* On Deny → raise :class:`ToolDenied` carrying the server's reason string.
 * On needs_approval → call :func:`langgraph.types.interrupt` with a
   structured payload the dashboard can render; LangGraph persists
   the graph state via the compiled checkpointer (``MemorySaver`` for
   the demo, ``PostgresSaver`` for production) and returns control
-  to the caller. When an operator approves via
-  ``POST /approvals/:id/approve`` and the workflow is resumed with
+  to the caller. When an operator approves the request and the
+  workflow is resumed with
   :class:`langgraph.types.Command(resume=...)`, control re-enters
   the same node, the helper retries ``authorize_action`` with
   ``intent.approval_token`` set, and proceeds.
@@ -57,8 +57,8 @@ logger = get_logger("watchlight_langgraph.governance")
 class ToolDenied(Exception):
     """Raised when ``authorize_action`` returns Deny.
 
-    Carries APDP's reason verbatim (typically a Cedar policy id or
-    an IntentValidator message) so the workflow's error path has a
+    Carries the server's reason verbatim (typically a Cedar policy id or
+    an intent validation message) so the workflow's error path has a
     machine-readable handle on which policy fired.
 
     Distinct from ``Exception("approval not granted")`` — Deny is
@@ -84,7 +84,7 @@ async def governed_tool_call(
     impl: Callable[..., Any],
     **impl_kwargs: Any,
 ) -> Any:
-    """Run ``impl(**impl_kwargs)`` under APDP authorization with
+    """Run ``impl(**impl_kwargs)`` under Watchlight authorization with
     automatic pause-on-approval-needed semantics.
 
     The function is sync / async-agnostic for ``impl``: a coroutine
@@ -107,7 +107,7 @@ async def governed_tool_call(
          else → raise ToolDenied with the retry's reason.
 
     Audit — every Allow / Deny / needs_approval transition is
-    recorded server-side by APDP. The plugin's
+    recorded by the server. The plugin's
     ``last_actions_allowed`` / ``last_actions_denied`` counters are
     incremented by the underlying ``authorize_action_detailed``
     call. The token leg on retry counts as a separate authz
@@ -128,7 +128,7 @@ async def governed_tool_call(
 
     # ──── needs_approval ────────────────────────────────────────────
     if not result.approval_request_id:
-        # APDP signalled escalation but didn't mint an id — shouldn't
+        # The server signalled escalation but didn't mint an id — shouldn't
         # happen if the server is current, but fail-closed is the
         # only safe behavior. Treat as a hard deny so the workflow
         # doesn't hang on a bogus interrupt.
@@ -154,7 +154,7 @@ async def governed_tool_call(
     # workflow is resumed via Command(resume=<value>). The resumed
     # value is whatever the operator-driven resume call passed —
     # by convention, the approval_request_id (the secret token) so
-    # APDP recognizes the retry. The dashboard / CLI driver is the
+    # the server recognizes the retry. The dashboard / CLI driver is the
     # source of this token.
     resumed_token = _lg_interrupt(payload)
 

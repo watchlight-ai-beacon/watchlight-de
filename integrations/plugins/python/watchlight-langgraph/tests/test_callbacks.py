@@ -42,7 +42,7 @@ def _build_handler(
     execution_id: str = "exec_test",
     parent_execution_id: str = None,
 ):
-    """Construct a handler with a stub APDP client."""
+    """Construct a handler with a stub governance client."""
     apdp = _StubApdp(succeed=succeed_publish)
     cls = WatchlightAsyncCallbackHandler if async_handler else WatchlightCallbackHandler
     handler = cls(
@@ -223,7 +223,7 @@ async def test_flush_with_empty_buffer_returns_zero():
     handler, apdp = _build_handler()
     count = await handler.flush()
     assert count == 0
-    # And no POST to /v1/events — saving an empty-list round trip.
+    # And no publish request — saving an empty-list round trip.
     apdp.publish_events.assert_not_called()
 
 
@@ -254,8 +254,8 @@ async def test_flush_returns_zero_on_publish_failure():
 
 
 @pytest.mark.asyncio
-async def test_flush_never_raises_on_apdp_exception():
-    """If the APDP client itself throws, flush catches it and
+async def test_flush_never_raises_on_client_exception():
+    """If the governance client itself throws, flush catches it and
     returns 0."""
     handler, apdp = _build_handler()
     apdp.publish_events.side_effect = RuntimeError("network down")
@@ -270,7 +270,7 @@ async def test_flush_never_raises_on_apdp_exception():
 async def test_flush_drops_unmapped_events_without_publishing():
     """If the buffer only contains unmapped hooks (on_text etc.),
     the translation yields zero events. flush() returns 0 AND
-    does NOT POST an empty list to APDP."""
+    does NOT publish an empty list."""
     handler, apdp = _build_handler()
     # Inject capture events directly via the internal buffer
     # to simulate hooks our handler doesn't expose (defensive
@@ -397,7 +397,7 @@ async def test_run_handle_handler_captures_events_with_bound_identity():
 @pytest.mark.asyncio
 async def test_published_events_have_required_envelope_fields():
     """Every emitted event must carry the canonical envelope
-    fields that wl-apdp /v1/events expects."""
+    fields that the event schema requires."""
     handler, apdp = _build_handler()
     handler.on_chain_start(
         serialized={"name": "agent"}, inputs={"q": "x"}, run_id="r1", parent_run_id=None
@@ -436,7 +436,7 @@ class _RecordingOtlp:
 
 @pytest.mark.asyncio
 async def test_handler_routes_to_otlp_on_flush():
-    """When an otlp_exporter is wired, flush() publishes to APDP
+    """When an otlp_exporter is wired, flush() publishes to the server
     AND routes the same translated events to OTLP."""
     apdp = _StubApdp()
     otlp = _RecordingOtlp()
@@ -452,14 +452,14 @@ async def test_handler_routes_to_otlp_on_flush():
     handler.on_chain_end(outputs={}, run_id="r")
     await handler.flush()
 
-    # APDP got the events; OTLP got them too.
+    # The governance client got the events; OTLP got them too.
     assert len(apdp.published_batches) == 1
     assert len(otlp.batches) == 1
     assert otlp.batches[0] == apdp.published_batches[0]
 
 
 @pytest.mark.asyncio
-async def test_otlp_failure_does_not_affect_apdp_outcome():
+async def test_otlp_failure_does_not_affect_publish_outcome():
     """OTLP is opt-in customer obs; its failure cannot regress the
     lineage publish result (the source of truth for Watchlight)."""
 
@@ -479,7 +479,7 @@ async def test_otlp_failure_does_not_affect_apdp_outcome():
     handler.on_chain_start(serialized={"name": "agent"}, inputs={}, run_id="r")
     handler.on_chain_end(outputs={}, run_id="r")
     emitted = await handler.flush()
-    # Customer still sees a successful flush count from APDP
+    # Customer still sees a successful flush count from the publish
     assert emitted >= 1
 
 

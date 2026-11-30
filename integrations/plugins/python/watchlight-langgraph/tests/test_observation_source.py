@@ -3,7 +3,7 @@
 Asserts that the LangGraph plugin's :class:`RunHandle` subclass stamps
 ``metadata.source = "langgraph.workload"`` on every event emitted via
 :meth:`watchlight_core.BaseRunHandle.publish_observation`. The override
-is the load-bearing link that lets downstream surfaces (the dashboard
+is the load-bearing link that lets downstream surfaces (the
 lineage view, SIEM exports, drift detection) attribute events to the
 emitting framework without parsing the payload.
 """

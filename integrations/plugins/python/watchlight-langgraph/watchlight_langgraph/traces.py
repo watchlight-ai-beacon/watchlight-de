@@ -77,9 +77,8 @@ logger = get_logger(__name__)
 
 # ─── Canonical event schema constants ─────────────────────────────────
 #
-# These strings are the wire format expected by wl-apdp's /v1/events
-# endpoint and by every downstream consumer (the Watchlight lineage
-# service, SIEM exporters, drift detection). The discriminator is
+# These strings are the wire format the server and every consumer of
+# the events expect. The discriminator is
 # lowercase snake_case to match the canonical event schema.
 
 _EVENT_TYPE_STARTED = "execution_started"
@@ -89,7 +88,7 @@ _EVENT_TYPE_TOOL_CALL = "tool_call_observed"
 _EVENT_TYPE_API_REQUEST = "api_request_observed"
 # Canonical plan event, kept distinct from ToolCallObserved so
 # plan-stage signals are never conflated with act-stage execution.
-# Consumed by the Watchlight lineage service's plan-vs-act correlator.
+# The server compares the plan with the tools the run then calls.
 _EVENT_TYPE_PLAN = "plan_observed"
 
 # Resource ref prefixes — `langgraph://` for in-process tools so
@@ -287,8 +286,8 @@ def _on_chain_start(
     chain_name = str(event.get("name") or event.get("serialized", {}).get("name") or "chain")
 
     # PrincipalRef shape expected by the canonical event schema —
-    # wl-apdp's /v1/events rejects the request with 422 if these field
-    # names don't line up (untagged enum variant resolution).
+    # the server rejects the request with 422 if these field
+    # names don't line up.
     payload: Dict[str, Any] = {
         "principal": {"principal_type": "agent", "id": agent_id},
         # This translator only fires for the TOP-LEVEL graph run (the root
@@ -401,7 +400,7 @@ def _on_tool_start(
     payload: Dict[str, Any] = {
         # ResourceRef + ActionRef shapes required by the canonical
         # event schema. Earlier code flattened these under
-        # `resource`/`action` keys; wl-apdp's deserializer expects the
+        # `resource`/`action` keys; the event schema expects the
         # typed `resource_type` + `identifier` (and `action` for ActionRef).
         "tool": {
             "resource_type": "tool",
@@ -447,7 +446,7 @@ def _on_tool_end(
     payload: Dict[str, Any] = {
         # ResourceRef + ActionRef shapes required by the canonical
         # event schema. Earlier code flattened these under
-        # `resource`/`action` keys; wl-apdp's deserializer expects the
+        # `resource`/`action` keys; the event schema expects the
         # typed `resource_type` + `identifier` (and `action` for ActionRef).
         "tool": {
             "resource_type": "tool",
@@ -492,8 +491,8 @@ def _on_agent_action(
 
     LangGraph ReAct agents decide one tool at a time, so `plan_kind`
     is `"incremental"` and `intended_tools` carries a single tool
-    name. The Watchlight lineage service's correlator unions these
-    across the execution to form the plan set.
+    name. The plan set of an execution is the union of these
+    events.
 
     Returns ``None`` and logs at debug if the tool name fails
     validation, so an adversarial tool description cannot form a
@@ -501,7 +500,7 @@ def _on_agent_action(
     """
     tool_name = str(event.get("tool") or "unknown")
 
-    # Rationale is operator-legibility only; the correlator ignores it.
+    # Rationale is operator-legibility only; it is not part of the plan set.
     tool_input = event.get("tool_input")
     rationale: Optional[str] = None
     if tool_input is not None:
@@ -652,9 +651,9 @@ def _on_error(
         parent_execution_id=parent_execution_id,
         payload={
             "error": error_excerpt,
-            # ``ExecutionFailedPayload`` models the error CATEGORY as
-            # ``error_type``; ``error_code`` is not a field on the server
-            # struct, so serde dropped it silently.
+            # The event schema names the error CATEGORY
+            # ``error_type``; ``error_code`` is not a field of the
+            # schema, so it is not sent.
             "error_type": type(error_obj).__name__ if error_obj is not None else None,
         },
         metadata={
@@ -698,7 +697,7 @@ def _build_event(
     metadata: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Construct one ExecutionEvent dict matching the canonical
-    flat-envelope JSON shape expected by wl-apdp's /v1/events.
+    flat-envelope JSON shape the server expects.
 
     Wire contract: field names + nesting MUST match the canonical
     ``ExecutionEvent`` schema exactly. The cross-framework conformance
