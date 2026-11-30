@@ -175,7 +175,7 @@ def resolve_agent_slug(agent: Any) -> str:
     Pydantic AI's ``Agent.name`` attribute is the customer-supplied
     friendly name (``Agent(model, name="researcher")``). When the
     customer sets it, use it verbatim — this is the slug they'll
-    have registered against wl-registry.
+    have registered with Watchlight.
 
     Falls back to ``f"pydantic-ai-{id(agent)}"`` for unnamed
     agents, emitting a one-time warning per process. The id-based
@@ -270,7 +270,7 @@ def uninstall_instrumentation() -> None:
     1. Tests — guarantee a clean slate between cases.
     2. Customer-side cleanup — remove governance for a specific
        code path (e.g. a background batch worker that doesn't go
-       through APDP).
+       through Watchlight).
     3. Multi-tenant teardown — when a tenant's plugin is GC'd,
        drop the patch so the rest of the process isn't affected.
 
@@ -884,7 +884,7 @@ def _nested_time_budget(plugin: Any, parent: Any) -> Optional[int]:
     """The time budget a nested agent's spawn names: ``None`` (inherit the
     parent's remaining time) unless the plugin sets
     ``nested_agent_time_budget_seconds``, which is sent exactly as
-    configured. It is never shortened here: wl-apdp (or the in-process
+    configured. It is never shortened here: the server (or the in-process
     engine) grants it exactly, or refuses the spawn when it is more than the
     parent's granted budget, its remaining time or the tenant threshold, and
     the nested agent then does not run."""
@@ -1041,9 +1041,9 @@ async def _open_handle_for_call(
     except WatchlightError:
         # A typed refusal — a refused spawn (scope attenuation, delegation
         # depth, an invalidated parent), an unregistered agent, a session
-        # wl-apdp would not open — propagates unchanged. The agent
+        # the server would not open — propagates unchanged. The agent
         # does not run: continuing would run a sub-agent's model and tools
-        # under the PARENT's handle and ``sst_`` (the ``_current_handle``
+        # under the PARENT's handle and run credential (the ``_current_handle``
         # contextvar still names the parent), or a root run with no
         # governance at all.
         logger.warning(
@@ -1141,8 +1141,8 @@ async def _close_handle_on_exception(
 ) -> None:
     """Terminate the handle when the wrapped call raised.
 
-    Uses ``terminate`` (not ``complete``) so wl-execution-graph
-    transitions the row to a failed state rather than a clean
+    Uses ``terminate`` (not ``complete``) so the execution is
+    recorded as failed rather than as a clean
     completion.
     """
     if handle is None:
@@ -1233,7 +1233,7 @@ def inject_synthetic_tools(
     :meth:`watchlight_pydantic_ai.RunHandle.guarded_tool` decorator,
     which customers apply explicitly to the tools they want governed.
     The synthetic tool is registered WITHOUT ``guarded_tool``, so the
-    APDP authorize round-trip is short-circuited STRUCTURALLY — there
+    authorize round-trip is short-circuited STRUCTURALLY — there
     is no authorize call site to intercept. This is deliberate: a
     ``watchlight.declare_intent`` call MUST NOT itself round-trip to
     ``authorize_action``, because the greenfield Cedar gate would

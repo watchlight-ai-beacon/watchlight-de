@@ -45,9 +45,9 @@ from watchlight_core.scope import ResourceMatcher
 
 logger = get_logger("watchlight_pydantic_ai")
 
-# Source tag stamped on AgentSpawnObserved / ExecutionStarted events
-# emitted by the runtime instrumentation when a nested ``Agent.run()``
-# is detected. Mirrors LangGraph's ``langgraph.spawn`` provenance tag.
+# Source tag stamped on the lifecycle events this module emits for a
+# spawned sub-agent. Mirrors LangGraph's ``langgraph.spawn``
+# provenance tag.
 _SPAWN_PROVENANCE_TAG = "pydantic-ai.spawn"
 
 
@@ -187,13 +187,13 @@ class RunHandle(BaseRunHandle):
     delegation_depth: int = 0
     # The workflow root execution id. Set on the orchestrator's
     # top-level handle immediately after ``start_run``; inherited by
-    # every spawned child so the whole agent tree's
-    # ``lineage.executions`` rows reference the SAME root.
+    # every spawned child so every execution in the agent tree
+    # names the SAME root.
     root_execution_id: Optional[str] = None
     # The CHILD's execution_id captured at spawn time so
     # ``complete()`` can emit a paired ``execution_completed``
-    # event. Without this, spawned sub-agents stay in
-    # ``started`` status forever in the lineage graph.
+    # event. Without it a finished sub-agent would keep
+    # reading as started.
     spawned_execution_id: Optional[str] = None
     spawn_started_at: Optional[float] = None
 
@@ -283,8 +283,8 @@ class RunHandle(BaseRunHandle):
         child_agent_slug: str,
         *,
         # REQUIRED — the child's own intent and goal, derived from this
-        # run's (``ChildIntent`` or its dict form). wl-apdp refuses a spawn
-        # without one.
+        # run's (``ChildIntent`` or its dict form). The server refuses a
+        # spawn without one.
         child_intent: Any,
         # Canonical sub-agent scope-attenuation kwargs. A sub-agent's
         # scope must be a strict subset of its parent's. Empty /
@@ -328,16 +328,16 @@ class RunHandle(BaseRunHandle):
                 alongside any canonical scope kwarg.
             AgentQuarantinedError: when this parent handle is in
                 ``QUARANTINED`` state.
-            ScopeAttenuationDenied: when APDP's strict-subset
-                validator rejected the requested scope.
-            RunHandleInvalidated: when APDP rejected because the
-                parent's RunHandle is no longer valid.
+            ScopeAttenuationDenied: when the server rejected the
+                requested scope as not a strict subset.
+            RunHandleInvalidated: when the server rejected the spawn
+                because the parent's RunHandle is no longer valid.
             WatchlightError: on transport errors or any
-                non-canonical APDP response.
+                non-canonical server response.
         """
         # Step -1 — quarantine short-circuit. MUST come before the
-        # resolve_agent call so a quarantined agent cannot probe the
-        # registry for sibling agent ids.
+        # resolve_agent call so a quarantined handle resolves no slug
+        # and sends no spawn request.
         from watchlight_core.decision import (
             AgentQuarantinedError as _Quar,
             RunHandleState as _State,
@@ -366,7 +366,7 @@ class RunHandle(BaseRunHandle):
 
         # Execution-lineage integrity. The child's tree position is
         # SERVER-derived — the parent-exec is THIS handle's own
-        # execution_id (the parent token's verified `eid`), never the
+        # execution_id, never the
         # client-supplied `parent_execution_id`. The child execution_id +
         # root come back on the spawn response (see below).
         parent_exec_id = self.execution_id
@@ -375,7 +375,7 @@ class RunHandle(BaseRunHandle):
         )
 
         # Step 1 — resolve the child's slug to a canonical UUID for
-        # the spawn handler.
+        # the spawn request.
         resolved = await self._plugin.apdp.resolve_agent(child_agent_slug)
         if resolved is None:
             raise AgentNotRegistered(
@@ -392,9 +392,9 @@ class RunHandle(BaseRunHandle):
                 f"{child_agent_slug!r}: {child_uuid_str!r}"
             ) from exc
 
-        # Step 2 — canonical APDP round-trip. Presents the PARENT's
-        # `sst_` credential; the server derives the child's lineage from
-        # the parent's VERIFIED claims + mints the child execution_id.
+        # Step 2 — canonical spawn round-trip. Presents the PARENT's
+        # run credential; the server derives the child's lineage from
+        # that VERIFIED credential + mints the child execution_id.
         response = await self._perform_spawn_apdp_roundtrip(
             child_uuid,
             child_intent=child_intent,
@@ -411,13 +411,11 @@ class RunHandle(BaseRunHandle):
         )
 
         # Step 3 — mint the Pydantic-AI-flavoured child handle. The
-        # child's ``session_id`` MUST equal the ``sid`` claim inside its
-        # own ``sst_`` credential — the server mints both as
-        # ``ses_<child-run-handle>`` and returns the value as
-        # ``child_session_id`` so the ``/v1/events`` binding gate's
-        # ``session_id == sid`` check holds. Using the bare
-        # ``child_run_handle_id`` (no ``ses_`` prefix) makes every child
-        # event fail that gate with 409 ``lineage_event_identity_mismatch``.
+        # child's ``session_id`` MUST be the session id its own run
+        # credential is bound to. The server returns that value as
+        # ``child_session_id``. With the bare ``child_run_handle_id``
+        # (no ``ses_`` prefix) the server refuses every child event
+        # (409 ``lineage_event_identity_mismatch``).
         # Mirror ``BaseRunHandle.spawn_subagent`` (fallback covers a
         # pre-field server).
         child_handle_id = response.child_run_handle_id
@@ -481,8 +479,8 @@ class RunHandle(BaseRunHandle):
         child.run_handle_id = str(child_handle_id)
         child.granted_scope = response.granted_scope
         child._derived_intent = response.derived_intent
-        # A sub-agent presents its APDP-minted run_handle_id on every
-        # authorize, so wl-apdp's scope-membership check binds the call to
+        # A sub-agent presents its server-minted run_handle_id on every
+        # authorize, so the server checks the call against
         # the child's granted scope. The base class decides that from a
         # ``parent_handle`` constructor argument this RunHandle does not
         # take, so mark it here: without it the child's calls go out
@@ -499,15 +497,12 @@ class RunHandle(BaseRunHandle):
         import time as _time
         child.spawn_started_at = _time.monotonic()
 
-        # Step 5 — emit the child ``execution_started``. The
-        # ``agent_spawn_observed`` attestation is NOT emitted here —
-        # spawn lineage is SERVER-attested only: wl-apdp's
-        # ``spawn_handler`` emits the single authoritative
-        # ``agent_spawn_observed`` (carrying the server-validated
+        # Step 5 — emit the child ``execution_started``. The sub-agent
+        # spawn event is NOT emitted here: the server emits the single
+        # authoritative one (carrying the server-validated
         # ``granted_scope`` and server-minted child execution id) while it
-        # processes the ``POST /v1/spawn_subagent`` round-trip above. A
-        # per-plugin spawn emission is redundant and is REJECTED at ingest
-        # (``lineage_event_class_not_permitted``).
+        # handles the spawn request above. The server rejects one a
+        # plugin sends (``lineage_event_class_not_permitted``).
         await _emit_child_started(
             plugin=self._plugin,
             parent_execution_id=parent_exec_id,
@@ -561,18 +556,16 @@ class RunHandle(BaseRunHandle):
         return child
 
     async def complete(self) -> None:
-        """Close the APDP session cleanly + (for spawned handles)
+        """Close the session cleanly + (for spawned handles)
         emit ``execution_completed`` for the spawn's own execution.
 
         Mirrors :class:`watchlight_langgraph.RunHandle.complete`:
         for top-level (non-spawned) handles this is identical to
         :meth:`BaseRunHandle.complete`. For handles minted by
         :meth:`spawn_subagent`, we ALSO publish an
-        ``execution_completed`` event so wl-execution-graph
-        transitions the child's row in ``lineage.executions``
-        from ``started`` to ``completed``. Without this, sub-
-        agents render as perpetually-Started in the lineage graph
-        — a UX-credibility hole.
+        ``execution_completed`` event so the child's execution moves
+        from ``started`` to ``completed``. Without it a finished
+        sub-agent would keep reading as started.
         """
         if not self._completed and self.spawned_execution_id is not None:
             # Declare the lifecycle emission BEFORE the manual
@@ -643,7 +636,7 @@ def _cap_to_derived_provenance(
     provenance: Optional[str],
     derived: Optional[Dict[str, Any]],
 ) -> "tuple[Optional[str], Optional[str]]":
-    """Cap a spawned child's intent provenance at the one wl-apdp derived
+    """Cap a spawned child's intent provenance at the one the server derived
     for it. The derived provenance is at most ``plugin_derived`` and never
     above the parent's; a child never raises it. When the cap is
     ``absent``, no objective is recorded (an objective needs a source).
@@ -682,15 +675,13 @@ async def _emit_child_started(
 ) -> None:
     """Publish the child ``execution_started`` for a governed spawn.
 
-    The ``agent_spawn_observed`` attestation is NOT emitted from the
-    plugin. Spawn lineage is SERVER-attested only: wl-apdp's
-    ``spawn_handler`` emits the single authoritative ``agent_spawn_observed``
-    (carrying the server-validated ``granted_scope`` and the server-minted
-    child execution id) while it processes the ``POST /v1/spawn_subagent``
-    round-trip. A per-plugin spawn emission is redundant, forgeable, and
-    REJECTED at ``/v1/events`` ingest (``lineage_event_class_not_permitted``)
-    — so this helper emits only the child's own ``execution_started``,
-    authenticated by the CHILD's own per-run credential.
+    The sub-agent spawn event is NOT emitted from the plugin. The server
+    emits the single authoritative one (carrying the server-validated
+    ``granted_scope`` and the server-minted child execution id) while it
+    handles the spawn request, and rejects one a plugin sends
+    (``lineage_event_class_not_permitted``). So this helper emits only
+    the child's own ``execution_started``, authenticated by the CHILD's
+    own per-run credential.
 
     ``intent_objective`` and ``intent_provenance`` are optional. When
     provided they're stamped onto the ``execution_started`` payload so
@@ -773,16 +764,12 @@ async def _emit_spawn_execution_completed(
 ) -> None:
     """Publish ``execution_completed`` for a spawned sub-agent's exec.
 
-    The payload carries exactly the fields
-    ``wl_lineage::events::ExecutionCompletedPayload`` models. It used
-    to also carry ``depth`` and ``spawned_by_agent_id``, which that
-    struct does not model: Rust's payload structs do not set
-    ``deny_unknown_fields``, so serde accepted the event and dropped
-    both keys on the floor. The spawner now rides the
+    The payload carries exactly the fields the event schema defines for
+    ``execution_completed``. ``depth`` and ``spawned_by_agent_id`` are
+    not among them, so they are not sent. The spawner is the
     ENVELOPE's ``parent_agent_id`` — the canonical field for it, which
     ``BaseRunHandle`` already stamps on every other event — and the
-    depth is computed server-side by wl-execution-graph and served on
-    ``lineage.executions.depth``.
+    depth is computed by the server.
     """
     event = {
         "event_id": f"evt_{uuid.uuid4()}",
@@ -937,7 +924,7 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         from pydantic_ai import Agent
         from watchlight_pydantic_ai import WatchlightPydanticAIPlugin, guarded_tool
 
-        wl = WatchlightPydanticAIPlugin(apdp_url="https://apdp.your-org")
+        wl = WatchlightPydanticAIPlugin(apdp_url="https://watchlight.your-company.example")
         agent = Agent("openai:gpt-4", name="research-agent")
 
         @agent.tool
@@ -982,7 +969,7 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         super().__init__()
         # The intent category declared for the nested agents the
         # instrumentation spawns (``None``: the parent's own derived
-        # category, else ``DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY``). wl-apdp
+        # category, else ``DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY``). The server
         # refuses a category outside the parent run's intent bounds.
         self.child_intent_category = child_intent_category
         # A tighter default time budget for the nested agents the
@@ -1007,19 +994,15 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         #   2. Otherwise, if a unified credential is configured (AWS
         #      Secrets Manager, the environment, or a credential file),
         #      load it via ``Credential.from_default()`` so the client
-        #      emits ``Authorization: Bearer`` and ``X-Wl-Credential-Kind``
-        #      (no tenant header) — the headers wl-apdp's pepper-gated
-        #      ``routed_auth_middleware`` requires once a credential pepper
-        #      is loaded.
-        #   3. Otherwise fall back to the unauthenticated client (local /
-        #      dev stacks where wl-apdp runs without a pepper).
+        #      sends the credential and its kind with every request.
+        #   3. Otherwise no credential is found, so the client sends
+        #      none, and the server refuses.
         #
-        # No credential configured at all → the unauthenticated path, so
-        # pepper-less local stacks still run (the server is the authority;
-        # if it requires a credential it will 401). A credential that IS
+        # A credential that IS
         # explicitly configured (an AWS secret id or a credential file) but
         # cannot be loaded raises: it must never degrade silently. Any other
-        # load failure is logged (loader error class only, never a value).
+        # load failure is logged (loader error class only, never a value)
+        # and is case 3.
         credential = None
         if apdp_api_key is None:
             try:
@@ -1070,10 +1053,10 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
             self.apdp = ApdpClient(apdp_url, api_key=apdp_api_key)
         self.tenant_id = tenant_id
         self.log_decisions = log_decisions
-        # wl-proxy CONNECT mode. The plugin auto-installs a local
+        # Watchlight proxy CONNECT mode. The plugin auto-installs a local
         # sidecar in start_run; the customer's HTTP calls (Pydantic AI
-        # uses httpx under the hood) auto-route through wl-proxy with
-        # the session-scoped Proxy-Authorization JWT. Zero agent-code
+        # uses httpx under the hood) auto-route through the Watchlight proxy
+        # with the session-scoped proxy token. Zero agent-code
         # touches. Env fallback: WATCHLIGHT_PROXY_URL.
         import os as _os
         self.connect_proxy_url = connect_proxy_url or _os.getenv(
@@ -1081,7 +1064,7 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         )
         # AI application attribution. The application every run
         # opened by this plugin belongs to; forwarded on session create
-        # so wl-apdp binds it to the run credential. Explicit
+        # so the server binds it to the run credential. Explicit
         # configuration only — never inferred from prompts or names.
         # The zero-touch instrumentation opens runs with no per-call
         # argument, so this plugin-level value is how a deployment
@@ -1089,7 +1072,7 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         # overrides per run. Env fallback: ``WATCHLIGHT_APPLICATION_ID``.
         # ``None`` / empty / whitespace ⇒ unset, the field is not sent.
         # A non-UUID raises ``ValueError`` here (client-side format
-        # check only — wl-apdp stays the authority on membership). The
+        # check only — the server stays the authority on membership). The
         # in-process engine (Developer Edition) refuses the field:
         # attribution is an Enterprise feature.
         self.application_id = (
@@ -1139,7 +1122,7 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         :class:`watchlight_core.DeclaredRootRefused`.
 
         ``application_id``: the AI application this run belongs to.
-        wl-apdp checks the agent is a member of it and refuses
+        The server checks the agent is a member of it and refuses
         the session otherwise; an agent in exactly one application needs
         nothing here. Defaults to the plugin-level ``application_id``
         (constructor kwarg, else ``WATCHLIGHT_APPLICATION_ID``) — the
@@ -1208,12 +1191,12 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
             )
             await self._terminate_unstarted_session(session_id, refusal, run)
             raise refusal
-        # The run's wl-proxy egress binding, if APDP issued a proxy token
-        # for this session (the token itself stays in the backend).
+        # The run's Watchlight proxy egress binding, if the server issued a
+        # proxy token for this session (the token itself stays in the backend).
         egress = egress_binding_for(self.apdp, run)
-        # Server-minted ROOT run-handle id (present when wl-apdp has a
-        # run-handle store). Presented on every authorize so runtime
-        # Attenuate applies to the root run; ``None`` on older wl-apdp
+        # Server-minted ROOT run-handle id, if the server minted one for
+        # this root run. Presented on every authorize so runtime
+        # Attenuate applies to the root run; ``None`` on an older server
         # → prior behaviour (client-minted id, never presented).
         root_run_handle_id = session.root_run_handle_id
 
@@ -1229,8 +1212,8 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
             # WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade.
             governance_level = require_manifest(manifest, agent_id=agent_uuid)
 
-            # wl-proxy CONNECT mode. A configured proxy URL is a promise
-            # that this run's egress goes through wl-proxy, so a session
+            # Watchlight proxy CONNECT mode. A configured proxy URL is a promise
+            # that this run's egress goes through the Watchlight proxy, so a session
             # without an issued proxy token, or a sidecar that cannot be
             # installed, refuses the run instead of egressing directly.
             if self.connect_proxy_url:

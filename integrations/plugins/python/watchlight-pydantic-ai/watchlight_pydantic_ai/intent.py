@@ -36,8 +36,8 @@ Extraction algorithm:
 4. **Anything else** — return ``None``. The instrumentation maps
    ``None`` to ``IntentProvenance.ABSENT``.
 
-Truncation uses :data:`INTENT_OBJECTIVE_MAX_BYTES` (256, byte-counted)
-mirrored from ``wl-lineage::events::INTENT_OBJECTIVE_MAX_BYTES``. UTF-8
+Truncation uses :data:`INTENT_OBJECTIVE_MAX_BYTES` (256, byte-counted),
+the limit the event schema sets. UTF-8
 boundaries are respected via the ``decode("utf-8", errors="ignore")``
 pattern — a partial multi-byte at the cap is silently dropped rather
 than raising or corrupting the event envelope.
