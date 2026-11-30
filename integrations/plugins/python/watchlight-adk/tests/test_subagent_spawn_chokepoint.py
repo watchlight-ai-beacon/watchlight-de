@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from google.adk.tools.base_tool import BaseTool
 
+from watchlight_core import _wire
 from watchlight_core import ScopeAttenuationDenied
 from watchlight_adk.plugin import WatchlightPlugin
 from .conftest import run_for, stand_in_session, stand_in_spawn, token_of
@@ -96,7 +97,7 @@ class _SpawnApdp:
 
         async def _create_session(**_kwargs):
             return stand_in_session(
-                "sess_root", "sst_root", execution_id="exec_server_root"
+                "sess_root", f"{_wire.RUN_CREDENTIAL_PREFIX}root", execution_id="exec_server_root"
             )
 
         async def _get_manifest(_aid, **_kw):
@@ -185,7 +186,7 @@ class _SpawnApdp:
                 "child_execution_id": f"exec_server_child_{n}",
                 "root_execution_id": "exec_server_root",
                 "child_session_id": f"ses_{child_rh}",
-                "child_session_token": f"sst_child_{n}",
+                "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_{n}",
             })
 
         self.resolve_agent = AsyncMock(side_effect=_resolve_agent)
@@ -413,7 +414,7 @@ async def test_subagent_never_acts_on_the_parents_credential():
     apdp = _SpawnApdp()
     plugin = _make_plugin(apdp)
     await _enter_root_then_sub(plugin, apdp, sub_tools=["get_report"])
-    plugin._current_run = run_for("sst_root")
+    plugin._current_run = run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}root")
     apdp.authorize.reset_mock()
 
     response = await plugin.before_model_callback(
@@ -491,7 +492,7 @@ async def test_child_events_carry_server_execution_id_and_child_token():
     # sst_ so the sub-agent's lineage binds to the child session.
     assert plugin._current_execution_id == "exec_server_child_1"
     assert child_handle.execution_id == "exec_server_child_1"
-    assert token_of(plugin._current_run) == "sst_child_1"
+    assert token_of(plugin._current_run) == f"{_wire.RUN_CREDENTIAL_PREFIX}child_1"
 
     await plugin.lineage.flush()
 
@@ -507,7 +508,7 @@ async def test_child_events_carry_server_execution_id_and_child_token():
     ]
     assert child_batches, "expected a child execution_started batch"
     for b in child_batches:
-        assert b["token"] == "sst_child_1"
+        assert b["token"] == f"{_wire.RUN_CREDENTIAL_PREFIX}child_1"
     # And the child event carries the parent/root stitch.
     started = next(
         e

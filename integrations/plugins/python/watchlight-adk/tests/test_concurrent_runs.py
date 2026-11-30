@@ -25,6 +25,7 @@ from google.adk.runners import InMemoryRunner
 from google.adk.tools.agent_tool import AgentTool
 from google.genai import types
 
+from watchlight_core import _wire
 from watchlight_adk.plugin import _RUN_STATE_ATTRS, WatchlightPlugin
 
 from .test_root_run_terminal_events import _Apdp, _plugin, fetch_url, search_web
@@ -67,18 +68,18 @@ class _ConcurrentApdp(_Apdp):
             n = self._runs
             await asyncio.sleep(0.01)
             return stand_in_session(
-                f"ses_run{n}", f"sst_run{n}", execution_id=f"exec_run{n}", root_run_handle_id=ROOT_RUN_HANDLE
+                f"ses_run{n}", f"{_wire.RUN_CREDENTIAL_PREFIX}run{n}", execution_id=f"exec_run{n}", root_run_handle_id=ROOT_RUN_HANDLE
             )
 
         async def _spawn(parent: Any, body: Dict[str, Any]):
             session_token = token_of(parent)
-            run = (session_token or "").removeprefix("sst_")
+            run = (session_token or "").removeprefix(_wire.RUN_CREDENTIAL_PREFIX)
             response = await spawn(parent, body)
             response.update(
                 child_execution_id=f"exec_{run}_child",
                 root_execution_id=f"exec_{run}",
                 child_session_id=f"ses_{run}_child",
-                child_run=run_for(f"sst_{run}_child"),
+                child_run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}{run}_child"),
             )
             return response
 
@@ -141,7 +142,7 @@ def _assert_runs_isolated(apdp: _ConcurrentApdp, runs: int, child_runs: int) -> 
         token = token_of(kwargs.get("run"))
         # Never blank, and always the credential of the execution named.
         assert execution_id and token, kwargs
-        assert token == execution_id.replace("exec_", "sst_", 1), kwargs
+        assert token == execution_id.replace("exec_", _wire.RUN_CREDENTIAL_PREFIX, 1), kwargs
         expected_agent = CHILD_UUID if execution_id.endswith("_child") else ROOT_UUID
         assert kwargs["principal"] == f'Agent::"{expected_agent}"', kwargs
         # A tool call names its run in its arguments: it must be
@@ -160,7 +161,7 @@ def _assert_runs_isolated(apdp: _ConcurrentApdp, runs: int, child_runs: int) -> 
     starts: Dict[str, Tuple[str, Optional[str]]] = {}
     for event, token in published:
         execution_id = event["execution_id"]
-        assert token == execution_id.replace("exec_", "sst_", 1), (event, token)
+        assert token == execution_id.replace("exec_", _wire.RUN_CREDENTIAL_PREFIX, 1), (event, token)
         expected_agent = CHILD_UUID if execution_id.endswith("_child") else ROOT_UUID
         assert event["agent_id"] == expected_agent, event
         if event["event_type"] == "execution_started":
@@ -230,7 +231,7 @@ async def test_a_callback_for_another_invocation_is_refused_locally():
     plugin._current_invocation_id = "inv-a"
     plugin._current_agent_id = ROOT_UUID
     plugin._current_execution_id = "exec_run1"
-    plugin._current_run = run_for("sst_run1")
+    plugin._current_run = run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}run1")
 
     class _Tool:
         name = "fetch_url"

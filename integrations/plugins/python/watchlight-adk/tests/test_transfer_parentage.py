@@ -33,6 +33,7 @@ from google.adk.tools.tool_context import ToolContext
 from google.adk.tools.agent_tool import AgentTool
 from google.genai import types
 
+from watchlight_core import _wire
 from watchlight_core import ScopeAttenuationDenied, ScopeViolationDimension
 from .test_parallel_agent_tools import (
     GRAND_NAME,
@@ -322,7 +323,7 @@ async def test_an_empty_parent_grant_requests_no_tools(monkeypatch):
     plugin = _plugin_with_editor(apdp)
     spawner = MagicMock()
     spawner.granted_scope = SimpleNamespace(allowed_tools=[])
-    spawner.spawn_subagent = AsyncMock(return_value=MagicMock(run=run_for("sst_x")))
+    spawner.spawn_subagent = AsyncMock(return_value=MagicMock(run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}x")))
     state = _RunState()
     state._root_handle = MagicMock()
     state.default_subagent_scope = {"max_depth": 1}

@@ -36,6 +36,7 @@ from google.adk.runners import InMemoryRunner
 from google.genai import types
 from pydantic import PrivateAttr
 
+from watchlight_core import _wire
 from watchlight_adk.plugin import WatchlightPlugin
 
 from .conftest import stand_in_session, stand_in_spawn
@@ -148,7 +149,7 @@ class _DeadlineAwareApdp:
         async def _create_session(**_kwargs: Any) -> Any:
             return stand_in_session(
                 "ses_root",
-                "sst_root",
+                f"{_wire.RUN_CREDENTIAL_PREFIX}root",
                 execution_id="exec_root",
                 root_run_handle_id=ROOT_RUN_HANDLE,
             )
@@ -200,7 +201,7 @@ class _DeadlineAwareApdp:
                 "child_execution_id": f"exec_child_{n}",
                 "root_execution_id": "exec_root",
                 "child_session_id": f"ses_child_{n}",
-                "child_session_token": f"sst_child_{n}",
+                "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_{n}",
             })
 
         self.resolve_agent = AsyncMock(side_effect=_resolve_agent)

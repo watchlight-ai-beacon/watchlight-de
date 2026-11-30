@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from watchlight_core import _wire
 from watchlight_adk.lineage import LineageEmitter
 
 from .conftest import run_for, token_of
@@ -309,17 +310,17 @@ async def test_nested_runs_publish_as_separate_token_bound_batches():
     # (token sst_child) interleaved back to the root — mirrors ADK firing
     # root → sub-agent → back-to-root within one buffer.
     await emitter.emit_execution_started(
-        "exec_root", "agent-root", depth=0, run=run_for("sst_root")
+        "exec_root", "agent-root", depth=0, run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}root")
     )
     await emitter.emit_execution_started(
-        "exec_child", "agent-child", depth=1, run=run_for("sst_child")
+        "exec_child", "agent-child", depth=1, run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}child")
     )
     await emitter.emit_tool_call(
         "exec_child",
         "agent-child",
         tool_name="get_x",
         action="read",
-        run=run_for("sst_child"),
+        run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}child"),
         decision="Allow",
     )
     await emitter.emit_execution_completed(
@@ -327,7 +328,7 @@ async def test_nested_runs_publish_as_separate_token_bound_batches():
         "agent-root",
         duration_ms=5,
         actions_taken=1,
-        run=run_for("sst_root"),
+        run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}root"),
     )
 
     published = await emitter.flush()
@@ -339,15 +340,15 @@ async def test_nested_runs_publish_as_separate_token_bound_batches():
         tok: batch
         for tok, batch in zip(apdp.session_tokens, apdp.published_batches)
     }
-    assert set(by_token) == {"sst_root", "sst_child"}
+    assert set(by_token) == {f"{_wire.RUN_CREDENTIAL_PREFIX}root", f"{_wire.RUN_CREDENTIAL_PREFIX}child"}
 
     # Each batch carries ONLY its own run's events — no cross-run leakage.
-    root_exec_ids = {e["execution_id"] for e in by_token["sst_root"]}
-    child_exec_ids = {e["execution_id"] for e in by_token["sst_child"]}
+    root_exec_ids = {e["execution_id"] for e in by_token[f"{_wire.RUN_CREDENTIAL_PREFIX}root"]}
+    child_exec_ids = {e["execution_id"] for e in by_token[f"{_wire.RUN_CREDENTIAL_PREFIX}child"]}
     assert root_exec_ids == {"exec_root"}
     assert child_exec_ids == {"exec_child"}
     # And the token groups don't cross-contaminate event types either.
-    assert {e["event_type"] for e in by_token["sst_child"]} == {
+    assert {e["event_type"] for e in by_token[f"{_wire.RUN_CREDENTIAL_PREFIX}child"]} == {
         "execution_started",
         "tool_call_observed",
     }

@@ -28,6 +28,7 @@ from google.adk.runners import InMemoryRunner
 from google.adk.tools.agent_tool import AgentTool
 from google.genai import types
 
+from watchlight_core import _wire
 from watchlight_adk.plugin import WatchlightPlugin
 
 from .test_root_run_terminal_events import _Apdp, fetch_url, search_web
@@ -106,7 +107,7 @@ class _InterleavingApdp(_Apdp):
             n = self._runs
             await asyncio.sleep(0.003)
             return stand_in_session(
-                f"ses_run{n}", f"sst_run{n}", execution_id=f"exec_run{n}", root_run_handle_id=ROOT_RUN_HANDLE
+                f"ses_run{n}", f"{_wire.RUN_CREDENTIAL_PREFIX}run{n}", execution_id=f"exec_run{n}", root_run_handle_id=ROOT_RUN_HANDLE
             )
 
         async def _spawn(parent: Any, body: Dict[str, Any]):
@@ -114,13 +115,13 @@ class _InterleavingApdp(_Apdp):
             await asyncio.sleep(0.003)
             response = await spawn(parent, body)
             # Unique per spawn, and tied to the run the spawner belongs to.
-            run = (session_token or "sst_run0").removeprefix("sst_").split("_c")[0]
+            run = (session_token or f"{_wire.RUN_CREDENTIAL_PREFIX}run0").removeprefix(_wire.RUN_CREDENTIAL_PREFIX).split("_c")[0]
             n = response["child_execution_id"].removeprefix("exec_child_")
             response.update(
                 child_execution_id=f"exec_{run}_c{n}",
                 root_execution_id=f"exec_{run}",
                 child_session_id=f"ses_{run}_c{n}",
-                child_run=run_for(f"sst_{run}_c{n}"),
+                child_run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}{run}_c{n}"),
             )
             self.spawns.append((session_token, body))
             self.child_run_handles[response["child_execution_id"]] = response[
@@ -339,7 +340,7 @@ async def test_three_level_agent_tool_nesting():
     assert set(by_agent) == {ROOT_UUID, CHILD_UUID, GRAND_UUID}
     # The fact checker was spawned under the RESEARCHER's handle.
     spawn_tokens = {body["child_agent_id"]: token for token, body in apdp.spawns}
-    assert spawn_tokens[CHILD_UUID] == "sst_run1"
+    assert spawn_tokens[CHILD_UUID] == f"{_wire.RUN_CREDENTIAL_PREFIX}run1"
     assert spawn_tokens[GRAND_UUID] == by_agent[CHILD_UUID][1]
     started = {
         e["execution_id"]: e for e, _ in apdp.published() if e["event_type"] == "execution_started"

@@ -22,6 +22,7 @@ from google.adk.agents import LlmAgent
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
+from watchlight_core import _wire
 from watchlight_core import ScopeAttenuationDenied
 from watchlight_adk.plugin import WatchlightPlugin
 
@@ -43,7 +44,7 @@ from .test_subagent_time_budget import (
 
 TERMINAL = ("execution_completed", "execution_failed")
 ROOT_EXECUTION = "exec_root"
-ROOT_TOKEN = "sst_root"
+ROOT_TOKEN = f"{_wire.RUN_CREDENTIAL_PREFIX}root"
 
 
 def search_web(query: str) -> dict:
@@ -229,7 +230,7 @@ async def test_a_root_run_that_transfers_to_a_sub_agent_records_its_completion()
     # The child still closes under its own agent and its own credential.
     child = _terminals(apdp, "exec_child_1")
     assert [(e["event_type"], e["agent_id"], t) for e, t in child] == [
-        ("execution_completed", CHILD_UUID, "sst_child_1")
+        ("execution_completed", CHILD_UUID, f"{_wire.RUN_CREDENTIAL_PREFIX}child_1")
     ]
     # The ROOT session is closed server-side too.
     closed = [c.args[0] for c in apdp.complete_session.call_args_list]
@@ -362,7 +363,7 @@ async def test_an_agent_tool_child_does_not_close_the_calling_root():
     _assert_root_terminal(apdp, "execution_completed")
     child = _terminals(apdp, "exec_child_1")
     assert [(e["event_type"], e["agent_id"], t) for e, t in child] == [
-        ("execution_completed", CHILD_UUID, "sst_child_1")
+        ("execution_completed", CHILD_UUID, f"{_wire.RUN_CREDENTIAL_PREFIX}child_1")
     ]
 
 
@@ -388,7 +389,7 @@ async def test_a_failing_agent_tool_child_fails_only_itself_when_the_root_recove
     _assert_never_blank(apdp)
     child = _terminals(apdp, "exec_child_1")
     assert [(e["event_type"], e["agent_id"], t) for e, t in child] == [
-        ("execution_failed", CHILD_UUID, "sst_child_1")
+        ("execution_failed", CHILD_UUID, f"{_wire.RUN_CREDENTIAL_PREFIX}child_1")
     ]
     _assert_root_terminal(apdp, "execution_completed")
 

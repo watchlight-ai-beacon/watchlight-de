@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from watchlight_core import _wire
 from watchlight_adk import WatchlightPlugin
 
 APP = "0b6f7c2e-5d1a-4c8e-9f3b-2a1d4e5f6a7b"
@@ -33,7 +34,7 @@ def _plugin(sent: list, **kwargs) -> WatchlightPlugin:
         if request.url.path == "/sessions":
             sent.append(json.loads(request.content))
             return httpx.Response(
-                200, json={"session": {"id": "ses_test"}, "session_token": "sst_test.c2ln"}
+                200, json={"session": {"id": "ses_test"}, "session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}test.c2ln"}
             )
         return httpx.Response(200, json={})
 

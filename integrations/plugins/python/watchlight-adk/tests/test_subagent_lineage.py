@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from watchlight_core import _wire
 from watchlight_adk.plugin import WatchlightPlugin
 from .conftest import stand_in_session, stand_in_spawn, token_of
 from ._contexts import non_live_context
@@ -74,7 +75,7 @@ class _StubApdp:
             # Root session carries a per-run token + a server-minted
             # execution id, matching the lineage identity-binding wire shape.
             return stand_in_session(
-                "sess_root", "sst_root", execution_id="exec_server_root"
+                "sess_root", f"{_wire.RUN_CREDENTIAL_PREFIX}root", execution_id="exec_server_root"
             )
 
         async def _get_manifest(_aid, **_kw):
@@ -105,7 +106,7 @@ class _StubApdp:
                 "child_execution_id": f"exec_server_child_{n}",
                 "root_execution_id": "exec_server_root",
                 "child_session_id": f"ses_{child_rh}",
-                "child_session_token": f"sst_child_{n}",
+                "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_{n}",
             })
 
         self.resolve_agent = AsyncMock(side_effect=_resolve_agent)

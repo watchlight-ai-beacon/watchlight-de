@@ -24,6 +24,7 @@ from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
+from watchlight_core import _wire
 from watchlight_adk import run_backstop
 
 from .test_nested_runner_refused import _plugin
@@ -172,7 +173,7 @@ async def test_with_no_governed_root_opened_the_task_agent_never_resumes() -> No
     assert apdp.authorize_calls == []
     lineage = _lineage_types(apdp)
     assert "execution_started" not in lineage
-    assert "agent_spawn_observed" not in lineage
+    assert _wire.EVENT_SPAWN_OBSERVED not in lineage
 
 
 @pytest.mark.asyncio

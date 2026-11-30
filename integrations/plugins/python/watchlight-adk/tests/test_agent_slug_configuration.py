@@ -35,6 +35,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import watchlight_adk
+from watchlight_core import _wire
 from watchlight_adk import WatchlightPlugin
 from watchlight_adk.agent_slugs import configured_slug, normalize_subagent_slugs
 from watchlight_adk.plugin import _NO_RUN_REFUSAL
@@ -94,7 +95,7 @@ def _plugin(**kwargs) -> WatchlightPlugin:
             "child_execution_id": "exec_child_test",
             "root_execution_id": "exec_root_test",
             "child_session_id": "ses_child_test",
-            "child_session_token": "sst_child_test",
+            "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_test",
         })
     )
     p.lineage.connect = AsyncMock()
