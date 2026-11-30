@@ -525,9 +525,9 @@ def test_every_translated_event_matches_the_server_payload_struct():
     canonical payload struct its ``event_type`` selects.
 
     The regression lock for the defect where ``execution_started``
-    carried ``{"principal": {"principal": 'Agent::"<id>"'}}``: the server
-    refused the WHOLE batch of events, and because publishing lineage
-    does not block the run, the run simply never appeared in lineage.
+    carried ``{"principal": {"principal": 'Agent::"<id>"'}}``, which does
+    not match the event schema, so the server rejected it. A failed
+    report never stops the run, so nothing else showed the defect.
     """
     from watchlight_core_testing import assert_payload_matches_schema
 

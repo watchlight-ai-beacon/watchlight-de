@@ -323,9 +323,8 @@ def _on_run_start(
     # is a pure, stateless translator (it holds no lifecycle stack of its
     # own), so the MSAF middleware shim MUST stamp the real depth on the
     # capture: 0 for the root run, +1 per nested ``agent_step_start`` whose
-    # ``parent_run_id`` is set. The translator passes it through verbatim
-    # (the server stores ``payload.depth`` as given), so a sub-agent
-    # renders at its real DEPTH. The guard below is only the root default
+    # ``parent_run_id`` is set. The translator passes it through verbatim,
+    # so a sub-agent renders at its real DEPTH. The guard below is only the root default
     # for a capture that omits the key; a sub-agent (this function was
     # called with a ``parent_execution_id``, i.e. an agent_step_start with
     # a parent) that also omits depth is at least one level deep, so we
@@ -335,11 +334,9 @@ def _on_run_start(
         depth = 1 if parent_execution_id else 0
     payload: Dict[str, Any] = {
         # Canonical ``PrincipalRef`` shape — ``principal_type`` + ``id``.
-        # ``PrincipalRef`` requires BOTH, and the server derives the Cedar
-        # reference (``Agent::"<id>"``) itself. A pre-rendered Cedar string
-        # here is not a ``PrincipalRef``: the server refuses the WHOLE
-        # batch of events that carries it, so the run is not recorded in
-        # lineage at all.
+        # ``PrincipalRef`` requires BOTH. A pre-rendered Cedar string here
+        # does not match the event schema, and the server rejects an event
+        # that does not match it.
         "principal": {"principal_type": "agent", "id": agent_id},
         "depth": depth,
     }
