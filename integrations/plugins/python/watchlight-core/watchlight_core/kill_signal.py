@@ -720,7 +720,7 @@ def httpx_hard_kill_escalator(
             if res.status_code >= 400:
                 # Raising is the contract for `failed`.
                 raise RuntimeError(
-                    f"wl-proxy kill endpoint returned {res.status_code}"
+                    f"the Watchlight proxy kill endpoint returned {res.status_code}"
                 )
             try:
                 body = res.json()

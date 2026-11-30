@@ -260,7 +260,7 @@ def wire_intent(
     )
     if typed is None:
         raise IntentRefused(
-            "the intent must carry both a non-empty objective and a category wl-apdp "
+            "the intent must carry both a non-empty objective and a category the server "
             "accepts (one of " + ", ".join(INTENT_CATEGORIES) + ", or custom:NAME), "
             "and any justification must be a string; nothing was sent"
         )

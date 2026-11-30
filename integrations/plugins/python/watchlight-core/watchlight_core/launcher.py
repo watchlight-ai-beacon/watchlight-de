@@ -154,7 +154,7 @@ async def open_bound_run(
             f"({_wire.SERVICE_CREDENTIAL_PREFIX})"
         )
     if "bound_by" in workload:
-        raise ValueError("workload_ref.bound_by is set by wl-apdp, never by the launcher")
+        raise ValueError("workload_ref.bound_by is set by the server, never by the launcher")
     grant = await client.create_run_grant(
         agent_id=agent_id,
         goal_id=goal_id,
@@ -166,8 +166,8 @@ async def open_bound_run(
     )
     if grant is None:
         raise GovernanceUnavailable(
-            "wl-apdp refused the bound session. Check that the launcher credential "
-            "holds workload:bind on the agent's tenant (wl-apdp logs the reason)."
+            "the server refused the bound session. Check that the launcher credential "
+            "holds workload:bind on the agent's tenant (the server logs the reason)."
         )
     bound = grant.workload_ref or {}
     if bound.get("workload_id") != workload.get("workload_id") or bound.get(

@@ -1358,7 +1358,7 @@ class BaseRunHandle:
             ok = await self._plugin.apdp.publish_events(self.run, [event])
         if not ok:
             raise WatchlightError(
-                f"APDP rejected execution_started defensive emission "
+                f"the server rejected execution_started defensive emission "
                 f"for execution_id={execution_id!r}"
             )
 
@@ -1423,7 +1423,7 @@ class BaseRunHandle:
         if pending is not None:
             if not await asyncio.shield(pending):
                 raise WatchlightError(
-                    f"APDP rejected execution_started defensive emission "
+                    f"the server rejected execution_started defensive emission "
                     f"for execution_id={effective!r}"
                 )
             return effective
@@ -1927,7 +1927,7 @@ class BaseRunHandle:
             # trail still captures the wl-apdp response shape via
             # the plugin's normal observability path.
             logger.exception(
-                "wl-apdp authorize response could not be parsed; "
+                "the authorize response could not be parsed; "
                 "failing closed to Deny"
             )
             self._plugin.last_actions_denied += 1
@@ -2585,7 +2585,7 @@ class BaseRunHandle:
             # wrong" (ValidationError above) from "APDP unreachable
             # or rejected the publish" (this branch).
             raise WatchlightError(
-                f"APDP rejected publish_observation for event_type "
+                f"the server rejected publish_observation for event_type "
                 f"{event_type!r} (event_id={event['event_id']})"
             )
 
@@ -3737,7 +3737,7 @@ class BaseRunHandle:
             # Fixed message plus the failing field names only: the parser's
             # own text can echo response values (tokens, ids).
             raise WatchlightError(
-                "spawn_subagent: APDP response did not match the canonical "
+                "spawn_subagent: the server's response did not match the canonical "
                 "SpawnSubagentResponse shape"
                 + _failing_fields_suffix(exc)
             ) from exc

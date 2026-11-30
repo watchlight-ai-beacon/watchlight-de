@@ -375,7 +375,7 @@ async def _emit(
     try:
         await apdp_client.publish_events(None, events)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("watchlight decorator APDP publish failed: %s", type(exc).__name__)
+        logger.debug("watchlight decorator publish failed: %s", type(exc).__name__)
 
     # OTLP — opt-in
     if otlp_exporter is not None:

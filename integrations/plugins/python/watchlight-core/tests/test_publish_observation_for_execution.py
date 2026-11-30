@@ -431,7 +431,7 @@ async def test_apdp_transport_failure_propagates_watchlight_error() -> None:
         )
 
     msg = str(excinfo.value)
-    assert "APDP rejected" in msg
+    assert "the server rejected" in msg
     assert "plan_observed" in msg
 
 

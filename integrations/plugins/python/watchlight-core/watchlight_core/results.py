@@ -74,7 +74,7 @@ class PlanResult:
                         "rule_family": "transport",
                         "code": "apdp_unreachable",
                         "message": (
-                            "APDP did not respond to plan submission. "
+                            "The server did not respond to plan submission. "
                             "Treating as Deny per fail-closed semantics."
                         ),
                     }
@@ -196,7 +196,7 @@ class AuthorizeResult:
     @classmethod
     def deny_transport_failure(cls) -> "AuthorizeResult":
         """Fail-closed when APDP is unreachable / returns malformed."""
-        return cls("deny", reason="APDP unreachable — authorize defaulted to deny")
+        return cls("deny", reason="server unreachable — authorize defaulted to deny")
 
     def is_allow(self) -> bool:
         return self.decision == "allow"
@@ -229,6 +229,6 @@ class PreflightResult:
         """
         r = cls.__new__(cls)
         r.allowed = False
-        r.reason = "APDP unreachable — preflight defaulted to deny"
+        r.reason = "server unreachable — preflight defaulted to deny"
         r.escalation_required = False
         return r

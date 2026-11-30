@@ -398,7 +398,7 @@ class InProcessClient:
             raise WatchlightContractError(
                 "application_id is not supported by the in-process engine: "
                 "run attribution to an AI application needs Watchlight "
-                "Enterprise (wl-apdp)"
+                "Enterprise"
             )
         if declared_root is not None:
             # A declared root is decided by the server
@@ -407,7 +407,7 @@ class InProcessClient:
             # independent root nothing decided.
             raise DeclaredRootRefused(
                 "a declared root run is not supported by the in-process engine: "
-                "it needs Watchlight Enterprise (wl-apdp open_declared_root)",
+                "it needs Watchlight Enterprise",
                 code=DECLARED_ROOT_UNSUPPORTED,
             )
         if subject_token is not None:
@@ -418,7 +418,7 @@ class InProcessClient:
             raise WatchlightContractError(
                 "subject_token is not supported by the in-process engine: "
                 "a run on behalf of a verified end user needs Watchlight "
-                "Enterprise (wl-apdp subject ingress)"
+                "Enterprise"
             )
         identity = self._identity_agent_id
         if agent_id is None:

@@ -410,7 +410,7 @@ class ScopeViolationDimension(str, Enum):
             return _WIRE_ALIASES[value]
         raise ValueError(
             f"unknown ScopeViolationDimension wire value {value!r}; "
-            f"the SDK may be older than the APDP that returned it"
+            f"the SDK may be older than the server that returned it"
         )
 
 

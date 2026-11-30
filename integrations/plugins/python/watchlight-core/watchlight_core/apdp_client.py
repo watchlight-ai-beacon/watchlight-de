@@ -153,7 +153,7 @@ def _declared_root_refusal(resp: httpx.Response) -> Optional[DeclaredRootRefused
         code,
     )
     return DeclaredRootRefused(
-        "wl-apdp refused to open the declared root run "
+        "the server refused to open the declared root run "
         f"({code}); the agent was not started.",
         code=code,
         status_code=resp.status_code,
@@ -190,7 +190,7 @@ def _enforce_channel_safety(base_url: str) -> None:
     if parsed.hostname is None:
         raise InsecureChannelError(
             f"ApdpClient: base_url {base_url!r} has no hostname. "
-            "Expected an absolute URL like 'https://apdp.example.com'."
+            "Expected an absolute URL like 'https://watchlight.example.com'."
         )
     if parsed.hostname in _LOOPBACK_HOSTS:
         return  # local dev / sidecar — TLS not required
@@ -699,7 +699,7 @@ class ApdpClient:
         alone. Raises :class:`RunUncredentialed`."""
         if not isinstance(session_token, str) or not session_token:
             logger.warning(
-                "run refused: wl-apdp opened session %s without a run "
+                "run refused: the server opened session %s without a run "
                 "credential (reason=run_uncredentialed)",
                 session_id,
             )
@@ -1115,7 +1115,7 @@ class ApdpClient:
             )
         elif status == 404:
             reason = (
-                "APDP service not found at this URL. "
+                "Watchlight server not found at this URL. "
                 "Verify base_url and that the server is running."
             )
         else:
@@ -1245,13 +1245,13 @@ class ApdpClient:
                 return None
             if resp.status_code == 401:
                 raise GovernanceRefused(
-                    "wl-apdp refused the plugin credential (401) while resolving the "
+                    "the server refused the plugin credential (401) while resolving the "
                     "agent; configure a valid plugin credential",
                     status_code=401,
                 )
             if resp.status_code == 402:
                 raise GovernanceUnavailable(
-                    "wl-apdp refused the request for its licence (402) while resolving "
+                    "the server refused the request for its licence (402) while resolving "
                     "the agent; the agent was not looked up"
                 )
             resp.raise_for_status()
@@ -1261,7 +1261,7 @@ class ApdpClient:
             # not "no agent". The caller refuses the run on the raise.
             logger.warning("agent resolve failed: %s", _describe_http_error(e))
             raise GovernanceUnavailable(
-                f"wl-apdp could not resolve the agent ({_describe_http_error(e)})"
+                f"the server could not resolve the agent ({_describe_http_error(e)})"
             ) from None
         except ValueError:
             logger.warning("agent resolve answered with a non-JSON body; refusing")
@@ -1345,44 +1345,44 @@ class ApdpClient:
             resp.raise_for_status()
             body = resp.json()
         except httpx.HTTPStatusError as e:
-            logger.warning("APDP authorization failed: HTTP %s", e.response.status_code)
-            return {"decision": "Deny", "reason": f"APDP error: {e.response.status_code}"}
+            logger.warning("authorization failed: the server returned HTTP %s", e.response.status_code)
+            return {"decision": "Deny", "reason": f"server error: {e.response.status_code}"}
         except httpx.ConnectError:
-            logger.error("Cannot reach WL-APDP (ConnectError); failing closed to Deny")
-            return {"decision": "Deny", "reason": "APDP unreachable"}
+            logger.error("Cannot reach the server (ConnectError); failing closed to Deny")
+            return {"decision": "Deny", "reason": "server unreachable"}
         except httpx.RequestError as e:
             # Timeout, protocol error, read/write error: the decision is
             # unknown, so it is a Deny (fail closed), never an exception a
             # caller might swallow and carry on from.
             logger.error(
-                "WL-APDP authorize transport failure (%s); failing closed to Deny",
+                "authorize transport failure (%s); failing closed to Deny",
                 type(e).__name__,
             )
-            return {"decision": "Deny", "reason": "APDP transport failure"}
+            return {"decision": "Deny", "reason": "server transport failure"}
         except ValueError:
             # A 200 whose body is not JSON (an intercepting proxy page, a
             # truncated answer) carries no decision: fail closed.
-            logger.error("WL-APDP authorize returned a non-JSON body; failing closed to Deny")
-            return {"decision": "Deny", "reason": "APDP returned a non-JSON response"}
+            logger.error("authorize returned a non-JSON body; failing closed to Deny")
+            return {"decision": "Deny", "reason": "the server returned a non-JSON response"}
         except Exception as e:  # noqa: BLE001 - any failure is an unknown decision
             # A failure nobody planned for (a broken transport, an HTTP
             # library bug) leaves the decision unknown: a Deny, never an
             # exception a caller might swallow and carry on from.
             logger.error(
-                "WL-APDP authorize failed unexpectedly (%s); failing closed to Deny",
+                "authorize failed unexpectedly (%s); failing closed to Deny",
                 type(e).__name__,
             )
-            return {"decision": "Deny", "reason": "APDP client failure"}
+            return {"decision": "Deny", "reason": "client failure"}
         problem = authorize_response_problem(body)
         if problem is not None:
             # Not a decision wl-apdp sends: truncated, tampered with or from
             # a broken server. Never read as the decision it appears to name.
             logger.error(
-                "WL-APDP authorize returned an unrecognised response (%s); "
+                "authorize returned an unrecognised response (%s); "
                 "failing closed to Deny",
                 problem,
             )
-            return {"decision": "Deny", "reason": "APDP returned an unrecognised response"}
+            return {"decision": "Deny", "reason": "the server returned an unrecognised response"}
         return body
 
     # ─── Plan governance ──────────────────────────────────────────
@@ -1483,7 +1483,7 @@ class ApdpClient:
             # goal is not seeded server-side. Quiet by design.
             logger.debug(
                 "manifest for agent %s carries no goal section: goal %s is not "
-                "known to wl-apdp (unresolved_goal_id)",
+                "known to the server (unresolved_goal_id)",
                 agent_id,
                 manifest["unresolved_goal_id"],
                 extra={"agent_id": agent_id},
@@ -1507,7 +1507,7 @@ class ApdpClient:
             extra={"agent_id": agent_id},
         )
         return GovernanceRefused(
-            f"wl-apdp refused the constraint manifest for agent {agent_id} "
+            f"the server refused the constraint manifest for agent {agent_id} "
             f"(status={resp.status_code}, code={code or '-'}); refusing the run",
             status_code=resp.status_code,
             error=error,
@@ -1517,7 +1517,7 @@ class ApdpClient:
     def _log_manifest_failure(self, agent_id: str, exc: Exception) -> None:
         """WARNING once per agent, DEBUG thereafter (see :meth:`get_manifest`)."""
         if isinstance(exc, httpx.HTTPStatusError):
-            detail = f"APDP returned {exc.response.status_code}"
+            detail = f"the server returned {exc.response.status_code}"
         else:
             detail = type(exc).__name__
         if agent_id in self._manifest_failures_logged:
@@ -1599,13 +1599,13 @@ class ApdpClient:
         served = served if isinstance(served, str) and served else None
         if served is None and agent_id is None:
             logger.warning(
-                "session create named no agent and wl-apdp's answer names none; "
+                "session create named no agent and the server's answer names none; "
                 "refusing the run"
             )
             return None
         if served is not None and agent_id is not None and served != agent_id:
             logger.warning(
-                "session create: wl-apdp opened the run for another agent than the "
+                "session create: the server opened the run for another agent than the "
                 "one named; refusing the run"
             )
             return None
@@ -1754,7 +1754,7 @@ class ApdpClient:
                 code,
             )
             return CredentialBindsNoAgent(
-                "wl-apdp refused to open the run: no agent was named and the "
+                "the server refused to open the run: no agent was named and the "
                 "credential is not bound to one agent. Name the agent, or use a "
                 "credential bound to an agent.",
                 status_code=resp.status_code,
@@ -1769,7 +1769,7 @@ class ApdpClient:
             extra={"agent_id": agent_id},
         )
         return GovernanceRefused(
-            f"wl-apdp refused to open a run for agent {agent_id} "
+            f"the server refused to open a run for agent {agent_id} "
             f"(status={resp.status_code}, code={code}); refusing the run",
             status_code=resp.status_code,
             error=error,
@@ -2028,7 +2028,7 @@ class ApdpClient:
             # Visible in ops logs: these events are not delivered and the
             # run's lineage is incomplete (value-free: type only).
             logger.warning(
-                "APDP event publish error: %s; %d event(s) not delivered",
+                "event publish error: %s; %d event(s) not delivered",
                 type(e).__name__,
                 len(events),
             )
@@ -2165,7 +2165,7 @@ class ApdpClient:
             if lane is not None:
                 lane.degraded = False
             logger.debug(
-                "Published %d events via APDP (attempts=%d)",
+                "Published %d events (attempts=%d)",
                 accepted,
                 outcome.attempts,
             )
@@ -2212,12 +2212,11 @@ class ApdpClient:
             # (conformance invariant 16) is the gate that should have
             # caught this in the plugin's own test run.
             logger.error(
-                "APDP REJECTED the lineage event batch as malformed: "
-                "%d — this is an emitter schema bug, not a transport "
-                "failure. All %d event(s) in the batch were dropped "
-                "(types: %s) and this run will NOT appear in execution "
-                "lineage. The payload does not match the canonical "
-                "struct its event_type selects; validate the built "
+                "The server rejected the lineage events as malformed: "
+                "%d. This is an emitter schema bug, not a transport "
+                "failure. %d event(s) were in the rejected request "
+                "(types: %s). If an event does not match the event "
+                "schema, the server rejects it. Validate the built "
                 "event against watchlight_core.events_schema "
                 "(conformance invariant 16) to find the offending "
                 "field.",
@@ -2228,7 +2227,7 @@ class ApdpClient:
             return False
         if resp is not None:
             # A definitive refusal (403, 409, 500, ...): never retried.
-            logger.warning("APDP event publish failed: %d", resp.status_code)
+            logger.warning("event publish failed: %d", resp.status_code)
         return False
 
     # ─── Sub-agent scope attenuation ──────────────────────────────
@@ -2288,7 +2287,7 @@ class ApdpClient:
             # dropped (run-credential-only emission). Refuse rather than
             # run the child unattributed.
             raise GovernanceUnavailable(
-                "spawn_subagent: wl-apdp approved the spawn but returned no "
+                "spawn_subagent: the server approved the spawn but returned no "
                 "child session credential; refusing to run the sub-agent "
                 "without attributable lineage."
             )
@@ -2401,20 +2400,20 @@ class ApdpClient:
             )
         except httpx.ConnectError as exc:
             # Error class only: the transport text carries the internal URL.
-            logger.error("Cannot reach WL-APDP for spawn_subagent (ConnectError)")
+            logger.error("Cannot reach the server for spawn_subagent (ConnectError)")
 
             raise GovernanceUnavailable(
-                "spawn_subagent: APDP unreachable (reason=apdp_unreachable)"
+                "spawn_subagent: server unreachable (reason=apdp_unreachable)"
             ) from exc
         except httpx.RequestError as exc:
             raise GovernanceUnavailable(
-                "spawn_subagent: transport error talking to APDP "
+                "spawn_subagent: transport error talking to the server "
                 f"({type(exc).__name__}; reason=apdp_transport_error)"
             ) from exc
         except Exception as exc:  # noqa: BLE001 - the child never runs
             logger.error("spawn_subagent failed unexpectedly (%s)", type(exc).__name__)
             raise GovernanceUnavailable(
-                "spawn_subagent: the request to APDP failed "
+                "spawn_subagent: the request to the server failed "
                 f"({type(exc).__name__}; reason=apdp_client_failure); "
                 "refusing to run the sub-agent"
             ) from exc
@@ -2424,11 +2423,11 @@ class ApdpClient:
                 parsed = resp.json()
             except ValueError as exc:
                 raise GovernanceUnavailable(
-                    "spawn_subagent: APDP returned 200 with non-JSON body"
+                    "spawn_subagent: the server returned 200 with non-JSON body"
                 ) from exc
             if not isinstance(parsed, dict):
                 raise GovernanceUnavailable(
-                    "spawn_subagent: APDP returned 200 with a non-object body"
+                    "spawn_subagent: the server returned 200 with a non-object body"
                 )
             return parsed
 
@@ -2467,7 +2466,7 @@ class ApdpClient:
                         # the dimensions it CAN decode so the agent's
                         # framework can react.
                         logger.warning(
-                            "spawn_subagent: APDP returned unknown "
+                            "spawn_subagent: the server returned unknown "
                             "violation dimension %r; SDK is older than "
                             "the server",
                             v,
@@ -2497,7 +2496,7 @@ class ApdpClient:
             if value
         ]
         detail = f": {', '.join(codes)}" if codes else ""
-        message = f"spawn_subagent: APDP returned {resp.status_code}{detail}"
+        message = f"spawn_subagent: the server returned {resp.status_code}{detail}"
         if resp.status_code in (401, 403):
             # A definitive refusal: the child never runs.
             raise GovernanceRefused(
@@ -2606,7 +2605,7 @@ class ApdpClient:
         # is best-effort — we never raise into the caller's ``finally``
         # — but the failure MUST be visible or it rots unnoticed.
         logger.warning(
-            "session complete failed: APDP returned %s for %s%s",
+            "session complete failed: the server returned %s for %s%s",
             outcome.last_result,
             session_id,
             (
@@ -2669,7 +2668,7 @@ class ApdpClient:
                 "agent credentials cannot terminate a session. The run's "
                 "abnormal end is recorded by the execution_failed lineage "
                 "event; the session lapses at its own expires_at. Operators "
-                "terminate via POST /v1/admin/sessions/{id}/terminate."
+                "terminate a session through the server's admin API."
             )
         return False
 

@@ -374,7 +374,7 @@ async def test_publish_observation_raises_watchlight_error_on_apdp_reject(
 
     plugin.apdp.publish_events = _failing_publish  # type: ignore[assignment]
 
-    with pytest.raises(WatchlightError, match="APDP rejected publish_observation"):
+    with pytest.raises(WatchlightError, match="the server rejected publish_observation"):
         await handle.publish_observation(
             "execution_failed",
             payload={

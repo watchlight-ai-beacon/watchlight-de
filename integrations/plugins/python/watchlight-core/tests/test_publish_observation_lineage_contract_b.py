@@ -459,7 +459,7 @@ async def test_publish_observation_fails_loud_when_started_emit_fails(
 
     with pytest.raises(
         WatchlightError,
-        match="APDP rejected execution_started defensive emission",
+        match="the server rejected execution_started defensive emission",
     ):
         await handle.publish_observation(
             "tool_call_observed",
@@ -520,7 +520,7 @@ async def test_publish_observation_fails_loud_when_observation_publish_fails(
 
     with pytest.raises(
         WatchlightError,
-        match="APDP rejected publish_observation",
+        match="the server rejected publish_observation",
     ):
         await handle.publish_observation(
             "tool_call_observed",

@@ -225,7 +225,7 @@ def validate_proxy_channel(wl_proxy_url: str):
         return parsed
     if os.environ.get(ENV_PROXY_ALLOW_PLAINTEXT, "").strip().lower() in ("1", "true"):
         logger.warning(
-            "watchlight: wl-proxy URL uses plain http:// to non-loopback host %s "
+            "watchlight: the Watchlight proxy URL uses plain http:// to non-loopback host %s "
             "(%s=true); the proxy token crosses that link in cleartext. Never "
             "use this outside a private bridge that does not leave the node.",
             parsed.hostname,
@@ -233,7 +233,7 @@ def validate_proxy_channel(wl_proxy_url: str):
         )
         return parsed
     raise InsecureChannelError(
-        f"wl-proxy URL {wl_proxy_url!r} uses plain http:// to a non-loopback "
+        f"the Watchlight proxy URL {wl_proxy_url!r} uses plain http:// to a non-loopback "
         "host, which would send the proxy token in cleartext. Use https:// "
         f"(CA via {ENV_PROXY_CA_CERT}), a loopback host, or set "
         f"{ENV_PROXY_ALLOW_PLAINTEXT}=true for a private bridge."
@@ -268,7 +268,7 @@ def _resolve_bypass_hosts() -> tuple[str, ...]:
     if wild:
         raise GovernanceUnavailable(
             f"{ENV_PROXY_NO_PROXY} contains a wildcard entry ({', '.join(wild)}) "
-            "that would exempt all egress from wl-proxy. List the internal "
+            "that would exempt all egress from the Watchlight proxy. List the internal "
             "hosts explicitly."
         )
     return hosts
@@ -348,7 +348,7 @@ def merged_no_proxy(
     if dropped:
         logger.warning(
             "watchlight: ignoring wildcard NO_PROXY entr%s %s while egress "
-            "governance is installed: it would exempt all egress from wl-proxy. "
+            "governance is installed: it would exempt all egress from the Watchlight proxy. "
             "List the hosts to bypass explicitly.",
             "y" if len(dropped) == 1 else "ies",
             ", ".join(dropped),
@@ -579,7 +579,7 @@ def install_connect_proxy(
 
     if not isinstance(proxy_token, str) or not proxy_token:
         raise GovernanceUnavailable(
-            "A wl-proxy URL is configured but no proxy token was issued for "
+            "A Watchlight proxy URL is configured but no proxy token was issued for "
             "this run; refusing to run with ungoverned egress."
         )
 
@@ -596,7 +596,7 @@ def install_connect_proxy(
             )
         except (OSError, ssl.SSLError) as exc:
             raise GovernanceUnavailable(
-                f"cannot build the TLS context for wl-proxy: {type(exc).__name__}"
+                f"cannot build the TLS context for the Watchlight proxy: {type(exc).__name__}"
             ) from exc
     bypass_hosts = _resolve_bypass_hosts()
 

@@ -221,7 +221,7 @@ def _spawn_sidecar_process(
         proc.kill()
         raise RuntimeError(
             "wl-sidecar did not announce its listen port within "
-            f"{startup_timeout}s — check the binary + wl-proxy URL"
+            f"{startup_timeout}s — check the binary and the Watchlight proxy URL"
         )
     return proc, bound
 
@@ -267,7 +267,7 @@ def install_sidecar(
     global _state
     if not isinstance(proxy_token, str) or not proxy_token:
         raise GovernanceUnavailable(
-            "A wl-proxy URL is configured but no proxy token was issued for "
+            "A Watchlight proxy URL is configured but no proxy token was issued for "
             "this run; refusing to run with ungoverned egress."
         )
     validate_proxy_channel(wl_proxy_url)
