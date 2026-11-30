@@ -5,7 +5,7 @@ Customers running the Claude Agent SDK capture hook events
 / SubagentStop / PostToolUseFailure) into dicts during their run,
 then feed those captures through :func:`translate_claude_agent_events`
 to get canonical :class:`watchlight_core.ExecutionEvent` shapes
-that publish through the APDP /v1/events endpoint.
+that are published to the server.
 
 Conformance invariants 1-7 hold on every output.
 """
@@ -76,10 +76,9 @@ def translate_claude_agent_event(
       "intended_tools": list[str] | None}`` →
       ``execution_started`` (+ optional ``plan_observed`` if
       intended_tools provided)
-    - ``{"hook": "SubagentStart", ...}`` → dropped. Spawn attestation is
-      SERVER-emitted only (wl-apdp's ``spawn_handler`` mints the
-      authoritative ``agent_spawn_observed``); a plugin-emitted
-      ``agent_spawn_observed`` is REJECTED at ``/v1/events`` ingest. The
+    - ``{"hook": "SubagentStart", ...}`` → dropped. The sub-agent spawn
+      event is emitted by the server only; the server rejects one a
+      plugin sends. The
       subagent's own ``execution_started`` is produced by its
       ``UserPromptSubmit`` hook.
     - ``{"hook": "Stop", "actions_taken": int | None,
@@ -112,12 +111,10 @@ def translate_claude_agent_event(
     if hook in ("UserPromptSubmit", "user_prompt_submit"):
         return _build_execution_started(capture, **kwargs)
     if hook in ("SubagentStart", "subagent_start"):
-        # Spawn attestation is SERVER-emitted only. wl-apdp's
-        # ``spawn_handler`` emits the single authoritative
-        # ``agent_spawn_observed`` when a spawn is routed through the
-        # governed ``spawn_subagent`` chokepoint; a per-plugin
-        # ``agent_spawn_observed`` is redundant, forgeable, and REJECTED
-        # at ``/v1/events`` ingest (``lineage_event_class_not_permitted``).
+        # The sub-agent spawn event is emitted by the server only, when
+        # a spawn is routed through the governed ``spawn_subagent``
+        # chokepoint. The server rejects one a plugin sends
+        # (``lineage_event_class_not_permitted``).
         # The subagent's OWN ``execution_started`` is already produced by
         # its ``UserPromptSubmit`` hook (``depth`` > 0), so this
         # observational ``SubagentStart`` hook is dropped.
@@ -202,7 +199,7 @@ def _build_envelope(
     # caller threads it through `translate_claude_agent_event(...,
     # root_execution_id=...)` from a sub-agent's run, every event the
     # sub-agent emits stitches into the orchestrator's tree.
-    # `wl-execution-graph` back-fills it for root events (where the
+    # The server fills it in for root events (where the
     # parent is absent), so leaving it `None` for top-level runs is
     # safe — but explicit is better.
     if root_execution_id is not None:
@@ -242,10 +239,10 @@ def _build_tool_call_observed(
     if summary:
         payload["input_summary"] = summary
     # Arg-SHAPE drift contract: sorted argument KEY names, no values —
-    # identical to wl-proxy's MCP path and the other SDK plugins, so
-    # wl-drift can score this vantage. PostToolUse repeats the same call
-    # and one observation per call is the contract, so populate on the
-    # pre_tool_use event only.
+    # identical to the Watchlight proxy's MCP path and the other SDK
+    # plugins, so drift detection can score this vantage. PostToolUse
+    # repeats the same call and one observation per call is the
+    # contract, so populate on the pre_tool_use event only.
     if source_suffix == "pre_tool_use":
         arg_key_summary = summarize_arg_keys(tool_input)
         if arg_key_summary:
@@ -317,9 +314,8 @@ def _build_execution_started(
         # Claude Agent SDK's nesting signal (0 for the top-level run, +1
         # for each Task sub-agent's own loop — the SDK re-enters
         # ``UserPromptSubmit`` inside a spawned Task). The translator
-        # passes it through verbatim; wl-execution-graph stores
-        # ``payload.depth`` as-is, so a Task sub-agent renders at its
-        # real DEPTH on the dashboard, not 0. ``or 0`` is
+        # passes it through verbatim, so a Task sub-agent's event
+        # carries its real DEPTH, not 0. ``or 0`` is
         # only the root default when a capture omits the key — it is NOT a
         # sub-agent fallback, and the translator never clobbers a supplied
         # depth to 0.
