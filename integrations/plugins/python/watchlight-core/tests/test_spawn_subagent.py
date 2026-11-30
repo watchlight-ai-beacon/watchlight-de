@@ -1,7 +1,7 @@
 """BaseRunHandle.spawn_subagent.
 
 Wire-level + ergonomics + fail-closed tests for the SDK's
-``POST /v1/spawn_subagent`` integration. These tests pin the
+the spawn request integration. These tests pin the
 contract the Python plugin propagation work (LangGraph,
 Pydantic AI, etc.) builds on top of.
 
@@ -18,7 +18,7 @@ Scope:
 - 404 ``run_handle_invalidated`` → :class:`RunHandleInvalidated`.
 - Sub-agent ``authorize_action`` uses the sub-agent's
   ``run_handle_id``, not the parent's (per
-  ``feedback_subagents_must_be_governed``).
+  the rule that sub-agents are governed).
 - Concurrent spawn doesn't bleed scope between sibling sub-agents via
   the contextvar.
 """
@@ -243,8 +243,8 @@ class TestSuccessfulSpawn:
 
 
 class TestDenialPaths:
-    """APDP wire denials surface as typed exceptions, not strings —
-    ``feedback_production_grade_for_non_demo_code`` bars stringly
+    """The server wire denials surface as typed exceptions, not strings —
+    the production-code rule bars stringly
     typed errors on the customer-facing API."""
 
     @pytest.mark.asyncio
@@ -401,7 +401,7 @@ class TestDenialPaths:
 
 
 class TestSubagentAttribution:
-    """``feedback_subagents_must_be_governed`` — the sub-agent's
+    """The rule that sub-agents are governed — the sub-agent's
     authorize calls MUST carry the sub-agent's identity, not the
     parent's."""
 
@@ -455,7 +455,7 @@ class TestContextvarIsolation:
     """Concurrent ``asyncio.gather`` of spawns from a single parent
     MUST keep each spawned handle's contextvar binding isolated.
     Otherwise sibling sub-agents would see each other's scope —
-    the privilege-escalation shape ``feedback_subagents_must_be_governed``
+    the privilege-escalation shape the rule that sub-agents are governed
     forbids."""
 
     @pytest.mark.asyncio
@@ -520,8 +520,8 @@ def _spawn_override(handle_id: str = _CHILD_HANDLE_ID) -> Dict[str, Any]:
 
 
 class TestSubAgentRunHandleBinding:
-    """A spawned sub-agent MUST present its APDP-minted ``run_handle_id``
-    in the Cedar context on every authorize, so wl-apdp's
+    """A spawned sub-agent MUST present its server-minted ``run_handle_id``
+    in the Cedar context on every authorize, so the server's
     ``check_subagent_scope`` can validate the child's attenuated scope.
     A sub-agent presenting NO handle is denied server-side
     (``subagent_run_handle_required``) instead of silently escalating to
@@ -584,11 +584,11 @@ class TestSubAgentRunHandleBinding:
 
 
 class TestServerMintedRootRunHandle:
-    """Option b — when wl-apdp mints a first-class run handle for the
+    """Option b — when the server mints a first-class run handle for the
     ROOT run (returned as ``root_run_handle_id`` on ``POST /sessions``),
     the SDK presents that server-KNOWN id on every root authorize so
     runtime Attenuate applies to the root run. A root WITHOUT a
-    server-minted handle (older wl-apdp / no run-handle store) keeps the
+    server-minted handle (older server / no run-handle store) keeps the
     prior behaviour: client-minted id, never presented."""
 
     @pytest.mark.asyncio
@@ -626,7 +626,7 @@ class TestServerMintedRootRunHandle:
         )
 
     def test_parse_root_run_handle_id_absent_or_malformed(self) -> None:
-        # Absent → None (older wl-apdp / no run-handle store).
+        # Absent → None (older server / no run-handle store).
         assert BaseRunHandle.parse_root_run_handle_id({"session": {"id": "x"}}) is None
         # Empty string → None (never present a blank id).
         assert (

@@ -1,6 +1,6 @@
-"""In-process sub-agent time budgets match wl-apdp.
+"""In-process sub-agent time budgets match the server.
 
-wl-apdp validates a root spawn against the root's effective scope and refuses
+The server validates a root spawn against the root's effective scope and refuses
 a child whose resolved time budget is zero (it could make no call), and it
 denies every call a sub-agent makes once its deadline has passed. The
 in-process backend now does both. These exercise the REAL compiled engine
@@ -155,7 +155,7 @@ def test_an_unreadable_deadline_counts_as_passed():
     now = datetime.now(timezone.utc)
     assert _deadline_passed({"deadline": "not a time"}, now) is True
     # A sub-agent scope without a deadline counts as passed (fail closed),
-    # as wl-apdp's membership check treats it; "not a sub-agent" has none.
+    # as the server's membership check treats it; "not a sub-agent" has none.
     assert _deadline_passed({"deadline": None}, now) is True
     # An empty scope is a sub-agent scope with no deadline: passed.
     assert _deadline_passed({}, now) is True
@@ -192,7 +192,7 @@ async def test_an_absent_budget_inherits_the_root_ceiling(tmp_path):
     root, root_handle = await _root(client)
     resp = await client.spawn_subagent(root, _request(root_handle, time_budget=None))
     granted = spawn_subagent_response_from_dict(resp).granted_scope
-    # The DE root's ceiling is wl-apdp's default threshold, 3600 s.
+    # The DE root's ceiling is the server's default threshold, 3600 s.
     assert granted.time_budget_seconds == 3600
     assert timedelta(seconds=3590) < _remaining(granted) <= timedelta(seconds=3600)
     assert (await _authorize(client, resp["child_run"]))["decision"] == "Allow"

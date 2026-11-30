@@ -1,12 +1,12 @@
-"""Async HTTP client for WL-APDP — single source of truth.
+"""Async HTTP client for the server — single source of truth.
 
 This client previously lived in three near-identical copies
 under ``watchlight_adk``, ``watchlight_langgraph``, and
 ``watchlight_bedrock``. Now there is exactly one implementation and
 every plugin imports it from here.
 
-The wire format with WL-APDP is the contract for every framework
-plugin. If a new APDP route is added, it goes in this file; the
+The wire format with the server is the contract for every framework
+plugin. If a new server route is added, it goes in this file; the
 plugins inherit it for free.
 
 Design notes:
@@ -31,8 +31,8 @@ Design notes:
   is the sole CA — Watchlight never ships certs. Plain HTTP +
   mTLS is rejected (the cert/key would have nothing to bind to).
 - No tool-call secrets are injected by this client; that's the
-  secrets broker and wl-proxy's job. The credential header here
-  authenticates the *plugin* to APDP, not anything downstream.
+  secrets broker and the Watchlight proxy's job. The credential header here
+  authenticates the *plugin* to the server, not anything downstream.
 """
 
 import asyncio
@@ -78,6 +78,7 @@ from .backend import (
     fire_kill_callback,
     public_session_record,
 )
+from . import _wire
 from .credentials import Credential
 from .errors import (
     CREDENTIAL_BINDS_NO_AGENT,
@@ -103,7 +104,7 @@ logger = get_logger("watchlight_core.apdp_client")
 #: A typed refusal code the server sends: bounded snake_case, never text.
 _REFUSAL_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
-#: wl-apdp's stable codes for an agent it refuses to run.
+#: The server's stable codes for an agent it refuses to run.
 _TRUST_REFUSAL_CODES = frozenset({"agent_trust_revoked", "agent_quarantined", "agent_unverified"})
 
 
@@ -115,9 +116,9 @@ def _code(value: Any) -> Optional[str]:
 
 
 def typed_refusal(body: Any) -> Tuple[Optional[str], Optional[str]]:
-    """The ``(error, reason)`` refusal codes in a wl-apdp error body.
+    """The ``(error, reason)`` refusal codes in a server error body.
 
-    wl-apdp sends a refusal code in one of these shapes:
+    The server sends a refusal code in one of these shapes:
     ``{"error": "<code>"}`` (a refused spawn), ``{"reason": "<code>"}``,
     or ``{"error": {"code": "<code>", "reason": "<code>", ...}}`` (the
     typed error envelope). Only a bounded snake_case code is returned,
@@ -152,7 +153,7 @@ def _declared_root_refusal(resp: httpx.Response) -> Optional[DeclaredRootRefused
         code,
     )
     return DeclaredRootRefused(
-        "wl-apdp refused to open the declared root run "
+        "the server refused to open the declared root run "
         f"({code}); the agent was not started.",
         code=code,
         status_code=resp.status_code,
@@ -175,7 +176,7 @@ def _enforce_channel_safety(base_url: str) -> None:
 
     Escape hatch — ``WATCHLIGHT_APDP_ALLOW_PLAINTEXT=true`` bypasses
     the non-loopback rule. This is for compose / k8s sidecar
-    topologies where the APDP host is reachable only on a private
+    topologies where the server host is reachable only on a private
     bridge that never leaves the node (the same threat model that
     justifies the loopback exemption). This mirrors the plaintext
     opt-out pattern used by other Watchlight services.
@@ -189,7 +190,7 @@ def _enforce_channel_safety(base_url: str) -> None:
     if parsed.hostname is None:
         raise InsecureChannelError(
             f"ApdpClient: base_url {base_url!r} has no hostname. "
-            "Expected an absolute URL like 'https://apdp.example.com'."
+            "Expected an absolute URL like 'https://watchlight.example.com'."
         )
     if parsed.hostname in _LOOPBACK_HOSTS:
         return  # local dev / sidecar — TLS not required
@@ -298,10 +299,10 @@ def _build_ssl_context(
     mtls_cert_path: Optional[Path] = None,
     mtls_key_path: Optional[Path] = None,
 ) -> ssl.SSLContext:
-    """Construct an :class:`ssl.SSLContext` for outbound HTTPS to APDP.
+    """Construct an :class:`ssl.SSLContext` for outbound HTTPS to the server.
 
     Default is TLS 1.3 minimum; operators with legacy
-    APDP infrastructure can downgrade to ``ssl.TLSVersion.TLSv1_2``.
+    the server infrastructure can downgrade to ``ssl.TLSVersion.TLSv1_2``.
     A custom CA bundle pins trust to a customer-managed CA (private
     PKI, internal corporate CA, etc.); ``None`` falls through to the
     system default trust store.
@@ -329,11 +330,11 @@ def _build_ssl_context(
 
 
 #: RFC 8693 token type for an OpenID Connect ID token, the ``subject_token``
-#: type wl-apdp accepts at session creation.
+#: type the server accepts at session creation.
 ID_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id_token"
 
 
-#: Agent trust states wl-apdp treats as cleared to run. Anything else —
+#: Agent trust states the server treats as cleared to run. Anything else —
 #: `unverified`, `quarantined`, `compromised` — is refused.
 TRUSTED_AGENT_STATES = ("trusted", "approved")
 
@@ -396,10 +397,10 @@ ENDED_RUN_GRACE_SECONDS = 60.0
 
 
 def _sst_expiry(token: Optional[str]) -> Optional[float]:
-    """The ``exp`` claim (epoch seconds) of an ``sst_`` credential, read
+    """The ``exp`` claim (epoch seconds) of a run credential, read
     WITHOUT verification to bound how long the client keeps it; ``None``
     when absent or malformed."""
-    if not isinstance(token, str) or not token.startswith("sst_"):
+    if not isinstance(token, str) or not token.startswith(_wire.RUN_CREDENTIAL_PREFIX):
         return None
     body, sep, _sig = token[4:].partition(".")
     if not sep or not body:
@@ -415,10 +416,10 @@ def _sst_expiry(token: Optional[str]) -> Optional[float]:
 
 
 def decode_proxy_token_exec_id(token: Optional[str]) -> Optional[str]:
-    """Best-effort read of the ``exec_id`` claim from a wl-apdp proxy
+    """Best-effort read of the ``exec_id`` claim from a server proxy
     token: the client reading its OWN credential to learn the root
-    ``execution_id`` wl-apdp bound into it, so the in-process emit stream
-    and the wl-proxy egress lineage share one id.
+    ``execution_id`` the server bound into it, so the in-process emit stream
+    and the Watchlight proxy egress lineage share one id.
 
     Decodes the JWT payload only, WITHOUT signature verification; this is
     not a trust decision. Returns ``None`` on any malformed or absent input.
@@ -446,7 +447,7 @@ def _parse_proxy_token_fields(
     token_key: str = "proxy_token",
     expires_key: str = "proxy_token_expires_at",
 ) -> Tuple[Optional[str], Optional[datetime]]:
-    """``(proxy_token, expires_at)`` from a wl-apdp response. Both ``None``
+    """``(proxy_token, expires_at)`` from a server response. Both ``None``
     when no proxy token was issued; an unparseable expiry is ``None`` and
     logged (the token itself never is)."""
     if not isinstance(response, Mapping):
@@ -496,13 +497,13 @@ class _RunCredentials:
 
 
 class ApdpClient:
-    """Lightweight async client for WL-APDP.
+    """Lightweight async client for the server.
 
     See module docstring for the full design. Construct with either:
 
     - ``credential=Credential.from_env()`` — preferred; the unified
       credential model.
-    - ``api_key="wlapdp_ak_..."`` — legacy admin-API-key path, kept
+    - ``api_key="..."`` — legacy admin-API-key path, kept
       for backwards compatibility with code that hasn't migrated.
       Emits :class:`DeprecationWarning`.
 
@@ -513,8 +514,8 @@ class ApdpClient:
     :class:`~watchlight_core.backend.GovernanceBackend`. Each run the client
     opens (:meth:`create_session`), spawns (:meth:`spawn_subagent`) or
     adopts (:meth:`adopt_run_grant`) gets an opaque
-    :data:`~watchlight_core.backend.RunRef`; the run's ``sst_`` session
-    token and its wl-proxy token stay in this client's run table and are
+    :data:`~watchlight_core.backend.RunRef`; the run's session
+    token and its Watchlight proxy token stay in this client's run table and are
     attached to requests here. A run reference the client did not issue is
     refused, and so is one whose run has ended (except for the run's late
     lineage, :meth:`publish_events` and :meth:`drain`).
@@ -603,7 +604,7 @@ class ApdpClient:
         self._cancel_logged = False
 
         # Run table: RunRef -> the run's credentials. The only place in
-        # the SDK that holds a run's ``sst_`` and wl-proxy tokens. Ended
+        # the SDK that holds a run's credential and its Watchlight proxy token. Ended
         # runs stay (for their late lineage) up to MAX_ENDED_RUNS, oldest
         # first out.
         self._runs: Dict[RunRef, _RunCredentials] = {}
@@ -689,7 +690,7 @@ class ApdpClient:
     ) -> RunRef:
         """Record a run's credentials and return its new opaque reference.
 
-        The run is kept until its ``sst_`` credential's ``exp`` (else the
+        The run is kept until its run credential's ``exp`` (else the
         opener's ``ttl_seconds``, else its parent's expiry, else
         DEFAULT_RUN_TTL_SECONDS); past that it is dropped.
 
@@ -698,7 +699,7 @@ class ApdpClient:
         alone. Raises :class:`RunUncredentialed`."""
         if not isinstance(session_token, str) or not session_token:
             logger.warning(
-                "run refused: wl-apdp opened session %s without a run "
+                "run refused: the server opened session %s without a run "
                 "credential (reason=run_uncredentialed)",
                 session_id,
             )
@@ -951,7 +952,7 @@ class ApdpClient:
         return f"Bearer {entry.session_token}"
 
     def egress_for(self, run: RunRef) -> Optional[EgressBinding]:
-        """The run's wl-proxy egress binding, or ``None`` when wl-apdp issued
+        """The run's Watchlight proxy egress binding, or ``None`` when the server issued
         no proxy token for it (or the reference is unknown or ended). The
         token is resolved from the run table each time it is asked for."""
         entry = self._lookup_run(run, "egress_for")
@@ -973,7 +974,7 @@ class ApdpClient:
 
     def subscribe_kill(self, run: RunRef, callback: KillCallback) -> Unsubscribe:
         """Register ``callback`` for the run's end. This client has no push
-        channel from wl-apdp yet: the callback fires when the run ends in
+        channel from the server yet: the callback fires when the run ends in
         this client (:meth:`complete_session`, :meth:`terminate_session`).
         An unknown or already-ended run fires it at once (fail closed)."""
         self._sweep_expired(self._clock())
@@ -1028,7 +1029,7 @@ class ApdpClient:
         - ``credential=``: emits ``Authorization: Bearer <token>`` and
           ``X-Wl-Credential-Kind`` (so the server's prefix-routing
           middleware can short-circuit before the DB lookup). No
-          tenant header: wl-apdp takes the tenant only from the
+          tenant header: the server takes the tenant only from the
           verified credential, never from a header the client sets
          .
         - ``api_key=``: emits only ``Authorization: Bearer <key>``;
@@ -1040,7 +1041,7 @@ class ApdpClient:
         headers: Dict[str, str] = {}
         if self._credential is not None:
             headers["Authorization"] = f"Bearer {self._credential.bearer_token}"
-            headers["X-Wl-Credential-Kind"] = self._credential.kind
+            headers[_wire.HEADER_CREDENTIAL_KIND] = self._credential.kind
         elif self._api_key is not None:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
@@ -1059,7 +1060,7 @@ class ApdpClient:
 
         - ``401`` — credential invalid / missing / expired / revoked
         - ``403`` — credential doesn't satisfy required claims
-        - ``404`` — APDP isn't running at this URL
+        - ``404`` — the server isn't running at this URL
         - ``status_code=None`` — transport failure (connect refused,
           DNS, TLS handshake)
 
@@ -1078,7 +1079,7 @@ class ApdpClient:
         round-trip on the cold path.
         """
         try:
-            resp = await self.client.get("/health")
+            resp = await self.client.get(_wire.ROUTE_HEALTH)
         except httpx.RequestError as e:
             raise CredentialProbeFailed(
                 f"ApdpClient: probe to {self._base_url}/health failed "
@@ -1091,7 +1092,7 @@ class ApdpClient:
                 payload = resp.json()
             except ValueError:
                 # /health returned 200 but a non-JSON body — older
-                # APDP versions returned plain text. Accept the
+                # the server versions returned plain text. Accept the
                 # success signal but emit an empty payload so callers
                 # can branch on truthy fields without exploding.
                 payload = {}
@@ -1114,7 +1115,7 @@ class ApdpClient:
             )
         elif status == 404:
             reason = (
-                "APDP service not found at this URL. "
+                "Watchlight server not found at this URL. "
                 "Verify base_url and that the server is running."
             )
         else:
@@ -1181,9 +1182,9 @@ class ApdpClient:
                 "headers": headers,
                 # Never take HTTP(S)_PROXY / ALL_PROXY / NO_PROXY from the
                 # environment: once the CONNECT sidecar is installed those
-                # point at wl-proxy, and backend calls carry the plugin
-                # bearer and the run's ``sst_`` credential, which must go
-                # straight to wl-apdp and never traverse the egress proxy.
+                # point at the Watchlight proxy, and backend calls carry the plugin
+                # bearer and the run's credential, which must go
+                # straight to the server and never traverse the egress proxy.
                 "trust_env": False,
             }
             if self._is_https:
@@ -1220,15 +1221,15 @@ class ApdpClient:
         """
         await self._ensure_probed()
         try:
-            resp = await self.client.post("/agents/resolve", json={"slug": slug})
+            resp = await self.client.post(_wire.ROUTE_AGENT_RESOLVE, json={"slug": slug})
             if resp.status_code == 404:
                 logger.warning("agent slug '%s' not registered with Watchlight", slug)
                 return None
             if resp.status_code == 403:
                 # Not "the agent is missing" — the CREDENTIAL is wrong.
-                # An agent slug is unique per tenant, so wl-apdp resolves
+                # An agent slug is unique per tenant, so the server resolves
                 # one only for a caller whose credential carries a verified
-                # tenant. A service (``wlsa_``) credential is cross-tenant
+                # tenant. A service credential is cross-tenant
                 # by design and carries none, so it is refused for every
                 # slug. Returning ``None`` here is still correct — the
                 # caller must fail closed — but the plugins above translate
@@ -1238,19 +1239,19 @@ class ApdpClient:
                 logger.error(
                     "agent resolve refused (403) for slug '%s'. This is a "
                     "CREDENTIAL problem, not a missing agent — use a "
-                    "tenant-bound plugin ('wlpa_') credential",
+                    f"tenant-bound plugin ('{_wire.PLUGIN_CREDENTIAL_PREFIX}') credential",
                     slug,
                 )
                 return None
             if resp.status_code == 401:
                 raise GovernanceRefused(
-                    "wl-apdp refused the plugin credential (401) while resolving the "
+                    "the server refused the plugin credential (401) while resolving the "
                     "agent; configure a valid plugin credential",
                     status_code=401,
                 )
             if resp.status_code == 402:
                 raise GovernanceUnavailable(
-                    "wl-apdp refused the request for its licence (402) while resolving "
+                    "the server refused the request for its licence (402) while resolving "
                     "the agent; the agent was not looked up"
                 )
             resp.raise_for_status()
@@ -1260,7 +1261,7 @@ class ApdpClient:
             # not "no agent". The caller refuses the run on the raise.
             logger.warning("agent resolve failed: %s", _describe_http_error(e))
             raise GovernanceUnavailable(
-                f"wl-apdp could not resolve the agent ({_describe_http_error(e)})"
+                f"the server could not resolve the agent ({_describe_http_error(e)})"
             ) from None
         except ValueError:
             logger.warning("agent resolve answered with a non-JSON body; refusing")
@@ -1283,17 +1284,17 @@ class ApdpClient:
         intent: Optional[Dict[str, Any]] = None,
         run: Optional[RunRef] = None,
     ) -> Dict[str, Any]:
-        """Authoritative authorization decision via APDP ``/authorize``.
+        """Authoritative authorization decision via the server's ``/authorize``.
 
         Always returns a dict with at least ``decision``. On transport
         failure or HTTP error, returns ``{"decision": "Deny", "reason": ...}``
         — the fail-closed shape callers can rely on without inventing
         their own sentinel.
 
-        ``run`` — the run this decision belongs to. Its ``sst_`` credential
+        ``run`` — the run this decision belongs to. Its run credential
         (from this client's run table) is attached as a
         SIGNED run credential on the ``X-Wl-Run-Authorization`` header so
-        wl-apdp can bind THIS authorization decision's lineage to the run
+        the server can bind THIS authorization decision's lineage to the run
         from the token's VERIFIED ``eid`` / ``rid`` claims — never from the
         spoofable request body / context. The ``Authorization`` header still
         carries the caller's plugin/service credential: authentication (who is
@@ -1309,8 +1310,8 @@ class ApdpClient:
                 return {"decision": "Deny", "reason": "unknown, ended or uncredentialed run"}
         # ``principal`` / ``action`` / ``resource`` go on the wire EXACTLY as
         # given. This is a published public method: silently rewriting a
-        # caller's terms here would change what wl-apdp evaluates for anyone
-        # calling it directly (wl-apdp infers a BARE term's entity type from
+        # caller's terms here would change what the server evaluates for anyone
+        # calling it directly (the server infers a BARE term's entity type from
         # the selected policy's metadata, but takes a TYPED one at face
         # value, so a rewrite can flip a decision). Cedar-wrapping for callers
         # who pass bare terms is ``BaseRunHandle``'s job — see
@@ -1338,50 +1339,50 @@ class ApdpClient:
         # run credential is added for THIS request only.
         req_headers: Optional[Dict[str, str]] = None
         if session_token:
-            req_headers = {"X-Wl-Run-Authorization": f"Bearer {session_token}"}
+            req_headers = {_wire.HEADER_RUN_AUTHORIZATION: f"Bearer {session_token}"}
         try:
-            resp = await self.client.post("/authorize", json=request, headers=req_headers)
+            resp = await self.client.post(_wire.ROUTE_AUTHORIZE, json=request, headers=req_headers)
             resp.raise_for_status()
             body = resp.json()
         except httpx.HTTPStatusError as e:
-            logger.warning("APDP authorization failed: HTTP %s", e.response.status_code)
-            return {"decision": "Deny", "reason": f"APDP error: {e.response.status_code}"}
+            logger.warning("authorization failed: the server returned HTTP %s", e.response.status_code)
+            return {"decision": "Deny", "reason": f"server error: {e.response.status_code}"}
         except httpx.ConnectError:
-            logger.error("Cannot reach WL-APDP (ConnectError); failing closed to Deny")
-            return {"decision": "Deny", "reason": "APDP unreachable"}
+            logger.error("Cannot reach the server (ConnectError); failing closed to Deny")
+            return {"decision": "Deny", "reason": "server unreachable"}
         except httpx.RequestError as e:
             # Timeout, protocol error, read/write error: the decision is
             # unknown, so it is a Deny (fail closed), never an exception a
             # caller might swallow and carry on from.
             logger.error(
-                "WL-APDP authorize transport failure (%s); failing closed to Deny",
+                "authorize transport failure (%s); failing closed to Deny",
                 type(e).__name__,
             )
-            return {"decision": "Deny", "reason": "APDP transport failure"}
+            return {"decision": "Deny", "reason": "server transport failure"}
         except ValueError:
             # A 200 whose body is not JSON (an intercepting proxy page, a
             # truncated answer) carries no decision: fail closed.
-            logger.error("WL-APDP authorize returned a non-JSON body; failing closed to Deny")
-            return {"decision": "Deny", "reason": "APDP returned a non-JSON response"}
+            logger.error("authorize returned a non-JSON body; failing closed to Deny")
+            return {"decision": "Deny", "reason": "the server returned a non-JSON response"}
         except Exception as e:  # noqa: BLE001 - any failure is an unknown decision
             # A failure nobody planned for (a broken transport, an HTTP
             # library bug) leaves the decision unknown: a Deny, never an
             # exception a caller might swallow and carry on from.
             logger.error(
-                "WL-APDP authorize failed unexpectedly (%s); failing closed to Deny",
+                "authorize failed unexpectedly (%s); failing closed to Deny",
                 type(e).__name__,
             )
-            return {"decision": "Deny", "reason": "APDP client failure"}
+            return {"decision": "Deny", "reason": "client failure"}
         problem = authorize_response_problem(body)
         if problem is not None:
-            # Not a decision wl-apdp sends: truncated, tampered with or from
+            # Not a decision the server sends: truncated, tampered with or from
             # a broken server. Never read as the decision it appears to name.
             logger.error(
-                "WL-APDP authorize returned an unrecognised response (%s); "
+                "authorize returned an unrecognised response (%s); "
                 "failing closed to Deny",
                 problem,
             )
-            return {"decision": "Deny", "reason": "APDP returned an unrecognised response"}
+            return {"decision": "Deny", "reason": "the server returned an unrecognised response"}
         return body
 
     # ─── Plan governance ──────────────────────────────────────────
@@ -1396,9 +1397,9 @@ class ApdpClient:
     ) -> Optional[Dict[str, Any]]:
         """Fetch the pre-flight ``ConstraintManifest`` for ``agent_id``.
 
-        **The run's grant.** With ``run``, the run's ``sst_``
-        credential is sent on ``X-Wl-Run-Authorization`` (the plugin
-        credential stays on ``Authorization``). wl-apdp then bounds the
+        **The run's grant.** With ``run``, the run's
+        credential is sent in its own request header (the plugin
+        credential stays on ``Authorization``). The server then bounds the
         manifest by the run's verified grant (its application ceiling within
         the agent's tools) instead of re-deriving it. Without a token,
         ``application_id`` names the AI application to bound it by.
@@ -1408,8 +1409,8 @@ class ApdpClient:
         which refuses the run on ``None`` unless the operator explicitly
         set ``WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade``.
 
-        **Unknown goal.** A run opened under a ``goal_id`` wl-apdp
-        has no record of is *not* a failure: wl-apdp answers 200 with the
+        **Unknown goal.** A run opened under a ``goal_id`` the server
+        has no record of is *not* a failure: the server answers 200 with the
         agent's constraints, an empty ``active_goal`` and
         ``unresolved_goal_id`` naming the goal it could not resolve. That
         manifest is returned as-is and logged at DEBUG only — no warning.
@@ -1443,10 +1444,10 @@ class ApdpClient:
                 return None
         req_headers: Optional[Dict[str, str]] = None
         if session_token:
-            req_headers = {"X-Wl-Run-Authorization": f"Bearer {session_token}"}
+            req_headers = {_wire.HEADER_RUN_AUTHORIZATION: f"Bearer {session_token}"}
         try:
             resp = await self.client.post(
-                "/constraints/manifest", json=body, headers=req_headers
+                _wire.ROUTE_CONSTRAINT_MANIFEST, json=body, headers=req_headers
             )
             if resp.status_code in (401, 403):
                 # The server refused this agent (revoked trust, a refused
@@ -1482,7 +1483,7 @@ class ApdpClient:
             # goal is not seeded server-side. Quiet by design.
             logger.debug(
                 "manifest for agent %s carries no goal section: goal %s is not "
-                "known to wl-apdp (unresolved_goal_id)",
+                "known to the server (unresolved_goal_id)",
                 agent_id,
                 manifest["unresolved_goal_id"],
                 extra={"agent_id": agent_id},
@@ -1506,7 +1507,7 @@ class ApdpClient:
             extra={"agent_id": agent_id},
         )
         return GovernanceRefused(
-            f"wl-apdp refused the constraint manifest for agent {agent_id} "
+            f"the server refused the constraint manifest for agent {agent_id} "
             f"(status={resp.status_code}, code={code or '-'}); refusing the run",
             status_code=resp.status_code,
             error=error,
@@ -1516,7 +1517,7 @@ class ApdpClient:
     def _log_manifest_failure(self, agent_id: str, exc: Exception) -> None:
         """WARNING once per agent, DEBUG thereafter (see :meth:`get_manifest`)."""
         if isinstance(exc, httpx.HTTPStatusError):
-            detail = f"APDP returned {exc.response.status_code}"
+            detail = f"the server returned {exc.response.status_code}"
         else:
             detail = type(exc).__name__
         if agent_id in self._manifest_failures_logged:
@@ -1549,16 +1550,16 @@ class ApdpClient:
         declared_root: Optional[Sequence[str]] = None,
     ) -> Optional[SessionInfo]:
         """Open a run (``POST /sessions``) and return its
-        :class:`~watchlight_core.backend.SessionInfo`. The run's ``sst_``
-        credential and wl-proxy token stay in this client's run table;
-        the caller gets only the run reference. ``None`` when wl-apdp did
+        :class:`~watchlight_core.backend.SessionInfo`. The run's
+        credential and the Watchlight proxy token stay in this client's run table;
+        the caller gets only the run reference. ``None`` when the server did
         not accept the session (or answered without a session id). Raises
-        :class:`~watchlight_core.errors.RunUncredentialed` when wl-apdp
+        :class:`~watchlight_core.errors.RunUncredentialed` when the server
         opened the session without a run credential (no run is
         registered), and :class:`~watchlight_core.errors.GovernanceRefused`
-        when wl-apdp refused it for the agent's trust state.
+        when the server refused it for the agent's trust state.
 
-        ``agent_id=None`` (the default) names no agent: wl-apdp opens the
+        ``agent_id=None`` (the default) names no agent: the server opens the
         run as the agent the client's verified credential is bound to, and
         ``SessionInfo.agent_id`` is that agent. A credential bound to no
         single agent raises
@@ -1591,20 +1592,20 @@ class ApdpClient:
         if not isinstance(session_id, str) or not session_id:
             logger.warning("session create answered without a session id; refusing the run")
             return None
-        # The agent the run belongs to is the one wl-apdp names. Without a
+        # The agent the run belongs to is the one the server names. Without a
         # requested agent it is the credential's agent; with one it must be
         # that agent. Anything else is refused: the run is never registered.
         served = session.get("agent_id") if isinstance(session, Mapping) else None
         served = served if isinstance(served, str) and served else None
         if served is None and agent_id is None:
             logger.warning(
-                "session create named no agent and wl-apdp's answer names none; "
+                "session create named no agent and the server's answer names none; "
                 "refusing the run"
             )
             return None
         if served is not None and agent_id is not None and served != agent_id:
             logger.warning(
-                "session create: wl-apdp opened the run for another agent than the "
+                "session create: the server opened the run for another agent than the "
                 "one named; refusing the run"
             )
             return None
@@ -1620,7 +1621,7 @@ class ApdpClient:
             ttl_seconds=ttl_seconds,
         )
         # Execution-lineage integrity: the canonical root execution id
-        # wl-apdp minted (bound into the session token's ``eid`` claim and
+        # the server minted (bound into the session token's ``eid`` claim and
         # the proxy token); an older server that names none in the body
         # still binds it into the proxy token.
         execution_id = response.get("execution_id")
@@ -1642,7 +1643,7 @@ class ApdpClient:
         :class:`~watchlight_core.RunGrant` (redacted ``repr``, not
         picklable): the launcher path, where the credential is
         handed to the agent process on its stdin. The run is not entered in
-        this client's run table. ``None`` when wl-apdp refused."""
+        this client's run table. ``None`` when the server refused."""
         from .run_grant import RunGrant
 
         response = await self._post_session(
@@ -1674,9 +1675,9 @@ class ApdpClient:
         never leaves this client except as a RunGrant)."""
         body: Dict[str, Any] = {}
         if agent_id is not None:
-            # Naming the agent is an optional override: without it wl-apdp
+            # Naming the agent is an optional override: without it the server
             # opens the run as the agent the credential is bound to, and
-            # with it wl-apdp refuses a name the credential does not match.
+            # with it the server refuses a name the credential does not match.
             # First, so a named agent's body is byte-for-byte what it was
             # (wl-sidecar's golden capture compares the bytes).
             body["agent_id"] = agent_id
@@ -1689,18 +1690,18 @@ class ApdpClient:
             body["metadata"] = metadata
         if subject_token is not None:
             # RFC 8693: the run acts on behalf of the user this token names.
-            # wl-apdp verifies it against a trusted identity provider and
+            # The server verifies it against a trusted identity provider and
             # binds the verified subject to the session and run credential.
             # The token is never logged: failures below log only the status.
             body["subject_token"] = subject_token
             body["subject_token_type"] = ID_TOKEN_TYPE
         if application_id is not None:
-            # The AI application this run belongs to; wl-apdp checks
+            # The AI application this run belongs to; the server checks
             # the agent is a member of it.
             body["application_id"] = application_id
         if workload_ref is not None:
             # The workload this run will execute in. Only a launcher
-            # credential holding ``workload:bind`` may send it; wl-apdp
+            # credential holding ``workload:bind`` may send it; the server
             # refuses the session for any other caller. See
             # :mod:`watchlight_core.launcher`.
             body["workload_ref"] = dict(workload_ref)
@@ -1710,7 +1711,7 @@ class ApdpClient:
             body["declared_root"] = {"live_execution_ids": list(declared_root)}
         await self._ensure_probed()
         try:
-            resp = await self.client.post("/sessions", json=body)
+            resp = await self.client.post(_wire.ROUTE_SESSIONS, json=body)
             if declared_root is not None and resp.status_code in (403, 422):
                 refusal = _declared_root_refusal(resp)
                 if refusal is not None:
@@ -1753,7 +1754,7 @@ class ApdpClient:
                 code,
             )
             return CredentialBindsNoAgent(
-                "wl-apdp refused to open the run: no agent was named and the "
+                "the server refused to open the run: no agent was named and the "
                 "credential is not bound to one agent. Name the agent, or use a "
                 "credential bound to an agent.",
                 status_code=resp.status_code,
@@ -1768,7 +1769,7 @@ class ApdpClient:
             extra={"agent_id": agent_id},
         )
         return GovernanceRefused(
-            f"wl-apdp refused to open a run for agent {agent_id} "
+            f"the server refused to open a run for agent {agent_id} "
             f"(status={resp.status_code}, code={code}); refusing the run",
             status_code=resp.status_code,
             error=error,
@@ -1787,7 +1788,7 @@ class ApdpClient:
         await self._ensure_probed()
         try:
             resp = await self.client.post(
-                f"/sessions/{session_id}/plan", json={"plan": plan}
+                f"{_wire.ROUTE_SESSIONS}/{session_id}{_wire.SESSION_PLAN_SUFFIX}", json={"plan": plan}
             )
             resp.raise_for_status()
             answer = resp.json()
@@ -1837,7 +1838,7 @@ class ApdpClient:
         await self._ensure_probed()
         try:
             resp = await self.client.post(
-                f"/sessions/{session_id}/preflight", json=body
+                f"{_wire.ROUTE_SESSIONS}/{session_id}{_wire.SESSION_PREFLIGHT_SUFFIX}", json=body
             )
             resp.raise_for_status()
             answer = resp.json()
@@ -1866,7 +1867,7 @@ class ApdpClient:
         """
         await self._ensure_probed()
         try:
-            resp = await self.client.get(f"/agents/{agent_id}")
+            resp = await self.client.get(f"{_wire.ROUTE_AGENTS}/{agent_id}")
             if resp.status_code == 404:
                 return {"trusted": False, "reason": f"Agent '{agent_id}' not registered"}
             resp.raise_for_status()
@@ -1895,18 +1896,18 @@ class ApdpClient:
         run: Optional[RunRef],
         events: List[Dict[str, Any]],
     ) -> bool:
-        """Publish a batch of execution-lineage events through APDP.
+        """Publish a batch of execution-lineage events through the server.
 
-        APDP is the event gateway — plugins do NOT talk to NATS
-        directly. ``events`` is a list of canonical ``ExecutionEvent``
+        The server is the event gateway — plugins send lineage nowhere
+        else. ``events`` is a list of canonical ``ExecutionEvent``
         dicts. An empty list returns ``True`` without making a network
         call.
 
         Execution-lineage integrity. ``run`` names the emitting run; its
-        PER-RUN ``sst_`` credential (from this client's run table) is
+        PER-RUN run credential (from this client's run table) is
         REQUIRED: emission is run-credential-only. The token is attached as the
         ``Authorization: Bearer`` header for THIS request ONLY (never
-        mutating the shared client's default headers), and wl-apdp binds
+        mutating the shared client's default headers), and the server binds
         every event's identity to the session it was issued for.
 
         There is NO shared-bearer fallback: the shared tenant
@@ -1918,7 +1919,7 @@ class ApdpClient:
         that's a wiring bug to fix, not a reason to fall back.
 
         Delivery is retried on a transient result — ``429``, ``502``,
-        ``503`` (wl-apdp cannot yet know the run's state), ``504`` and
+        ``503`` (the server cannot yet know the run's state), ``504`` and
         transport errors — with exponential backoff and jitter, honouring
         ``Retry-After``, within a bounded budget
         (``WATCHLIGHT_LINEAGE_RETRY_MAX_ATTEMPTS``, default 6;
@@ -2027,7 +2028,7 @@ class ApdpClient:
             # Visible in ops logs: these events are not delivered and the
             # run's lineage is incomplete (value-free: type only).
             logger.warning(
-                "APDP event publish error: %s; %d event(s) not delivered",
+                "event publish error: %s; %d event(s) not delivered",
                 type(e).__name__,
                 len(events),
             )
@@ -2042,14 +2043,14 @@ class ApdpClient:
         *,
         single_attempt: bool = False,
     ) -> SendOutcome:
-        # Per-run credential override. Attach the run-scoped ``sst_``
+        # Per-run credential override. Attach the run-scoped
         # token for this request only; never mutate the shared client's
         # default headers.
         request_headers = {"Authorization": f"Bearer {session_token}"}
         return await self._lineage_retry.send(
             "publish_events",
             lambda timeout: self.client.post(
-                "/v1/events", json=events, headers=request_headers, timeout=timeout
+                _wire.ROUTE_EVENTS, json=events, headers=request_headers, timeout=timeout
             ),
             client_timeout=self._timeout,
             single_attempt=single_attempt,
@@ -2150,9 +2151,8 @@ class ApdpClient:
     ) -> bool:
         resp = outcome.response
         if resp is not None and 200 <= resp.status_code < 300:
-            # APDP `/v1/events` returns 202 Accepted under the thin
-            # pass-through (the events are emitted to NATS asynchronously);
-            # older builds returned 200. Accept any 2xx so a correct,
+            # The events endpoint returns 202 Accepted (the events are
+            # processed asynchronously); older servers returned 200. Accept any 2xx so a correct,
             # accepted publish is never misread as a rejection. The
             # TypeScript lane already uses the same 2xx semantics.
             try:
@@ -2164,7 +2164,7 @@ class ApdpClient:
             if lane is not None:
                 lane.degraded = False
             logger.debug(
-                "Published %d events via APDP (attempts=%d)",
+                "Published %d events (attempts=%d)",
                 accepted,
                 outcome.attempts,
             )
@@ -2196,27 +2196,22 @@ class ApdpClient:
         if resp is not None and resp.status_code in (400, 422):
             # A schema rejection is a BUG IN THIS EMITTER, not a
             # transient transport failure, and the two must not read
-            # the same in the log. wl-apdp decodes the batch against
-            # the canonical `ExecutionEvent` struct and fails closed
-            # on a mismatch, rejecting EVERY event in the batch — so
-            # the whole run silently disappears from the
-            # execution-lineage view. Publishing stays FAIL-OPEN
-            # (lineage must never block a run), so this log line is
-            # the only operator-visible trace: it is ERROR, it names
-            # the event types that went out, and it says the run
-            # will not appear in lineage. Never retried: the same
-            # batch would be rejected again.
+            # the same in the log. If an event does not match the event
+            # schema, the server rejects it. A failed report never
+            # stops the run, so this log line is what the operator
+            # sees: it is ERROR and it names the event types that
+            # went out. Never retried: the same request would be
+            # rejected again.
             #
             # `watchlight_core_testing.assert_payload_matches_schema`
             # (conformance invariant 16) is the gate that should have
             # caught this in the plugin's own test run.
             logger.error(
-                "APDP REJECTED the lineage event batch as malformed: "
-                "%d — this is an emitter schema bug, not a transport "
-                "failure. All %d event(s) in the batch were dropped "
-                "(types: %s) and this run will NOT appear in execution "
-                "lineage. The payload does not match the canonical "
-                "struct its event_type selects; validate the built "
+                "The server rejected the lineage events as malformed: "
+                "%d. This is an emitter schema bug, not a transport "
+                "failure. The %d event(s) in the rejected request were "
+                "not recorded (types: %s). If an event does not match the event "
+                "schema, the server rejects it. Validate the built "
                 "event against watchlight_core.events_schema "
                 "(conformance invariant 16) to find the offending "
                 "field.",
@@ -2227,7 +2222,7 @@ class ApdpClient:
             return False
         if resp is not None:
             # A definitive refusal (403, 409, 500, ...): never retried.
-            logger.warning("APDP event publish failed: %d", resp.status_code)
+            logger.warning("event publish failed: %d", resp.status_code)
         return False
 
     # ─── Sub-agent scope attenuation ──────────────────────────────
@@ -2237,11 +2232,11 @@ class ApdpClient:
         parent: RunRef,
         request: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Call ``POST /v1/spawn_subagent`` for the ``parent`` run and
+        """Call the spawn request for the ``parent`` run and
         return the canonical response with the child's run reference.
 
-        The child's ``sst_`` credential and wl-proxy token (minted by
-        wl-apdp at spawn) go into this client's run table under a new
+        The child's run credential and the Watchlight proxy token (minted by
+        the server at spawn) go into this client's run table under a new
         :data:`~watchlight_core.backend.RunRef`, returned as
         ``child_run``; the returned dict carries no credential. An unknown
         or ended ``parent``, or an approval without a child credential,
@@ -2287,7 +2282,7 @@ class ApdpClient:
             # dropped (run-credential-only emission). Refuse rather than
             # run the child unattributed.
             raise GovernanceUnavailable(
-                "spawn_subagent: wl-apdp approved the spawn but returned no "
+                "spawn_subagent: the server approved the spawn but returned no "
                 "child session credential; refusing to run the sub-agent "
                 "without attributable lineage."
             )
@@ -2304,7 +2299,7 @@ class ApdpClient:
         if current_parent is None or not current_parent.session_token:
             # The parent ended while the spawn was in flight: its authority to
             # delegate is gone, so the child is never registered or run. Its
-            # session is closed at wl-apdp under its own credential (best
+            # session is closed at the server under its own credential (best
             # effort; it also ends at its TTL).
             logger.warning(
                 "spawn_subagent refused: the parent run ended while the spawn "
@@ -2318,7 +2313,7 @@ class ApdpClient:
                 "spawn_subagent: the parent run ended while the spawn was in "
                 "flight; the sub-agent was not started."
             )
-        # The agent the child runs as is the one wl-apdp names (a labelled
+        # The agent the child runs as is the one the server names (a labelled
         # child's mapped agent, or its parent's for an anonymous child); an
         # older server that names none ran the requested agent.
         child_agent = response.get("child_agent_id") or (
@@ -2344,7 +2339,7 @@ class ApdpClient:
         request_body: Dict[str, Any],
         session_token: Optional[str],
     ) -> Dict[str, Any]:
-        """``POST /v1/spawn_subagent`` with the canonical
+        """The spawn request with the canonical
         request envelope; the parsed response dict (with credentials).
 
         ``request_body`` is the already-serialised
@@ -2355,8 +2350,8 @@ class ApdpClient:
         SDK-facing kwargs and marshalling.
 
         Execution-lineage integrity.
-        ``session_token`` is the PARENT run's ``sst_`` credential
-        (from the run table). wl-apdp's ``/v1/spawn_subagent``
+        ``session_token`` is the PARENT run's credential
+        (from the run table). The server's spawn endpoint
         authenticates with it (NOT the shared tenant bearer) and derives
         the child's root / parent-exec / tenant from the parent's VERIFIED
         claims + server-mints the child ``execution_id`` — so a caller
@@ -2389,31 +2384,31 @@ class ApdpClient:
         """
         await self._ensure_probed()
         # Per-run credential override: attach the parent's
-        # run-scoped `sst_` token for this request only; never mutate the
+        # run-scoped run token for this request only; never mutate the
         # shared client's default headers.
         request_headers: Optional[Dict[str, str]] = None
         if session_token:
             request_headers = {"Authorization": f"Bearer {session_token}"}
         try:
             resp = await self.client.post(
-                "/v1/spawn_subagent", json=request_body, headers=request_headers
+                _wire.ROUTE_SPAWN, json=request_body, headers=request_headers
             )
         except httpx.ConnectError as exc:
             # Error class only: the transport text carries the internal URL.
-            logger.error("Cannot reach WL-APDP for spawn_subagent (ConnectError)")
+            logger.error("Cannot reach the server for spawn_subagent (ConnectError)")
 
             raise GovernanceUnavailable(
-                "spawn_subagent: APDP unreachable (reason=apdp_unreachable)"
+                "spawn_subagent: server unreachable (reason=apdp_unreachable)"
             ) from exc
         except httpx.RequestError as exc:
             raise GovernanceUnavailable(
-                "spawn_subagent: transport error talking to APDP "
+                "spawn_subagent: transport error talking to the server "
                 f"({type(exc).__name__}; reason=apdp_transport_error)"
             ) from exc
         except Exception as exc:  # noqa: BLE001 - the child never runs
             logger.error("spawn_subagent failed unexpectedly (%s)", type(exc).__name__)
             raise GovernanceUnavailable(
-                "spawn_subagent: the request to APDP failed "
+                "spawn_subagent: the request to the server failed "
                 f"({type(exc).__name__}; reason=apdp_client_failure); "
                 "refusing to run the sub-agent"
             ) from exc
@@ -2423,16 +2418,16 @@ class ApdpClient:
                 parsed = resp.json()
             except ValueError as exc:
                 raise GovernanceUnavailable(
-                    "spawn_subagent: APDP returned 200 with non-JSON body"
+                    "spawn_subagent: the server returned 200 with non-JSON body"
                 ) from exc
             if not isinstance(parsed, dict):
                 raise GovernanceUnavailable(
-                    "spawn_subagent: APDP returned 200 with a non-object body"
+                    "spawn_subagent: the server returned 200 with a non-object body"
                 )
             return parsed
 
         # Non-200 — try to decode the structured error envelope so we
-        # can raise the most specific typed exception. APDP returns
+        # can raise the most specific typed exception. The server returns
         # ``{"reason": "...", "violations": [...]}`` for the canonical
         # cases; transient infrastructure errors (502/503/504) come
         # through as raw bodies and are surfaced as a generic
@@ -2458,7 +2453,7 @@ class ApdpClient:
                     try:
                         violations.append(ScopeViolationDimension.from_wire(v))
                     except ValueError:
-                        # An unknown dimension from a newer APDP — log
+                        # An unknown dimension from a newer server — log
                         # for ops triage but do not block the typed
                         # exception. Operators reading the audit log
                         # see the raw wire string via the SDK warning;
@@ -2466,7 +2461,7 @@ class ApdpClient:
                         # the dimensions it CAN decode so the agent's
                         # framework can react.
                         logger.warning(
-                            "spawn_subagent: APDP returned unknown "
+                            "spawn_subagent: the server returned unknown "
                             "violation dimension %r; SDK is older than "
                             "the server",
                             v,
@@ -2496,7 +2491,7 @@ class ApdpClient:
             if value
         ]
         detail = f": {', '.join(codes)}" if codes else ""
-        message = f"spawn_subagent: APDP returned {resp.status_code}{detail}"
+        message = f"spawn_subagent: the server returned {resp.status_code}{detail}"
         if resp.status_code in (401, 403):
             # A definitive refusal: the child never runs.
             raise GovernanceRefused(
@@ -2511,10 +2506,10 @@ class ApdpClient:
     async def complete_session(self, run: RunRef) -> bool:
         """Close the run's session.
 
-        Only the run itself may close it: the run's own ``sst_`` credential
+        Only the run itself may close it: the run's own credential
         (from this client's run table) is sent on
         ``X-Wl-Run-Authorization`` while the client bearer stays on
-        ``Authorization``. Without it wl-apdp refuses the close. An unknown
+        ``Authorization``. Without it the server refuses the close. An unknown
         or already-ended run returns ``False`` without a request. Once the
         close has been attempted the run is ended in this client: later
         control calls on it are refused, its late lineage still goes out.
@@ -2555,7 +2550,7 @@ class ApdpClient:
     ) -> bool:
         await self._ensure_probed()
         headers = (
-            {"X-Wl-Run-Authorization": f"Bearer {session_token}"}
+            {_wire.HEADER_RUN_AUTHORIZATION: f"Bearer {session_token}"}
             if session_token
             else None
         )
@@ -2566,7 +2561,7 @@ class ApdpClient:
             outcome = await self._lineage_retry.send(
                 "complete_session",
                 lambda timeout: self.client.post(
-                    f"/sessions/{session_id}/complete",
+                    f"{_wire.ROUTE_SESSIONS}/{session_id}{_wire.SESSION_COMPLETE_SUFFIX}",
                     headers=headers,
                     timeout=timeout,
                 ),
@@ -2600,12 +2595,12 @@ class ApdpClient:
         self._lineage_counters["refused"] += 1
         # A non-200 here means the session did NOT reach its terminal
         # state server-side (or, after an earlier attempt that failed in
-        # transport, that attempt may already have closed it: wl-apdp
+        # transport, that attempt may already have closed it: the server
         # answers a second close of an ended run with a refusal). Close
         # is best-effort — we never raise into the caller's ``finally``
         # — but the failure MUST be visible or it rots unnoticed.
         logger.warning(
-            "session complete failed: APDP returned %s for %s%s",
+            "session complete failed: the server returned %s for %s%s",
             outcome.last_result,
             session_id,
             (
@@ -2630,17 +2625,16 @@ class ApdpClient:
         ``"run_failed: <ExceptionType>"`` from the run handle's
         ``__aexit__``). Server-side that field is the closed
         ``TerminationReason`` enum (``completed``, ``agent_requested``,
-        ``admin_terminated``, ``policy_violation``, …), so serde
+        ``admin_terminated``, ``policy_violation``, …), so the server
         rejected every request this SDK ever sent with a 422 and the
         ``except`` below swallowed it at debug level. The call has
         never once succeeded.
 
         It is not being resurrected, because nothing needs it:
 
-        * **Session termination is an operator-plane verb.** It lives at
-          ``POST /v1/admin/sessions/{id}/terminate`` behind
-          ``require_role(Operator)`` and is restricted to user
-          principals. Letting the agent under governance stop its own
+        * **Session termination is an operator-plane verb.** It is on
+          the server's admin API, needs the Operator role and is
+          restricted to user principals. Letting the agent under governance stop its own
           governance session is the authorization inversion that gate
           exists to prevent.
         * **Abnormal end is already recorded, correctly.** The run
@@ -2668,13 +2662,13 @@ class ApdpClient:
                 "agent credentials cannot terminate a session. The run's "
                 "abnormal end is recorded by the execution_failed lineage "
                 "event; the session lapses at its own expires_at. Operators "
-                "terminate via POST /v1/admin/sessions/{id}/terminate."
+                "terminate a session through the server's admin API."
             )
         return False
 
     async def health_check(self) -> bool:
         try:
-            resp = await self.client.get("/health")
+            resp = await self.client.get(_wire.ROUTE_HEALTH)
             return resp.status_code == 200
         except Exception:  # noqa: BLE001
             return False

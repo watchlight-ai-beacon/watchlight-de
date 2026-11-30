@@ -1,8 +1,8 @@
-"""A wl-apdp refusal reaches the caller with its typed code.
+"""A server refusal reaches the caller with its typed code.
 
 - A refused spawn surfaces both codes the server may send (``error`` and
   ``reason``), so ``{"error": "delegation_chain_not_trusted"}`` is no longer
-  reported as a bare ``APDP returned 403``.
+  reported as a bare ``the server returned 403``.
 - A refused constraint-manifest fetch (a revoked agent) raises
   :class:`GovernanceRefused` with the server's code instead of turning into
   "no manifest", which degraded mode would let through.
@@ -84,7 +84,7 @@ async def test_a_refused_spawn_names_the_error_code() -> None:
     assert err.error == "delegation_chain_not_trusted"
     assert err.reason is None
     assert err.code == "delegation_chain_not_trusted"
-    assert str(err) == "spawn_subagent: APDP returned 403: error=delegation_chain_not_trusted"
+    assert str(err) == "spawn_subagent: the server returned 403: error=delegation_chain_not_trusted"
 
 
 @pytest.mark.asyncio
@@ -114,7 +114,7 @@ async def test_a_refused_spawn_never_echoes_free_text() -> None:
         await client.close()
     assert info.value.code is None
     assert "sk-live" not in str(info.value)
-    assert str(info.value) == "spawn_subagent: APDP returned 403"
+    assert str(info.value) == "spawn_subagent: the server returned 403"
 
 
 @pytest.mark.asyncio
@@ -131,7 +131,7 @@ async def test_a_spawn_outage_is_not_a_refusal() -> None:
     # An outage is the same typed refusal every backend raises for a spawn
     # it cannot complete: the child never runs.
     assert isinstance(info.value, GovernanceUnavailable)
-    assert str(info.value) == "spawn_subagent: APDP returned 503"
+    assert str(info.value) == "spawn_subagent: the server returned 503"
 
 
 @pytest.mark.asyncio

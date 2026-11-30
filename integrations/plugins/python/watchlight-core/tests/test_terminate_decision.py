@@ -4,7 +4,7 @@ These tests pin down the Terminate enforcement effect
 (A · Halt/contain) as it wires through the decision parser and
 ``BaseRunHandle``:
 
-- The wl-apdp Terminate wire shape (``decision: "Terminate"`` +
+- The server Terminate wire shape (``decision: "Terminate"`` +
   ``details.enforcement`` with ``effect == "terminate"``) deserialises
   into a typed :class:`TerminateDecision` carrying the ``policy_id``.
 - A Terminate response ends the CURRENT run: ``authorize_action``
@@ -101,7 +101,7 @@ async def handle(plugin: _Plugin) -> BaseRunHandle:
 
 
 def _terminate_wire_payload() -> dict:
-    """The exact wire shape wl-apdp emits on a policy-driven Terminate.
+    """The exact wire shape the server emits on a policy-driven Terminate.
 
     Mirrors the enforcement-effects wire contract.
     """
@@ -228,7 +228,7 @@ async def test_terminate_marks_run_completed_idempotently(
 ) -> None:
     """After a Terminate the run is already terminal — a subsequent
     ``terminate()`` / ``complete()`` is an idempotent no-op that does
-    not round-trip to wl-apdp for a fresh session-close.
+    not round-trip to the server for a fresh session-close.
     """
     plugin.apdp.default_decision = "Terminate"
 
@@ -240,7 +240,7 @@ async def test_terminate_marks_run_completed_idempotently(
     terminated_before = list(plugin.apdp._terminated_sessions)
 
     # Both lifecycle methods short-circuit at the _completed guard —
-    # no fresh session-close / terminate round-trip to wl-apdp.
+    # no fresh session-close / terminate round-trip to the server.
     await handle.terminate("late")
     await handle.complete()
 

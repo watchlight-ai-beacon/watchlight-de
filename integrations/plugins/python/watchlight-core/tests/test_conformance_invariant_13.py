@@ -3,7 +3,7 @@
 These tests verify the Python lane mirror of TS conformance invariant
 #13 (see
 ``watchlight-agent-sdk-ts/src/conformance.ts``). Invariant #13
-asserts every ``agent_spawn_observed`` event carries a populated
+asserts every sub-agent spawn event carries a populated
 ``delegation_scope`` payload field so audit replay can reconstruct
 the effective authority at every depth in the spawn tree (invariant
 #6, the sub-agent scope attenuation contract).
@@ -17,17 +17,17 @@ The tests cover:
      ``delegation_scope={}``.
   4. The function rejects non-dict ``delegation_scope`` values.
   5. The function accepts a populated ``delegation_scope`` shape.
-  6. The function passes vacuously when no ``agent_spawn_observed``
+  6. The function passes vacuously when no sub-agent spawn
      events appear in the stream.
   7. Constants ``SCOPE_ATTENUATION_PROPAGATION_INVARIANT_NUMBER`` +
      ``SCOPE_ATTENUATION_PROPAGATION_INVARIANT_NAME`` are exported and
      match the TS lane (13, ``scope_attenuation_propagation``).
   8. Invariant #13 is registered in the canonical ``INVARIANTS`` table.
   9. The :func:`run_conformance` harness FAILS a plugin whose
-     ``agent_spawn_observed`` events carry a null/missing
+     sub-agent spawn events carry a null/missing
      ``delegation_scope``.
  10. The :func:`run_conformance` harness PASSES a plugin whose
-     ``agent_spawn_observed`` events carry a populated scope.
+     sub-agent spawn events carry a populated scope.
  11. The :func:`run_conformance` harness PASSES a plugin with no
      spawn events at all (vacuous pass for non-spawning frameworks).
 
@@ -85,7 +85,7 @@ def _canonical_spawn_event(
     omit_key: bool = False,
     framework_tag: str = "stubfw",
 ) -> Dict[str, Any]:
-    """Build a wire-shape ``agent_spawn_observed`` event satisfying
+    """Build a wire-shape sub-agent spawn event satisfying
     invariants 1-7 so the test isolates invariant #13 from unrelated
     envelope failures.
 
@@ -120,7 +120,7 @@ def _canonical_spawn_event(
 
 
 def test_check_rejects_missing_delegation_scope_key() -> None:
-    """An ``agent_spawn_observed`` event that OMITS the
+    """A sub-agent spawn event that OMITS the
     ``delegation_scope`` payload key entirely MUST fail invariant #13.
     Mirrors the invariant #6 contract — every spawn carries the
     granted scope on the wire."""
@@ -137,7 +137,7 @@ def test_check_rejects_missing_delegation_scope_key() -> None:
 
 
 def test_check_rejects_null_delegation_scope() -> None:
-    """An ``agent_spawn_observed`` event with
+    """A sub-agent spawn event with
     ``delegation_scope=null`` is the pre-scope-attenuation
     unattested-scope shape and MUST fail invariant #13. Aware plugins
     stamp the
@@ -154,7 +154,7 @@ def test_check_rejects_null_delegation_scope() -> None:
 
 
 def test_check_rejects_empty_dict_delegation_scope() -> None:
-    """An ``agent_spawn_observed`` event with ``delegation_scope={}``
+    """A sub-agent spawn event with ``delegation_scope={}``
     is indistinguishable from "scope omitted" for the dashboard
     overlay and MUST fail invariant #13. The canonical empty-shape
     (every key explicitly set with empty list / zero values) is the
@@ -239,7 +239,7 @@ def test_check_passes_vacuously_on_empty_stream() -> None:
 
 def test_check_passes_vacuously_when_no_spawn_events() -> None:
     """A stream containing other event types but no
-    ``agent_spawn_observed`` → invariant #13 holds vacuously. Mirrors
+    the sub-agent spawn event → invariant #13 holds vacuously. Mirrors
     the OpenClaw / MSAF / Bedrock / ADK / Claude-Agent-SDK case
     (frameworks without a sub-agent primitive)."""
     check_scope_attenuation_propagation([
@@ -317,7 +317,7 @@ def _spawn_emitter_plugin_cls(
     omit_key: bool = False,
 ) -> type:
     """Build a plugin class whose ``start_run`` synthesises a single
-    ``agent_spawn_observed`` event with the supplied
+    sub-agent spawn event with the supplied
     ``delegation_scope`` shape. Used to exercise the runner's
     invariant #13 dispatch path against a controlled wire shape."""
 
@@ -355,7 +355,7 @@ def _spawn_emitter_plugin_cls(
 
 def _no_spawn_plugin_cls() -> type:
     """Build a plugin class whose lifecycle emits NO
-    ``agent_spawn_observed`` events. Models the OpenClaw / MSAF /
+    sub-agent spawn events. Models the OpenClaw / MSAF /
     Bedrock / ADK / Claude-Agent-SDK case (vacuous-pass plugins)."""
 
     class NoSpawnPlugin(GovernanceTelemetry):
@@ -422,7 +422,7 @@ async def test_runner_fails_a_plugin_whose_root_authorize_raises() -> None:
 @pytest.mark.asyncio
 async def test_runner_fails_when_spawn_has_null_delegation_scope() -> None:
     """The conformance runner FAILS a plugin whose
-    ``agent_spawn_observed`` event carries ``delegation_scope=null``.
+    sub-agent spawn event carries ``delegation_scope=null``.
     This is the load-bearing regression catcher — a future plugin
     author whose ``spawn_subagent`` override forgets to stamp the
     granted scope on the audit event fails CI loudly."""
@@ -456,7 +456,7 @@ async def test_runner_fails_when_spawn_has_null_delegation_scope() -> None:
 @pytest.mark.asyncio
 async def test_runner_fails_when_spawn_has_empty_delegation_scope() -> None:
     """The conformance runner FAILS a plugin whose
-    ``agent_spawn_observed`` event carries ``delegation_scope={}``."""
+    sub-agent spawn event carries ``delegation_scope={}``."""
     cls = _spawn_emitter_plugin_cls(delegation_scope={})
     _register_synthetic_module("_stubplugin_empty_scope", cls)
     try:
@@ -478,7 +478,7 @@ async def test_runner_fails_when_spawn_has_empty_delegation_scope() -> None:
 @pytest.mark.asyncio
 async def test_runner_passes_when_spawn_has_populated_scope() -> None:
     """The conformance runner PASSES a plugin whose
-    ``agent_spawn_observed`` event carries a populated
+    sub-agent spawn event carries a populated
     ``delegation_scope`` — the LangGraph + Pydantic AI reference
     reference shape."""
     cls = _spawn_emitter_plugin_cls(
@@ -519,7 +519,7 @@ async def test_runner_passes_when_spawn_has_populated_scope() -> None:
 @pytest.mark.asyncio
 async def test_runner_passes_vacuously_when_no_spawn_events() -> None:
     """The conformance runner PASSES a plugin whose lifecycle emits
-    no ``agent_spawn_observed`` events — frameworks without a
+    no sub-agent spawn events — frameworks without a
     sub-agent primitive (OpenClaw, MSAF v1, ADK, Bedrock,
     Claude Agent SDK / Plugin) clear invariant #13 cleanly."""
     cls = _no_spawn_plugin_cls()

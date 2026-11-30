@@ -3,7 +3,7 @@
 These tests verify the load-bearing handover between the quarantine
 state machine and the kill-signal protocol:
 
-- When wl-apdp returns Quarantine, the handle calls
+- When the server returns Quarantine, the handle calls
   ``plugin.kill_signal_registry.cancel("quarantine")`` BEFORE raising
   :class:`AgentQuarantinedError`.
 - The kill-signal invocation is idempotent on the short-circuit path —
@@ -117,7 +117,7 @@ async def test_quarantine_response_fires_kill_signal_with_quarantine_reason(
 ) -> None:
     """**Load-bearing test for the quarantine kill signal.**
 
-    When wl-apdp returns Quarantine, the SDK MUST call
+    When the server returns Quarantine, the SDK MUST call
     ``plugin.kill_signal_registry.cancel("quarantine")`` so any
     in-flight LLM call from the plugin's HTTP interceptor lane is
     aborted within the graceful window (2s default).
@@ -178,9 +178,9 @@ async def test_short_circuit_authorize_call_re_fires_kill_signal(
 
     # 1 transition + 2 short-circuit = 3 total
     assert len(registry.cancel_calls) == 3, registry.cancel_calls
-    # The wl-apdp call counter MUST NOT have advanced past the first
+    # The server call counter MUST NOT have advanced past the first
     # transition — the conformance #11 invariant (no fall-through to
-    # wl-apdp on a quarantined handle).
+    # the server on a quarantined handle).
     assert len(plugin.apdp.authorize_calls) == 1
 
 
@@ -205,7 +205,7 @@ async def test_spawn_subagent_while_quarantined_fires_kill_signal(
     assert len(registry.cancel_calls) == 1
 
     # spawn_subagent uses the kwargs-only canonical signature; the
-    # quarantine short-circuit still fires before any APDP round-trip
+    # quarantine short-circuit still fires before any server round-trip
     # so the child UUID is the only positional arg required.
     with pytest.raises(AgentQuarantinedError):
         await handle.spawn_subagent(
@@ -303,17 +303,17 @@ async def test_quarantine_without_registry_does_not_raise() -> None:
         await h.authorize_action("execute", "Tool::scanner")
 
 
-# ─── Test 6 — full flow — no further APDP calls ─────────────────────
+# ─── Test 6 — full flow — no further server calls ─────────────────────
 
 
 @pytest.mark.asyncio
-async def test_full_flow_quarantine_kill_signal_then_no_further_apdp_calls(
+async def test_full_flow_quarantine_kill_signal_then_no_further_server_calls(
     plugin: _Plugin, handle: BaseRunHandle, registry: _CountingKillRegistry,
 ) -> None:
     """End-to-end load-bearing check for the quarantine kill signal —
     exactly what the prompt's pre-merge checklist asks for:
 
-    1. wl-apdp returns Quarantine → state flips to QUARANTINED.
+    1. The server returns Quarantine → state flips to QUARANTINED.
     2. kill_signal_registry.cancel("quarantine") fires.
     3. AgentQuarantinedError raised.
     4. 10 more authorize_action calls → all raise, none round-trip,
@@ -338,7 +338,7 @@ async def test_full_flow_quarantine_kill_signal_then_no_further_apdp_calls(
             await handle.authorize_action(f"execute_{i}", f"Tool::b{i}")
         await asyncio.sleep(0)
 
-    # No further APDP round trips.
+    # No further server round trips.
     assert len(plugin.apdp.authorize_calls) == 1
     # Kill signal fired on every short-circuit too — 1 + 10 = 11.
     assert len(registry.cancel_calls) == 11

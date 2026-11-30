@@ -139,7 +139,7 @@ def test_each_connect_reads_the_owner_token_and_an_ended_run_is_refused_locally(
     status = _connect_through_the_proxy()
 
     assert status.startswith(b"HTTP/1.1 403")
-    # Nothing reached wl-proxy: the ended run's token is never sent again.
+    # Nothing reached the Watchlight proxy: the ended run's token is never sent again.
     assert _drain(wl_proxy.seen) == []
     # And the process still routes to the refusing proxy, never direct.
     assert is_connect_proxy_installed()

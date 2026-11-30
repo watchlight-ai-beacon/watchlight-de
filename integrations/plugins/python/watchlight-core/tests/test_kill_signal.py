@@ -165,7 +165,7 @@ class TestLlmCallInterruptedPayloadValidation:
 
 
 class TestKillEndpointStatusClassification:
-    """`{"status": ...}` from wl-proxy → escalation token."""
+    """`{"status": ...}` from the Watchlight proxy → escalation token."""
 
     def test_killed_and_already_dead_are_confirmed(self) -> None:
         assert classify_kill_endpoint_status("killed") == ESCALATION_CONFIRMED
@@ -287,7 +287,7 @@ async def test_hard_kill_escalation_when_upstream_ignores_abort() -> None:
 async def test_unknown_kill_response_does_not_claim_a_hard_kill() -> None:
     """The historically universal case: nothing was ever registered.
 
-    wl-proxy answers 200 `{"status":"unknown"}`, meaning it contained
+    The Watchlight proxy answers 200 `{"status":"unknown"}`, meaning it contained
     nothing. The lineage record must NOT assert a proxy hard kill.
     """
     escalator_calls: list[tuple[str, str]] = []

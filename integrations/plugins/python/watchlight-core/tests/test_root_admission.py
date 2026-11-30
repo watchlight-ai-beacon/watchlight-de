@@ -93,7 +93,7 @@ def test_a_child_shares_its_roots_id() -> None:
     root_admission.release_root(None)
 
 
-def test_more_live_roots_than_wl_apdp_accepts_is_refused() -> None:
+def test_more_live_roots_than_the_server_accepts_is_refused() -> None:
     handles = [_Handle() for _ in range(root_admission.MAX_DECLARED_LIVE_ROOTS + 1)]
     for handle in handles:
         root_admission.register_run(handle)

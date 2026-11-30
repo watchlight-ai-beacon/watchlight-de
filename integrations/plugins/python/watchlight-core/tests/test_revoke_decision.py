@@ -6,14 +6,14 @@ halt/contain severity ladder
 (ordinal 4) — as it wires through the decision parser and
 ``BaseRunHandle``:
 
-- The wl-apdp Revoke wire shape (``decision: "Revoke"`` +
+- The server Revoke wire shape (``decision: "Revoke"`` +
   ``details.enforcement`` with ``effect == "revoke"``) deserialises into
   a typed :class:`RevokeDecision` carrying the ``policy_id``.
 - A Revoke response ends the CURRENT run: ``authorize_action`` raises
   :class:`AgentRevokedError`, fires the kill signal with ``reason=revoke``,
   and transitions the handle to :class:`RunHandleState.COMPLETED` — NOT
   ``QUARANTINED`` (the SDK keeps NO durable local state; the durable
-  deny lives in wl-registry's ``trust_state``).
+  deny lives in the agent registry's ``trust_state``).
 - :class:`AgentRevokedError` is catchable by the same generic
   ``except Exception`` handler pattern the deny/quarantine paths use,
   while an effect-aware handler can match the specific type.
@@ -21,7 +21,7 @@ halt/contain severity ladder
 Revoke contrasts with Quarantine at every load-bearing point (no
 durable LOCAL state, no parent propagation, COMPLETED not QUARANTINED,
 a distinct kill-signal reason token). Because a revoke's durable state
-lives server-side in wl-registry, a revoked agent stays denied across
+lives server-side in the agent registry, a revoked agent stays denied across
 process restarts — the SDK does not need to persist anything locally.
 """
 
@@ -95,7 +95,7 @@ async def handle(plugin: _Plugin) -> BaseRunHandle:
 
 
 def _revoke_wire_payload() -> dict:
-    """The exact wire shape wl-apdp emits on a policy-driven Revoke."""
+    """The exact wire shape the server emits on a policy-driven Revoke."""
     return {
         "decision": "Revoke",
         "reason": "Agent trust revoked by policy forbid-revoke-compromised-agent",
@@ -174,7 +174,7 @@ async def test_revoke_raises_error_and_ends_run_without_local_bag(
     - the kill signal fires with ``reason=revoke``.
     - the handle transitions to ``COMPLETED`` (NOT ``QUARANTINED``).
     - the SDK keeps NO durable local bag (``quarantine_decision`` is
-      ``None``) — the durable deny lives in wl-registry's ``trust_state``.
+      ``None``) — the durable deny lives in the agent registry's ``trust_state``.
     """
     plugin.apdp.default_decision = "Revoke"
 
@@ -222,9 +222,9 @@ async def test_revoke_marks_run_completed_idempotently(
 async def test_second_run_denied_by_server_side_trust_gate(
     plugin: _Plugin,
 ) -> None:
-    """A revoke's durable state lives in wl-registry, NOT the SDK. The
-    SDK keeps no local bag; a fresh run stays denied because wl-apdp's
-    pre-Cedar trust gate denies every authorize once wl-registry has set
+    """A revoke's durable state lives in the agent registry, NOT the SDK. The
+    SDK keeps no local bag; a fresh run stays denied because the server's
+    pre-Cedar trust gate denies every authorize once the agent registry has set
     ``trust_state=Revoked``. We model that here: after a Revoke, the
     *server* continues to refuse (a plain Deny from the trust gate).
     """
@@ -237,7 +237,7 @@ async def test_second_run_denied_by_server_side_trust_gate(
     await asyncio.sleep(0)
     assert h1.state == RunHandleState.COMPLETED
 
-    # Server-side: wl-registry set trust_state=Revoked, so wl-apdp's
+    # Server-side: the agent registry set trust_state=Revoked, so the server's
     # pre-Cedar trust gate now returns a plain Deny for every subsequent
     # authorize — across a brand-new handle, across process restarts.
     plugin.apdp.default_decision = "Deny"

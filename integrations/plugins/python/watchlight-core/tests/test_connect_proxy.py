@@ -1,11 +1,11 @@
-"""Tests for the wl-proxy CONNECT local sidecar proxy.
+"""Tests for the Watchlight proxy CONNECT local sidecar proxy.
 
 The security-critical contract: the sidecar MUST forward the
-inbound CONNECT to wl-proxy with `Proxy-Authorization: Bearer <token>`
-added. Without that header, wl-proxy returns 407 and the tunnel
+inbound CONNECT to the Watchlight proxy with `Proxy-Authorization: Bearer <token>`
+added. Without that header, the Watchlight proxy returns 407 and the tunnel
 never opens.
 
-We verify this by standing up a tiny "stub wl-proxy" using
+We verify this by standing up a tiny "stub Watchlight proxy" using
 `socketserver.ThreadingTCPServer` that captures the FIRST CONNECT
 it receives, then fires `httpx.get('https://...')` and asserts the
 captured auth header.
@@ -17,7 +17,7 @@ Coverage:
 - non-CONNECT methods rejected with 405 (the sidecar can't be
   repurposed as a generic HTTP forwarder)
 - token never appears in logs (audit log secret leakage)
-- 502 surfaced when upstream wl-proxy is unreachable
+- 502 surfaced when upstream Watchlight proxy is unreachable
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from watchlight_core import (
 # In-process stand-in for unit tests only.
 class _StubWlProxyHandler(socketserver.BaseRequestHandler):
     """Captures CONNECT requests + their headers. Responds 407 to
-    every CONNECT — the same wire shape wl-proxy uses on auth
+    every CONNECT — the same wire shape the Watchlight proxy uses on auth
     failure. We don't actually open a tunnel; the sidecar just
     needs to FORWARD a CONNECT with our header on it."""
 
@@ -96,7 +96,7 @@ class _StubWlProxyServer(socketserver.ThreadingTCPServer):
 
 # In-process stand-in for unit tests only.
 def _start_stub_wl_proxy() -> tuple[_StubWlProxyServer, threading.Thread, int]:
-    """Start the stub wl-proxy on a free 127.0.0.1 port. Returns
+    """Start the Watchlight proxy on a free 127.0.0.1 port. Returns
     (server, thread, port). The caller must call ``server.shutdown()``
     to stop it cleanly."""
     server = _StubWlProxyServer(("127.0.0.1", 0), _StubWlProxyHandler)
@@ -165,7 +165,7 @@ def test_uninstall_is_idempotent():
     assert is_connect_proxy_installed() is False
 
 
-def test_invalid_wl_proxy_url_fails_loud():
+def test_invalid_proxy_url_fails_loud():
     """Misconfiguration must fail at install time, not at the first
     outbound request — fail-loud."""
     with pytest.raises(ValueError):
@@ -174,7 +174,7 @@ def test_invalid_wl_proxy_url_fails_loud():
 
 def test_security_critical_proxy_authorization_on_upstream_connect():
     """**The load-bearing test.** Fires an httpx request through the
-    sidecar; asserts the stub wl-proxy received CONNECT with our
+    sidecar; asserts the Watchlight proxy received CONNECT with our
     Proxy-Authorization: Bearer <token>."""
     stub_server, _t, stub_port = _start_stub_wl_proxy()
     try:
@@ -224,7 +224,7 @@ def test_works_for_requests_library_too():
         try:
             requests.get("https://api.example.com/v1/health", timeout=5.0)
         except requests.exceptions.RequestException:
-            pass  # 407 from stub wl-proxy is expected
+            pass  # 407 from stub Watchlight proxy is expected
 
         captured = stub_server.captured.get(timeout=3.0)
         assert captured["request_line"].startswith("CONNECT ")
@@ -255,8 +255,8 @@ def test_non_connect_method_rejected_with_405():
     assert b"405" in data.split(b"\r\n", 1)[0]
 
 
-def test_502_when_wl_proxy_unreachable():
-    """When the upstream wl-proxy is down, the sidecar must surface a
+def test_502_when_proxy_unreachable():
+    """When the Watchlight proxy is down, the sidecar must surface a
     502 to the customer's HTTP library (not silently drop the
     connection — that would be a confusing failure mode)."""
     # Point at a port nothing is listening on.
@@ -326,7 +326,7 @@ def test_restores_previous_https_proxy_on_uninstall():
 
 # ---------------------------------------------------------------------------
 # Internal-host bypass follow-up — the sidecar is CONNECT-only
-# and would 405 plain-HTTP inter-service calls (wl-apdp, wl-registry, …).
+# and would 405 plain-HTTP inter-service calls (the server, the agent registry, …).
 # We set NO_PROXY so the customer's HTTP libraries bypass the sidecar for
 # those hosts entirely.
 # ---------------------------------------------------------------------------
@@ -371,8 +371,8 @@ def test_install_sets_no_proxy_with_default_internal_hosts():
 
 def test_install_no_proxy_includes_every_required_internal_service():
     """Belt-and-braces: every Watchlight inter-service host the
-    plugin's APDP-client / registry-client / lineage-emitter
-    talks to MUST be in the default bypass list."""
+    plugin's clients and lineage emitter
+    talk to MUST be in the default bypass list."""
     install_connect_proxy("http://127.0.0.1:1", "test-token")
 
     no_proxy = os.environ["NO_PROXY"]
@@ -453,8 +453,8 @@ def test_install_appends_to_existing_no_proxy():
 
 
 def test_install_does_not_duplicate_existing_internal_host():
-    """If the customer already had ``wl-apdp`` in NO_PROXY for some
-    reason, the install must not produce ``...,wl-apdp,wl-apdp,...``"""
+    """If the customer already had an internal host in NO_PROXY for some
+    reason, the install must not list that host twice."""
     os.environ["NO_PROXY"] = "wl-apdp,corp.example.com"
     try:
         install_connect_proxy("http://127.0.0.1:1", "test-token")
@@ -502,7 +502,7 @@ def test_uninstall_unsets_no_proxy_when_not_previously_set():
 
 def test_internal_host_bypass_keeps_customer_traffic_routed_through_sidecar():
     """End-to-end via env vars: customer-bound hosts (api.openai.com)
-    go through the sidecar; internal hosts (wl-apdp) bypass it.
+    go through the sidecar; internal hosts (the server) bypass it.
 
     We don't actually fire HTTP here — we verify the env state that
     httpx / requests / urllib3 consume to make the routing decision.
@@ -517,7 +517,7 @@ def test_internal_host_bypass_keeps_customer_traffic_routed_through_sidecar():
     # api.openai.com is NOT in the bypass list — it stays routed
     # through the sidecar.
     assert "api.openai.com" not in no_proxy
-    # wl-apdp IS in the bypass list — it skips the sidecar.
+    # The server IS in the bypass list — it skips the sidecar.
     assert "wl-apdp" in no_proxy
 
 
@@ -536,10 +536,10 @@ def test_connect_omits_lineage_headers_even_when_handle_lineage_bound():
     ``X-Wl-Root-Execution-Id`` / ``X-Wl-Parent-Agent-Id`` onto the
     upstream CONNECT.
 
-    The execution identity is conveyed SOLELY via the wl-apdp-issued,
+    The execution identity is conveyed SOLELY via the server-issued,
     wl-proxy-VERIFIED ``Proxy-Authorization`` token (``exec_id`` claim);
     a client-settable correlation header was a forgeable primitive (T1).
-    wl-proxy derives the emitted ``execution_id`` from the verified
+    The Watchlight proxy derives the emitted ``execution_id`` from the verified
     claim and treats any client lineage header as a tamper tripwire.
     """
     from watchlight_core import HandleLineage
@@ -587,11 +587,8 @@ def test_connect_omits_lineage_headers_when_no_handle_lineage_bound():
     a ``BaseRunHandle.__aenter__`` block), the CONNECT MUST NOT carry
     any ``X-Wl-*`` lineage headers.
 
-    wl-proxy then stamps ``metadata.warning = "no_execution_context"``
-    on emitted events so the gap is surfaced honestly
-    (`feedback_truth_first_christian_principles`). The defensive
-    wl-execution-graph filter then skips phantom ``lineage.executions``
-    rows for these events.
+    The Watchlight proxy then stamps ``metadata.warning = "no_execution_context"``
+    on emitted events so the missing context is visible.
     """
     stub_server, _t, stub_port = _start_stub_wl_proxy()
     try:
@@ -620,7 +617,7 @@ def test_connect_omits_lineage_headers_when_no_handle_lineage_bound():
 
 
 def test_connect_drops_lineage_headers_with_crlf_injection_attempt():
-    """`feedback_security_first` — the SDK's HandleLineage is a frozen
+    """The fail-closed rule — the SDK's HandleLineage is a frozen
     dataclass under SDK control, but defensive guard: if a value
     contains CR or LF (header-injection attempt) the sidecar drops
     the header rather than splice the smuggled second-line payload

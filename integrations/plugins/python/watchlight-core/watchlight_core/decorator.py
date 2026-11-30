@@ -36,14 +36,14 @@ events when they need them.
 
 # Two emission destinations
 
-The decorator always emits to **APDP** (the Watchlight lineage stream,
+The decorator always emits to **the server** (the Watchlight lineage stream,
 foundation for drift, ABR, audit). If an ``otlp_exporter`` is passed,
 the SAME three events are ALSO translated to OpenTelemetry signals
-for customer observability. The OTLP path is opt-in; APDP is always-on.
+for customer observability. The OTLP path is opt-in; the server is always-on.
 
 # Failure semantics
 
-If APDP publish fails: the wrapped function still runs; the failure
+If the server publish fails: the wrapped function still runs; the failure
 is logged at debug. We do NOT abort the customer's agent because
 lineage emission failed — that would couple their availability to ours.
 
@@ -95,7 +95,7 @@ def watchlight(
             represents. Required — there is no implicit-identity fallback.
         apdp_client: An ``ApdpClient`` (or any object with the
             same ``publish_events`` interface). Required — without
-            APDP, there is no lineage.
+            the server, there is no lineage.
         otlp_exporter: Optional ``WatchlightOtlpExporter`` for
             also emitting OTel signals to a customer collector.
             ``None`` means no OTLP export (the default).
@@ -106,7 +106,7 @@ def watchlight(
             isolating governance.
         parent_execution_id: Optional parent execution id for
             sub-agent / delegation chains. The runtime uses this
-            to build the execution graph.
+            to build the run's lineage tree.
         metadata: Optional dict attached to every event's
             ``metadata`` field. Use for plugin-source attribution,
             ``authority_class``, etc.
@@ -250,11 +250,8 @@ def _build_envelope(
     three root event types.
 
     ``event_id`` and ``timestamp`` are REQUIRED by the wire envelope.
-    Without them every
-    ``POST /v1/events`` call APDP receives fails to deserialize the
-    untagged ``IngestExecutionEventsRequest`` enum and returns 422 —
-    NATS never sees the event, and downstream consumers
-    (wl-execution-graph, wl-drift) starve. Generate them here so the
+    Without them the server rejects the event (422) and it is not
+    recorded. Generate them here so the
     decorator path matches the explicit ``_publish_event`` helper
     every plugin already uses.
     """
@@ -357,8 +354,8 @@ async def _emit_failed(
     event["payload"] = {
         "duration_ms": duration_ms,
         # ``ExecutionFailedPayload`` models the error CATEGORY as
-        # ``error_type``; ``error_code`` is not a field on the server
-        # struct, so serde dropped it silently.
+        # ``error_type``; ``error_code`` is not a field of the event
+        # schema, so it was not recorded.
         "error_type": error.__class__.__name__,
         "error": bounded,
     }
@@ -370,12 +367,12 @@ async def _emit(
     apdp_client: Any,
     otlp_exporter: Optional[Any],
 ) -> None:
-    """Push events to APDP, and optionally to OTLP. Best-effort."""
-    # APDP — always
+    """Push events to the server, and optionally to OTLP. Best-effort."""
+    # The server — always
     try:
         await apdp_client.publish_events(None, events)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("watchlight decorator APDP publish failed: %s", type(exc).__name__)
+        logger.debug("watchlight decorator publish failed: %s", type(exc).__name__)
 
     # OTLP — opt-in
     if otlp_exporter is not None:

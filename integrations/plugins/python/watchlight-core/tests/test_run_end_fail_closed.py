@@ -1,6 +1,6 @@
 """A run-ending decision stops the handle for good.
 
-After wl-apdp answers Terminate, Revoke, Quarantine or SeverSubtree,
+After the server answers Terminate, Revoke, Quarantine or SeverSubtree,
 every later ``authorize_action`` / ``publish_observation`` /
 ``spawn_subagent`` on that handle fails closed WITHOUT a round-trip,
 and the server session is still closed.

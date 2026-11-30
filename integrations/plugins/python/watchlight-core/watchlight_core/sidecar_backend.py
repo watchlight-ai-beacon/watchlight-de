@@ -4,7 +4,7 @@
 ``wl-local/1`` to the Watchlight connector (``wl-sidecar``) running on the
 same host or in the same pod, and the connector does the rest: it holds the
 plugin credential, every run credential and every egress token, and talks to
-wl-apdp and wl-proxy itself. This process only ever receives an opaque run
+the server and the Watchlight proxy itself. This process only ever receives an opaque run
 reference (:data:`~watchlight_core.backend.RunRef`), a run marker for egress
 attribution, and the decisions it asked for.
 
@@ -58,6 +58,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 from urllib.parse import urlsplit
 
 from . import _wl_local as wire
+from . import _wire
 from ._lineage_retry import on_decision_path
 from .backend import (
     EgressBinding,
@@ -84,7 +85,7 @@ from .log import get_logger
 
 logger = get_logger("watchlight_core.sidecar_backend")
 
-#: The connector's ``denied`` reasons that carry wl-apdp's typed
+#: The connector's ``denied`` reasons that carry the server's typed
 #: trust refusal.
 _TRUST_REASONS = frozenset(
     {"agent_trust_revoked", "agent_quarantined", "agent_unverified", "delegation_chain_not_trusted"}
@@ -125,8 +126,8 @@ ENTERPRISE_ENV_VARS = (
     "WATCHLIGHT_PLUGIN_TOKEN",
     "WATCHLIGHT_SERVICE_TOKEN",
     "WATCHLIGHT_APDP_TOKEN",
-    "WL_APDP_BEARER",
-    "WL_STAGING_APDP_TOKEN",
+    _wire.LEGACY_BEARER_ENV,
+    _wire.LEGACY_STAGING_TOKEN_ENV,
     "WATCHLIGHT_API_KEY",
     "WATCHLIGHT_CREDENTIAL_FILE",
     "WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID",
@@ -135,7 +136,7 @@ ENTERPRISE_ENV_VARS = (
     "WATCHLIGHT_RUN_CREDENTIAL",
     "WATCHLIGHT_RUN_HANDLE_ID",
     "WATCHLIGHT_RUN_PROXY_TOKEN",
-    # TLS to wl-apdp and wl-proxy.
+    # TLS to the server and the Watchlight proxy.
     "WATCHLIGHT_APDP_MTLS_CERT_PATH",
     "WATCHLIGHT_APDP_MTLS_KEY_PATH",
     "WATCHLIGHT_APDP_TLS_CA_BUNDLE",
@@ -167,7 +168,7 @@ _SPAWN_FIELDS = (
     "child_identity",
 )
 
-#: Longer than the connector's own wl-apdp timeout (30 s by default): the
+#: Longer than the connector's own server timeout (30 s by default): the
 #: connector answers ``unavailable`` when an upstream call fails, so a
 #: request it does not answer within this bound drops the connection.
 _DEFAULT_REQUEST_TIMEOUT_S = 60.0
@@ -201,7 +202,12 @@ def _short_reason(text: Any, fallback: str = "manual") -> str:
     return cleaned or fallback
 
 
-_TOKEN_PREFIXES = ("sst_", "wlapdp_", "wlsa_", "wlpa_")
+_TOKEN_PREFIXES = (
+    _wire.RUN_CREDENTIAL_PREFIX,
+    _wire.ADMIN_CREDENTIAL_PREFIX,
+    _wire.SERVICE_CREDENTIAL_PREFIX,
+    _wire.PLUGIN_CREDENTIAL_PREFIX,
+)
 _AUTH_VALUE = re.compile(r"(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}")
 
 
@@ -568,7 +574,7 @@ class _Connection:
         :class:`wire.InvalidRequest` when the request was refused locally.
 
         **A late answer is not a dead connection.** Some connector paths are
-        legitimately slow (a create or spawn that waits on wl-apdp and then
+        legitimately slow (a create or spawn that waits on the server and then
         closes an orphaned session; a decision-path publish or a session
         close retried for up to the connector's lineage retry budget, which
         operators can raise to 300 s). So at the deadline only THIS caller
@@ -1223,7 +1229,7 @@ class SidecarBackend:
     @staticmethod
     def _refusal(method: str, err: wire.ErrorBody, what: str) -> GovernanceRefused:
         """The :class:`GovernanceRefused` for a connector ``denied``
-        answer (wl-apdp refused with ``401`` / ``403``). ``reason`` is the
+        answer (the server refused with ``401`` / ``403``). ``reason`` is the
         closed-list code the connector sent (e.g. ``agent_trust_revoked``),
         never server text. The connector reports a denial without its HTTP
         status, so ``status_code`` is ``403``."""
@@ -1375,7 +1381,7 @@ class SidecarBackend:
                 f"{ENV_SIDECAR_SOCKET} (or {ENV_SIDECAR_ADDR}) names it."
             ) from None
         if isinstance(info, GovernanceRefused):
-            # wl-apdp refused to open a run for this agent (e.g. its
+            # The server refused to open a run for this agent (e.g. its
             # trust is revoked): a typed refusal, so the caller says why.
             raise info
         return info
@@ -1451,7 +1457,7 @@ class SidecarBackend:
         into degraded mode).
 
         A refusal raises, it is never ``None``. A ``denied`` answer
-        (wl-apdp refused the manifest with ``401`` / ``403``, e.g.
+        (the server refused the manifest with ``401`` / ``403``, e.g.
         ``agent_trust_revoked``) raises
         :class:`~watchlight_core.errors.GovernanceRefused` carrying the code,
         so ``WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade`` never lets a refused
@@ -1525,7 +1531,7 @@ class SidecarBackend:
         intent: Optional[Dict[str, Any]] = None,
         run: Optional[RunRef] = None,
     ) -> Dict[str, Any]:
-        """wl-apdp's decision, through the connector. Always a dict with at
+        """The server's decision, through the connector. Always a dict with at
         least ``decision``; every failure is ``{"decision": "Deny", ...}``.
         ``session_id`` is not sent: the connector binds the decision to the
         run itself. An unknown or ended ``run`` is a Deny without a
@@ -1693,7 +1699,7 @@ class SidecarBackend:
                     "spawn_subagent: the connector's answer is not a canonical spawn "
                     "response; the sub-agent was not started"
                 ), None
-            # The agent the child runs as is the one wl-apdp names (a labelled
+            # The agent the child runs as is the one the server names (a labelled
             # child's mapped agent, or its parent's for an anonymous child);
             # an older server that names none ran the requested agent.
             child_agent = out.get("child_agent_id") or (

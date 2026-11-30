@@ -150,7 +150,7 @@ class TestParentResolutionLadder:
             child_key="b", child_slug=_child_uuid(), parent_key="ghost"
         )
         # Denied: no handle, marked fail-closed, and NO spawn round-trip
-        # was made (we refuse before contacting APDP).
+        # was made (we refuse before contacting the server).
         assert child is None
         assert reg.resolve("b") is None
         assert len(apdp.spawn_subagent_calls) == spawns_before

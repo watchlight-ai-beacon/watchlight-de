@@ -13,7 +13,7 @@ same everywhere:
   raised at the call site (constructor or ``start_run``) before any
   session is opened.
 
-This is a pure format check on the client. wl-apdp remains the
+This is a pure format check on the client. The server remains the
 authority on whether the application exists and whether the agent is a
 member of it; the check here only stops a typo from reaching the wire.
 The id is explicit configuration, never inferred from prompts or names.

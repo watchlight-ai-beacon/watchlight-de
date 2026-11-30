@@ -161,7 +161,7 @@ async def test_aenter_emits_execution_started_for_handle_own_id() -> None:
 async def test_authorize_action_mints_execution_started_for_new_exec_id() -> None:
     """When the workload threads a NEW ``execution_id`` into
     ``authorize_action_detailed``, the SDK mints an
-    ``execution_started`` for it BEFORE the APDP round-trip.
+    ``execution_started`` for it BEFORE the server round-trip.
     """
     apdp = MockApdpClient()
     apdp.known_agents["agent-1"] = "uuid-1"
@@ -348,7 +348,7 @@ async def test_no_orphans_after_typical_authorize_sequence() -> None:
             resource="some_tool",
         )
         # Simulate the workload publishing the canonical
-        # policy_decision_made event (mirror of what wl-apdp emits
+        # policy_decision_made event (mirror of what the server emits
         # post-/authorize). PolicyDecisionMadePayload uses string
         # principal/action/resource (Cedar-form quoted), not the
         # PrincipalRef/ResourceRef objects used elsewhere.

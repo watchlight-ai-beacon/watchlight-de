@@ -1,7 +1,7 @@
 """Tests for the intent-provenance additions to ``events_schema``.
 
 These tests pin the wire-format invariants that the Rust canonical
-schema (``wl-lineage::events``) and the TypeScript zod mirror
+schema (the event schema) and the TypeScript zod mirror
 (``watchlight-agent-sdk-ts/src/events.ts``) MUST also satisfy.
 If any of these tests fail, the three SDKs have drifted on wire shape
 and Cedar policies / dashboards will read inconsistent values.

@@ -58,7 +58,7 @@ def _proxy_jwt(marker: str) -> str:
 
 
 class _Wire:
-    """A stand-in wl-apdp that records every request."""
+    """A stand-in server that records every request."""
 
     def __init__(self) -> None:
         self.requests: List[httpx.Request] = []
@@ -588,7 +588,7 @@ async def test_a_child_is_not_registered_when_the_parent_ends_during_the_spawn()
     assert "ended" in str(exc.value)
     assert "CHILDSECRET" not in str(exc.value)
     assert len(apdp._runs) == 1  # the parent only; no child registered
-    # The child's session is ended at wl-apdp, best effort, under its own
+    # The child's session is ended at the server, best effort, under its own
     # credential.
     closes = [r for r in wire.requests if r.url.path == "/sessions/ses_child/complete"]
     assert closes and "CHILDSECRET" in closes[0].headers.get("x-wl-run-authorization", "")

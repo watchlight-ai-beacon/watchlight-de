@@ -4,7 +4,7 @@ These tests verify the Python lane mirror of TS conformance invariant
 #14. Invariant #14 asserts every non-mint event in the captured stream
 has a preceding ``execution_started`` event with the same
 ``execution_id``. The closed-set mint events (``execution_started`` /
-``agent_spawn_observed`` / ``ungoverned_request_observed``) are
+the sub-agent spawn event / ``ungoverned_request_observed``) are
 self-rooted and exempt from the rule. The SDK ships a load-bearing
 guard that makes the contract satisfiable across every plugin;
 invariant #14 locks the contract from the consumer side so a future
@@ -19,7 +19,7 @@ The tests cover:
      no preceding ``execution_started``.
   3. Anomaly exemption — ``ungoverned_request_observed`` is self-rooted
      and passes invariant #14 with no preceding ``execution_started``.
-  4. Spawn exemption — ``agent_spawn_observed`` counts as a mint event
+  4. Spawn exemption — the sub-agent spawn event counts as a mint event
      for the spawned child's execution_id subtree.
   5. Multiple-execution independence — each ``execution_id`` is verified
      separately; one orphan group fails the whole check while another
@@ -207,7 +207,7 @@ def test_invariant_14_spawn_observed_counts_as_mint() -> None:
     spawned child's ``execution_id`` subtree. The child's own
     ``execution_started`` typically lands afterward; a stream-window
     snapshot can legitimately have a spawn-only edge. Invariant #14
-    treats ``agent_spawn_observed`` as a valid root."""
+    treats the sub-agent spawn event as a valid root."""
     parent_exec = f"exec_{uuid.uuid4()}"
     child_exec = f"exec_{uuid.uuid4()}"
     events = [
@@ -416,7 +416,7 @@ def test_invariant_14_unknown_event_type_treated_as_non_mint() -> None:
     """Per the issue's edge-case list: closed-set MINT_EVENTS
     default — anything not in the mint set is treated as non-mint and
     requires a preceding started. This is the safe-default per
-    ``feedback_security_first``. A future custom plugin event type
+    the fail-closed rule. A future custom plugin event type
     cannot silently bypass the contract."""
     exec_id = f"exec_{uuid.uuid4()}"
     events = [
@@ -506,7 +506,7 @@ def test_invariant_14_in_canonical_invariants_table() -> None:
     assert "non-mint" in description
     # Description MUST reference the closed-set rule so future readers
     # know unknown event types default to non-mint (safe-default per
-    # `feedback_security_first`).
+    # the fail-closed rule).
     assert "Closed-set" in description or "closed-set" in description
 
 

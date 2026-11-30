@@ -4,16 +4,16 @@ A **launcher** (for example the process that starts an agent in an NVIDIA
 OpenShell sandbox) runs *outside* the workload and holds a Beacon service
 credential with the ``workload:bind`` capability. It opens the Beacon run
 itself, binding it to the workload (``workload_ref``), and hands the agent
-ONLY a :class:`RunGrant`: the run's own ``sst_`` credential, plus the
-run's proxy token when wl-proxy is in the path. The tenant-wide plugin
+ONLY a :class:`RunGrant`: the run's own credential, plus the
+run's proxy token when the Watchlight proxy is in the path. The tenant-wide plugin
 token never enters the workload.
 
 Inside the workload, the plugin adopts the run instead of opening one
 (``WatchlightLangGraphPlugin.adopt_run(grant)``). With the grant as its only
-credential it can decide and close ITS run — wl-apdp admits an ``sst_``
-caller on that run's ``/authorize``, ``/constraints/manifest`` and
+credential it can decide and close ITS run — the server admits the run's
+credential on that run's ``/authorize``, ``/constraints/manifest`` and
 ``/sessions/<own>/{plan,preflight,complete}`` only, and emits lineage with
-it on ``/v1/events`` as before. It cannot open a session, act for another
+it on the events endpoint as before. It cannot open a session, act for another
 run or agent, bind or rebind a workload, or reach an admin route.
 
 Delivery: the launcher writes :meth:`RunGrant.to_json` to the agent
@@ -24,7 +24,7 @@ whose runtime can only inject environment.
 
 The ids (session, agent, execution, tenant, application, workload) are
 decoded from the credential's payload for request construction only. They
-are NEVER trusted: wl-apdp verifies the credential's signature and takes
+are NEVER trusted: the server verifies the credential's signature and takes
 every id from its verified claims.
 """
 
@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import IO, Any, ClassVar, Dict, Mapping, MutableMapping, Optional
 
+from . import _wire
 from .credentials import Credential, InvalidCredential
 
 __all__ = [
@@ -48,14 +49,14 @@ __all__ = [
     "RunGrant",
 ]
 
-#: Env var carrying the run's ``sst_`` credential (see :meth:`RunGrant.from_env`).
+#: Env var carrying the run's credential (see :meth:`RunGrant.from_env`).
 RUN_GRANT_ENV_VAR = "WATCHLIGHT_RUN_CREDENTIAL"
-#: Env var carrying the run's wl-proxy token, when there is one.
+#: Env var carrying the run's Watchlight proxy token, when there is one.
 RUN_PROXY_TOKEN_ENV_VAR = "WATCHLIGHT_RUN_PROXY_TOKEN"
 #: Env var carrying the run's server-minted root run-handle id (not secret).
 RUN_HANDLE_ID_ENV_VAR = "WATCHLIGHT_RUN_HANDLE_ID"
 
-_SST_PREFIX = "sst_"
+_SST_PREFIX = _wire.RUN_CREDENTIAL_PREFIX
 # A grant is small; refuse anything that is not.
 _MAX_GRANT_BYTES = 64 * 1024
 _GRANT_FIELDS = frozenset(
@@ -64,9 +65,11 @@ _GRANT_FIELDS = frozenset(
 
 
 def _decode_claims(token: str) -> Dict[str, Any]:
-    """The ``sst_`` payload, UNVERIFIED — for building requests only."""
+    """The run payload, UNVERIFIED — for building requests only."""
     if not isinstance(token, str) or not token.startswith(_SST_PREFIX):
-        raise InvalidCredential("a run grant needs the run's sst_ credential")
+        raise InvalidCredential(
+            f"a run grant needs the run's {_wire.RUN_CREDENTIAL_PREFIX} credential"
+        )
     body, sep, sig = token[len(_SST_PREFIX):].partition(".")
     if not sep or not body or not sig:
         raise InvalidCredential("the run credential is malformed")
@@ -92,10 +95,10 @@ class RunGrant:
     """
 
     session_token: str
-    """The run's ``sst_`` credential. Secret."""
+    """The run's credential. Secret."""
 
     proxy_token: Optional[str] = None
-    """The run's wl-proxy token, when wl-proxy is in the path. Secret."""
+    """The run's Watchlight proxy token, when the Watchlight proxy is in the path. Secret."""
 
     proxy_token_expires_at: Optional[datetime] = None
 
@@ -164,7 +167,7 @@ class RunGrant:
     def credential(self) -> Credential:
         """The run credential as the ApdpClient's caller credential.
 
-        ``kind="run"``: the client sends ``Authorization: Bearer sst_…`` and
+        ``kind="run"``: the client sends the run credential as its bearer and
         no tenant header (the tenant is inside the signed credential).
         """
         return Credential(
@@ -178,7 +181,7 @@ class RunGrant:
 
     @classmethod
     def from_session_response(cls, response: Mapping[str, Any]) -> "RunGrant":
-        """Build the grant from wl-apdp's ``POST /sessions`` response."""
+        """Build the grant from the server's ``POST /sessions`` response."""
         if not isinstance(response, Mapping):
             raise InvalidCredential("not a session response")
         token = response.get("session_token")

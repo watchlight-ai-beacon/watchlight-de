@@ -4,10 +4,10 @@ Every framework that exposes a *native* sub-agent primitive
 (deepagents, LangGraph, Pydantic AI, the Claude Agent SDK, ADK,
 Bedrock, …) needs the SAME thing when a child agent is created: route
 the spawn through the governed ``spawn_subagent`` chokepoint so that
-wl-apdp attests the spawn (server-side strict-subset attenuation)
-and emits the authoritative ``agent_spawn_observed`` lineage event, and
+the server attests the spawn (server-side strict-subset attenuation)
+and emits the authoritative sub-agent spawn lineage event, and
 so that the child's subsequent tool calls are authorized under the
-child's OWN per-run ``sst_`` credential — never the shared tenant
+child's OWN per-run credential — never the shared tenant
 bearer, never the root's handle.
 
 Before this primitive, each plugin hand-rolled that routing. The
@@ -219,7 +219,7 @@ class SubagentRegistry:
             names no ``child_intent``. ``None``: the spawner's own derived
             category, else
             :data:`~watchlight_core.scope.DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY`.
-            wl-apdp refuses a category outside the parent's intent bounds.
+            The server refuses a category outside the parent's intent bounds.
         """
         self._root: BaseRunHandle = root_handle
         self._child_intent_category: Optional[str] = child_intent_category
@@ -329,8 +329,8 @@ class SubagentRegistry:
 
         Steps: (1) resolve the spawner handle via the parent-resolution
         ladder; (2) call ``spawner.spawn_subagent(child_slug, **scope)``
-        — this is what makes wl-apdp attest the spawn and emit the
-        authoritative ``agent_spawn_observed``; (3) on success, store
+        — this is what makes the server attest the spawn and emit the
+        authoritative sub-agent spawn event; (3) on success, store
         the child handle keyed by ``child_key``, push ``child_key`` on
         the active stack, and return the handle; (4) on a server denial
         (:class:`ScopeAttenuationDenied` / :class:`RunHandleInvalidated`)
@@ -449,7 +449,7 @@ class SubagentRegistry:
             if requested_scope is not None
             else dict(self._default_scope)
         )
-        # A scope that pins exactly one intent names the category: wl-apdp
+        # A scope that pins exactly one intent names the category: the server
         # requires ``allowed_intents`` to be empty or exactly the category.
         scoped_intents = list(scope_kwargs.get("allowed_intents") or [])
         declared_intent = (
@@ -557,7 +557,7 @@ class SubagentRegistry:
             await child.complete()
         except Exception as exc:  # noqa: BLE001 — close is best-effort
             # The framework MUST be able to release its sub-agent even
-            # when observability / the APDP round-trip is degraded.
+            # when observability / the server round-trip is degraded.
             logger.warning(
                 "SubagentRegistry: on_stop close failed for child_key=%s "
                 "(%s)",

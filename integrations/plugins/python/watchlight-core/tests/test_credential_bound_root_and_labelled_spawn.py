@@ -3,7 +3,7 @@
 Pins the SDK side of the contract:
 
 * ``create_session()`` with no agent sends no ``agent_id`` and adopts the
-  agent wl-apdp names; a credential bound to no agent is the typed
+  agent the server names; a credential bound to no agent is the typed
   :class:`CredentialBindsNoAgent`; a named agent is an override the server
   must confirm.
 * :func:`open_root_session` is the shared primitive plugins call.

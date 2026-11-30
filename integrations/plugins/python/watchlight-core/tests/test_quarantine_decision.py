@@ -3,14 +3,14 @@
 These tests pin down the load-bearing security invariant of the
 quarantine effect from the Python SDK side:
 
-- The wl-apdp Quarantine wire shape deserialises into a
+- The server Quarantine wire shape deserialises into a
   typed :class:`QuarantineDecision`.
 - A Quarantine response transitions the handle to
   :class:`RunHandleState.QUARANTINED` and raises
   :class:`AgentQuarantinedError`.
 - Every subsequent ``authorize_action`` / ``spawn_subagent`` call
   short-circuits — it raises :class:`AgentQuarantinedError` WITHOUT
-  round-tripping to wl-apdp. Test #3 is the load-bearing assertion
+  round-tripping to the server. Test #3 is the load-bearing assertion
   on the call counter; test #8 is the load-bearing assertion on
   parent-chain propagation across goals (locked decision #2:
   "quarantine state DOES cross goals").
@@ -125,8 +125,8 @@ def _quarantine_wire_payload() -> dict:
 # ─── Test 1 — parse Quarantine wire shape ─────────────────────────────
 
 
-def test_parse_quarantine_decision_from_apdp_response() -> None:
-    """The wl-apdp Quarantine wire shape deserialises into a
+def test_parse_quarantine_decision_from_server_response() -> None:
+    """The server Quarantine wire shape deserialises into a
     typed :class:`QuarantineDecision` with every field populated.
     """
     decision = parse_authorization_decision(_quarantine_wire_payload())
@@ -153,7 +153,7 @@ def test_parse_quarantine_decision_from_apdp_response() -> None:
 async def test_authorize_action_raises_quarantined_error_on_quarantine_response(
     plugin: Any, handle: BaseRunHandle
 ) -> None:
-    """When wl-apdp returns Quarantine, the handle transitions to
+    """When the server returns Quarantine, the handle transitions to
     QUARANTINED, the plugin counters reflect the denial, and
     :class:`AgentQuarantinedError` is raised on the originating call.
     """
@@ -183,7 +183,7 @@ async def test_authorize_action_raises_quarantined_error_on_quarantine_response(
 
 
 @pytest.mark.asyncio
-async def test_subsequent_authorize_calls_short_circuit_without_apdp(
+async def test_subsequent_authorize_calls_short_circuit_without_server_call(
     plugin: Any, handle: BaseRunHandle
 ) -> None:
     """**Load-bearing test for the quarantine kill-switch semantics.**
@@ -192,10 +192,8 @@ async def test_subsequent_authorize_calls_short_circuit_without_apdp(
     calls all raise :class:`AgentQuarantinedError` AND the
     ``MockApdpClient.authorize_calls`` counter MUST NOT advance.
 
-    A regression here would let a quarantined agent silently regain
-    Allow decisions whenever the wl-apdp anomaly cache is cleared
-    (transient connectivity blip, APDP restart, operator-misclick).
-    The SDK is the last line of defence — it cannot fall through.
+    The invariant: a quarantined handle never calls the server again
+    until an operator lifts the quarantine.
     """
     plugin.apdp.default_decision = "Quarantine"
     plugin.apdp.quarantine_payload = _quarantine_wire_payload()["details"]["quarantine"]
@@ -230,7 +228,7 @@ async def test_quarantine_state_persists_across_method_calls(
     plugin: Any, handle: BaseRunHandle
 ) -> None:
     """``spawn_subagent`` on a quarantined handle raises
-    :class:`AgentQuarantinedError` without round-tripping to wl-apdp.
+    :class:`AgentQuarantinedError` without round-tripping to the server.
     A quarantined agent has no authority to delegate.
     """
     plugin.apdp.default_decision = "Quarantine"
@@ -242,14 +240,14 @@ async def test_quarantine_state_persists_across_method_calls(
 
     baseline = len(plugin.apdp.authorize_calls)
     # spawn_subagent uses the kwargs-only canonical signature; the
-    # quarantine short-circuit fires before any APDP round-trip so a
+    # quarantine short-circuit fires before any server round-trip so a
     # valid UUID for the child is the only positional requirement.
     with pytest.raises(AgentQuarantinedError):
         await handle.spawn_subagent(
             "11111111-1111-1111-1111-111111111111",
         child_intent={"category": "research", "objective": "Delegated sub-task"},
         )
-    # spawn must not trigger any wl-apdp authorize round-trip.
+    # spawn must not trigger any server authorize round-trip.
     assert len(plugin.apdp.authorize_calls) == baseline
 
 
@@ -264,7 +262,7 @@ async def test_complete_after_quarantine_emits_quarantined_status(
     ``execution_completed`` event whose ``payload.outcome`` is
     ``"quarantined"`` and whose ``metadata.quarantine`` carries the
     same anomaly payload the ``execution_quarantined`` event did.
-    The APDP session is still closed (complete_session is called).
+    The server session is still closed (complete_session is called).
     """
     plugin.apdp.default_decision = "Quarantine"
     plugin.apdp.quarantine_payload = _quarantine_wire_payload()["details"]["quarantine"]
@@ -305,7 +303,7 @@ async def test_terminate_after_quarantine_is_noop(
     plugin: Any, handle: BaseRunHandle
 ) -> None:
     """``terminate()`` on a quarantined handle is a no-op — no
-    APDP ``/terminate`` round-trip and no events emitted (the
+    the server ``/terminate`` round-trip and no events emitted (the
     ``execution_quarantined`` event already captured the terminal
     state).
     """
@@ -394,7 +392,7 @@ async def test_quarantine_propagates_up_parent_chain(plugin: Any) -> None:
     A sub-agent's handle quarantining MUST flip the parent's handle
     to QUARANTINED too. Calling ``authorize_action`` on the parent
     after the child's quarantine raises :class:`AgentQuarantinedError`
-    without round-tripping to wl-apdp.
+    without round-tripping to the server.
 
     This is the "bag the agent, not the goal" invariant — one
     misbehaving goal taints the whole agent.
@@ -543,7 +541,7 @@ async def test_execution_quarantined_event_is_emitted(
     assert payload["reason"].startswith("tool_diversity exceeded")
     assert len(payload["contributing_features"]) == 3
     assert payload["contributing_features"][0]["name"] == "tool_diversity"
-    # Wire contract (wl-lineage `ExecutionEvent`): every event carries a
+    # Wire contract (the event schema `ExecutionEvent`): every event carries a
     # timestamp, and `model_version` is either a real value or ABSENT —
     # never an empty string, which the ingest rejected (422) and dropped.
     assert ev["timestamp"].endswith("Z")
@@ -630,7 +628,7 @@ async def test_conformance_invariant_function_smoke() -> None:
 
 
 def test_quarantined_payload_schema_model_version_optional_never_empty() -> None:
-    """Mirror of the wl-lineage wire contract: ``model_version`` is optional
+    """Mirror of the event schema wire contract: ``model_version`` is optional
     (a structural Cedar quarantine has no IF model) but an empty string is
     not a model version."""
     from watchlight_core.events_schema import ExecutionQuarantinedPayload

@@ -116,7 +116,7 @@ def _falls_through_plugin_cls() -> type:
     to catch."""
 
     class FallthroughHandle(BaseRunHandle):
-        """Override authorize_action so it ALWAYS round-trips to APDP
+        """Override authorize_action so it ALWAYS round-trips to the server
         and never raises AgentQuarantinedError. This is the bug shape
         a future engineer might introduce by accidentally bypassing
         the BaseRunHandle short-circuit path."""
@@ -131,7 +131,7 @@ def _falls_through_plugin_cls() -> type:
             intent: Optional[Dict[str, Any]] = None,
             context: Optional[Dict[str, Any]] = None,
         ) -> bool:
-            # Direct APDP call, no short-circuit.
+            # Direct server call, no short-circuit.
             await self._plugin.apdp.authorize(
                 principal=f'Agent::"{self.agent_uuid}"',
                 action=f'Action::"{action}"',
@@ -333,7 +333,7 @@ async def test_synthetic_lifecycle_includes_quarantine_path() -> None:
     """Invariant #11's lifecycle helper MUST drive the plugin through
     the full Quarantine sequence: open a handle, first authorize
     triggers Quarantine (raises + state transitions), subsequent
-    authorize calls short-circuit (no APDP round-trip), spawn_subagent
+    authorize calls short-circuit (no server round-trip), spawn_subagent
     on a quarantined parent raises.
 
     This is the contract the harness wires into the runner — if the

@@ -75,7 +75,7 @@ class TestLineageInvariant:
                 root_execution_id="exec_root",
             ),
         ]
-        # No agent_spawn_observed → invariant 9 passes vacuously.
+        # No sub-agent spawn event → invariant 9 passes vacuously.
         _assert_subagent_lineage_continuity(events)
 
     def test_passes_at_depth_1_when_child_carries_root_and_parent(self):

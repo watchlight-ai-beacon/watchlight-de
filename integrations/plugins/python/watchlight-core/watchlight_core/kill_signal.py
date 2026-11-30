@@ -4,7 +4,7 @@ This module is the Python sibling of `kill-signal.ts`. Plugins embed
 [`InterceptorKillRegistry`][watchlight_core.kill_signal.InterceptorKillRegistry]
 in their HTTP interceptor (the local CONNECT sidecar in
 `connect_proxy.py` for the framework plugins; httpx-mounted clients
-for direct integrations) so the operator-triggered (or APDP-triggered)
+for direct integrations) so the operator-triggered (or server-triggered)
 quarantine can interrupt in-flight LLM calls within ~2 seconds.
 
 # Protocol
@@ -53,6 +53,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
+from . import _wire
 from .log import get_logger
 
 logger = get_logger("watchlight_core.kill_signal")
@@ -102,14 +103,13 @@ LLM_CALL_INTERRUPTED_REASON_SEVER_SUBTREE: str = "sever_subtree"
 #: (durable, liftable agent bag), ``policy_terminate`` (single-run
 #: kill), and ``sever_subtree`` (multi-agent tree collapse): a revoke
 #: is TERMINAL for the agent's identity — every subsequent authorize is
-#: denied by wl-apdp's pre-Cedar trust gate until an operator
+#: denied by the server's pre-Cedar trust gate until an operator
 #: re-trusts. Locked in lockstep across the Rust, TS, and Python lanes.
 LLM_CALL_INTERRUPTED_REASON_REVOKE: str = "revoke"
 
-#: Disposition strings — closed set. Match the Rust serde
-#: discriminator.
+#: Disposition strings — closed set. Match the event schema.
 #:
-#: ``proxy_hard_kill`` is a POSITIVE ASSERTION that wl-proxy tore the
+#: ``proxy_hard_kill`` is a POSITIVE ASSERTION that the Watchlight proxy tore the
 #: upstream socket down. It MUST only be stamped when the kill
 #: endpoint CONFIRMED containment. Anything weaker — escalation
 #: skipped, transport failure, or the endpoint reporting that nothing
@@ -160,8 +160,8 @@ ESCALATIONS: tuple[str, ...] = (
     ESCALATION_CONFIRMED,
 )
 
-#: Wire strings returned by wl-proxy's ``/internal/v1/connect/kill``
-#: endpoint (``KillResult::status_str`` on the Rust side). Kept here so
+#: Wire strings returned by the Watchlight proxy's kill
+#: endpoint. Kept here so
 #: the mapping from proxy answer → escalation token is one documented
 #: function rather than scattered string comparisons.
 KILL_ENDPOINT_STATUS_KILLED: str = "killed"
@@ -170,7 +170,7 @@ KILL_ENDPOINT_STATUS_UNKNOWN: str = "unknown"
 
 
 def classify_kill_endpoint_status(status: Optional[str]) -> str:
-    """Map a wl-proxy kill-endpoint ``status`` to an escalation token.
+    """Map a Watchlight proxy kill-endpoint ``status`` to an escalation token.
 
     ``killed`` and ``already_dead`` both mean the tunnel is not live —
     containment is a fact, so both are ``confirmed``. ``unknown`` means
@@ -307,7 +307,7 @@ class LlmCallInterruptedPayload:
             )
 
     def to_dict(self) -> dict[str, Any]:
-        """Wire shape — matches the Rust serde output exactly."""
+        """Wire shape — matches the event schema exactly."""
         return {
             "method": self.method,
             "host": self.host,
@@ -684,14 +684,14 @@ class InterceptorKillRegistry:
 def httpx_hard_kill_escalator(
     proxy_url: str, internal_token: str, *, timeout_s: float = 5.0
 ) -> HardKillEscalator:
-    """Build a hard-kill escalator that POSTs to wl-proxy via httpx.
+    """Build a hard-kill escalator that POSTs to the Watchlight proxy via httpx.
 
     Pulled into the SDK rather than per-plugin so the wire format
     (URL shape, auth header, JSON body) is consistent across every
-    framework lane. ``timeout_s`` defaults to 5s so a hung wl-proxy
+    framework lane. ``timeout_s`` defaults to 5s so a hung Watchlight proxy
     can't pin the asyncio event loop forever.
 
-    ``proxy_url`` MUST point at the wl-proxy admin port (default
+    ``proxy_url`` MUST point at the Watchlight proxy admin port (default
     ``http://localhost:8078``); ``internal_token`` MUST match
     ``WL_PROXY_INTERNAL_TOKEN``.
 
@@ -706,8 +706,8 @@ def httpx_hard_kill_escalator(
     base = proxy_url.rstrip("/")
 
     async def escalator(session_id: str, reason: str) -> str:
-        url = f"{base}/internal/v1/connect/kill"
-        # trust_env=False: the internal token goes straight to wl-proxy's
+        url = f"{base}{_wire.ROUTE_PROXY_KILL}"
+        # trust_env=False: the internal token goes straight to the Watchlight proxy's
         # admin port, never through the CONNECT sidecar named by HTTPS_PROXY.
         async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
             res = await client.post(
@@ -719,7 +719,7 @@ def httpx_hard_kill_escalator(
             if res.status_code >= 400:
                 # Raising is the contract for `failed`.
                 raise RuntimeError(
-                    f"wl-proxy kill endpoint returned {res.status_code}"
+                    f"the Watchlight proxy kill endpoint returned {res.status_code}"
                 )
             try:
                 body = res.json()

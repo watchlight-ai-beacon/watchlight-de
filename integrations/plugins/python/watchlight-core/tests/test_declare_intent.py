@@ -21,7 +21,7 @@ implementation guide lists (in order):
 6. ``subsequent_authorize_action_after_declare_intent_carries_declared_intent``
    — load-bearing integration: after ``declare_intent`` is processed,
    the next ``authorize_action`` call auto-injects
-   ``intent={"objective": <stored>}`` into the APDP request body, which
+   ``intent={"objective": <stored>}`` into the server request body, which
    the Cedar projection treats as ``provenance: "declared"``.
 
 The 6th test is the proof that the declare-intent gate closes end-to-end.
@@ -64,7 +64,7 @@ def test_tool_definition_carries_canonical_name():
 
 
 def test_tool_definition_requires_objective_and_category():
-    """``objective`` and ``category`` are both required: wl-apdp's intent
+    """``objective`` and ``category`` are both required: the server's intent
     is typed and answers a category-less intent with 422, so an LLM that
     omits either gets a tool-shape validation error from the framework
     before the call ever reaches the plugin."""
@@ -358,7 +358,7 @@ def test_record_declared_intent_without_a_category_raises(handle):
 async def test_authorize_action_without_declared_intent_carries_no_intent(
     plugin, handle
 ):
-    """Pre-declare baseline: the APDP request body has no ``intent``
+    """Pre-declare baseline: the server request body has no ``intent``
     field, so the Cedar projection falls through to ``provenance:
     "absent"`` — the greenfield-Custodial gate would fire."""
     plugin.apdp.authorize.return_value = {"decision": "Allow"}
@@ -374,7 +374,7 @@ async def test_subsequent_authorize_action_after_declare_intent_carries_declared
     """LOAD-BEARING INTEGRATION TEST.
 
     After the synthetic tool fires, the next ``authorize_action`` MUST
-    auto-inject ``intent={"objective": "<stored>"}`` into the APDP
+    auto-inject ``intent={"objective": "<stored>"}`` into the server
     request body. The Cedar context projection
     (`compute_execution_intent_projection`) reads
     ``request.intent.objective`` and stamps the
@@ -382,7 +382,7 @@ async def test_subsequent_authorize_action_after_declare_intent_carries_declared
     which clears the greenfield-Custodial Cedar gate.
 
     This test proves the declare-intent gate closes end-to-end by
-    asserting the exact wire shape APDP receives on the authorize
+    asserting the exact wire shape the server receives on the authorize
     request body.
     """
     # Step 1 — agent calls watchlight.declare_intent("audit Q3 invoices").
@@ -395,7 +395,7 @@ async def test_subsequent_authorize_action_after_declare_intent_carries_declared
     plugin.apdp.authorize.return_value = {"decision": "Allow"}
     await handle.authorize_action("read", "Document::ledger")
 
-    # Step 3 — verify the APDP request body carries the declared
+    # Step 3 — verify the server request body carries the declared
     # intent. This is the wire shape `compute_execution_intent_projection`
     # treats as Declared.
     call_kwargs = plugin.apdp.authorize.call_args.kwargs
@@ -489,13 +489,13 @@ async def test_synthetic_tool_call_bypasses_authorize_predicate(plugin, handle):
     assert is_declare_intent_tool_call(real) is False
 
     # Confirm that the synthetic short-circuit path mutates the handle
-    # without ever touching APDP authorize.
+    # without ever touching the server authorize.
     handle_declare_intent_call(handle, synthetic["arguments"])
     plugin.apdp.authorize.assert_not_called()
     assert handle.declared_intent_provenance == IntentProvenance.DECLARED
 
 
-# ─── Typed intent: wl-apdp requires objective AND category ─────────────
+# ─── Typed intent: the server requires objective AND category ─────────────
 
 
 def test_a_declare_without_a_category_is_rejected(handle):
@@ -552,7 +552,7 @@ async def test_an_objective_only_declare_sends_no_intent(plugin, handle):
 )
 async def test_a_malformed_caller_intent_is_refused_never_dropped(plugin, handle, intent):
     """Nothing typed can be built: refused locally, before any request.
-    Sending NO intent in its place would make wl-apdp skip intent
+    Sending NO intent in its place would make the server skip intent
     validation, including its approval gates."""
     result = await handle.authorize_action_detailed("read", "Document::x", intent=intent)
     assert result.is_deny()

@@ -7,7 +7,7 @@ Two layers of coverage:
 2. **End-to-end BaseRunHandle lifecycle** — covers the lifecycle the
    LangGraph and Bedrock plugins delegate to ``BaseRunHandle``.
 
-Tests mock the ``ApdpClient`` rather than running a real APDP — same
+Tests mock the ``ApdpClient`` rather than running a server — same
 pattern as the per-plugin suites — so the test surface stays narrow
 and deterministic.
 """
@@ -440,7 +440,7 @@ async def test_authorize_action_deny_increments_denied(plugin, handle):
 
 @pytest.mark.asyncio
 async def test_authorize_action_forwards_caller_context(plugin, handle):
-    """Caller-supplied context must reach APDP so Cedar policies can gate
+    """Caller-supplied context must reach the server so Cedar policies can gate
     on ``intent_category`` / ``goal_action_count`` / etc. Plugin's
     ``tenant_id`` must remain authoritative regardless of what the caller
     passes."""
@@ -550,7 +550,7 @@ async def test_publish_events_empty_batch_skips_network():
 
 
 def _publish_events_client_with_status(status_code, body=None):
-    """Build an ApdpClient whose /v1/events POST returns `status_code`.
+    """Build an ApdpClient whose event publish returns `status_code`.
 
     Bypasses the /health probe + lazy client creation so the test
     exercises only `publish_events`' status handling.
@@ -578,18 +578,18 @@ def _publish_events_client_with_status(status_code, body=None):
 
 @pytest.mark.asyncio
 async def test_publish_events_accepts_202():
-    """APDP `/v1/events` returns 202 Accepted under the CQRS thin
-    pass-through (events emitted to NATS asynchronously). A correct,
+    """The events endpoint returns 202 Accepted (events are processed
+    asynchronously). A correct,
     accepted publish MUST be reported as success — not misread as a
     rejection. Regression for the demo break where 202 surfaced as
-    `WatchlightError: APDP rejected publish_observation`."""
+    `WatchlightError: the server rejected publish_observation`."""
     client = _publish_events_client_with_status(202, {"accepted": 1, "event_ids": ["evt_x"]})
     assert await client.publish_events(register_test_run(client, "sst_test"), [{"event_id": "evt_x"}]) is True
 
 
 @pytest.mark.asyncio
 async def test_publish_events_accepts_200_for_backcompat():
-    """Older APDP builds returned 200; still accepted."""
+    """Older server builds returned 200; still accepted."""
     client = _publish_events_client_with_status(200, {"accepted": 1})
     assert await client.publish_events(register_test_run(client, "sst_test"), [{"event_id": "evt_x"}]) is True
 
@@ -597,7 +597,8 @@ async def test_publish_events_accepts_200_for_backcompat():
 @pytest.mark.asyncio
 async def test_publish_events_rejects_non_2xx():
     """A genuine server error (5xx) is still reported as a failed
-    publish so the fail-open lineage path can log + drop it."""
+    publish. A failed report never stops the run: the caller logs it
+    and carries on."""
     client = _publish_events_client_with_status(500, {})
     assert await client.publish_events(register_test_run(client, "sst_test"), [{"event_id": "evt_x"}]) is False
 
@@ -623,7 +624,7 @@ async def test_preflight_resource_type_passes_through(plugin, handle):
 async def test_authorize_passes_session_id_and_principal(plugin, handle):
     """The base authorize call must wire the session_id and the DEFAULT
     Cedar principal correctly — a regression here would silently break
-    plan-conformance enforcement at the APDP edge.
+    plan-conformance enforcement at the server edge.
 
     This backend declares nothing, so it gets the HISTORICAL wrapping —
     the shape every networked, mock and third-party backend still sees.
@@ -701,9 +702,8 @@ def test_channel_guard_accepts_https_to_remote():
 
 def test_channel_guard_allow_plaintext_env_var_bypasses_check(monkeypatch):
     """``WATCHLIGHT_APDP_ALLOW_PLAINTEXT=true`` is the operator-explicit
-    opt-out for compose / sidecar topologies where the APDP host is
-    only reachable on a private bridge. Mirrors
-    ``WL_LINEAGE_ALLOW_PLAINTEXT_NATS`` in wl-lineage."""
+    opt-out for compose / sidecar topologies where the server host is
+    only reachable on a private bridge."""
     monkeypatch.setenv("WATCHLIGHT_APDP_ALLOW_PLAINTEXT", "true")
     # No exception expected — the docker-bridge hostname would
     # otherwise be rejected as non-loopback.
@@ -777,7 +777,7 @@ def test_credential_does_not_emit_deprecation_warning():
 
 def test_plugin_credential_attaches_no_identity_headers():
     """Plugin credentials emit Authorization + X-Wl-Credential-Kind
-    only. No X-Wl-Tenant-Id (or any other identity header): wl-apdp
+    only. No X-Wl-Tenant-Id (or any other identity header): the server
     takes the tenant from the verified credential, never from a header
     the client sets."""
     from watchlight_core import PluginCredential
@@ -849,7 +849,7 @@ def test_https_client_uses_tls_13_minimum_by_default():
 
 
 def test_https_client_honors_tls_12_override():
-    """Customers with legacy APDP infra can pin TLS 1.2 minimum.
+    """Customers with legacy server infra can pin TLS 1.2 minimum.
     The override must round-trip onto the SSL context."""
     import ssl
 
@@ -1392,7 +1392,7 @@ async def test_probe_failure_propagates_through_authorize():
 
 @pytest.mark.asyncio
 async def test_probe_handles_non_json_200():
-    """Older APDP versions returned 'OK' as plain text. A 200 with a
+    """Older server versions returned 'OK' as plain text. A 200 with a
     non-JSON body must still count as a successful probe — empty
     payload, but probed=True."""
     from unittest.mock import AsyncMock, MagicMock
@@ -1416,7 +1416,7 @@ async def test_probe_handles_non_json_200():
 
 
 def test_parse_proxy_token_fields_extracts_token_and_expiry():
-    """wl-apdp populates top-level ``proxy_token`` +
+    """The server populates top-level ``proxy_token`` +
     ``proxy_token_expires_at`` on the /sessions response when
     WL_PROXY_TOKEN_AUDIENCE is configured. The SDK helper must
     surface both."""
@@ -1435,7 +1435,7 @@ def test_parse_proxy_token_fields_extracts_token_and_expiry():
 
 
 def test_parse_proxy_token_fields_returns_none_when_absent():
-    """Non-CONNECT deployments don't run wl-proxy and APDP omits
+    """Non-CONNECT deployments don't run the Watchlight proxy and the server omits
     both fields. The helper must NOT crash the session create."""
     response = {"session": {"id": "ses_test"}, "session_token": "..."}
     token, expires_at = _parse_proxy_token_fields(response)
@@ -1460,7 +1460,7 @@ def test_parse_proxy_token_fields_handles_malformed_expiry_gracefully():
 def test_parse_proxy_token_fields_handles_empty_token():
     """Treat empty string as absent — issuer sometimes returns ``""``
     on a degraded path; surfacing it would make plugins attach
-    ``Proxy-Authorization: Bearer `` which wl-proxy rejects as
+    ``Proxy-Authorization: Bearer `` which the Watchlight proxy rejects as
     malformed anyway."""
     response = {
         "session": {"id": "ses_test"},
@@ -1693,7 +1693,7 @@ def _manifest_client_failing(status_code: int):
 
 @pytest.mark.asyncio
 async def test_get_manifest_unresolved_goal_is_quiet(caplog):
-    """A run under a goal wl-apdp does not know gets a 200 with an
+    """A run under a goal the server does not know gets a 200 with an
     empty goal section and ``unresolved_goal_id`` set. That is the
     documented empty manifest: returned as-is, and NOT a warning."""
     import logging

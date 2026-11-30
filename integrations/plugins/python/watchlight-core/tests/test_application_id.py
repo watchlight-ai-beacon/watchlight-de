@@ -5,7 +5,7 @@ the ``WATCHLIGHT_APPLICATION_ID`` env var through this helper, so the
 rules below hold at every entry point: ``None`` / empty / whitespace
 mean unset, surrounding whitespace is trimmed, and a value that is not
 a UUID is refused with ``ValueError`` before anything reaches the wire.
-It is a format check only; wl-apdp stays the authority on membership.
+It is a format check only; the server stays the authority on membership.
 """
 
 from __future__ import annotations

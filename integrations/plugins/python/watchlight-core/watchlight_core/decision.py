@@ -2,7 +2,7 @@
 
 This module is the SDK's load-bearing type surface. It exists so that:
 
-1.  A Quarantine response from wl-apdp (wire shape: ``decision``
+1.  A Quarantine response from the server (wire shape: ``decision``
     field ``"Quarantine"`` + ``details.quarantine`` payload) is
     deserialised into a typed :class:`QuarantineDecision` rather than
     a free-form dict that plugin authors have to introspect.
@@ -39,10 +39,10 @@ The wire contract:
       }
     }
 
-The SDK does the typing on the client side because wl-apdp's
+The SDK does the typing on the client side because the server's
 ``AuthorizationResponse`` (deliberately) keeps ``details`` as a
-free-form ``serde_json::Value`` so the payload shape can evolve
-without forcing a wl-apdp release on every plugin tweak.
+free-form JSON value so the payload shape can evolve
+without forcing a server release on every plugin tweak.
 
 Compat note — the Quarantine decision is a newer addition. Customer
 agent code that catches plugin authorize results today MUST now also
@@ -94,18 +94,18 @@ class RunHandleState(str, Enum):
     The state machine is intentionally narrow:
 
     - ``ACTIVE`` — normal operation, ``authorize_action`` round-trips
-      to wl-apdp.
-    - ``QUARANTINED`` — wl-apdp returned ``Quarantine`` (or a parent
+      to the server.
+    - ``QUARANTINED`` — the server returned ``Quarantine`` (or a parent
       handle propagated quarantine down via ``spawn_subagent``).
       Every ``authorize_action`` / ``spawn_subagent`` call SHORT-
       CIRCUITS — it raises :class:`AgentQuarantinedError`
-      immediately, WITHOUT round-tripping to wl-apdp. Recovery is
+      immediately, WITHOUT round-tripping to the server. Recovery is
       operator-driven via the Lift quarantine dashboard endpoint;
       the SDK has no in-process recovery path.
     - ``COMPLETED`` — the handle has been closed via ``complete()``
       or ``terminate()``. Calls on a completed handle are idempotent
       no-ops.
-    - ``SEVERED`` — wl-apdp returned ``SeverSubtree`` and this handle
+    - ``SEVERED`` — the server returned ``SeverSubtree`` and this handle
       is a node in the collapsed sub-agent spawn tree (the root that
       received the decision, OR a descendant severed transitively by
       the depth-first walk). Like ``COMPLETED`` this is a TERMINAL
@@ -162,7 +162,7 @@ class Observation(BaseModel):
     (``@enforcement_effect("observe")``).
 
     Observe is on the ALLOW-DOWNGRADE axis: when it is the SOLE reason a
-    Cedar Deny was reached, wl-apdp DOWNGRADES the decision to ``Allow``
+    Cedar Deny was reached, the server DOWNGRADES the decision to ``Allow``
     (monitor / shadow mode — the action proceeds) and records this "this
     policy WOULD have denied" signal. Crucially the observation is ALSO
     recorded when a co-occurring HARD forbid kept the deny (the fail-closed
@@ -186,7 +186,7 @@ class Attenuation(BaseModel):
     effect (``@enforcement_effect("attenuate")``).
 
     Attenuate is on the ALLOW-DOWNGRADE axis: when it is the SOLE reason a
-    Cedar Deny was reached, wl-apdp DOWNGRADES the decision to ``Allow``
+    Cedar Deny was reached, the server DOWNGRADES the decision to ``Allow``
     (the action proceeds) AND durably NARROWS the run's sub-agent RunHandle
     scope to a strict subset for the rest of the execution. Every
     SUBSEQUENT authorize is then enforced against the tighter grant by the
@@ -246,7 +246,7 @@ class _EscalationCarrier(BaseModel):
 
 
 class AllowDecision(_EscalationCarrier):
-    """The action is permitted. Mirrors wl-apdp's ``"Allow"``."""
+    """The action is permitted. Mirrors the server's ``"Allow"``."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -255,7 +255,7 @@ class AllowDecision(_EscalationCarrier):
 
 
 class DenyDecision(_EscalationCarrier):
-    """The action is denied. Mirrors wl-apdp's ``"Deny"`` (without an
+    """The action is denied. Mirrors the server's ``"Deny"`` (without an
     approval-request id).
     """
 
@@ -268,7 +268,7 @@ class DenyDecision(_EscalationCarrier):
 class NeedsApprovalDecision(_EscalationCarrier):
     """Human approval is required before the action can proceed.
 
-    Mirrors wl-apdp's ``"Deny"`` + ``details.escalation_required`` +
+    Mirrors the server's ``"Deny"`` + ``details.escalation_required`` +
     ``details.approval_request_id``. The SDK collapses this case into
     a distinct variant so plugin authors can branch on it explicitly.
     """
@@ -282,10 +282,10 @@ class NeedsApprovalDecision(_EscalationCarrier):
 
 class QuarantineDecision(_EscalationCarrier):
     """The agent has been quarantined — every subsequent action is
-    denied without wl-apdp round-trip until an operator lifts the
+    denied without the server round-trip until an operator lifts the
     quarantine.
 
-    Mirrors wl-apdp's ``"Quarantine"`` decision (wire format).
+    Mirrors the server's ``"Quarantine"`` decision (wire format).
     Carries enough context that the plugin can:
 
     - Construct :class:`AgentQuarantinedError` with the full anomaly
@@ -309,7 +309,7 @@ class TerminateDecision(_EscalationCarrier):
     """The current run/execution is terminated by a policy-driven
     ``Terminate`` enforcement effect.
 
-    Mirrors wl-apdp's ``"Terminate"`` decision (a halt/contain
+    Mirrors the server's ``"Terminate"`` decision (a halt/contain
     enforcement effect).
     Terminate ends the CURRENT run — the in-flight LLM call is aborted
     via the kill signal (``reason=policy_terminate``) and the session
@@ -355,7 +355,7 @@ class SeverSubtreeDecision(_EscalationCarrier):
     policy-driven ``SeverSubtree`` enforcement effect — multi-agent
     containment.
 
-    Mirrors wl-apdp's ``"SeverSubtree"`` decision (a halt/contain
+    Mirrors the server's ``"SeverSubtree"`` decision (a halt/contain
     enforcement effect).
     SeverSubtree is the THIRD rung of the halt/contain severity ladder
     (ordinal 3 — above Quarantine): it collapses the whole in-process
@@ -367,8 +367,8 @@ class SeverSubtreeDecision(_EscalationCarrier):
 
     Like Terminate — and UNLIKE Quarantine — the agent is **not**
     bagged: there is NO durable state, and a fresh ``start_run``
-    re-spawns a clean tree. wl-apdp performs zero durable writes
-    (CQRS-neutral) and does NOT itself hold the runtime spawn tree —
+    re-spawns a clean tree. The server performs zero durable writes
+    and does NOT itself hold the runtime spawn tree —
     it emits only the decision + a structured governance/audit event;
     the tree traversal + kill is SDK-owned.
 
@@ -407,18 +407,18 @@ class RevokeDecision(_EscalationCarrier):
     ``Revoke`` enforcement effect — the terminal, most-severe verb on
     the halt/contain severity ladder (ordinal 4).
 
-    Mirrors wl-apdp's ``"Revoke"`` decision (a halt/contain
+    Mirrors the server's ``"Revoke"`` decision (a halt/contain
     enforcement effect).
     On receiving it, the SDK ends the current run — the in-flight LLM
     call is aborted via the kill signal (``reason=revoke``) — and
     surfaces :class:`AgentRevokedError`.
 
-    **Durable + CQRS.** UNLIKE Terminate / SeverSubtree (ephemeral) and
-    Quarantine (durable in wl-apdp's anomaly store), a Revoke's durable
-    state lives in **wl-registry** (`identity.agents.trust_state`), which
-    it is the sole writer of. wl-apdp EMITS an ``agent.trust.revoke``
-    event; wl-registry sets ``trust_state=Revoked``. Thereafter EVERY
-    subsequent authorize for the agent is denied by wl-apdp's pre-Cedar
+    **Durable.** UNLIKE Terminate / SeverSubtree (ephemeral) and
+    Quarantine (durable in the server's anomaly store), a Revoke's durable
+    state lives in the agent registry, which
+    it is the sole writer of. The server EMITS an ``agent.trust.revoke``
+    event; the agent registry sets ``trust_state=Revoked``. Thereafter EVERY
+    subsequent authorize for the agent is denied by the server's pre-Cedar
     trust gate — across every goal, across process restarts — until an
     operator explicitly re-trusts. The SDK therefore needs **no durable
     local state**: the deny is enforced server-side by the durable trust
@@ -485,13 +485,13 @@ def parse_authorization_decision(
     SeverSubtreeDecision,
     RevokeDecision,
 ]:
-    """Parse a wl-apdp ``/v1/authorize`` response into a typed decision.
+    """Parse a server authorize response into a typed decision.
 
-    Tolerates the three legacy shapes wl-apdp has emitted historically
+    Tolerates the three legacy shapes the server has emitted historically
     (Allow / Deny / needs_approval), the Quarantine shape, and
     the enforcement-effect Terminate shape.
 
-    Decision precedence (the same wl-apdp would apply):
+    Decision precedence (the same the server would apply):
 
     1.  ``decision`` field == ``"Quarantine"`` (case-insensitive)
         → :class:`QuarantineDecision`. Reads from
@@ -513,18 +513,18 @@ def parse_authorization_decision(
         unknown decisions are treated as Deny, never silently allowed).
 
     The Terminate path — like Quarantine — is NEVER reached unless
-    wl-apdp explicitly emits ``decision: "Terminate"`` (which it only
+    the server explicitly emits ``decision: "Terminate"`` (which it only
     does when a Cedar policy carrying
     ``@enforcement_effect("terminate")`` determines the decision). We
     do NOT promote a Deny + ``details.enforcement`` to Terminate; the
     top-level ``decision`` discriminator is authoritative and a
-    misconfigured wl-apdp cannot accidentally trip the kill signal.
+    misconfigured server cannot accidentally trip the kill signal.
 
-    The Quarantine path is NEVER reached unless wl-apdp explicitly
+    The Quarantine path is NEVER reached unless the server explicitly
     emits ``decision: "Quarantine"`` — which it only does when a
     Cedar forbid policy on the quarantine signature matches. We
     do NOT promote a Deny + ``details.quarantine`` to Quarantine
-    (that would let a misconfigured wl-apdp accidentally trip the
+    (that would let a misconfigured server accidentally trip the
     kill switch).
 
     Raises :class:`pydantic.ValidationError` if the Quarantine
@@ -725,15 +725,15 @@ def _resolve_decision_variant(
 
     # ── SeverSubtree (enforcement-effect wire) ──
     #
-    # Never reached unless wl-apdp explicitly emits
+    # Never reached unless the server explicitly emits
     # ``decision: "SeverSubtree"`` (only when a Cedar forbid carrying
     # ``@enforcement_effect("sever_subtree")`` determines the decision).
     # We do NOT promote a Deny + ``details.enforcement`` to
     # SeverSubtree — the top-level ``decision`` discriminator is
-    # authoritative, so a misconfigured wl-apdp cannot accidentally
+    # authoritative, so a misconfigured server cannot accidentally
     # collapse a spawn tree.
     #
-    # wl-apdp emits the CamelCase decision string ``"SeverSubtree"``
+    # The server emits the CamelCase decision string ``"SeverSubtree"``
     # (mirroring ``"Terminate"`` / ``"Quarantine"``); lowercased that is
     # ``"seversubtree"`` (no underscore). Accept the snake_case form too
     # for robustness against any wire draft that emits it.
@@ -758,12 +758,12 @@ def _resolve_decision_variant(
 
     # ── Revoke (enforcement-effect wire) ──
     #
-    # Never reached unless wl-apdp explicitly emits ``decision:
+    # Never reached unless the server explicitly emits ``decision:
     # "Revoke"`` (only when a Cedar forbid carrying
     # ``@enforcement_effect("revoke")`` determines the decision). We do
     # NOT promote a Deny + ``details.enforcement`` to Revoke — the
     # top-level ``decision`` discriminator is authoritative, so a
-    # misconfigured wl-apdp cannot accidentally withdraw an agent's
+    # misconfigured server cannot accidentally withdraw an agent's
     # identity trust.
     if decision_lower == "revoke":
         enforcement = details.get("enforcement") or {}
@@ -811,7 +811,7 @@ def _resolve_decision_variant(
 
 class AgentQuarantinedError(Exception):
     """Raised when ``authorize_action`` (or ``spawn_subagent``) is
-    called on a quarantined run handle, or when wl-apdp returns a
+    called on a quarantined run handle, or when the server returns a
     Quarantine decision in response to ``authorize_action``.
 
     Carries the full anomaly attribution so the customer's
@@ -879,7 +879,7 @@ class AgentQuarantinedError(Exception):
 
 
 class ExecutionTerminatedError(Exception):
-    """Raised when wl-apdp returns a ``Terminate`` enforcement effect in
+    """Raised when the server returns a ``Terminate`` enforcement effect in
     response to ``authorize_action`` — the current run/execution is
     ended immediately.
 
@@ -919,7 +919,7 @@ class ExecutionTerminatedError(Exception):
         reason: Operator-readable summary (bounded to
             :data:`REASON_MAX_BYTES`).
         policy_id: Cedar policy id of the ``@enforcement_effect("terminate")``
-            policy that fired, or ``None`` if wl-apdp did not surface
+            policy that fired, or ``None`` if the server did not surface
             one.
     """
 
@@ -958,7 +958,7 @@ class ExecutionTerminatedError(Exception):
 
 
 class SubtreeSeveredError(Exception):
-    """Raised when wl-apdp returns a ``SeverSubtree`` enforcement effect
+    """Raised when the server returns a ``SeverSubtree`` enforcement effect
     in response to ``authorize_action`` — the sub-agent spawn TREE
     rooted at this agent is collapsed (multi-agent containment).
 
@@ -1000,7 +1000,7 @@ class SubtreeSeveredError(Exception):
             :data:`REASON_MAX_BYTES`).
         policy_id: Cedar policy id of the
             ``@enforcement_effect("sever_subtree")`` policy that fired,
-            or ``None`` if wl-apdp did not surface one.
+            or ``None`` if the server did not surface one.
         descendants_severed: Count of descendant RunHandles the
             depth-first walk severed (excludes the root that received
             the decision). ``0`` when the offending agent had no live
@@ -1056,7 +1056,7 @@ class SubtreeSeveredError(Exception):
 
 
 class AgentRevokedError(Exception):
-    """Raised when wl-apdp returns a ``Revoke`` enforcement effect in
+    """Raised when the server returns a ``Revoke`` enforcement effect in
     response to ``authorize_action`` — the agent's identity TRUST is
     withdrawn (the terminal, most-severe verb on the halt/contain
     severity ladder, ordinal 4).
@@ -1067,11 +1067,11 @@ class AgentRevokedError(Exception):
 
     **Durable server-side deny (no local state needed).** UNLIKE
     :class:`AgentQuarantinedError` (which the SDK short-circuits in
-    process via a durable-in-wl-apdp quarantine bag), a revoke's durable
-    state lives in **wl-registry** (`identity.agents.trust_state`).
-    wl-apdp EMITS an ``agent.trust.revoke`` event; wl-registry (the sole
+    process via a quarantine record the server keeps), a revoke's durable
+    state lives in the agent registry.
+    The server EMITS an ``agent.trust.revoke`` event; the agent registry (the sole
     writer of agent trust) sets
-    ``trust_state=Revoked``. Thereafter wl-apdp's pre-Cedar trust gate
+    ``trust_state=Revoked``. Thereafter the server's pre-Cedar trust gate
     denies EVERY subsequent authorize for the agent — across every goal,
     **across process restarts** — until an operator explicitly
     re-trusts. The SDK therefore does NOT need durable local state: a
@@ -1091,7 +1091,7 @@ class AgentRevokedError(Exception):
         reason: Operator-readable summary (bounded to
             :data:`REASON_MAX_BYTES`).
         policy_id: Cedar policy id of the ``@enforcement_effect("revoke")``
-            policy that fired, or ``None`` if wl-apdp did not surface one.
+            policy that fired, or ``None`` if the server did not surface one.
     """
 
     def __init__(self, reason: str, policy_id: Optional[str] = None) -> None:

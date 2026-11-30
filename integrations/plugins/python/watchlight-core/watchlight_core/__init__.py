@@ -2,7 +2,7 @@
 
 This package is the single source of truth for:
 
-- The HTTP wire format with WL-APDP (``ApdpClient``)
+- The HTTP wire format with the server (``ApdpClient``)
 - The plan-validation / preflight result wrappers
 - The plan-normalisation contract
 - The framework-agnostic ``GovernanceState`` shape rendered by the
@@ -374,7 +374,7 @@ __all__ = [
     # Sub-agent contextvar accessor
     "current_subagent_handle",
     # Lineage snapshot contextvar (introspection only; never sent as a
-    # header: wl-proxy takes identity from the verified proxy token).
+    # header: the Watchlight proxy takes identity from the verified proxy token).
     "HandleLineage",
     "current_handle_lineage",
     # Env

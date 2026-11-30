@@ -1,4 +1,4 @@
-"""Local sidecar CONNECT proxy for wl-proxy auth.
+"""Local sidecar CONNECT proxy for the Watchlight proxy auth.
 
 # What this module provides
 
@@ -6,7 +6,7 @@ A small async-IO HTTP CONNECT proxy that runs on `127.0.0.1:<dynamic>`
 in the customer's Python process. It accepts CONNECT requests from
 any HTTP client (httpx, requests, urllib3, aiohttp, openai-python,
 anthropic-python, boto3, …) that honors the standard `HTTPS_PROXY`
-env var, forwards them to wl-proxy with the session-scoped
+env var, forwards them to the Watchlight proxy with the session-scoped
 `Proxy-Authorization` header added, then relays the resulting TLS
 tunnel byte-for-byte.
 
@@ -33,7 +33,7 @@ Security model:
   responses with `405`.
 - The token is added to the upstream CONNECT only, NEVER to the
   upstream TLS tunnel body.
-- With an ``https://`` wl-proxy URL the sidecar -> wl-proxy hop is
+- With an ``https://`` Watchlight proxy URL the sidecar -> the Watchlight proxy hop is
   verified TLS, so the token never crosses the wire in cleartext.
   Plain ``http://`` is refused for a non-loopback host unless the
   operator sets ``WATCHLIGHT_PROXY_ALLOW_PLAINTEXT=true``.
@@ -44,7 +44,7 @@ Security model:
 Threat-model alignment:
 
 - **Header spoofing** — token is the session-scoped JWT from
-  wl-apdp; never user-controlled.
+  the server; never user-controlled.
 - **Audit log secret leakage** — NEVER log the raw token.
   Logs only "started: 127.0.0.1:<port> → <wl_proxy_url>".
 
@@ -101,6 +101,7 @@ import threading
 from typing import TYPE_CHECKING, Dict, Optional
 from urllib.parse import urlparse
 
+from . import _wire
 from .log import get_logger
 
 if TYPE_CHECKING:
@@ -115,23 +116,23 @@ _state: Optional["_SidecarState"] = None
 # Process-global handle lineage snapshot. ``BaseRunHandle.__aenter__``
 # writes it via :func:`set_active_handle_lineage`; it is kept for
 # introspection only. It is NEVER written to the wire: a run's identity
-# and lineage reach wl-proxy solely through the verified claims of the
+# and lineage reach the Watchlight proxy solely through the verified claims of the
 # proxy token, and the sidecar sends no ``X-Wl-*`` header.
 
 _handle_lineage_lock = threading.Lock()
 _active_handle_lineage: Optional["object"] = None  # HandleLineage; typed weak.
 
 # Default internal-host bypass list — hosts the customer's HTTP
-# libraries MUST reach directly, NEVER through wl-proxy.
+# libraries MUST reach directly, NEVER through the Watchlight proxy.
 #
 # Why this exists: the plugin installs a CONNECT-only sidecar that
-# routes outbound HTTPS via wl-proxy. But the customer's process
+# routes outbound HTTPS via the Watchlight proxy. But the customer's process
 # also makes plain-HTTP calls to inter-service Watchlight URLs
-# (e.g. ``http://wl-apdp:8081/agents/resolve``). Those calls would
+# (e.g. ``http://the server:8081/agents/resolve``). Those calls would
 # hit the sidecar as plain-HTTP forward-proxy requests, and the
 # sidecar responds 405 (CONNECT-only by design). The
 # result is a confusing failure where the customer-bound LLM call
-# works but the plugin's own APDP call breaks.
+# works but the plugin's own server call breaks.
 #
 # Fix: set ``NO_PROXY`` so the customer's HTTP libraries skip the
 # sidecar for these hosts. Every modern Python HTTP library
@@ -144,26 +145,14 @@ _active_handle_lineage: Optional["object"] = None  # HandleLineage; typed weak.
 # short bare-hostname entries below since those services are
 # typically reached via Docker / Kubernetes DNS, not a full
 # domain).
-_DEFAULT_INTERNAL_BYPASS_HOSTS: tuple[str, ...] = (
-    "wl-apdp",
-    "wl-registry",
-    "wl-execution-graph",
-    "wl-secrets-broker",
-    "wl-drift",
-    "wl-discover",
-    "wl-auth",
-    "wl-license",
-    "wl-guardrails",
-    "localhost",
-    "127.0.0.1",
-)
+_DEFAULT_INTERNAL_BYPASS_HOSTS: tuple[str, ...] = _wire.DEFAULT_BYPASS_HOSTS
 
 
-#: Operator opt-in for a plain ``http://`` wl-proxy URL to a non-loopback
+#: Operator opt-in for a plain ``http://`` Watchlight proxy URL to a non-loopback
 #: host (private bridge that never leaves the node). Mirrors
 #: ``WATCHLIGHT_APDP_ALLOW_PLAINTEXT`` on :class:`ApdpClient`.
 ENV_PROXY_ALLOW_PLAINTEXT = "WATCHLIGHT_PROXY_ALLOW_PLAINTEXT"
-#: PEM CA bundle used to verify an ``https://`` wl-proxy.
+#: PEM CA bundle used to verify an ``https://`` Watchlight proxy.
 ENV_PROXY_CA_CERT = "WATCHLIGHT_PROXY_CA_CERT"
 #: Operator override for the internal-host bypass list.
 ENV_PROXY_NO_PROXY = "WATCHLIGHT_PROXY_NO_PROXY"
@@ -236,7 +225,7 @@ def validate_proxy_channel(wl_proxy_url: str):
         return parsed
     if os.environ.get(ENV_PROXY_ALLOW_PLAINTEXT, "").strip().lower() in ("1", "true"):
         logger.warning(
-            "watchlight: wl-proxy URL uses plain http:// to non-loopback host %s "
+            "watchlight: the Watchlight proxy URL uses plain http:// to non-loopback host %s "
             "(%s=true); the proxy token crosses that link in cleartext. Never "
             "use this outside a private bridge that does not leave the node.",
             parsed.hostname,
@@ -244,7 +233,7 @@ def validate_proxy_channel(wl_proxy_url: str):
         )
         return parsed
     raise InsecureChannelError(
-        f"wl-proxy URL {wl_proxy_url!r} uses plain http:// to a non-loopback "
+        f"the Watchlight proxy URL {wl_proxy_url!r} uses plain http:// to a non-loopback "
         "host, which would send the proxy token in cleartext. Use https:// "
         f"(CA via {ENV_PROXY_CA_CERT}), a loopback host, or set "
         f"{ENV_PROXY_ALLOW_PLAINTEXT}=true for a private bridge."
@@ -279,7 +268,7 @@ def _resolve_bypass_hosts() -> tuple[str, ...]:
     if wild:
         raise GovernanceUnavailable(
             f"{ENV_PROXY_NO_PROXY} contains a wildcard entry ({', '.join(wild)}) "
-            "that would exempt all egress from wl-proxy. List the internal "
+            "that would exempt all egress from the Watchlight proxy. List the internal "
             "hosts explicitly."
         )
     return hosts
@@ -359,7 +348,7 @@ def merged_no_proxy(
     if dropped:
         logger.warning(
             "watchlight: ignoring wildcard NO_PROXY entr%s %s while egress "
-            "governance is installed: it would exempt all egress from wl-proxy. "
+            "governance is installed: it would exempt all egress from the Watchlight proxy. "
             "List the hosts to bypass explicitly.",
             "y" if len(dropped) == 1 else "ies",
             ", ".join(dropped),
@@ -371,7 +360,7 @@ def merged_no_proxy(
 
 
 def _build_proxy_ssl_context(ca_cert: Optional[str]) -> ssl.SSLContext:
-    """Verified TLS context for the sidecar -> wl-proxy hop (hostname
+    """Verified TLS context for the sidecar -> the Watchlight proxy hop (hostname
     checking on, TLS 1.2 minimum). ``ca_cert`` pins a private CA."""
     ctx = ssl.create_default_context(cafile=ca_cert or None)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -575,22 +564,22 @@ def install_connect_proxy(
     local port we bound to.
 
     Args:
-      wl_proxy_url: The wl-proxy CONNECT listener. ``https://`` does
-        verified TLS to wl-proxy (CA from ``ca_cert`` or
+      wl_proxy_url: The Watchlight proxy CONNECT listener. ``https://`` does
+        verified TLS to the Watchlight proxy (CA from ``ca_cert`` or
         ``WATCHLIGHT_PROXY_CA_CERT``, else the system store), so the
         token travels only inside TLS. ``http://`` is accepted only for
         a loopback host or with ``WATCHLIGHT_PROXY_ALLOW_PLAINTEXT=true``
         (:class:`InsecureChannelError` otherwise).
-      proxy_token: Session-scoped JWT from wl-apdp. Stamped onto
+      proxy_token: Session-scoped JWT from the server. Stamped onto
         every upstream CONNECT as ``Proxy-Authorization: Bearer ...``.
-      ca_cert: Optional PEM CA bundle for an ``https://`` wl-proxy.
+      ca_cert: Optional PEM CA bundle for an ``https://`` Watchlight proxy.
     """
     global _state, _atexit_registered
     from .errors import GovernanceUnavailable
 
     if not isinstance(proxy_token, str) or not proxy_token:
         raise GovernanceUnavailable(
-            "A wl-proxy URL is configured but no proxy token was issued for "
+            "A Watchlight proxy URL is configured but no proxy token was issued for "
             "this run; refusing to run with ungoverned egress."
         )
 
@@ -607,7 +596,7 @@ def install_connect_proxy(
             )
         except (OSError, ssl.SSLError) as exc:
             raise GovernanceUnavailable(
-                f"cannot build the TLS context for wl-proxy: {type(exc).__name__}"
+                f"cannot build the TLS context for the Watchlight proxy: {type(exc).__name__}"
             ) from exc
     bypass_hosts = _resolve_bypass_hosts()
 
@@ -795,9 +784,9 @@ def _make_client_handler(
                 await client_writer.drain()
                 return
 
-            # Open the upstream connection to wl-proxy.
+            # Open the upstream connection to the Watchlight proxy.
             try:
-                # With an https:// wl-proxy URL the hop is verified TLS
+                # With an https:// Watchlight proxy URL the hop is verified TLS
                 # (hostname + chain); a failed handshake raises here,
                 # BEFORE the token is ever written.
                 if ssl_ctx is not None:
@@ -813,7 +802,7 @@ def _make_client_handler(
                         wl_proxy_host, wl_proxy_port
                     )
             except (OSError, asyncio.TimeoutError) as exc:
-                # wl-proxy unreachable. Surface 502 to the customer's
+                # The Watchlight proxy unreachable. Surface 502 to the customer's
                 # HTTP library so it errors visibly.
                 client_writer.write(
                     f"HTTP/1.1 502 Bad Gateway\r\n"
@@ -825,11 +814,11 @@ def _make_client_handler(
                 return
 
             # The CONNECT carries only the run's proxy token. The
-            # run's identity and lineage reach wl-proxy solely through the
+            # run's identity and lineage reach the Watchlight proxy solely through the
             # token's verified claims; no ``X-Wl-*`` identity or lineage
             # header is ever sent (a client-settable header could name
             # another run).
-            # Send the CONNECT to wl-proxy WITH our Proxy-Authorization.
+            # Send the CONNECT to the Watchlight proxy WITH our Proxy-Authorization.
             # CRITICAL: this is the only place the token touches the wire.
             connect_req = (
                 f"CONNECT {target} HTTP/1.1\r\n"
@@ -853,7 +842,7 @@ def _make_client_handler(
                     break
             await client_writer.drain()
 
-            # If wl-proxy returned non-2xx (407/403/etc.), it
+            # If the Watchlight proxy returned non-2xx (407/403/etc.), it
             # already closed the upstream socket. We close ours too.
             if not status_line.startswith(b"HTTP/1.1 2"):
                 return

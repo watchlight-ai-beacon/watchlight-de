@@ -1,6 +1,6 @@
 """A refused agent never runs, in every governance mode.
 
-The Watchlight connector (``wl-sidecar``) answers ``denied`` when wl-apdp
+The Watchlight connector (``wl-sidecar``) answers ``denied`` when the server
 refuses an agent with ``401`` / ``403``, with the typed trust code as the
 reason (``agent_trust_revoked``, ...). ``SidecarBackend`` used to turn a
 refused manifest into ``None``, which
@@ -9,7 +9,7 @@ agent's run opened and its model took turns. A refusal now raises
 :class:`GovernanceRefused` carrying the code, and only an outage reads as
 "no manifest".
 
-The HTTP client gets the same treatment for a session wl-apdp refuses for
+The HTTP client gets the same treatment for a session the server refuses for
 the agent's trust state (the server-side gate).
 """
 

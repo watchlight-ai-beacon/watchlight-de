@@ -16,15 +16,15 @@ from typing import Any, Dict, List, Optional
 class PlanResult:
     """Outcome of ``ApdpClient.submit_plan``.
 
-    Mirrors the APDP ``PlanValidationResult`` shape with helper
+    Mirrors the server ``PlanValidationResult`` shape with helper
     predicates so the caller can branch cleanly:
     ``if result.is_allow(): ...``.
 
-    Defensive against three legacy / drift shapes APDP has emitted
+    Defensive against three legacy / drift shapes the server has emitted
     over the life of the validator:
 
     - ``decision`` as a typed dict ``{"decision": "allow", ...}`` (current)
-    - ``decision`` as a bare string ``"allow"`` (very early APDP)
+    - ``decision`` as a bare string ``"allow"`` (a very early server)
     - missing ``violations``/``escalations`` (early validators)
     """
 
@@ -59,7 +59,7 @@ class PlanResult:
 
     @classmethod
     def deny_transport_failure(cls) -> "PlanResult":
-        """Synthetic Deny when APDP is unreachable.
+        """Synthetic Deny when the server is unreachable.
 
         Forces fail-closed behaviour in the caller without conflating
         it with a policy-driven Deny. Carries a single violation with
@@ -74,7 +74,7 @@ class PlanResult:
                         "rule_family": "transport",
                         "code": "apdp_unreachable",
                         "message": (
-                            "APDP did not respond to plan submission. "
+                            "The server did not respond to plan submission. "
                             "Treating as Deny per fail-closed semantics."
                         ),
                     }
@@ -88,7 +88,7 @@ class PlanResult:
 def authorize_response_problem(body: Any) -> Optional[str]:
     """Why an authorize answer cannot be trusted as a decision, or ``None``.
 
-    wl-apdp answers with an object whose ``decision`` is a string, whose
+    The server answers with an object whose ``decision`` is a string, whose
     ``details`` (when present) is an object, whose ``reason`` (when present)
     is a string, and which never carries ``error`` next to a decision. An
     answer that breaks any of these was truncated, rewritten in transit or
@@ -111,16 +111,16 @@ def authorize_response_problem(body: Any) -> Optional[str]:
 
 
 class AuthorizeResult:
-    """Rich-result variant of an APDP authorize call.
+    """Rich-result variant of a server authorize call.
 
-    ``BaseRunHandle.authorize_action`` collapses APDP's response to a
+    ``BaseRunHandle.authorize_action`` collapses the server's response to a
     bool for backwards compat. ``authorize_action_detailed`` returns
     this object so callers can branch on three distinct outcomes:
 
     * ``allow``       — proceed with the action.
     * ``deny``        — halt; ``reason`` carries the policy id or
                         validation message.
-    * ``needs_approval`` — APDP signalled escalation_required + minted
+    * ``needs_approval`` — the server signalled escalation_required + minted
                         an approval_request_id. The caller's framework
                         chooses how to pause: LangGraph plugins use
                         :func:`langgraph.types.interrupt`; ADK plugins
@@ -131,7 +131,7 @@ class AuthorizeResult:
                         ``intent.approval_token = approval_request_id``.
 
     Security model — the ``approval_request_id`` is the secret used
-    to satisfy APDP's intent-approval gate on retry. Treat it like a
+    to satisfy the server's intent-approval gate on retry. Treat it like a
     bearer credential: never log it at info; never include it in
     error messages surfaced to untrusted callers. The approval is
     single-use and bound to the request it was minted for; the server
@@ -149,7 +149,7 @@ class AuthorizeResult:
         escalation_required: bool = False,
     ):
         # Decision is canonicalized to one of the three states; any
-        # unknown response from APDP fails closed to ``deny`` rather
+        # unknown response from the server fails closed to ``deny`` rather
         # than passing through a string we never tested against.
         canonical = decision.lower()
         if canonical not in ("allow", "deny", "needs_approval"):
@@ -163,10 +163,10 @@ class AuthorizeResult:
     def from_apdp(cls, payload: Dict[str, Any]) -> "AuthorizeResult":
         """Build from the JSON response of ``ApdpClient.authorize``.
 
-        APDP surfaces ``escalation_required`` and the freshly-minted
+        The server surfaces ``escalation_required`` and the freshly-minted
         ``approval_request_id`` inside ``response.details`` when the
         intent-validator says approval is needed (see
-        wl-apdp's request evaluation). We pluck both
+        the server's request evaluation). We pluck both
         here and synthesize the ``needs_approval`` decision so the
         caller doesn't have to introspect the JSON shape.
         """
@@ -176,7 +176,7 @@ class AuthorizeResult:
         escalation_required = bool(details.get("escalation_required"))
         approval_request_id = details.get("approval_request_id")
 
-        # An approval-request response from APDP is technically a
+        # An approval-request response from the server is technically a
         # Deny, but distinguishing "deny — needs approval" from
         # "deny — policy forbids" is the whole point of this type.
         if decision_str == "deny" and escalation_required and approval_request_id:
@@ -195,8 +195,8 @@ class AuthorizeResult:
 
     @classmethod
     def deny_transport_failure(cls) -> "AuthorizeResult":
-        """Fail-closed when APDP is unreachable / returns malformed."""
-        return cls("deny", reason="APDP unreachable — authorize defaulted to deny")
+        """Fail-closed when the server is unreachable / returns malformed."""
+        return cls("deny", reason="server unreachable — authorize defaulted to deny")
 
     def is_allow(self) -> bool:
         return self.decision == "allow"
@@ -222,13 +222,13 @@ class PreflightResult:
 
     @classmethod
     def transport_failure(cls) -> "PreflightResult":
-        """Synthetic deny when APDP is unreachable. Same fail-closed
+        """Synthetic deny when the server is unreachable. Same fail-closed
         semantics as :meth:`PlanResult.deny_transport_failure` — the
         caller sees a deterministic ``allowed=False`` rather than
         having to handle a separate transport-failure sentinel.
         """
         r = cls.__new__(cls)
         r.allowed = False
-        r.reason = "APDP unreachable — preflight defaulted to deny"
+        r.reason = "server unreachable — preflight defaulted to deny"
         r.escalation_required = False
         return r

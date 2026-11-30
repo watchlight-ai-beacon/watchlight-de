@@ -5,7 +5,7 @@ fail-closed signals every plugin must surface to its caller:
 
 - :class:`AgentNotRegistered` — slug → UUID resolution failed; the
   agent isn't registered with Watchlight. Caller MUST refuse to run.
-- :class:`GovernanceUnavailable` — APDP didn't accept the session
+- :class:`GovernanceUnavailable` — the server didn't accept the session
   create. Caller MUST refuse to run.
 
 These two are the load-bearing fail-closed states; framework-specific
@@ -14,10 +14,10 @@ overloading the meaning of these.
 
 Two further typed signals cover the sub-agent scope attenuation lane:
 
-- :class:`ScopeAttenuationDenied` — APDP rejected a
-  ``POST /v1/spawn_subagent`` because ``requested_scope`` exceeded
+- :class:`ScopeAttenuationDenied` — the server rejected a
+  the spawn request because ``requested_scope`` exceeded
   ``parent_effective_scope`` along one or more dimensions.
-- :class:`RunHandleInvalidated` — APDP rejected the spawn because the
+- :class:`RunHandleInvalidated` — the server rejected the spawn because the
   parent's RunHandle has been invalidated (time budget expired, kill
   signal fired, or the parent itself was quarantined).
 
@@ -65,9 +65,9 @@ class WatchlightContractError(WatchlightError):
       handle's own ``execution_id``. The wire envelope MUST attribute
       every event to the open handle's execution; a divergent value
       would emit an orphan into a different execution's tree.
-      Workloads with a genuine cross-execution observation need will
-      get a dedicated ``publish_observation_for_execution(...)``
-      method (a planned follow-up). There is NO
+      Workloads with a genuine cross-execution observation need use
+      the dedicated ``publish_observation_for_execution(...)``
+      method. There is NO
       ``allow_no_run_handle`` escape hatch on
       ``publish_observation`` — the contract is locked at the
       boundary.
@@ -92,20 +92,20 @@ class AgentNotRegistered(WatchlightError):
 
 
 class GovernanceUnavailable(WatchlightError):
-    """APDP didn't accept the session create.
+    """The server didn't accept the session create.
 
     Caller MUST refuse to proceed. This is potentially transient
-    (network hiccup, APDP restart) but the right behaviour at the
+    (network hiccup, a server restart) but the right behaviour at the
     plugin layer is still fail-closed; let an outer retry layer
     decide whether to re-attempt the run.
     """
 
 
 class IntentRefused(WatchlightError, ValueError):
-    """An intent wl-apdp could not parse or that this SDK will not send.
+    """An intent the server could not parse or that this SDK will not send.
 
     Raised before any request goes out when a caller passes an intent that
-    is not a typed intent (an objective AND a category wl-apdp accepts, an
+    is not a typed intent (an objective AND a category the server accepts, an
     optional string justification), or that mixes a caller objective with
     a declared category. Sending nothing in its place would skip the
     server's intent validation (and the approval gates it carries), so the
@@ -115,7 +115,7 @@ class IntentRefused(WatchlightError, ValueError):
 
 
 class GovernanceRefused(GovernanceUnavailable):
-    """wl-apdp answered with a definitive refusal (``401`` / ``403``).
+    """The server answered with a definitive refusal (``401`` / ``403``).
 
     Not an outage: the server decided. Carries the server's typed refusal
     code so a caller can branch on it instead of matching message text:
@@ -127,7 +127,7 @@ class GovernanceRefused(GovernanceUnavailable):
       Only a bounded snake_case code is kept, never free text from the body.
     - ``code`` — ``reason`` when the server sent one, otherwise ``error``.
 
-    Raised for a refused ``POST /v1/spawn_subagent`` and a refused
+    Raised for a refused spawn request and a refused
     constraint-manifest fetch. A refusal is never degraded: it refuses the
     run even when ``WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade``. A subclass of
     :class:`GovernanceUnavailable`, so code that already refuses on that
@@ -153,7 +153,7 @@ class GovernanceRefused(GovernanceUnavailable):
         return self.reason or self.error
 
 
-#: The refusal code wl-apdp sends when a run is opened without naming an
+#: The refusal code the server sends when a run is opened without naming an
 #: agent and the caller's credential is not bound to one agent.
 CREDENTIAL_BINDS_NO_AGENT = "credential_binds_no_agent"
 
@@ -162,9 +162,9 @@ class CredentialBindsNoAgent(GovernanceRefused):
     """A root run was opened without naming an agent, and the credential
     it was opened with is not bound to one agent.
 
-    wl-apdp opens a slug-less root run as the agent its caller's verified
+    The server opens a slug-less root run as the agent its caller's verified
     credential is bound to (an agent API key today; an AWS workload role
-    mapping once that lands in wl-apdp). A credential that binds no
+    mapping once that lands in the server). A credential that binds no
     single agent (a plugin credential shared by a tenant, a service
     credential) gets this refusal: nothing guesses an agent and there is
     no default one. Either name the agent, or use an agent-bound
@@ -244,7 +244,7 @@ class SpawnRefusedRootRunError(NestedRunEscapedError):
 class RunUncredentialed(GovernanceUnavailable):
     """A run without a run credential was refused locally.
 
-    Every call a backend makes for a run carries that run's own ``sst_``
+    Every call a backend makes for a run carries that run's own
     credential; a run never acts on the shared plugin bearer alone. A
     session the server opened without a run credential is refused when it
     is registered, and no call is sent for a run whose credential is gone.
@@ -313,7 +313,7 @@ class CredentialProbeFailed(WatchlightError):
 
     - ``401`` — credential is invalid, missing, expired, or revoked.
     - ``403`` — credential doesn't satisfy the server's required claims.
-    - ``404`` — APDP isn't running at this URL.
+    - ``404`` — the server isn't running at this URL.
     - ``None`` — transport failure (connection refused, DNS, TLS handshake).
 
     Follows the design rule that client construction fails on
@@ -327,7 +327,7 @@ class CredentialProbeFailed(WatchlightError):
 
 
 class InsecureChannelError(WatchlightError):
-    """The configured APDP URL would send credentials over an insecure
+    """The configured server URL would send credentials over an insecure
     channel.
 
     Plain ``http://`` is rejected for any host that is not loopback
@@ -352,7 +352,7 @@ class ScopeViolationDimension(str, Enum):
     """Canonical dimension labels that the strict-subset validator
     stamps on each violation.
 
-    The string values are the wire spelling — APDP returns them inside
+    The string values are the wire spelling — the server returns them inside
     the 403 response's ``violations`` array so the Python lane can
     deserialise without an extra mapping table. Parity with the Rust
     enum of the same name is asserted by a cross-lane fixture.
@@ -372,7 +372,7 @@ class ScopeViolationDimension(str, Enum):
       tenant than the parent.
     - ``parent_handle_invalidated`` — parent's RunHandle is no longer
       valid (a spawn-time race; surfaced as a violation rather than its
-      own typed exception when APDP folded both signals into one error
+      own typed exception when the server folded both signals into one error
       envelope).
     """
 
@@ -387,7 +387,7 @@ class ScopeViolationDimension(str, Enum):
     @classmethod
     def from_wire(cls, value: object) -> "ScopeViolationDimension":
         """Decode a wire string into the enum, falling back to a
-        best-effort match when APDP grew a new dimension before the
+        best-effort match when the server grew a new dimension before the
         SDK was updated. Unknown strings raise ``ValueError`` — the
         caller's intent is to surface the violation to the agent, not
         to silently downgrade.
@@ -410,7 +410,7 @@ class ScopeViolationDimension(str, Enum):
             return _WIRE_ALIASES[value]
         raise ValueError(
             f"unknown ScopeViolationDimension wire value {value!r}; "
-            f"the SDK may be older than the APDP that returned it"
+            f"the SDK may be older than the server that returned it"
         )
 
 
@@ -419,7 +419,7 @@ _WIRE_ALIASES = {"time_budget": ScopeViolationDimension.TIME_BUDGET_SECONDS}
 
 
 class ScopeAttenuationDenied(WatchlightError):
-    """APDP rejected ``POST /v1/spawn_subagent`` because the requested
+    """The server rejected the spawn request because the requested
     scope exceeded the parent's effective scope along one or more
     dimensions.
 
@@ -477,7 +477,7 @@ class ScopeAttenuationDenied(WatchlightError):
 
 
 class RunHandleInvalidated(WatchlightError):
-    """APDP rejected the spawn because the parent's RunHandle is no
+    """The server rejected the spawn because the parent's RunHandle is no
     longer valid.
 
     Surfaces the race condition where the parent's scope was revoked

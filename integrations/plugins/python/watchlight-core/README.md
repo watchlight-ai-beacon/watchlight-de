@@ -1,45 +1,158 @@
 # watchlight-agent-sdk
 
-**Build governed AI agents.** The Watchlight Agent SDK lets you put a real,
-fail-closed authorization decision in front of every action your agent takes —
-and record what happened — with the same code whether you run it on your laptop
-or across a production fleet.
+The Watchlight Agent SDK asks a Watchlight backend "may this agent do this?"
+before an agent acts, and reports what the agent did. The backend answers
+`Allow` or `Deny` by evaluating your Cedar policies. The same code runs
+against the Developer Edition engine inside your process and against
+Watchlight Beacon (Enterprise).
+
+Import it as `watchlight_core`. The SDK is open source (Apache-2.0).
+
+## Install
 
 ```bash
-pip install watchlight-agent-sdk
+pip install watchlight-agent-sdk "watchlight-engine>=0.2.5,<0.3"
 ```
 
-Import it as `watchlight_core`.
+`watchlight-engine` is the compiled Developer Edition engine that
+`InProcessClient` uses. Python 3.10 or later.
 
-## What it does
+## Quickstart
 
-Your agent asks "may I do this?" before it acts; Watchlight answers `Allow` or
-`Deny` by evaluating your policies, and the action only runs if it's permitted.
-The SDK gives you:
+```python
+import asyncio
+from watchlight_core import InProcessClient
 
-- **Authorization** — `authorize_action(action, resource)` gates every step, fail-closed.
-- **Preflight** — a cheap read-only "would this be allowed?" check.
-- **Lifecycle** — a `RunHandle` per agent run: submit a plan, authorize steps, complete or terminate.
-- **Lineage** — canonical, value-free execution events for audit and debugging.
-- **Framework plugins** — ready-made integrations for LangGraph, Google ADK, AWS
-  Bedrock, Microsoft Agent Framework, Pydantic AI, and more.
+POLICIES = [{"name": "reader", "code": 'permit(principal is Agent, action == Action::"read", resource) when { principal.name == "research-agent" };'}]
 
-The SDK is **glue**: it shapes a request, hands it to a Watchlight backend, and
-projects the answer. Every decision is made by the backend — never in this
-package — which is why it's open source (Apache-2.0).
+async def main():
+    gov = InProcessClient(POLICIES)  # decisions are made in-process, with no network
+    agent = await gov.resolve_agent("research-agent")
+    me = f'Agent::"{agent["id"]}"'  # the principal is the agent's id, never its slug
+    print((await gov.authorize(me, "read", "dataset"))["decision"])
+    print((await gov.authorize(me, "delete", "dataset"))["decision"])
 
-## Two backends, same code
+asyncio.run(main())
+```
 
-The SDK talks to a **backend** through one small interface, so the exact same
-agent and plugin code runs against either:
+```text
+Allow
+Deny
+```
 
-| | Backend | Runs |
-|---|---|---|
-| **Developer Edition** | `InProcessClient` | The compiled engine, **in-process** — no server, no network |
-| **Enterprise** | `ApdpClient` | The governed control plane — signed lineage, drift detection, fleet-wide governance |
-| **Enterprise, through the connector** | `SidecarBackend` | The same control plane, reached through the Watchlight connector (`wl-sidecar`) on the same host or pod |
+The policy lets the research agent read and nothing else, so `delete` is
+denied. The quickstart also appends each decision to `.watchlight/audit.jsonl`
+in the current directory.
 
-Moving from one to the other is a one-line change, never a rewrite.
+## What is and is not enforced
+
+Every decision is made by the backend, never in this package. The SDK shapes
+the request, sends it and gives your code the answer.
+
+Enforced:
+
+- `authorize` answers `Allow` or `Deny`. With `ApdpClient`, anything that is
+  not a well-formed decision from the server is a `Deny`: a connection error,
+  a timeout, an HTTP error status, a body that is not JSON, or a response the
+  SDK does not recognise.
+- A run-ending decision (quarantine, terminate, sever, revoke) raises its own
+  error, listed under [Errors](#errors).
+- A sub-agent spawn that the backend refuses raises, so your code gets no run
+  handle for the child.
+- `ApdpClient` refuses a plain `http://` server URL to a host that is not
+  loopback, when it is built, with `InsecureChannelError`.
+  `WATCHLIGHT_APDP_ALLOW_PLAINTEXT=true` turns that check off; use it only on
+  a private link that does not leave the node.
+
+Not enforced:
+
+- The SDK does not stop code that never asks. An action is governed only where
+  your code, or a framework plugin, asks for a decision before it acts and
+  honours a `Deny`.
+- A failed lineage report never stops the run. `publish_events` returns
+  `False` and logs the failure. See
+  [Lineage delivery and retries](#lineage-delivery-and-retries) for the one
+  event that `authorize` waits for.
+- With `InProcessClient`, lineage is the local file `.watchlight/audit.jsonl`.
+  Nothing is sent to a server.
+- `InProcessClient` refuses what needs Enterprise: `application_id`, a
+  declared root run and `subject_token`.
+- The provider SDK gate and the connector route have limits of their own.
+  They are listed where those features are described, under
+  [Provider-hosted tools](#provider-hosted-tools).
+
+## Settings
+
+| Variable | What it sets |
+|---|---|
+| `WATCHLIGHT_BACKEND` | `sidecar` or `in_process`. Any other value is refused. See [Choosing a backend](#choosing-a-backend). |
+| `WATCHLIGHT_AGENT` | Developer Edition: the agent slug the process runs as, when `InProcessClient(agent=...)` is not given. |
+| `WATCHLIGHT_APDP_URL`, `WATCHLIGHT_PROXY_URL` | Enterprise: the server and the Watchlight proxy. |
+| `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential, read by `Credential.from_env()`. |
+| `WATCHLIGHT_CREDENTIAL_FILE` | Enterprise: the path of a credential file. The default is `/etc/watchlight/plugin.cred` on Linux and macOS. |
+| `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` | Enterprise: an AWS Secrets Manager secret that holds the credential. Needs the `aws` extra. |
+| `WATCHLIGHT_APDP_ALLOW_PLAINTEXT` | `true` allows a plain `http://` server URL to a host that is not loopback. |
+| `WATCHLIGHT_PROXY_ALLOW_PLAINTEXT` | `true` allows a plain `http://` Watchlight proxy URL to a host that is not loopback. |
+| `WATCHLIGHT_PROXY_CA_CERT` | A PEM CA bundle used to verify an `https://` Watchlight proxy. |
+| `WATCHLIGHT_PROXY_NO_PROXY` | A comma-separated list of hosts that replaces the default list of hosts not sent through the proxy. A wildcard entry is refused. |
+| `WATCHLIGHT_SIDECAR_SOCKET`, `WATCHLIGHT_SIDECAR_ADDR`, `WATCHLIGHT_SIDECAR_SECRET_FILE` | Where the Watchlight connector is. See [How `SidecarBackend` reaches the connector](#how-sidecarbackend-reaches-the-connector). |
+| `WATCHLIGHT_LINEAGE_RETRY_MAX_ATTEMPTS`, `WATCHLIGHT_LINEAGE_RETRY_MAX_WAIT_SECONDS` | Lineage retries. See [Lineage delivery and retries](#lineage-delivery-and-retries). |
+| `WATCHLIGHT_LOG_LEVEL`, `WATCHLIGHT_LOG_FORMAT` | Read by `configure_logging()`: the level (default `INFO`) and `text` (default) or `json`. |
+
+The full list of variables that select Enterprise is
+`watchlight_core.sidecar_backend.ENTERPRISE_ENV_VARS`.
+
+## Errors
+
+`authorize` does not raise for a deny or for an unreachable server: it
+returns a `Deny`. The errors below are raised by the other calls. Branch on
+the error class and its attributes, not on the message text.
+
+| Error | Meaning |
+|---|---|
+| `GovernanceUnavailable` | The backend did not open the run or could not be reached. Do not proceed. |
+| `GovernanceRefused` | The server answered `401` or `403`. `status_code`, `error`, `reason` and `code` carry its refusal code. A kind of `GovernanceUnavailable`. |
+| `CredentialBindsNoAgent` | A root run was opened without naming an agent, and the credential is not bound to one agent. |
+| `DeclaredRootRefused` | A declared root run was not opened. |
+| `AgentNotRegistered` | The agent slug is not registered. Not transient; do not retry. |
+| `CredentialNotFound`, `InvalidCredential` | No credential could be loaded, or the one loaded is malformed or incomplete. |
+| `InsecureChannelError` | The server URL would send credentials over plain HTTP. |
+| `ScopeAttenuationDenied` | A sub-agent was refused because it asked for more than its parent has. `violations` lists the dimensions. |
+| `RunHandleInvalidated` | A sub-agent was refused because its parent's run handle is no longer valid. |
+| `IntentRefused` | The intent is not a typed intent. Raised before any request is sent. |
+| `HostedToolRefused` | A provider-hosted tool was not allowed, so the model call must not be sent. |
+| `WatchlightContractError` | An SDK call was made in a state its contract forbids. |
+| `AgentQuarantinedError`, `ExecutionTerminatedError`, `SubtreeSeveredError`, `AgentRevokedError` | The backend's decision ended the run. |
+
+## Moving to Watchlight Beacon (Enterprise)
+
+The Developer Edition decides with the engine inside your process. Watchlight
+Beacon is the Enterprise server: it makes the decisions, knows your agents and
+receives the lineage. Your agent and plugin code stay the same. You change
+the backend.
+
+| Backend | Use |
+|---|---|
+| `InProcessClient` | Developer Edition: the compiled engine in your process, with no server and no network. |
+| `ApdpClient` | Enterprise: the Beacon server, over HTTPS. |
+| `SidecarBackend` | Enterprise, through the Watchlight connector (`wl-sidecar`) on the same host or pod. |
+
+What changes when you move:
+
+- **Configuration.** Build an `ApdpClient` with your server's URL and a
+  credential, or set the Enterprise variables and let `select_backend()`
+  choose. See [Settings](#settings) and
+  [Choosing a backend](#choosing-a-backend).
+- **Identity.** The root run is the agent your credential is bound to. See
+  [Install once at the root](#install-once-at-the-root).
+- **Agent ids and names.** They come from the registry record, not from the
+  slug. See [Agent-scoped policies](#agent-scoped-policies).
+- **Lineage.** Events go to the server instead of the local file.
+- **Features.** `application_id`, declared root runs and `subject_token` work;
+  the Developer Edition refuses them.
+
+On either backend the SDK returns a decision and your code, or a plugin, acts
+on it. See [What is and is not enforced](#what-is-and-is-not-enforced).
 
 ## Choosing a backend
 
@@ -119,47 +232,11 @@ any trust settings. The connector inspects traffic with a CA that your
 organisation issues, and you configure your clients to trust that CA in the
 same way you configure any other internal CA.
 
-## Quickstart — a governed decision, zero infrastructure
-
-Install the in-process engine alongside the SDK:
-
-```bash
-pip install watchlight-agent-sdk "watchlight-engine>=0.2.5,<0.3"
-```
-
-```python
-import asyncio
-from watchlight_core import InProcessClient
-
-# A Cedar policy: the research agent may read, nothing else.
-POLICIES = [
-    {"name": "reader",
-     "code": 'permit(principal is Agent, action == Action::"read", resource) when { principal.name == "research-agent" };'},
-]
-
-async def main():
-    gov = InProcessClient(POLICIES)          # real engine decisions, in-process — no network
-    agent = await gov.resolve_agent("research-agent")
-    me = f'Agent::"{agent["id"]}"'           # the principal: the agent's id, never its slug
-    print((await gov.authorize(me, "read", "dataset"))["decision"])    # Allow
-    print((await gov.authorize(me, "delete", "dataset"))["decision"])  # Deny
-
-asyncio.run(main())
-```
-
-```text
-Allow
-Deny
-```
-
-That `Deny` is the point: the action is refused **before** it runs — by the same
-engine that powers the Watchlight platform, with no database and no network.
-
-### Agent-scoped policies
+## Agent-scoped policies
 
 The principal of a governed call is the agent's **id**, `Agent::"<agent uuid>"`,
 never its slug. `start_run("research-agent")` resolves the slug to that id before
-the first decision. Against wl-apdp the id is the agent's registry id. Under
+the first decision. On Enterprise the id is the agent's registry id. Under
 `InProcessClient` it is the id `resolve_agent` returns, a UUID derived from the
 slug. A policy that names the slug as the id, `principal == Agent::"research-agent"`,
 therefore matches neither.
@@ -168,7 +245,7 @@ Scope a rule to one agent with its attributes instead. Both backends set them fr
 a trusted source, never from the request:
 
 - `principal.name` is the agent's registered name: the `name` that `resolve_agent`
-  returns. On wl-apdp it is the name on the registry record. Under `InProcessClient`
+  returns. On Enterprise it is the name on the registry record. Under `InProcessClient`
   it is the slug, because the Developer Edition has no other name for an agent.
 - `principal.slug` is the slug you start the run with, on both backends. The
   registry derives a slug from the name (an agent registered as `research-agent`
@@ -199,8 +276,8 @@ doesn't change:
 from watchlight_langgraph import WatchlightLangGraphPlugin   # or -adk, -bedrock, -pydantic-ai, …
 from watchlight_core import InProcessClient
 
-plugin = WatchlightLangGraphPlugin()
-plugin.apdp = InProcessClient(POLICIES)      # the one line that differs from production
+# The backend is the one argument that differs from production.
+plugin = WatchlightLangGraphPlugin(governance=InProcessClient(POLICIES))
 
 async with await plugin.start_run("research-agent") as handle:
     if not await handle.authorize_action("read", "dataset"):
@@ -499,11 +576,10 @@ code in the same process:
 - a model call made without one of these SDKs, such as with raw `httpx` or
   another HTTP client.
 
-For those, route the workload's outbound HTTPS through wl-proxy's CONNECT
-listener (`HTTPS_PROXY=https://wl-proxy:3128`; see the wl-proxy README).
-wl-proxy then decides which hosts the process can reach. In CONNECT mode it
-does not read the request body, so it limits where a request can go rather
-than deciding the hosted tools in it.
+For those, route the workload's outbound HTTPS through the Watchlight proxy
+(Enterprise). The proxy then decides which hosts the process can reach. On
+that route it does not read the request body, so it limits where a request
+can go rather than deciding the hosted tools in it.
 
 #### Naming the run on each request
 
@@ -579,9 +655,15 @@ queued batches and cancelled publishes.
 ## Learn more
 
 - **Documentation:** https://docs.watchlight.ai/de
-- **Developer Edition** (zero-infra quickstart) and **Enterprise** (the governed
-  control plane): https://watchlight.ai
+- **Developer Edition** and **Enterprise:** https://watchlight.ai
 
 ## License
 
 Apache-2.0.
+
+## Trademarks
+
+LangGraph, Google ADK, Amazon Bedrock, Microsoft Agent Framework, Pydantic AI,
+Anthropic, OpenAI, Gemini, xAI and other product names in this README belong
+to their respective owners. They are used only to describe compatibility.
+This SDK is not affiliated with, endorsed by or sponsored by them.

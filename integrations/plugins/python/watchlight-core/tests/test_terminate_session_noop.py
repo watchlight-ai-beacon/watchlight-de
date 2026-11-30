@@ -2,12 +2,12 @@
 
 `POST /sessions/{id}/terminate` takes the closed ``TerminationReason``
 enum server-side. The SDK only ever sent free-form strings (``"manual"``,
-``"run_failed: <ExceptionType>"``), so serde rejected every request with
+``"run_failed: <ExceptionType>"``), so the server rejected every request with
 a 422 and the client swallowed it at debug level — the call never once
 succeeded, and nothing surfaced the failure.
 
 It is not being resurrected: terminating a session is an operator-plane
-verb (``POST /v1/admin/sessions/{id}/terminate``, Operator role, user
+verb (the server's admin API, Operator role, user
 principals only). Letting the governed agent stop its own governance
 session is exactly the authorization inversion that gate prevents.
 

@@ -14,7 +14,7 @@ customer's Python heap.
 
 Customer touches ZERO code — the plugin's ``start_run`` calls
 :func:`install_sidecar`; from then on every HTTP library that honours
-``HTTP(S)_PROXY`` routes through wl-proxy with the session credential
+``HTTP(S)_PROXY`` routes through the Watchlight proxy with the session credential
 attached.
 """
 
@@ -45,7 +45,7 @@ logger = get_logger("watchlight_core.sidecar")
 #: Env var pointing at the ``wl-sidecar`` binary. When unset the binary
 #: is looked up on ``PATH``.
 ENV_SIDECAR_BINARY = "WL_SIDECAR_BINARY"
-#: Env var naming wl-proxy's governance gateway listener (https://wl-proxy:8443)
+#: Env var naming the Watchlight proxy's governance gateway listener
 #: for plain-HTTP lanes; ``WATCHLIGHT_PROXY_URL`` stays the CONNECT listener.
 ENV_GATEWAY_URL = "WATCHLIGHT_GATEWAY_URL"
 _DEFAULT_BINARY_NAME = "wl-sidecar"
@@ -221,7 +221,7 @@ def _spawn_sidecar_process(
         proc.kill()
         raise RuntimeError(
             "wl-sidecar did not announce its listen port within "
-            f"{startup_timeout}s — check the binary + wl-proxy URL"
+            f"{startup_timeout}s — check the binary and the Watchlight proxy URL"
         )
     return proc, bound
 
@@ -240,7 +240,7 @@ def install_sidecar(
     egress: Optional[EgressBinding] = None,
 ) -> None:
     """Spawn ``wl-sidecar`` and set ``HTTP(S)_PROXY`` so the customer's
-    HTTP libraries auto-route through wl-proxy with the session token.
+    HTTP libraries auto-route through the Watchlight proxy with the session token.
 
     The SECRET (``proxy_token``) is written to the child's stdin ONLY —
     never argv/env. NEVER logs the token.
@@ -249,7 +249,7 @@ def install_sidecar(
     bring-up raises :class:`GovernanceUnavailable`. The new sidecar is
     brought up BEFORE the previous one is stopped, so a failed re-install
     leaves the earlier sidecar (and its env) in place. ``http://`` to a
-    non-loopback wl-proxy is refused (:class:`InsecureChannelError`)
+    non-loopback Watchlight proxy is refused (:class:`InsecureChannelError`)
     unless ``WATCHLIGHT_PROXY_ALLOW_PLAINTEXT=true``.
 
     **One run per process.** ``egress`` is the binding of the run the
@@ -267,7 +267,7 @@ def install_sidecar(
     global _state
     if not isinstance(proxy_token, str) or not proxy_token:
         raise GovernanceUnavailable(
-            "A wl-proxy URL is configured but no proxy token was issued for "
+            "A Watchlight proxy URL is configured but no proxy token was issued for "
             "this run; refusing to run with ungoverned egress."
         )
     validate_proxy_channel(wl_proxy_url)

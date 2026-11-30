@@ -1,14 +1,14 @@
 """Tests for the ``arg_key_summary`` behavioural feature — the
 sorted, comma-joined argument KEYS (never values) of a tool call.
 
-This is the privacy-safe feature wl-drift's arg-shape scorer consumes.
+This is the privacy-safe feature drift detection's arg-shape scorer consumes.
 The wire contract spans three ends that MUST agree:
 
-* Rust canonical (``wl-lineage::events::ToolCallObservedPayload``)
+* Rust canonical (the event schema's ``ToolCallObservedPayload``)
 * this Pydantic mirror (``watchlight_core.events_schema``)
-* ``wl-proxy``'s MCP translator + every SDK plugin emitter
+* The Watchlight proxy's MCP translator + every SDK plugin emitter
 
-If these tests fail, the emitters and wl-drift have drifted on how the
+If these tests fail, the emitters and drift detection disagree on how the
 arg-shape distribution is keyed, and drift scoring will be inconsistent
 across the SDK and proxy vantages.
 """

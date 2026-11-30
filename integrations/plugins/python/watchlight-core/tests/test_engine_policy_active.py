@@ -2,7 +2,7 @@
 
 The engine behind the Python SDK and the Developer Edition
 (``watchlight_engine.PolicyEngine``) runs the same policy manager as the
-wl-apdp service, so it must decide the same way:
+the server, so it must decide the same way:
 
 - an inactive permit is never loaded, so it never allows;
 - an inactive forbid stays enforced;

@@ -115,8 +115,8 @@ DECLARE_INTENT_TOOL_DESCRIPTION: str = (
     "to authorization decisions."
 )
 
-#: wl-apdp's ``IntentCategory`` variants, in their wire (snake_case) form.
-#: Pinned against wl-apdp and the compiled engine by a platform contract
+#: The server's ``IntentCategory`` variants, in their wire (snake_case) form.
+#: Pinned against the server and the compiled engine by a platform contract
 #: test so the two cannot drift.
 INTENT_CATEGORIES: tuple = (
     "customer_support",
@@ -131,7 +131,7 @@ INTENT_CATEGORIES: tuple = (
 )
 
 #: The string form a model gives a custom category in: ``custom:<name>``.
-#: On the wire it becomes wl-apdp's ``{"custom": "<name>"}``.
+#: On the wire it becomes the server's ``{"custom": "<name>"}``.
 CUSTOM_INTENT_CATEGORY_PREFIX: str = "custom:"
 
 _CUSTOM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
@@ -140,11 +140,11 @@ _CUSTOM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 def normalize_intent_category(value: Any) -> Any:
     """The wire form of an intent category, or ``None`` when it is not one.
 
-    wl-apdp's ``IntentDeclaration.category`` is required and is either one
+    The server's ``IntentDeclaration.category`` is required and is either one
     of :data:`INTENT_CATEGORIES` or ``{"custom": "<name>"}``. Accepted here:
     a listed name, ``"custom:<name>"`` (the string form tool schemas can
     carry) and ``{"custom": "<name>"}``. Anything else is ``None``: the
-    caller sends no intent rather than one wl-apdp would refuse."""
+    caller sends no intent rather than one the server would refuse."""
     if isinstance(value, str):
         text = value.strip()
         if text in INTENT_CATEGORIES:
@@ -185,11 +185,11 @@ def normalize_intent_justification(value: Any) -> Optional[str]:
 def typed_intent(
     objective: Any, category: Any, justification: Any = None, **extra: Any
 ) -> Optional[Dict[str, Any]]:
-    """An ``intent`` wl-apdp can parse (``objective`` + ``category``, an
+    """An ``intent`` the server can parse (``objective`` + ``category``, an
     optional ``justification``, plus ``extra`` fields such as
     ``approval_token``), or ``None`` when the objective or category is
     missing or invalid, or a justification is given but is not a string.
-    Never an untyped intent: wl-apdp answers a category-less intent with
+    Never an untyped intent: the server answers a category-less intent with
     422."""
     obj = truncate_intent_objective(objective)
     cat = normalize_intent_category(category)
@@ -230,7 +230,7 @@ def wire_intent(
       :class:`IntentRefused`.
 
     Raising, not dropping, is the point: sending nothing in place of a
-    malformed intent would make wl-apdp skip intent validation and the
+    malformed intent would make the server skip intent validation and the
     approval gates it carries."""
     if intent is None or intent == {}:
         if declared_objective is None and declared_category is None:
@@ -260,7 +260,7 @@ def wire_intent(
     )
     if typed is None:
         raise IntentRefused(
-            "the intent must carry both a non-empty objective and a category wl-apdp "
+            "the intent must carry both a non-empty objective and a category the server "
             "accepts (one of " + ", ".join(INTENT_CATEGORIES) + ", or custom:NAME), "
             "and any justification must be a string; nothing was sent"
         )
@@ -485,7 +485,7 @@ def handle_declare_intent_call(
         objective. Must be the handle for the EXACT sub-agent that
         called the tool — using the root handle on a sub-agent's
         call is a privilege escalation
-        (``feedback_subagents_must_be_governed``).
+        (the rule that sub-agents are governed).
     arguments:
         The tool's argument dict as the LLM emitted it. Expected
         shape: ``{"objective": "<string>"}``. Any other shape (or a
@@ -562,7 +562,7 @@ def handle_declare_intent_call(
     # Mutate the run handle. The attributes default to ``None`` on
     # BaseRunHandle; we set them unconditionally so the subsequent
     # authorize_action() call auto-injects ``intent={"objective": ...}``
-    # into the APDP request body. That hits the Cedar context
+    # into the server request body. That hits the Cedar context
     # projection's "caller-declared inline intent" branch, which stamps
     # ``intent_provenance: "declared"`` and clears the greenfield
     # Custodial gate.
