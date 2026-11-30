@@ -1,74 +1,159 @@
 # watchlight-pydantic-ai
 
-Watchlight governance for Pydantic AI agents: the tools you wrap with `guarded_tool()` are authorized before they run, and every `Agent.run` opens a governed run (nested runs as attenuated sub-agents), fail-closed. Undecorated tools and model turns are not authorized.
+Governance for Pydantic AI agents with Watchlight. The tools you wrap with
+`guarded_tool()` are decided by your Cedar policies before they run, and every
+`Agent.run` opens a governed run, with nested runs spawned as attenuated
+sub-agents. Tools you do not wrap, and the model turns themselves, are not
+authorized. The same code runs against the Developer Edition engine inside
+your process and against Watchlight Beacon (Enterprise).
 
-```bash
-pip install watchlight-pydantic-ai
-```
+The plugin is open source (Apache-2.0). It is an independent integration; see
+[Trademarks](#trademarks).
 
-It needs Python 3.11 or later; pip refuses to install it on Python 3.10.
-
-> **Independent third-party plugin.** This is an independent integration built by Watchlight AI. It is **not affiliated with, endorsed by, or sponsored by** Pydantic. `Pydantic AI` and related names are trademarks of Pydantic, used here nominatively only to describe compatibility.
-
-## What it does
-
-`watchlight-pydantic-ai` puts a Watchlight authorization decision in front of each tool call you wrap with `guarded_tool()` — the call is allowed or denied *before* it runs, never after — and opens every `Agent.run` as a governed run, with nested runs spawned as attenuated sub-agents. Tools you do not wrap, and the model turns themselves, are not authorized. It's open-source glue: a thin, framework-specific layer that threads Watchlight's governance primitives into Pydantic AI's `@agent.tool` decorators and nested `Agent.run()` composition. The actual policy decisions run on Watchlight's compiled engine — either in-process for local development or against the governed control plane in production.
-
-## Quickstart
-
-Point the plugin at a backend and wrap your agent tools with one decorator. Your agent code stays vanilla Pydantic AI — only the backend changes.
-
-For local development, the zero-infrastructure **Developer Edition** runs the compiled engine in-process (requires the `watchlight-engine` package):
+## Install
 
 ```bash
 pip install watchlight-pydantic-ai "watchlight-engine>=0.2.5,<0.3"
 ```
 
+`watchlight-engine` is the compiled Developer Edition engine that
+`InProcessClient` uses. The plugin needs Python 3.11 or later (pip refuses to
+install it on Python 3.10) and `pydantic-ai` 2.61 or later. CI tests it on
+Python 3.12 and 3.13.
+
+## Quickstart
+
 ```python
 from pydantic_ai import Agent
-from watchlight_pydantic_ai import WatchlightPydanticAIPlugin, guarded_tool
 from watchlight_core import InProcessClient
+from watchlight_pydantic_ai import WatchlightPydanticAIPlugin, guarded_tool
 
-# A Cedar policy: the research agent may execute web_search, nothing else.
-# The principal is the agent's id, Agent::"<agent uuid>"; `principal.name` is
-# its registered name (under InProcessClient, the slug it was started with).
-POLICIES = [
-    {"name": "reader",
-     "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"web_search") when { principal.name == "research-agent" };'},
-]
+plugin = WatchlightPydanticAIPlugin(governance=InProcessClient([{"name": "search", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"web_search") when { principal.name == "research-agent" };'}]))  # decisions are made in-process
+agent = Agent("test", name="research-agent")  # "test" is Pydantic AI's offline test model; use your own model here
 
-plugin = WatchlightPydanticAIPlugin()
-plugin.apdp = InProcessClient(POLICIES)   # decisions run in-process, no server, no network
+@agent.tool_plain
+@guarded_tool()  # the governance line
+async def web_search(query: str) -> str:
+    return "3 results"
 
-agent = Agent("openai:gpt-4o-mini", name="research-agent")
-
-@agent.tool
-@guarded_tool()                           # ← the governance line
-async def web_search(ctx, query: str) -> list[dict]:
-    return await fetch(query)
-
-async def run_agent(question: str):
-    # Constructing the plugin instruments Agent.run: this call opens the
-    # governed run, and the model and every tool call run under it.
-    result = await agent.run(question)
-    return result.output
+print(agent.run_sync("find the Q3 report").output)
 ```
 
-The `@guarded_tool()` decorator runs `authorize_action("execute", "web_search")` before every invocation of the tool, on the run that is driving the agent at that moment: the root run for a top-level `agent.run`, or the sub-agent's own run when the agent is called from inside another agent's tool. A sub-agent's tools are therefore always authorized on the sub-agent's own credential and scope, never on its parent's. On a policy denial the decorator raises `PermissionError`, which propagates up through Pydantic AI's normal tool-error path — the tool body never runs. `guarded_tool` fails closed: a denial, an unreachable backend, or a call with no live governed run (raised as `GovernanceUnavailable`) stops the action.
+```text
+{"web_search":"3 results"}
+```
 
-Only tools you decorate are authorized; an undecorated tool runs without a Watchlight decision.
+Constructing the plugin instruments `Agent.run`, so `run_sync` opens the
+governed run and the tool call is decided under it. The policy lets the
+research agent execute `web_search` and nothing else. Pydantic AI's test
+model calls each tool once and returns the results as its output. With a
+policy that does not permit `web_search`, the run raises `PermissionError`
+instead and the tool body does not run. The principal is the agent's id,
+`Agent::"<agent uuid>"`; `principal.name` is its registered name (under
+`InProcessClient`, the `name` you gave the `Agent`). The quickstart also
+writes the run's events to `.watchlight/audit.jsonl` in the current
+directory.
 
-> **Warning:** if you pass `guarded_tool(action=…)`, use a generic verb (`execute`, `read`, `search`, `write` and the others in wl-apdp's `entity_ref::GENERIC_ACTION_VERBS`) or the tool's own name. A sub-agent's grant and a run's tool grant name tools, not verbs, so wl-apdp reads a custom verb (`action="lookup"` on the tool `web_search`) as a second, different tool. Under a grant, that call is refused, and for a sub-agent the run handle is invalidated, so the child cannot make any further calls.
+## What is and is not enforced
+
+Enforced:
+
+- **Tools you wrap.** `@guarded_tool()` runs `authorize_action("execute", "<function name>")` before every call of the tool, on the run that is driving the agent at that moment: the root run for a top-level `agent.run`, or the sub-agent's own run when the agent is called from inside another agent's tool. A sub-agent's tools are authorized on the sub-agent's own credential and scope, not on its parent's. When the call is not allowed, the decorator raises `PermissionError` and the tool body does not run. A call with no live governed run raises `GovernanceUnavailable`.
+- **Run start.** `Agent.run`, `run_sync`, `run_stream`, `iter` and `run_stream_sync` are instrumented directly, and `run_stream_events` is governed through `run`, which pydantic-ai drives it with. Each call opens a governed run first: a root session for a top-level call, a sub-agent spawn for a call made inside another agent's tool. If that fails, the call raises before the model is called, and the agent's tools do not run. See [Runs that cannot be governed do not run](#runs-that-cannot-be-governed-do-not-run).
+- **Sub-agents.** A refused sub-agent does not run on its parent's run. A nested run that loses its run's context is refused; it is not opened as a root. See [Nested runs and declared roots](#nested-runs-and-declared-roots).
+- **Egress.** When a Watchlight proxy URL is configured, a run starts only if governed egress is set up. See [Governed egress](#governed-egress).
+
+Not enforced:
+
+- A tool you do not decorate runs without a Watchlight decision.
+- Model turns are not authorized.
+- A failed lineage report does not stop the run.
+- `auto_instrument=False` does not install the `Agent` instrumentation. If no other plugin in the process installed it, `Agent.run` opens no governed run, and a guarded tool called with no live governed run is refused with `GovernanceUnavailable`.
+
+## Settings
+
+Arguments of `WatchlightPydanticAIPlugin(...)`, and the environment variables
+the plugin reads. Where both exist, the argument wins.
+
+| Argument | Variable | What it sets |
+|---|---|---|
+| `governance` | | The backend that decides: `InProcessClient(...)` for the Developer Edition. When it is given, `apdp_url` is not used. |
+| `apdp_url` | | Enterprise: the server's URL. The default is `http://localhost:8081`. |
+| | `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential, loaded with `Credential.from_default()`. If no credential is found, the client sends none and the server refuses. |
+| | `WATCHLIGHT_CREDENTIAL_FILE`, `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` | Enterprise: where `Credential.from_default()` reads the credential from. If one of these is set and the credential cannot be loaded, constructing the plugin raises `CredentialNotFound`. |
+| `apdp_api_key` | | Enterprise: a bearer passed directly; the credential is then not loaded. Never put a key in source code. |
+| `connect_proxy_url` | `WATCHLIGHT_PROXY_URL` | Enterprise: the Watchlight proxy for governed egress. When it is set, a run starts only if governed egress is set up. |
+| | `WATCHLIGHT_PROXY_CA_CERT` | A PEM CA bundle used to verify an `https://` Watchlight proxy. |
+| `application_id` | `WATCHLIGHT_APPLICATION_ID` | Enterprise: the AI application every run belongs to. `start_run(application_id=...)` sets it for one run. See [Attributing runs to an AI application](#attributing-runs-to-an-ai-application). |
+| `nested_agent_time_budget_seconds` | | A time budget, in seconds, for the nested agents the plugin spawns. Unset: a nested agent inherits its parent's remaining time. See [Nested runs and declared roots](#nested-runs-and-declared-roots). |
+| `child_intent_category` | | The intent category declared for the nested agents the plugin spawns. |
+| `auto_instrument` | | `True` (the default) instruments the `Agent` entry points when the plugin is constructed. |
+| `tenant_id` | | A tenant id stamped on the events the plugin reports. |
+| `log_decisions` | | `True` (the default) logs the governance mode of each run that opens. |
+| | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` (the default) or `greenfield`. In `greenfield`, the plugin adds the `watchlight.declare_intent` tool to each agent it governs. |
+| | `WATCHLIGHT_PLAN_GOVERNANCE_MODE` | `degrade` lets a run start without a pre-flight manifest. For development only. |
+
+`guarded_tool(action="execute")` takes the action the call is authorized as;
+the resource is the function's name. The other settings of the SDK, such as
+the log format, are listed in the
+[SDK README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#settings).
+
+## Errors
+
+Branch on the error class, not on the message text.
+
+| Error | Meaning |
+|---|---|
+| `PermissionError` | A guarded tool call was not allowed; the tool body did not run. |
+| `AgentNotRegistered` | An `Agent` run or `spawn_subagent` named an agent that is not registered. |
+| `GovernanceUnavailable` | A governed run could not be opened, governed egress could not be set up, a guarded tool was called with no live governed run, or a terminated stream was read further. Do not proceed. |
+| `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
+| `NestedRunEscapedError` | A run that would open a root outside the governed run it came from was refused before its first model turn. |
+| `SpawnRefusedRootRunError` | `root_run()` was used for an agent whose sub-agent spawn was refused while that run tree is live. A kind of `NestedRunEscapedError`. |
+| `DeclaredRootRefused` | A root declared with `root_run()` was not opened. `code` is `declared_root_forbidden`, `declared_root_invalid` or `declared_root_unsupported`. |
+| `ScopeAttenuationDenied` | A sub-agent was refused because it asked for more than its parent has. |
+| `RunHandleInvalidated` | A sub-agent was refused because its parent's run handle is no longer valid. |
+| `AgentQuarantinedError` | The run was quarantined; it cannot act or spawn. |
+| `CredentialNotFound` | A credential that is explicitly configured could not be loaded. |
+| `ValueError` | An `application_id` that is not a UUID, a `nested_agent_time_budget_seconds` that is not a positive integer, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
+
+All of these except `PermissionError`, `AgentQuarantinedError`,
+`CredentialNotFound` and `ValueError` are `WatchlightError`s from
+`watchlight_core`.
+
+## Moving to Watchlight Beacon (Enterprise)
+
+The Developer Edition decides with the engine inside your process. Watchlight
+Beacon is the Enterprise server. Your agents and your plugin calls stay the
+same. You change the backend:
+
+```python
+plugin = WatchlightPydanticAIPlugin(apdp_url="https://watchlight.your-company.example")
+```
+
+The plugin credential comes from your secret store or the environment, never
+from source code. What changes when you move (configuration, identity, agent
+ids, lineage and the features the Developer Edition refuses) is described once,
+in the SDK README:
+[Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).
+
+## Guarded tools
+
+`functools.wraps` preserves the wrapped function's signature and docstring, so Pydantic AI's tool-schema introspection works unchanged and the decorator composes with `@agent.tool` and `@agent.tool_plain`.
+
+If you pass `guarded_tool(action=…)`, write your policies for that action. The default is `execute`.
 
 `RunHandle.guarded_tool()` (the decorator bound to a handle from `start_run`) is deprecated. It still authorizes each call on the run driving the agent at call time, and falls back to its own handle only when no instrumented run is active.
 
-`functools.wraps` preserves the wrapped function's signature and docstring, so Pydantic AI's tool-schema introspection works unchanged and the decorator composes cleanly with `@agent.tool`.
+## Runs that cannot be governed do not run
 
-### Runs that cannot be governed do not run
+Each instrumented entry point opens a governed run before the model is called. A refusal from Watchlight (for example `ScopeAttenuationDenied` when the delegation depth is exceeded, or `AgentNotRegistered`) is raised as is. Any other failure, such as an unreachable backend, is raised as `GovernanceUnavailable`. A call made from a run that has ended (for example from a task a tool started that outlives the run) is refused with `GovernanceUnavailable`.
 
-Governed entry points: `Agent.run`, `run_sync`, `run_stream`, `iter` and `run_stream_sync` are instrumented directly, and `run_stream_events` is governed through `run`, which pydantic-ai drives it with. Each call opens a governed run first: a root session for a top-level call, a sub-agent spawn for a call made inside another agent's tool. If that fails, the call raises before the model is called, and the agent's tools never run. A refusal from Watchlight (for example `ScopeAttenuationDenied` when the delegation depth is exceeded, or `AgentNotRegistered`) is raised as is. Any other failure, such as an unreachable backend, is raised as `GovernanceUnavailable`. A refused sub-agent never runs on its parent's run. A call made from a run that has ended (for example from a task a tool started that outlives the run) is refused with `GovernanceUnavailable`.
+When a run returns, its session is completed and `execution_completed` is emitted; a run that raises is terminated. For `run_stream_sync` the run closes with its result: it completes when the stream is fully consumed or `get_output()` returns, and it is terminated when consuming it raises, when the caller stops iterating before the run finished, or, as a last resort, when the result object is dropped unconsumed (reason `pydantic_ai_stream_abandoned`). Once the run is terminated, reading the result further (`get_output()`, the `stream_*` methods, `validate_response_output()`) raises `GovernanceUnavailable` instead of driving the run. The result is still a `StreamedRunResultSync`.
 
-**A nested run that loses its run's context does not start as a root.** A tool body that calls another agent through `await`, `iter` or `asyncio.to_thread` keeps the run's context, and the agent is spawned as a governed sub-agent. A call through `loop.run_in_executor`, a `ThreadPoolExecutor`, a `threading.Thread` or a fresh `contextvars.Context` drops that context. Such a call is refused with `NestedRunEscapedError` (a `WatchlightError`) before its first model turn while any governed run is live in the process, including a deferred start that runs after the tool returned and a re-run of the same agent. It is never opened as an independent root. With no governed run live, a top-level call opens a root as before.
+## Nested runs and declared roots
+
+A tool body that calls another agent through `await`, `iter` or `asyncio.to_thread` keeps the run's context, and the agent is spawned as a governed sub-agent. A call through `loop.run_in_executor`, a `ThreadPoolExecutor`, a `threading.Thread` or a fresh `contextvars.Context` drops that context. Such a call is refused with `NestedRunEscapedError` (a `WatchlightError`) before its first model turn while any governed run is live in the process, including a deferred start that runs after the tool returned and a re-run of the same agent. It is not opened as an independent root. With no governed run live, a top-level call opens a root as before.
 
 Runs that are meant to be independent roots at the same time, such as `asyncio.gather` of two agents or one agent per worker thread, are declared with `root_run()`, a context manager (sync or async) and a decorator:
 
@@ -88,7 +173,7 @@ def worker(prompt):
 ```
 
 How a declared root is decided:
-- It is decided by the server (`Action::"open_declared_root"`), which receives the root execution ids of the governed runs live in the process and records the declaration.
+- It is decided by the server (`Action::"open_declared_root"`), which receives the root execution ids of the governed runs live in the process.
 - A server refusal raises `DeclaredRootRefused` (`declared_root_forbidden`, `declared_root_invalid`), and the agent does not run.
 - If the server does not confirm that it decided the declaration (an older server), the session is ended and the run is refused (`declared_root_unsupported`).
 - The in-process Developer Edition engine refuses a declared root.
@@ -96,39 +181,28 @@ How a declared root is decided:
 - An agent whose sub-agent spawn was refused cannot start through `root_run()` while that run tree is live (`SpawnRefusedRootRunError`).
 - There is no setting that turns this off.
 
-A nested agent spawned this way names no time budget by default, so it inherits its parent's remaining time and never gets more. To give nested agents a tighter budget, pass `nested_agent_time_budget_seconds=<seconds>` to `WatchlightPydanticAIPlugin(...)`. The value is sent exactly as you set it and is never shortened. If the parent cannot give that much, because it is more than the parent was granted, more than the parent has left, or more than the tenant's `subagent_time_budget_threshold_seconds` (default 3600), the spawn is refused and the nested agent does not run. A parent's remaining time shrinks as it works, so a budget that fits at the first level may be refused one level down; leave the setting unset to have each nested agent inherit what its parent has left.
+A nested agent spawned this way names no time budget by default, so it inherits its parent's remaining time. To give nested agents a tighter budget, pass `nested_agent_time_budget_seconds=<seconds>` to `WatchlightPydanticAIPlugin(...)`. The plugin sends the value exactly as you set it and does not shorten it. If the parent cannot give that much, because it is more than the parent was granted, more than the parent has left, or more than the tenant's `subagent_time_budget_threshold_seconds` (default 3600), the spawn is refused and the nested agent does not run. A parent's remaining time shrinks as it works, so a budget that fits at the first level may be refused one level down; leave the setting unset to have each nested agent inherit what its parent has left.
 
-If the plugin is configured to route egress through wl-proxy (`connect_proxy_url=` or `WATCHLIGHT_PROXY_URL`), a run is refused with `GovernanceUnavailable` when Watchlight issues no proxy token for it or the local CONNECT sidecar cannot be installed; it never falls back to direct egress. A run whose setup fails after its session was opened has that session terminated. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its proxy answers every new CONNECT with 403, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
+## Governed egress
 
-When a run returns, its session is completed and `execution_completed` is emitted; a run that raises is terminated. For `run_stream_sync` the run closes with its result: it completes when the stream is fully consumed or `get_output()` returns, and it is terminated when consuming it raises, when the caller stops iterating before the run finished, or, as a last resort, when the result object is dropped unconsumed (reason `pydantic_ai_stream_abandoned`). Once the run is terminated, reading the result further (`get_output()`, the `stream_*` methods, `validate_response_output()`) raises `GovernanceUnavailable` instead of driving the run. The result is still a `StreamedRunResultSync`.
+If the plugin is configured to route egress through the Watchlight proxy (`connect_proxy_url=` or `WATCHLIGHT_PROXY_URL`), a run is refused with `GovernanceUnavailable` when Watchlight issues no proxy token for it or the local CONNECT sidecar cannot be installed; it does not fall back to direct egress. When a run's setup fails after its session was opened, the plugin closes that session. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (3600 seconds) if it is never completed. Once the owner has ended, its proxy answers every new CONNECT with 403, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
 
-### Attributing runs to an AI application
+## Attributing runs to an AI application
 
-Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightPydanticAIPlugin(...)`, or per run to `start_run(...)`, or set `WATCHLIGHT_APPLICATION_ID` in the environment — an explicit argument wins over the env var. The zero-touch instrumentation opens runs with the plugin-level value, so a deployment attributes an agent without a code change. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; wl-apdp refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
+Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightPydanticAIPlugin(...)`, or per run to `start_run(...)`, or set `WATCHLIGHT_APPLICATION_ID` in the environment — an explicit argument wins over the env var. The instrumentation opens runs with the plugin-level value, so a deployment attributes an agent without a code change. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; the server refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
 
-## Two backends, same code
+## Learn more
 
-|  | Backend | Runs |
-|---|---|---|
-| **Developer Edition** | `InProcessClient` | The compiled engine, **in-process** — no server, no network |
-| **Enterprise** | `ApdpClient` | The governed control plane — signed lineage, drift detection, fleet-wide governance |
-
-Moving from local to production is a one-line change — swap the backend, keep your agent code:
-
-```python
-from watchlight_core import ApdpClient, Credential
-
-plugin = WatchlightPydanticAIPlugin()
-# The credential is loaded from the environment or your credential provider
-# (for example WATCHLIGHT_CREDENTIAL_FILE); never put a key in source.
-plugin.apdp = ApdpClient("https://apdp.your-company.example", credential=Credential.from_default())
-```
-
-## Links
-
-- Documentation: https://docs.watchlight.ai/de
-- Website: https://watchlight.ai
+- **Documentation:** https://docs.watchlight.ai/de
+- **Developer Edition** and **Enterprise:** https://watchlight.ai
 
 ## License
 
 Apache-2.0.
+
+## Trademarks
+
+This is an independent integration built by Watchlight AI. It is not
+affiliated with, endorsed by or sponsored by Pydantic. Pydantic AI and other
+product names in this README belong to their respective owners. They are used
+only to describe compatibility.
