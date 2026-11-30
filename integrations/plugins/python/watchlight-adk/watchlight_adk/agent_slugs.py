@@ -33,8 +33,8 @@ from __future__ import annotations
 
 from typing import Dict, Mapping, Optional
 
-#: wl-registry's ``slugify_agent_name``
-#: prefixes every slug it mints with ``agent-``: an agent registered
+#: The agent registry prefixes every slug it mints with ``agent-``: an
+#: agent registered
 #: under the NAME ``adk-orchestrator`` carries the SLUG
 #: ``agent-adk-orchestrator``. Documented here because operators read
 #: slugs off the registry; the plugin never constructs one.
@@ -53,7 +53,7 @@ def configured_slug(
     """The configured Watchlight slug for one ADK agent, or ``None``.
 
     ``None`` means "not configured", and the caller refuses the agent. It
-    never means "not registered": that is wl-apdp's answer to a slug, and
+    never means "not registered": that is the server's answer to a slug, and
     the two are reported differently so an operator can tell a missing
     ``subagent_slugs`` entry from a missing registration.
 

@@ -39,7 +39,7 @@ framework internals.
 =======================================
 
 The plugin's :meth:`before_tool_callback` short-circuits BEFORE the
-APDP ``/authorize`` round-trip when the tool name is the canonical
+authorize round-trip when the tool name is the canonical
 declare-intent name. The carve-out is required because the greenfield
 Cedar gate FORBIDS Custodial actions in greenfield mode until
 ``intent_provenance == "declared"`` — and an agent's very first
@@ -126,7 +126,7 @@ class WatchlightDeclareIntentTool(BaseTool):  # type: ignore[misc]
     instance is the "handle" — it carries the mirror attributes
     (``_intent_objective`` / ``_intent_provenance``) the helper
     mutates and that ``before_tool_callback`` reads when auto-injecting
-    ``intent={"objective": ...}`` into the APDP ``/authorize`` request
+    ``intent={"objective": ...}`` into the authorize request
     body.
 
     The plugin is passed in at construction so a single tool instance
@@ -178,7 +178,7 @@ class WatchlightDeclareIntentTool(BaseTool):  # type: ignore[misc]
                         description=objective_schema["description"],
                         max_length=objective_schema["maxLength"],
                     ),
-                    # wl-apdp requires a category on every intent: a listed
+                    # The server requires a category on every intent: a listed
                     # name or ``custom:<name>``.
                     "category": genai_types.Schema(
                         type=genai_types.Type.STRING,
@@ -210,8 +210,8 @@ class WatchlightDeclareIntentTool(BaseTool):  # type: ignore[misc]
         plugin's ``_intent_objective`` + ``_intent_provenance``
         attributes; the plugin's :meth:`before_tool_callback` reads
         them on the next non-synthetic tool call and auto-injects
-        ``intent={"objective": <stored>}`` into the APDP
-        ``/authorize`` request body.
+        ``intent={"objective": <stored>}`` into the
+        authorize request body.
 
         Returns the canonical synthetic-tool response:
         ``{"status": "intent_declared", "objective": "<truncated>"}``
@@ -219,7 +219,7 @@ class WatchlightDeclareIntentTool(BaseTool):  # type: ignore[misc]
         empty / invalid input. The agent sees the response and can
         retry with a corrected objective.
 
-        Note: this method MUST NOT round-trip to APDP ``/authorize``
+        Note: this method MUST NOT make an authorize round-trip
         — the declare-intent carve-out. The plugin's ``before_tool_callback``
         also short-circuits to skip the authorize call before reaching
         this method. The short-circuit + the carve-out are

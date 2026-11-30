@@ -200,7 +200,7 @@ def _on_model(pm: Any, kw: dict) -> Any:
     # call a tool or start an agent, and each of those is refused at its own
     # callback here. Refusing it would break ADK's own tool-less turns (a
     # summary) without stopping any action. Its network egress is governed
-    # only through wl-proxy, like any model call.
+    # only through the Watchlight proxy, like any model call.
     if _refused(pm) and binds_tools(kw.get("llm_request")):
         return LlmResponse(content=_content(), turn_complete=True)
     return None

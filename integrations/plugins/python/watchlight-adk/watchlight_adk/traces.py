@@ -93,7 +93,7 @@ logger = get_logger(__name__)
 # ─── Canonical event schema constants ─────────────────────────────────
 #
 # Wire format strings — must match the canonical event wire format
-# APDP expects. Lowercase snake_case for the discriminator.
+# the server expects. Lowercase snake_case for the discriminator.
 
 _EVENT_TYPE_STARTED = "execution_started"
 _EVENT_TYPE_COMPLETED = "execution_completed"
@@ -319,8 +319,8 @@ def _translate_one(
             root_execution_id,
         )
     # NOTE: there is deliberately no ``policy_decision`` arm.
-    # ``policy_decision_made`` is SERVER-attested only (wl-apdp is the sole
-    # decision authority) and is BLOCKED at ``/v1/events`` ingest, so the
+    # ``policy_decision_made`` is SERVER-attested only (the server is the
+    # sole decision authority) and is refused from a plugin, so the
     # plugin never produces that class.
 
     logger.debug("adk translator: unrecognized hook %s", hook)
@@ -356,12 +356,10 @@ def _on_before_agent(
     intent_provenance = capture.get("intent_provenance")
 
     payload: Dict[str, Any] = {
-        # Canonical ``PrincipalRef`` shape — ``principal_type`` + ``id``.
-        # wl-lineage's ``PrincipalRef`` requires
-        # BOTH. The legacy ``{"agent_id": ...}`` shape fails to deserialize
-        # at ``POST /v1/events`` and takes the WHOLE batch down with it
-        # (422, ``IngestExecutionEventsRequest``), so the run never reaches
-        # lineage at all.
+        # Canonical principal shape — ``principal_type`` + ``id``. The
+        # server requires BOTH. The legacy ``{"agent_id": ...}`` shape
+        # does not match the event schema, and the server rejects an
+        # event that does not match it.
         "principal": {"principal_type": "agent", "id": agent_id},
         "depth": depth,
     }
@@ -459,7 +457,7 @@ def _on_before_tool(
 
     ADK's ``before_tool_callback`` fires once per tool invocation, so
     ``plan_kind`` is ``incremental`` and ``intended_tools`` carries a
-    single tool name. The wl-execution-graph correlator
+    single tool name. The server
     unions these across the execution to form the plan set.
 
     Returns ``None`` and logs at debug if the tool name fails
@@ -666,9 +664,8 @@ def _on_error(
         root_execution_id=root_execution_id,
         payload={
             "error": error_excerpt,
-            # ``ExecutionFailedPayload`` models the error CATEGORY as
-            # ``error_type``. The old ``error_code`` key is not a field on
-            # the server struct, so serde dropped it silently and the class
+            # The error CATEGORY travels as ``error_type``. The server does
+            # not read the old ``error_code`` key, so with it the class
             # never reached lineage.
             "error_type": type(error_obj).__name__ if error_obj is not None else None,
         },
@@ -708,10 +705,10 @@ def _build_event(
     metadata: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Construct one ExecutionEvent dict matching the canonical
-    flat-envelope JSON shape expected by wl-apdp /v1/events.
+    flat-envelope JSON shape the server's events endpoint expects.
 
     Wire contract: field names + nesting MUST match the canonical
-    ``ExecutionEvent`` wire format APDP expects exactly. Cross-plugin
+    ``ExecutionEvent`` wire format the server expects exactly. Cross-plugin
     conformance with the LangGraph and Bedrock plugins is pinned by
     the cross-plugin conformance test suite.
     """

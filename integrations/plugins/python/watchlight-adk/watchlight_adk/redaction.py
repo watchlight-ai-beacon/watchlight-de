@@ -4,7 +4,7 @@ Raw tool arguments can carry bearer tokens, API keys or personal data.
 Truncating them is not redaction: a 200-character prefix still holds a
 secret. These helpers describe only the *shape* of the arguments (key
 names, count and value types) and never a value. Their output is safe
-to send to wl-apdp as authorize ``context`` and to put on a lineage
+to send to the server as authorize ``context`` and to put on a lineage
 event.
 """
 
