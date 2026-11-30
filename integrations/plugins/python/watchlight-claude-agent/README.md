@@ -37,7 +37,7 @@ False
 
 The policy lets the research agent execute tools, so its `Read` call is allowed; no policy permits the other agent, so the same call is denied. The principal is the agent's id, `Agent::"<agent uuid>"`; `principal.name` is its registered name (under `InProcessClient`, the slug it was started with). The quickstart also writes each run's start and completion events to `.watchlight/audit.jsonl` in the current directory; the completion event carries the counts of allowed and denied actions.
 
-To govern a Claude Agent SDK session, pass the handle to `governed_query`. Here `plugin` is a `WatchlightClaudeAgentPlugin` built as in the quickstart, kept where this function can reach it. It runs the SDK's `query()` with Watchlight's hooks, so every tool call and sub-agent launch of the session gets that decision before it runs:
+To govern a Claude Agent SDK session, pass the handle to `governed_query`. Here `plugin` is a `WatchlightClaudeAgentSDKPlugin` built as in the quickstart, kept where this function can reach it. It runs the SDK's `query()` with Watchlight's hooks, so every tool call and sub-agent launch of the session gets that decision before it runs:
 
 ```python
 from claude_agent_sdk import ClaudeAgentOptions
