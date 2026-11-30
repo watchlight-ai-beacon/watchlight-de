@@ -3,6 +3,8 @@ gated server-side; a non-subset request is denied and no child runs."""
 
 from __future__ import annotations
 
+from watchlight_core import _wire
+
 from conftest import (
     RecordingHandler,
     make_root_middleware,
@@ -35,7 +37,7 @@ async def test_task_spawns_subagent_with_attenuated_scope(plugin, mock_apdp):
     assert handler.ran is True
     assert result == "HANDLER_RAN"
 
-    # spawn_subagent round-tripped to APDP with the ATTENUATED scope.
+    # spawn_subagent round-tripped to the server with the ATTENUATED scope.
     assert len(mock_apdp.spawn_subagent_calls) == 1
     body = mock_apdp.spawn_subagent_calls[0]
     requested = body["requested_scope"]
@@ -43,16 +45,15 @@ async def test_task_spawns_subagent_with_attenuated_scope(plugin, mock_apdp):
     assert requested["allowed_intents"] == ["research"]
     assert requested["max_depth"] == 0
 
-    # The plugin no longer emits ``agent_spawn_observed``; spawn
-    # attestation (with the server-validated granted scope) is emitted by
-    # wl-apdp's ``spawn_handler`` as it processes the ``spawn_subagent``
-    # round-trip asserted above, and the class is rejected at
-    # ``/v1/events`` ingest. The plugin's on-wire signal for the spawn is
+    # The plugin emits no spawn event: the server records the spawn,
+    # with the scope it granted, when it answers the ``spawn_subagent``
+    # round-trip asserted above, and rejects a spawn event sent by a
+    # plugin. The plugin's on-wire signal for the spawn is
     # the CHILD's own ``execution_started``.
     assert not [
         e
         for e in mock_apdp.published_events
-        if e["event_type"] == "agent_spawn_observed"
+        if e["event_type"] == _wire.EVENT_SPAWN_OBSERVED
     ]
     child_started = [
         e
@@ -120,7 +121,7 @@ async def test_task_missing_subagent_type_fails_closed(plugin, mock_apdp):
 async def test_task_spawn_declares_the_child_intent_from_the_task(plugin, mock_apdp):
     """Every spawn declares the child's intent. The
     objective is the ``task`` tool's description; a scope that pins one
-    intent names the category (wl-apdp requires allowed_intents to be
+    intent names the category (the server requires allowed_intents to be
     empty or exactly that category)."""
     scopes = {"researcher": {"allowed_intents": ["research"], "max_depth": 0}}
     mw = make_root_middleware(plugin, subagent_scopes=scopes)

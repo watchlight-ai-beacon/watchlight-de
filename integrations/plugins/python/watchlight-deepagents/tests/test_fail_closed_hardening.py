@@ -4,7 +4,7 @@
   produced, once, and only while that ``task`` call is running. A
   handle left in the context variable by an earlier sibling is never
   reused.
-- A configured wl-proxy URL with no issued proxy token, or a sidecar
+- A configured Watchlight proxy URL with no issued proxy token, or a sidecar
   that fails to start, refuses the run.
 - A model turn with no governed run handle is refused.
 - A missing constraint manifest refuses the run (strict default), and
@@ -120,11 +120,11 @@ async def test_a_handle_planted_in_the_sdk_context_variable_is_refused(plugin, m
         _current_subagent_handle.reset(token)
 
 
-# ─── wl-proxy configured ────────────────────────────────────────────────────
+# ─── Watchlight proxy configured ────────────────────────────────────────────
 
 
 async def test_proxy_url_without_proxy_token_refuses_the_run(plugin, mock_apdp):
-    plugin.connect_proxy_url = "http://wl-proxy:8080"
+    plugin.connect_proxy_url = "http://proxy.internal:8080"
     with patch("watchlight_core.install_sidecar") as mock_install:
         with pytest.raises(GovernanceUnavailable):
             await plugin.start_run("research-orchestrator")
@@ -132,8 +132,8 @@ async def test_proxy_url_without_proxy_token_refuses_the_run(plugin, mock_apdp):
 
 
 async def test_failed_sidecar_install_refuses_the_run(plugin, mock_apdp, monkeypatch):
-    plugin.connect_proxy_url = "http://wl-proxy:8080"
-    # wl-apdp issues a proxy token for the run (held by the backend).
+    plugin.connect_proxy_url = "http://proxy.internal:8080"
+    # The server issues a proxy token for the run (held by the backend).
     mock_apdp.proxy_token_prefix = "eyJ.t.k"
     with patch("watchlight_core.install_sidecar", side_effect=OSError("bind failed")):
         with pytest.raises(GovernanceUnavailable):
@@ -156,7 +156,7 @@ async def test_model_turn_without_a_run_handle_is_refused(plugin, mock_apdp):
 
 async def test_child_execution_completed_is_canonical(plugin, mock_apdp):
     """The child's ``execution_completed`` must pass the canonical schema;
-    a non-canonical event is rejected at ingest with its whole batch."""
+    the server rejects an event that does not match the event schema."""
     from watchlight_core_testing.conformance import assert_canonical_event
 
     mock_apdp.default_decision = "Allow"

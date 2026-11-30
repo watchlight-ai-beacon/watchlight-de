@@ -171,7 +171,7 @@ def test_inject_injects_into_plain_subagent_dict():
 
 async def test_secret_arg_value_not_in_authorize_context(plugin, mock_apdp):
     """A bearer token passed as a tool arg VALUE must NOT appear in the
-    authorize context sent to APDP — only value-free metadata (key names,
+    authorize context sent to the server — only value-free metadata (key names,
     types, count)."""
     mock_apdp.default_decision = "Allow"
     mw = make_root_middleware(plugin)

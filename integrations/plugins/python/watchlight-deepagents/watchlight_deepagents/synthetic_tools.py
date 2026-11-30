@@ -58,7 +58,7 @@ def build_declare_intent_tool(
         """Declare your goal for this session.
 
         ``category`` is one of ``watchlight_core.INTENT_CATEGORIES`` or
-        ``custom:<name>`` (wl-apdp requires it). Stamps the declared
+        ``custom:<name>`` (the server requires it). Stamps the declared
         objective and category on the audit log and propagates them
         to authorization decisions so the greenfield Cedar gate clears.
         """

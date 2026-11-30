@@ -120,7 +120,7 @@ class RecordingHandler:
         return self.return_value
 
 
-# ─── Plugin + middleware factories wired to a mock APDP ───────────────
+# ─── Plugin + middleware factories wired to a mock backend ────────────
 
 
 ROOT_SLUG = "research-orchestrator"
