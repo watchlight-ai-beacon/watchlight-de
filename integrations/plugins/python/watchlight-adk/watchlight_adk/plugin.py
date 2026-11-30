@@ -761,6 +761,23 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         locals()[_name] = _state_attr(_name)
     del _name
 
+    @property
+    def apdp(self) -> Any:
+        """The governance client: decisions, sessions and lineage go
+        through it. Assigning a client (for example an
+        ``InProcessClient``) replaces it for every run opened afterwards,
+        lineage included. A run that is already open keeps publishing its
+        lineage through the client that opened it."""
+        return self._governance_client
+
+    @apdp.setter
+    def apdp(self, client: Any) -> None:
+        old = getattr(self, "_governance_client", None)
+        self._governance_client = client
+        replaced = getattr(getattr(self, "lineage", None), "_client_replaced", None)
+        if replaced is not None:
+            replaced(old, client)
+
     def __init__(
         self,
         apdp_url: str = "http://localhost:8081",
