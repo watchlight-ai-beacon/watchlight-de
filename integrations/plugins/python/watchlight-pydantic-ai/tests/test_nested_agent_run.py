@@ -36,11 +36,13 @@ pytest.importorskip("pydantic_ai")
 from pydantic_ai import Agent  # noqa: E402
 from pydantic_ai.models.test import TestModel  # noqa: E402
 
+from watchlight_core import GovernanceUnavailable  # noqa: E402
 from watchlight_core_testing import MockApdpClient  # noqa: E402
 from watchlight_pydantic_ai import (  # noqa: E402
     RunHandle,
     WatchlightPydanticAIPlugin,
     current_handle,
+    install_instrumentation,
     is_instrumented,
     uninstall_instrumentation,
 )
@@ -399,9 +401,11 @@ def test_inner_exception_terminates_child_and_propagates() -> None:
 
 
 def test_double_install_does_not_double_emit() -> None:
-    """Constructing the plugin twice in the same process must
-    not double-wrap Agent.run. We detect by checking that a
-    single nested call produces ONE spawn event, not two.
+    """Installing twice in the same process must not double-wrap
+    Agent.run: not for the same plugin (a no-op), and not for a second
+    plugin (refused, one instrumenting plugin per process). We detect
+    by checking that the entry points are the same objects afterwards
+    and that a single nested call produces ONE spawn event, not two.
     """
 
     async def _run():
@@ -409,13 +413,23 @@ def test_double_install_does_not_double_emit() -> None:
         plugin_a, mock = _make_plugin(
             {"parent": "11111111-1111-4111-8111-aaaaaaaaaaaa", "specialist": "11111111-1111-4111-8111-bbbbbbbbbbbb"}
         )
+        entry_points = ("run", "run_sync", "run_stream", "iter", "run_stream_sync")
+        installed = {name: getattr(Agent, name) for name in entry_points}
 
-        # Second install — should be a no-op for the entry-point
-        # patching. We share the mock client by re-pointing it.
-        plugin_b = WatchlightPydanticAIPlugin(apdp_url="http://localhost")
-        plugin_b.apdp = mock
+        # Second install for the SAME plugin — a no-op for the
+        # entry-point patching.
+        install_instrumentation(plugin_a)
+
+        # A second plugin is refused, and its construction patches
+        # nothing either.
+        with pytest.raises(GovernanceUnavailable):
+            WatchlightPydanticAIPlugin(apdp_url="http://localhost")
 
         assert is_instrumented(), "first install should leave methods patched"
+        for name in entry_points:
+            assert getattr(Agent, name) is installed[name], (
+                f"Agent.{name} was wrapped again by a second install"
+            )
 
         specialist = Agent(TestModel(), name="specialist")
 
@@ -430,10 +444,10 @@ def test_double_install_does_not_double_emit() -> None:
             r = await specialist.run(p)
             return str(r.output)
 
-        # NOTE: plugin_a is the first-installed instance, so its
-        # contextvar capture is the active one. plugin_b's
-        # construction was a no-op (idempotency). Run against the
-        # plugin_a-instrumented graph; assert ONE spawn event.
+        # NOTE: plugin_a is the installed instance. Its second install
+        # was a no-op (idempotency) and the second plugin was refused.
+        # Run against the plugin_a-instrumented graph; assert ONE spawn
+        # event.
         await parent.run("trigger")
 
         # The spawn is signalled on-wire by the CHILD's own

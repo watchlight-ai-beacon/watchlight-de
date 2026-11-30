@@ -32,12 +32,16 @@ a wrapper that:
 5. Calls ``handle.complete()`` on success / ``handle.terminate()``
    on exception so the audit chain reflects the actual outcome.
 
-The patch is **idempotent**: each ``Agent`` method is tagged with
-a sentinel attribute after first install; subsequent installs
-detect the tag and skip. This is essential because the
-``WatchlightPydanticAIPlugin`` constructor is the install point —
-operators creating two plugin instances in the same process (test
-harnesses, multi-tenant fanout) would otherwise double-wrap.
+The patch is **idempotent** for the plugin that installed it: each
+``Agent`` method is tagged with a sentinel attribute after first
+install, and installing again for the same plugin object detects the
+tag and skips, so nothing is wrapped twice.
+
+**One instrumenting plugin per process.** The patch is on the ``Agent``
+class, so the plugin that installed it opens every governed run in the
+process. Installing for a different plugin while it is in place raises
+:class:`watchlight_core.GovernanceUnavailable`; call
+:func:`uninstall_instrumentation` first to switch plugins.
 
 The patch is also **reversible**: :func:`uninstall_instrumentation`
 restores the original bound methods. Useful for tests that need a
@@ -161,10 +165,67 @@ _WL_PATCH_MARKER = "__watchlight_original__"
 # eagerly loads heavy provider modules).
 _installed_patches: List[Tuple[type, str, Any]] = []
 
+# The plugin the installed wrappers open runs through, or ``None`` when
+# nothing is installed. Read and written under ``_install_lock``, with
+# ``_installed_patches`` and the patched attributes themselves, so two
+# threads constructing plugins cannot both install.
+_install_lock = threading.RLock()
+_instrumentation_owner: Optional["WatchlightPydanticAIPlugin"] = None
+
+_PATCHED_ENTRY_POINTS = ("run", "run_sync", "run_stream", "iter", "run_stream_sync")
+
 
 def is_instrumented() -> bool:
     """Return ``True`` if instrumentation is currently installed."""
     return bool(_installed_patches)
+
+
+def _entry_points_patched(agent_class: type) -> bool:
+    return any(
+        hasattr(getattr(agent_class, name, None), _WL_PATCH_MARKER)
+        for name in _PATCHED_ENTRY_POINTS
+    )
+
+
+def _refuse_other_owner(plugin: "WatchlightPydanticAIPlugin", agent_class: type) -> bool:
+    """Whether the instrumentation is already installed for ``plugin``.
+
+    ``False``: nothing is installed. Raises
+    :class:`watchlight_core.GovernanceUnavailable` when it is installed for
+    a different plugin (or by a copy of this module that no longer knows
+    its plugin): that plugin opens every ``Agent`` run in the process, so
+    this one would not decide the runs its caller expects it to.
+    Call with ``_install_lock`` held.
+    """
+    if _instrumentation_owner is None and not _entry_points_patched(agent_class):
+        return False
+    if _instrumentation_owner is plugin:
+        return True
+    raise GovernanceUnavailable(
+        "watchlight_pydantic_ai: another WatchlightPydanticAIPlugin already "
+        "instruments pydantic_ai.Agent in this process, and it opens every "
+        "Agent run. One instrumenting plugin per process: call "
+        "uninstall_instrumentation() first, then construct the plugin that "
+        "should govern Agent runs from here on."
+    )
+
+
+def _check_instrumentation_available(plugin: "WatchlightPydanticAIPlugin") -> None:
+    """Raise :class:`watchlight_core.GovernanceUnavailable` when a different
+    plugin's instrumentation is installed. Changes nothing."""
+    try:
+        from pydantic_ai import Agent
+    except ImportError:  # pragma: no cover - exercised via test env
+        return
+    with _install_lock:
+        _refuse_other_owner(plugin, Agent)
+
+
+def _instrumented_by_another_plugin(plugin: "WatchlightPydanticAIPlugin") -> bool:
+    """Whether instrumentation is installed for a plugin other than ``plugin``."""
+    with _install_lock:
+        owner = _instrumentation_owner
+    return owner is not None and owner is not plugin
 
 
 # ─── Agent-slug resolution ───────────────────────────────────────────
@@ -205,10 +266,15 @@ def install_instrumentation(plugin: "WatchlightPydanticAIPlugin") -> None:
     ``Agent.run()`` calls automatically open child handles linked
     to the calling parent.
 
-    Idempotent: a second call is a no-op. ``WatchlightPydanticAIPlugin``
-    calls this from its constructor; the contract documented in the
-    plugin's README is "constructing the plugin enables governance
-    automatically".
+    Idempotent for one plugin: a second call with the same plugin object
+    is a no-op. ``WatchlightPydanticAIPlugin`` calls this from its
+    constructor; the contract documented in the plugin's README is
+    "constructing the plugin enables governance automatically".
+
+    One instrumenting plugin per process: while the instrumentation is
+    installed for a different plugin, this raises
+    :class:`watchlight_core.GovernanceUnavailable` and changes nothing.
+    Call :func:`uninstall_instrumentation` first to switch plugins.
 
     The patch covers FIVE entry points on the ``Agent`` class
     (``run_stream_events`` is governed through ``run``, which
@@ -241,25 +307,26 @@ def install_instrumentation(plugin: "WatchlightPydanticAIPlugin") -> None:
         )
         return
 
-    # Idempotency gate — if ANY of the entry points is already
-    # tagged, assume the full set is patched and skip. This handles
-    # the multi-plugin-instance case (two ``WatchlightPydanticAIPlugin``
-    # constructed in the same process) without double-wrapping.
-    if any(
-        hasattr(getattr(Agent, name, None), _WL_PATCH_MARKER)
-        for name in ("run", "run_sync", "run_stream", "iter")
-    ):
-        logger.debug(
-            "watchlight_pydantic_ai: instrumentation already installed; "
-            "skipping double-install."
-        )
-        return
+    global _instrumentation_owner
+    with _install_lock:
+        # Idempotency gate — if ANY of the entry points is already
+        # tagged, assume the full set is patched. For the plugin that
+        # installed it, skip (no double-wrapping). For any other plugin,
+        # refuse: the installed wrappers open every run through their
+        # own plugin.
+        if _refuse_other_owner(plugin, Agent):
+            logger.debug(
+                "watchlight_pydantic_ai: instrumentation already installed "
+                "for this plugin; skipping double-install."
+            )
+            return
 
-    _patch_async_entry(Agent, "run", plugin)
-    _patch_sync_entry(Agent, "run_sync", plugin)
-    _patch_asyncgen_entry(Agent, "run_stream", plugin)
-    _patch_asyncgen_entry(Agent, "iter", plugin)
-    _patch_stream_sync_entry(Agent, "run_stream_sync", plugin)
+        _instrumentation_owner = plugin
+        _patch_async_entry(Agent, "run", plugin)
+        _patch_sync_entry(Agent, "run_sync", plugin)
+        _patch_asyncgen_entry(Agent, "run_stream", plugin)
+        _patch_asyncgen_entry(Agent, "iter", plugin)
+        _patch_stream_sync_entry(Agent, "run_stream_sync", plugin)
 
 
 def uninstall_instrumentation() -> None:
@@ -276,18 +343,42 @@ def uninstall_instrumentation() -> None:
 
     Idempotent: a second call against an already-uninstalled
     pydantic-ai is a no-op.
+
+    Afterwards no plugin instruments ``Agent``, and the next plugin
+    constructed (or passed to :func:`install_instrumentation`) installs
+    normally and opens the runs from then on.
     """
-    global _installed_patches
-    for klass, attr_name, original in _installed_patches:
-        try:
-            setattr(klass, attr_name, original)
-        except Exception:  # noqa: BLE001 — best-effort restore
-            logger.exception(
-                "watchlight_pydantic_ai: failed to restore %s.%s",
-                klass.__name__,
-                attr_name,
-            )
-    _installed_patches = []
+    global _installed_patches, _instrumentation_owner
+    with _install_lock:
+        for klass, attr_name, original in _installed_patches:
+            try:
+                setattr(klass, attr_name, original)
+            except Exception:  # noqa: BLE001 — best-effort restore
+                logger.exception(
+                    "watchlight_pydantic_ai: failed to restore %s.%s",
+                    klass.__name__,
+                    attr_name,
+                )
+        _installed_patches = []
+        _instrumentation_owner = None
+        _restore_unrecorded_patches()
+
+
+def _restore_unrecorded_patches() -> None:
+    """Restore entry points that still carry the patch marker although this
+    module holds no record of them (the module was reloaded after an
+    install). Each wrapper carries the function it replaced."""
+    import sys
+
+    module = sys.modules.get("pydantic_ai")
+    agent_class = getattr(module, "Agent", None)
+    if agent_class is None:
+        return
+    for name in _PATCHED_ENTRY_POINTS:
+        entry = getattr(agent_class, name, None)
+        while hasattr(entry, _WL_PATCH_MARKER):
+            entry = getattr(entry, _WL_PATCH_MARKER)
+            setattr(agent_class, name, entry)
 
 
 # ─── Per-entry-point wrappers ────────────────────────────────────────

@@ -27,6 +27,21 @@ def _fresh_live_run_registry():
     _forget_live_runs()
 
 
+@pytest.fixture(autouse=True)
+def _no_instrumentation_left_installed():
+    """Each test starts and ends with no plugin instrumenting ``Agent``.
+
+    One instrumenting plugin per process: a plugin a test constructs would
+    otherwise be refused because an earlier test's plugin is still
+    installed.
+    """
+    from watchlight_pydantic_ai import uninstall_instrumentation
+
+    uninstall_instrumentation()
+    yield
+    uninstall_instrumentation()
+
+
 def _forget_live_runs() -> None:
     from watchlight_core import root_admission
 
