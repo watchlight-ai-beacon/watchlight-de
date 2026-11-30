@@ -380,8 +380,8 @@ class RunHandle(BaseRunHandle):
         if resolved is None:
             raise AgentNotRegistered(
                 f"Sub-agent {child_agent_slug!r} is not registered with "
-                f"Watchlight. Register via wl-registry's "
-                f"/api/v1/agents/register before spawning."
+                f"Watchlight. Register the agent "
+                f"before spawning."
             )
         child_uuid_str = resolved["id"]
         try:
@@ -893,7 +893,7 @@ def _make_guarded_tool(
             )
             if not allowed:
                 raise PermissionError(
-                    f"watchlight-pydantic-ai: APDP denied {action!r} "
+                    f"watchlight-pydantic-ai: Watchlight denied {action!r} "
                     f"on {resource!r}"
                 )
             return await fn(*args, **kwargs)
@@ -1174,7 +1174,7 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         if resolved is None:
             raise AgentNotRegistered(
                 f"Agent {agent_slug!r} is not registered with Watchlight. "
-                f"Register via wl-registry's /api/v1/agents/register before "
+                f"Register the agent before "
                 f"invoking it."
             )
         agent_uuid = resolved["id"]
@@ -1192,8 +1192,8 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that "
-                "APDP is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that "
+                "the server is reachable and the data plane is configured."
             )
         session_id = session.session_id
         run = session.run
@@ -1201,7 +1201,7 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
             # An older server ignores the field and opens a plain root that
             # no policy decided. That session is ended; the run is refused.
             refusal = DeclaredRootRefused(
-                "WL-APDP opened the session without confirming the declared "
+                "The server opened the session without confirming the declared "
                 "root (it may not support declared roots), so the session was "
                 "ended and the agent was not started.",
                 code=DECLARED_ROOT_UNSUPPORTED,
@@ -1237,10 +1237,10 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
                 if egress is None:
                     raise GovernanceUnavailable(
                         "Watchlight is configured to route this agent's "
-                        "egress through wl-proxy (connect_proxy_url / "
-                        "WATCHLIGHT_PROXY_URL), but WL-APDP issued no proxy "
+                        "egress through the Watchlight proxy (connect_proxy_url / "
+                        "WATCHLIGHT_PROXY_URL), but the server issued no proxy "
                         "token for the session, so the run was not started. "
-                        "Check that wl-apdp is configured to issue proxy "
+                        "Check that the server is configured to issue proxy "
                         "tokens, or unset the proxy URL."
                     )
                 from watchlight_core import SidecarRunActive, install_connect_proxy
@@ -1255,8 +1255,8 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
                     raise
                 except Exception as exc:  # noqa: BLE001 — fail closed below
                     raise GovernanceUnavailable(
-                        "Watchlight could not install the wl-proxy CONNECT "
-                        f"sidecar ({type(exc).__name__}), so the run was "
+                        "Watchlight could not install the CONNECT sidecar "
+                        f"for the Watchlight proxy ({type(exc).__name__}), so the run was "
                         "not started (it would otherwise egress directly)."
                     ) from None
         except BaseException as exc:
