@@ -143,6 +143,8 @@ in the SDK README:
 
 If you pass `guarded_tool(action=…)`, write your policies for that action. The default is `execute`.
 
+Use a generic verb (`execute`, `read`, `search`, `write`) or the tool's own name. A sub-agent's grant names tools, not verbs, so a custom verb (`action="lookup"` on `web_search`) is read as a different tool: the call is refused, and the sub-agent's run handle is invalidated, so every later call on it is refused too.
+
 `RunHandle.guarded_tool()` (the decorator bound to a handle from `start_run`) is deprecated. It still authorizes each call on the run driving the agent at call time, and falls back to its own handle only when no instrumented run is active.
 
 ## Runs that cannot be governed do not run
