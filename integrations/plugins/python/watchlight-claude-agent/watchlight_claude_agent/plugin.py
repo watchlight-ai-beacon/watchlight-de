@@ -252,7 +252,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         if resolved is None:
             raise AgentNotRegistered(
                 f"Agent {agent_slug!r} is not registered with Watchlight. "
-                f"Register via wl-registry's /api/v1/agents/register before "
+                f"Register the agent before "
                 f"invoking it."
             )
         agent_uuid = resolved["id"]
@@ -274,8 +274,8 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that "
-                "APDP is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that "
+                "the server is reachable and the data plane is configured."
             )
         session_id = session.session_id
         run = session.run
@@ -308,7 +308,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
             if self.connect_proxy_url:
                 if egress is None:
                     raise GovernanceUnavailable(
-                        "A wl-proxy URL is configured but WL-APDP issued no proxy "
+                        "A Watchlight proxy URL is configured but the server issued no proxy "
                         "token for this session; refusing to run with direct "
                         "egress."
                     )
@@ -324,7 +324,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
                     raise
                 except Exception as e:  # noqa: BLE001 — refuse the run
                     raise GovernanceUnavailable(
-                        "The wl-proxy CONNECT sidecar could not be installed "
+                        "The CONNECT sidecar for the Watchlight proxy could not be installed "
                         f"({type(e).__name__}); refusing to run with direct "
                         "egress."
                     ) from None
@@ -733,7 +733,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
                 "watchlight_claude_agent: sub-agent %r (agent %r) is not a "
                 "registered Watchlight agent — refusing to spawn it "
                 "ungoverned; its tool calls will be DENIED. Register the "
-                "sub-agent via wl-registry before invoking it.",
+                "sub-agent before invoking it.",
                 child_key,
                 raw_slug,
             )
