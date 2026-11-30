@@ -491,8 +491,8 @@ class RunHandle(BaseRunHandle):
         if resolved is None:
             raise AgentNotRegistered(
                 f"Sub-agent {child_agent_slug!r} is not registered with "
-                f"Watchlight. Register via wl-registry's /api/v1/agents/"
-                f"register before spawning."
+                f"Watchlight. Register the agent "
+                f"before spawning."
             )
         child_uuid_str = resolved["id"]
         try:
@@ -1467,8 +1467,8 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that "
-                "APDP is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that "
+                "the server is reachable and the data plane is configured."
             )
         session_id = session.session_id
         # The run's opaque reference. Its per-run ``sst_`` credential (the
@@ -1615,11 +1615,11 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
         egress = egress_binding_for(self.apdp, run)
         if self.connect_proxy_url and egress is None:
             raise GovernanceUnavailable(
-                "A wl-proxy URL is configured (connect_proxy_url / "
-                "WATCHLIGHT_PROXY_URL) but wl-apdp issued no proxy token for "
+                "A Watchlight proxy URL is configured (connect_proxy_url / "
+                "WATCHLIGHT_PROXY_URL) but the server issued no proxy token for "
                 "this session. Refusing the run rather than letting its "
                 "egress go direct. Configure WL_PROXY_TOKEN_AUDIENCE on "
-                "wl-apdp, or unset the proxy URL."
+                "the server, or unset the proxy URL."
             )
 
         if self.connect_proxy_url and egress is not None:
