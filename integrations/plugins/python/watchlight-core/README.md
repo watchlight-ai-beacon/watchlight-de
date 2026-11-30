@@ -41,8 +41,9 @@ Deny
 ```
 
 The policy lets the research agent read and nothing else, so `delete` is
-denied. The quickstart also appends each decision to `.watchlight/audit.jsonl`
-in the current directory.
+denied. These two calls write no file: `InProcessClient` writes lineage
+events to `.watchlight/audit.jsonl` in the current directory when a run
+publishes them, and this quickstart starts no run.
 
 ## What is and is not enforced
 

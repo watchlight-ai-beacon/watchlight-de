@@ -96,6 +96,7 @@ Each entry links to its release, which carries the reasoning and the measurement
 
 **Changed**
 - `docs/integrations.md` says which principal a framework plugin call has: `Agent::"<agent id>"`, the id the in-process backend resolves from the agent's name, never the name itself.
+- The `watchlight-agent-sdk` and `watchlight-langgraph` READMEs say what their quickstarts write to `.watchlight/audit.jsonl`: the LangGraph quickstart writes the run's start and completion events (the completion event carries the counts of actions taken and denied), and the SDK quickstart starts no run and writes no file. Both said each decision was appended.
 
 **Added**
 - The Python agent SDK (`watchlight-agent-sdk`), its test doubles (`watchlight-agent-sdk-testing`) and the framework plugins are developed in this repository, under `integrations/plugins/python/`, and published from it.
