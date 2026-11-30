@@ -16,8 +16,8 @@ Coverage matrix:
 | 1 | ``greenfield_mode_injects_synthetic_tool_at_construction``           | tool is on the Agent's ``_function_toolset.tools`` map |
 | 2 | ``brownfield_mode_does_not_inject_synthetic_tool``                   | tool is ABSENT in brownfield                           |
 | 3 | ``declare_intent_call_stamps_provenance_to_declared``                | handle's ``_intent_provenance`` flips to DECLARED     |
-| 4 | ``synthetic_tool_call_bypasses_authorize``                           | no APDP ``authorize`` round-trip for the tool call    |
-| 5 | ``subsequent_authorize_action_after_declare_intent_satisfies_gate``  | APDP ``/authorize`` body carries ``intent``           |
+| 4 | ``synthetic_tool_call_bypasses_authorize``                           | no ``authorize`` round-trip for the tool call         |
+| 5 | ``subsequent_authorize_action_after_declare_intent_satisfies_gate``  | the authorize request body carries ``intent``         |
 """
 
 from __future__ import annotations
@@ -92,7 +92,7 @@ DECLARE_ARGS = {"objective": "audit Q3 invoices", "category": "data_analysis"}
 def _scripted(*calls: tuple) -> FunctionModel:
     """A model that makes the given ``(tool, args)`` calls, one per turn,
     then answers. TestModel fills every string argument with ``"a"``,
-    which is not an intent category wl-apdp accepts."""
+    which is not a valid intent category."""
 
     def _respond(messages: list, _info: Any) -> ModelResponse:
         turn = sum(1 for m in messages if isinstance(m, ModelResponse))
@@ -225,9 +225,9 @@ def test_declare_intent_call_stamps_provenance_to_declared(
 
     This is the load-bearing wire between the agent's call and the
     Cedar gate: subsequent ``authorize_action`` calls auto-inject
-    ``intent={"objective": ...}`` into the APDP request body,
-    which the Cedar context projection sees and stamps
-    ``provenance: "declared"`` on the evaluation context.
+    ``intent={"objective": ...}`` into the authorize request body,
+    the wire shape the server stamps as
+    ``provenance: "declared"``.
 
     Mechanism: we capture the active handle into a side-channel from
     inside a customer tool (which gives us a reference to the handle
@@ -289,8 +289,8 @@ def test_declare_intent_call_stamps_provenance_to_declared(
 
 
 def test_synthetic_tool_call_bypasses_authorize(monkeypatch) -> None:
-    """A call to ``watchlight.declare_intent`` MUST NOT round-trip to
-    APDP's ``authorize_action`` endpoint.
+    """A call to ``watchlight.declare_intent`` MUST NOT make an
+    authorize request.
 
     This carve-out is deliberate: authorizing the synthetic tool
     itself would chicken-and-egg with the Cedar gate (the gate
@@ -353,22 +353,21 @@ def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate(
 ) -> None:
     """Integration: after the agent calls ``watchlight.declare_intent``,
     a subsequent ``authorize_action`` MUST carry
-    ``intent={"objective": "<declared>"}`` in the APDP request body.
+    ``intent={"objective": "<declared>"}`` in the authorize request body.
 
     This is the load-bearing end-to-end wire: the synthetic tool
     stamps the run handle, and
     :meth:`BaseRunHandle.authorize_action_detailed` auto-injects
-    ``intent`` into the APDP request body from the stored value. On
-    the server side, the Cedar context projection reads
-    ``request.intent.objective`` and stamps
-    ``intent_provenance: "declared"`` on the evaluation context,
+    ``intent`` into the authorize request body from the stored value.
+    That is the wire shape the server stamps as
+    ``intent_provenance: "declared"``,
     clearing the greenfield gate that forbids actions until an intent
     has been declared.
 
-    This test does NOT invoke wl-apdp directly; it asserts on the
+    This test does NOT call a server; it asserts on the
     request body the SDK sends, which proves the auto-inject path
-    fires after the synthetic tool's mutation. The Cedar side is
-    covered by wl-apdp's own test suite.
+    fires after the synthetic tool's mutation. What the server does
+    with the intent is not tested here.
     """
     monkeypatch.setenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, "greenfield")
 
@@ -464,7 +463,7 @@ def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate(
     )
 
 
-# ─── Typed intent (wl-apdp requires objective AND category) ──────────
+# ─── Typed intent (the server requires objective AND category) ───────
 
 
 def _greenfield_tool_schema(monkeypatch) -> dict:
@@ -516,5 +515,5 @@ def test_declare_without_a_valid_category_is_rejected_and_sends_no_intent(monkey
 
     asyncio.run(agent.run("audit Q3 invoices"))
     assert results == [None], "an untyped declare must leave the handle undeclared"
-    # wl-apdp answers a category-less intent with 422: none is sent.
+    # The server answers a category-less intent with 422: none is sent.
     assert captured and captured[-1] is None

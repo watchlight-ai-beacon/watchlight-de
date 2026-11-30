@@ -167,11 +167,10 @@ async def test_child_handle_inherits_tree_linkage(
 async def test_spawn_emits_child_started_not_agent_spawn_observed(
     plugin: WatchlightPydanticAIPlugin,
 ) -> None:
-    """The Pydantic AI override does not publish
-    ``agent_spawn_observed``: spawn attestation (with the server-validated
-    granted scope) is emitted by wl-apdp's ``spawn_handler`` when it
-    processes the ``spawn_subagent`` round-trip, and the class is rejected
-    at ``/v1/events`` ingest. The plugin's on-wire spawn signal is the
+    """The Pydantic AI override does not publish the sub-agent spawn
+    event: the server emits it (with the server-validated
+    granted scope) while it handles the spawn request, and rejects
+    one a plugin sends. The plugin's on-wire spawn signal is the
     CHILD's own ``execution_started``, carrying the parent + root linkage."""
     parent_handle = await plugin.start_run("parent-agent")
     parent_handle.root_execution_id = "exec_root"
@@ -335,7 +334,7 @@ async def test_a_nested_budget_the_parent_cannot_give_is_refused_and_never_runs(
     """A configured nested budget is never shortened. A
     grandchild that names the same 60 s its parent was granted asks for more
     than the parent has left; the backend refuses the spawn with a typed
-    ``time_budget`` violation (wl-apdp and the in-process engine alike, see
+    ``time_budget`` violation (the server and the in-process engine alike, see
     watchlight-core's ``test_in_process_budget_refusal_parity.py``). The
     plugin sends the budget unchanged, surfaces the refusal, and the nested
     agent never runs."""

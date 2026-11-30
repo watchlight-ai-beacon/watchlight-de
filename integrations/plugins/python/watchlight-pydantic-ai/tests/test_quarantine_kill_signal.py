@@ -101,7 +101,7 @@ async def test_guarded_tool_path_propagates_quarantined_error(
 @pytest.mark.asyncio
 async def test_short_circuit_re_fires_kill_signal(plugin_with_quarantine) -> None:
     """Subsequent authorize calls on a quarantined Pydantic-AI handle
-    re-fire the kill signal AND do not round-trip to wl-apdp.
+    re-fire the kill signal AND do not round-trip to the server.
     """
     plugin, registry = plugin_with_quarantine
 

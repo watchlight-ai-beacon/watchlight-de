@@ -58,7 +58,7 @@ async def test_does_not_install_when_connect_proxy_url_unset():
 
 
 @pytest.mark.asyncio
-async def test_refuses_run_when_proxy_url_set_but_apdp_omits_proxy_token():
+async def test_refuses_run_when_proxy_url_set_but_server_omits_proxy_token():
     """A configured proxy URL with no issued proxy token must not fall
     back to direct egress: the run is refused and the session closed."""
     plugin = _plugin_with_mocked_apdp(None, connect_proxy_url="http://wl-proxy:8080")

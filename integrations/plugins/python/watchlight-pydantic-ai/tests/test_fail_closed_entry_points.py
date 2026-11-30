@@ -9,7 +9,7 @@ Covered entry points: ``Agent.run``, ``Agent.run_sync``,
 ``Agent.run_stream``, ``Agent.iter`` and ``Agent.run_stream_sync`` (the
 patched ones), plus ``Agent.run_stream_events``, which pydantic-ai drives
 through ``run``, for a root run whose session
-cannot be created and for a nested run whose spawn wl-apdp refuses
+cannot be created and for a nested run whose spawn is refused
 (``DELEGATION_DEPTH_EXCEEDED``). The happy path on each entry point is
 checked too, so the refusal is not a side effect of a broken wrapper.
 
@@ -76,7 +76,7 @@ def _clean_instrumentation():
 
 
 class _OutageBackend(MockApdpClient):
-    """The agent is registered, but wl-apdp cannot be reached to open
+    """The agent is registered, but the server cannot be reached to open
     the session. The transport text carries values that must never
     reach the caller."""
 
@@ -85,7 +85,7 @@ class _OutageBackend(MockApdpClient):
 
 
 class _DepthLimitedBackend(MockApdpClient):
-    """Applies a delegation-depth limit the way wl-apdp does: a spawn
+    """Applies a delegation-depth limit the way the server does: a spawn
     whose child would sit deeper than ``max_delegation_depth`` is refused
     with ``DELEGATION_DEPTH_EXCEEDED``. The root is depth 0."""
 
@@ -314,7 +314,7 @@ def test_root_outage_refuses_before_the_model_is_called(entry: str) -> None:
 
 
 @pytest.mark.parametrize("entry", ALL_ENTRY_POINTS)
-def test_root_unreachable_apdp_refuses(entry: str) -> None:
+def test_root_unreachable_server_refuses(entry: str) -> None:
     """The real ``ApdpClient`` aimed at a closed port: the agent does
     not run and the caller gets a typed governance error."""
     with socket.socket() as s:

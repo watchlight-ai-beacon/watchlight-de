@@ -12,6 +12,6 @@ def test_governance_param_uses_supplied_backend():
     assert plugin.apdp is backend
 
 
-def test_default_still_builds_networked_apdp_client():
+def test_default_still_builds_networked_client():
     plugin = WatchlightPydanticAIPlugin(auto_instrument=False)
     assert isinstance(plugin.apdp, ApdpClient)
