@@ -1,6 +1,6 @@
 """`WatchlightCallbackHandler` — LangChain / LangGraph callback
 handler that captures execution events and publishes them as
-canonical Watchlight :class:`ExecutionEvent` dicts via APDP.
+canonical Watchlight :class:`ExecutionEvent` dicts to the server.
 
 # Design
 
@@ -17,9 +17,8 @@ two reasons:
 
 1. **Audit-log efficiency** — a single LangGraph execution can
    generate dozens of callback events. Posting each one would
-   create a thrash pattern on ``wl-apdp /v1/events``. Buffering
-   into a single batch POST is the same shape as ``wl-proxy``'s
-   audit emission.
+   send one request per event. Buffering them into a single
+   request keeps a run's events together.
 2. **Atomicity per execution** — flushing once at the end of an
    execution lets downstream consumers reason about an execution
    as a unit. Drift detection, in particular, runs per
@@ -440,7 +439,7 @@ def _summarize(value: Any) -> Optional[str]:
 # Watchlight instance scoped to one sub-graph, each capture exactly
 # once. ``env_var=None`` keeps ``_configure``'s construct-one branch
 # dead, so langchain_core never instantiates a handler of its own
-# accord (it could not: our handlers need an APDP client).
+# accord (it could not: our handlers need a governance client).
 #
 # Lifecycle. ``_configure_hooks`` is append-only with no unregister API,
 # so hook REGISTRATION is process-wide and permanent. That is made
@@ -565,7 +564,7 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
     """Synchronous LangChain callback handler.
 
     Captures execution events and publishes them via the provided
-    APDP client when :meth:`flush` is called.
+    governance client when :meth:`flush` is called.
 
     Typical wiring via ``RunHandle.callback_handler()``::
 
@@ -612,7 +611,7 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         self._parent_execution_id = parent_execution_id
         # Optional `WatchlightOtlpExporter`; when present, flush() also
         # routes the translated events through OTLP for customer-facing
-        # observability. APDP emission remains the source of truth for
+        # observability. Publishing to the server remains the source of truth for
         # Watchlight lineage; OTLP is opt-in customer observability.
         self._otlp = otlp_exporter
         # Customer-declared intent objective (precedence: highest).
@@ -738,7 +737,7 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         land via this flush so the SDK's defensive lifecycle emit
         suppresses itself.
 
-        Called BEFORE :meth:`apdp.publish_events` so the suppression
+        Called BEFORE the events are published so the suppression
         decision is in place by the time the framework's close path
         invokes :meth:`BaseRunHandle.complete` /
         :meth:`BaseRunHandle.terminate` — even if the close runs
@@ -764,7 +763,7 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
 
     async def flush(self) -> int:
         """Translate the captured events into canonical
-        :class:`ExecutionEvent` dicts and publish them via APDP.
+        :class:`ExecutionEvent` dicts and publish them to the server.
 
         Returns the count of events emitted (``>= 0``). Zero
         indicates either nothing was captured or the publish
@@ -794,9 +793,9 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         # emit is suppressed without a race.
         self._mark_lifecycle_on_handle(events)
         # Execution-lineage integrity. Name the owning run, so the backend
-        # attaches that run's per-run credential and wl-apdp binds these
-        # translated events to the run's session (refusing cross-run /
-        # forged events fail-closed). ``None`` when no handle is wired.
+        # attaches that run's credential and the server binds these
+        # translated events to the run's session (it refuses events for
+        # another run). ``None`` when no handle is wired.
         _run = getattr(self._run_handle, "run", None)
         try:
             ok = await self._apdp.publish_events(_run, events)
@@ -804,7 +803,7 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
             logger.debug("flush() publish failed: %s", exc)
             return 0
         # Optional OTLP export — runs only if customer wired an exporter.
-        # OTLP failure does not affect the APDP outcome we report back.
+        # OTLP failure does not affect the publish outcome we report back.
         if self._otlp is not None:
             try:
                 self._otlp.export_events(events)
@@ -974,9 +973,9 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
         # See sync handler for rationale.
         self._mark_lifecycle_on_handle(events)
         # Execution-lineage integrity. Name the owning run, so the backend
-        # attaches that run's per-run credential and wl-apdp binds these
-        # translated events to the run's session (refusing cross-run /
-        # forged events fail-closed). ``None`` when no handle is wired.
+        # attaches that run's credential and the server binds these
+        # translated events to the run's session (it refuses events for
+        # another run). ``None`` when no handle is wired.
         _run = getattr(self._run_handle, "run", None)
         try:
             ok = await self._apdp.publish_events(_run, events)
