@@ -8,9 +8,10 @@ import logging
 import pytest
 
 from watchlight_core import CredentialNotFound
+from watchlight_core import _wire
 from watchlight_claude_agent.plugin import WatchlightClaudeAgentSDKPlugin
 
-TOKEN = "wlpa_aHR0cHM6Ly9hLmIvY3JlZGJ5dGVzMzJiaXRzcmFuZG9tCg"
+TOKEN = f"{_wire.PLUGIN_CREDENTIAL_PREFIX}aHR0cHM6Ly9hLmIvY3JlZGJ5dGVzMzJiaXRzcmFuZG9tCg"
 
 _CRED_ENV = (
     "WATCHLIGHT_PLUGIN_TOKEN",
@@ -53,7 +54,7 @@ def test_an_explicit_key_still_wins(monkeypatch, tmp_path):
 
 def test_a_configured_credential_that_cannot_be_loaded_raises(monkeypatch, tmp_path):
     bad = tmp_path / "plugin.cred"
-    bad.write_text("wlpa_SECRETVALUE\n")
+    bad.write_text(f"{_wire.PLUGIN_CREDENTIAL_PREFIX}SECRETVALUE\n")
     monkeypatch.setenv("WATCHLIGHT_CREDENTIAL_FILE", str(bad))
     with pytest.raises(CredentialNotFound) as err:
         _plugin()

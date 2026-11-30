@@ -112,12 +112,12 @@ def test_user_prompt_submit_translates_to_execution_started():
 
 
 def test_user_prompt_submit_preserves_subagent_depth():
-    """Regression for the SUB-AGENT · DEPTH 0 dashboard bug.
+    """Regression: a sub-agent was reported at depth 0.
 
     A Task sub-agent re-enters ``UserPromptSubmit`` inside its own loop;
     the customer's hook capture carries the SDK's real nesting depth. The
-    translator MUST pass that depth through un-clobbered (wl-execution-
-    graph stores ``payload.depth`` verbatim) — never floor it to 0.
+    translator MUST pass that depth through un-clobbered — never floor
+    it to 0.
     """
     # First-level Task sub-agent.
     child = translate_claude_agent_event(
@@ -163,9 +163,8 @@ def test_stop_translates_to_execution_completed_with_counters():
 
 
 def test_subagent_start_is_dropped_server_attested():
-    """Spawn attestation is SERVER-emitted only. wl-apdp's
-    ``spawn_handler`` mints the authoritative ``agent_spawn_observed``;
-    a plugin-emitted one is REJECTED at ``/v1/events`` ingest. The
+    """The sub-agent spawn event is the server's to emit, not the
+    plugin's. The
     translator therefore DROPS the observational ``SubagentStart`` hook
     (the subagent's own ``execution_started`` comes from its
     ``UserPromptSubmit`` hook)."""

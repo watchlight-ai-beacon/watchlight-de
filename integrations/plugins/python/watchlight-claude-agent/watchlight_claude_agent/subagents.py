@@ -12,15 +12,15 @@ This module wires the SDK's ``SubagentStart`` / ``PreToolUse`` /
 ``SubagentStop`` captures through the governed ``spawn_subagent``
 chokepoint using the shared :class:`watchlight_core.SubagentRegistry`
 primitive. On ``SubagentStart`` the spawn routes through the
-direct parent's handle so wl-apdp attests the spawn (server-emitted
-``agent_spawn_observed`` + strict-subset scope attenuation) and mints a
-per-child ``sst_`` credential; on
+direct parent's handle so the server attests the spawn (it emits the
+sub-agent spawn event and checks that the requested scope is a strict
+subset of the parent's) and mints the child's run credential; on
 ``PreToolUse`` the child's tool call authorizes under the CHILD handle
 (its own ``run_handle_id`` + per-child credential), never the root's;
 on ``SubagentStop`` the child handle is closed.
 
 The plugin (:mod:`watchlight_claude_agent.plugin`) owns the async
-orchestration (it needs the APDP client to resolve the sub-agent's
+orchestration (it needs the governance client to resolve the sub-agent's
 principal + the tenant id + loud logging). This module holds the pure,
 side-effect-free capture-parsing helpers so they are unit-testable in
 isolation.

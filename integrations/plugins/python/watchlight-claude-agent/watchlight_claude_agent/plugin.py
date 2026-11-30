@@ -10,21 +10,21 @@ tool call and every sub-agent spawn. You pass them to
 
 # Lifecycle
 
-- :meth:`start_run(agent_slug)` resolves the slug → UUID via
-  /agents/resolve, opens an APDP session, fetches the constraint
-  manifest, and auto-installs the wl-proxy CONNECT sidecar if
-  configured. Returns a :class:`RunHandle`.
+- :meth:`start_run(agent_slug)` resolves the slug → UUID, opens a
+  session, fetches the constraint manifest, and auto-installs the
+  CONNECT sidecar for the Watchlight proxy if configured. Returns a
+  :class:`RunHandle`.
 
 # CONNECT auto-install
 
 When `self.connect_proxy_url` is set, the plugin installs the local
 sidecar HTTP CONNECT proxy from `watchlight_core.install_connect_proxy`
-with the session's egress binding. If wl-apdp issued no proxy token, or
+with the session's egress binding. If the server issued no proxy token, or
 the install fails, `start_run` raises `GovernanceUnavailable`: a
 configured proxy is never silently skipped.
 From that point on, EVERY Python HTTP library that honors
 `HTTPS_PROXY` (httpx, requests, urllib3, aiohttp, openai, anthropic,
-boto3, …) auto-routes its outbound HTTPS through wl-proxy with
+boto3, …) auto-routes its outbound HTTPS through the Watchlight proxy with
 `Proxy-Authorization` (the run's proxy token, held by the governance
 backend, never by the handle). **Zero customer
 agent-code touches.** Env-var fallback: `WATCHLIGHT_PROXY_URL`.
@@ -129,8 +129,8 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         # The intent category declared for a Task sub-agent (``None``: the
         # spawner's own derived category, else
         # ``DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY``). The objective is the
-        # Task tool's description/prompt. wl-apdp refuses a category outside
-        # the parent run's intent bounds.
+        # Task tool's description/prompt. The server refuses a category
+        # outside the parent run's intent bounds.
         self.child_intent_category: Optional[str] = child_intent_category
         if governance is not None:
             # Developer-Edition / in-process seam: use the caller-supplied
@@ -159,20 +159,20 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
                 self.apdp = ApdpClient(apdp_url, api_key=apdp_api_key)
         self.tenant_id = tenant_id
         self.log_decisions = log_decisions
-        # wl-proxy CONNECT mode. The plugin auto-installs the local
-        # sidecar in start_run when this knob is set + wl-apdp issues a
+        # Watchlight proxy CONNECT mode. The plugin auto-installs the local
+        # sidecar in start_run when this knob is set + the server issues a
         # proxy token. Env fallback: WATCHLIGHT_PROXY_URL.
         self.connect_proxy_url = connect_proxy_url or os.getenv(
             "WATCHLIGHT_PROXY_URL"
         )
         # AI application attribution. The application every run
         # opened by this plugin belongs to; forwarded on session create
-        # so wl-apdp binds it to the run credential. Explicit
+        # so the server binds it to the run credential. Explicit
         # configuration only — never inferred from prompts or names.
         # ``start_run(application_id=...)`` overrides per run. Env
         # fallback: ``WATCHLIGHT_APPLICATION_ID``. ``None`` / empty /
         # whitespace ⇒ unset, the field is not sent. A non-UUID raises
-        # ``ValueError`` here (client-side format check only — wl-apdp
+        # ``ValueError`` here (client-side format check only — the server
         # stays the authority on membership). The in-process engine
         # (Developer Edition) refuses the field: attribution is an
         # Enterprise feature.
@@ -232,7 +232,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         """Open a governed run for the named Claude agent.
 
         ``application_id``: the AI application this run belongs to.
-        wl-apdp checks the agent is a member of it and refuses
+        The server checks the agent is a member of it and refuses
         the session otherwise; an agent in exactly one application needs
         nothing here. Defaults to the plugin-level ``application_id``
         (constructor kwarg, else ``WATCHLIGHT_APPLICATION_ID``). The
@@ -241,7 +241,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
 
         Fail-closed:
           - Unknown slug → raises :class:`AgentNotRegistered`
-          - APDP unreachable → raises :class:`GovernanceUnavailable`
+          - Server unreachable → raises :class:`GovernanceUnavailable`
           - proxy URL configured but no proxy token issued, or the
             CONNECT sidecar install fails → raises
             :class:`GovernanceUnavailable` (no direct egress)
@@ -252,7 +252,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         if resolved is None:
             raise AgentNotRegistered(
                 f"Agent {agent_slug!r} is not registered with Watchlight. "
-                f"Register via wl-registry's /api/v1/agents/register before "
+                f"Register the agent before "
                 f"invoking it."
             )
         agent_uuid = resolved["id"]
@@ -274,18 +274,19 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that "
-                "APDP is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that "
+                "the server is reachable and the data plane is configured."
             )
         session_id = session.session_id
         run = session.run
-        # The run's wl-proxy egress binding (``None`` when wl-apdp issued no
-        # proxy token); the token itself stays in the backend.
+        # The run's egress binding for the Watchlight proxy (``None`` when
+        # the server issued no proxy token); the token itself stays in the
+        # backend.
         egress = egress_binding_for(self.apdp, run)
-        # Server-minted ROOT run-handle id (present when
-        # wl-apdp has a run-handle store). Presented on every authorize so
-        # runtime Attenuate applies to the root run; ``None`` on older
-        # wl-apdp → prior behaviour (client-minted id, never presented).
+        # Server-minted ROOT run-handle id, if the server minted one for
+        # this root run. Presented on every authorize so runtime Attenuate
+        # applies to the root run; ``None`` from an older server → prior
+        # behaviour (client-minted id, never presented).
         root_run_handle_id = session.root_run_handle_id
 
         # Everything after the session create fails closed: if the run
@@ -301,14 +302,15 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
             # WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade.
             governance_level = require_manifest(manifest, agent_id=agent_uuid)
 
-            # Auto-install the wl-proxy CONNECT sidecar. A configured proxy
-            # URL means egress MUST go through wl-proxy: when wl-apdp issued
-            # no proxy token, or the sidecar cannot be installed, the run is
-            # refused rather than left to egress directly.
+            # Auto-install the CONNECT sidecar for the Watchlight proxy. A
+            # configured proxy URL means egress MUST go through that proxy:
+            # when the server issued no proxy token, or the sidecar cannot
+            # be installed, the run is refused rather than left to egress
+            # directly.
             if self.connect_proxy_url:
                 if egress is None:
                     raise GovernanceUnavailable(
-                        "A wl-proxy URL is configured but WL-APDP issued no proxy "
+                        "A Watchlight proxy URL is configured but the server issued no proxy "
                         "token for this session; refusing to run with direct "
                         "egress."
                     )
@@ -324,7 +326,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
                     raise
                 except Exception as e:  # noqa: BLE001 — refuse the run
                     raise GovernanceUnavailable(
-                        "The wl-proxy CONNECT sidecar could not be installed "
+                        "The CONNECT sidecar for the Watchlight proxy could not be installed "
                         f"({type(e).__name__}); refusing to run with direct "
                         "egress."
                     ) from None
@@ -349,8 +351,8 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
                 run_handle_id=root_run_handle_id,
                 server_run_handle=root_run_handle_id is not None,
                 # Execution-lineage integrity — thread the run (whose
-                # per-run ``sst_`` credential the backend presents on
-                # ``/v1/events``) AND the server-minted canonical
+                # run credential the backend presents when it publishes
+                # events) AND the server-minted canonical
                 # ``execution_id`` so the root's emitted events bind to the
                 # run its credential authenticates. This is ALSO load-bearing
                 # for the native-sub-agent chokepoint below: the governed
@@ -650,7 +652,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         agent UUID the governed spawn requires.
 
         A UUID is passed through verbatim; any other string is resolved
-        via the registry (``/agents/resolve``). ``None`` when the
+        by the governance client. ``None`` when the
         sub-agent is not a registered agent — the caller then refuses to
         spawn it and its tool calls fail closed. Registering sub-agents
         (not silently spawning an unregistered principal) is the
@@ -682,10 +684,10 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
            ``allowed-tools`` when surfaced, else falls back to the
            operator ``default_subagent_scope`` (EMPTY = fail-closed);
         3. calls :meth:`SubagentRegistry.on_spawn`, which routes the
-           spawn through the DIRECT parent's handle so wl-apdp attests
-           the spawn (server-emitted ``agent_spawn_observed`` +
-           strict-subset scope attenuation) and mints the per-child
-           ``sst_`` credential.
+           spawn through the DIRECT parent's handle so the server
+           attests the spawn (it emits the sub-agent spawn event and
+           checks that the requested scope is a strict subset of the
+           parent's) and mints the child's run credential.
 
         Returns the governed CHILD :class:`BaseRunHandle` on success, or
         ``None`` when the spawn failed closed (unresolvable principal,
@@ -733,7 +735,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
                 "watchlight_claude_agent: sub-agent %r (agent %r) is not a "
                 "registered Watchlight agent — refusing to spawn it "
                 "ungoverned; its tool calls will be DENIED. Register the "
-                "sub-agent via wl-registry before invoking it.",
+                "sub-agent before invoking it.",
                 child_key,
                 raw_slug,
             )
@@ -795,7 +797,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         spawn failed closed (server scope-attenuation denial). On a
         non-``None`` handle, authorize the tool call against THAT handle
         (``await child.authorize_action(...)``) — its own
-        ``run_handle_id`` + per-child ``sst_`` credential — never the
+        ``run_handle_id`` + the child's run credential — never the
         root handle."""
         gate = getattr(root_handle, "_wl_hook_gate", None)
         if gate is not None:
@@ -816,7 +818,7 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
 
         Call this from the customer's ``SubagentStop`` hook. Pops the
         registry's spawn stack, completes the child handle (closes its
-        APDP session), and drops the entry. Idempotent and out-of-order
+        session), and drops the entry. Idempotent and out-of-order
         safe."""
         registry = self._registry_for(root_handle)
         if registry is None:
@@ -835,9 +837,9 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         This is the load-bearing emission path for a sub-agent's own
         ``execution_started`` (from its ``UserPromptSubmit`` capture) and
         ``tool_call_observed`` events: they MUST carry the SERVER-minted
-        child ``execution_id`` (so the ``/v1/events`` binding gate accepts
-        them — the child credential's ``eid`` claim binds to it) and be
-        published under the per-child ``sst_`` credential (so they can
+        child ``execution_id`` (the child's run credential is bound to
+        that id, and the server accepts the events under it) and be
+        published under the child's run credential (so they can
         never be attributed to the parent). This method threads both off
         the resolved child handle rather than the root's, closing an
         earlier mis-attribution gap.
@@ -845,8 +847,8 @@ class WatchlightClaudeAgentSDKPlugin(GovernanceTelemetry):
         Fail-closed: when ``subagent_id`` has no governed handle (denied
         or unknown spawn), returns ``False`` WITHOUT emitting — an
         ungoverned sub-agent's events do not reach the wire. Note the
-        plugin never emits a client ``agent_spawn_observed``: spawn
-        attestation is SERVER-emitted only, and the translator
+        plugin never emits the sub-agent spawn event: the server
+        emits it, and the translator
         drops the ``SubagentStart`` capture."""
         child = self.resolve_subagent(root_handle, subagent_id)
         if child is None:

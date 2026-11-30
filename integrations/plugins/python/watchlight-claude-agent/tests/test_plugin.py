@@ -23,6 +23,7 @@ from watchlight_claude_agent import (
     WatchlightClaudeAgentSDKPlugin,
 )
 from watchlight_core import AgentNotRegistered, GovernanceUnavailable
+from watchlight_core import _wire
 from watchlight_core_testing import stub_session_info
 
 
@@ -50,7 +51,7 @@ def _plugin_with_mocked_apdp(
         session_payload = stub_session_info(
             plugin.apdp,
             "ses_test",
-            session_token="sst_test.sig",
+            session_token=f"{_wire.RUN_CREDENTIAL_PREFIX}test.sig",
             proxy_token=proxy_token_in_response,
             agent_id="agent-uuid",
         )
@@ -120,7 +121,7 @@ async def test_does_not_install_when_connect_proxy_url_unset():
 
 @pytest.mark.asyncio
 async def test_configured_proxy_without_proxy_token_refuses_run():
-    """A configured wl-proxy URL with no issued proxy token must never
+    """A configured Watchlight proxy URL with no issued proxy token must never
     fall back to direct egress: the run is refused."""
     plugin = _plugin_with_mocked_apdp(
         proxy_token_in_response=None,
@@ -181,16 +182,15 @@ def test_run_handle_does_not_override_spawn_subagent():
     """The Claude Agent SDK plugin has no sub-agent primitive of its own.
     Its :class:`RunHandle` inherits the canonical
     :meth:`BaseRunHandle.spawn_subagent` directly so any spawn that
-    DOES happen goes through the canonical wire shape. The spawn's
-    ``agent_spawn_observed`` attestation (with the server-validated
-    ``granted_scope``) is SERVER-emitted by wl-apdp's ``spawn_handler``
-    as it processes the ``spawn_subagent`` round-trip — the plugin
-    never emits that class.
+    DOES happen goes through the canonical wire shape. The sub-agent
+    spawn event (with the server-validated ``granted_scope``) is
+    emitted by the server while it handles the ``spawn_subagent``
+    round-trip — the plugin never emits it.
 
     Locks the no-override contract: a plugin-side override of
     ``spawn_subagent`` MUST still route through the base round-trip so the
-    server sees + attests the spawn, and MUST NOT emit ``agent_spawn_observed``
-    itself (that class is rejected at ``/v1/events`` ingest). This plugin
+    server sees + attests the spawn, and MUST NOT emit the sub-agent spawn
+    event itself (the server rejects one a plugin sends). This plugin
     passes the invariant vacuously (zero spawn events emitted from the
     synthetic lifecycle)."""
     from watchlight_core.run_handle import BaseRunHandle
@@ -203,9 +203,9 @@ def test_run_handle_does_not_override_spawn_subagent():
         is BaseRunHandle.spawn_subagent
     ), (
         "RunHandle.spawn_subagent has been overridden. Any override MUST "
-        "route through the base spawn_subagent round-trip (so wl-apdp sees "
-        "and server-attests the spawn) and MUST NOT emit `agent_spawn_observed` "
-        "itself — that class is rejected at /v1/events ingest. "
+        "route through the base spawn_subagent round-trip (so the server sees "
+        "and attests the spawn) and MUST NOT emit the sub-agent spawn event "
+        "itself — the server rejects one a plugin sends. "
         "Update this assertion only if the override preserves that contract."
     )
 

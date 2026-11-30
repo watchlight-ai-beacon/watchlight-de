@@ -10,7 +10,7 @@ shared module-level state, no ordering dependency.
 Coverage:
 
 * a real ``spawn_subagent`` round-trip fires on ``SubagentStart`` — the
-  mock APDP records ``POST /v1/spawn_subagent`` with the RESOLVED child
+  mock client records the spawn request with the RESOLVED child
   slug (agent-type → UUID) + the DERIVED scope (from the Task tool's
   ``allowed-tools``);
 * the child authorizes under the ATTENUATED granted scope — a tool
@@ -19,11 +19,11 @@ Coverage:
 * a ``SubagentStart`` whose spawn is DENIED
   (``ScopeAttenuationDenied``) → the sub-agent's ``PreToolUse`` has NO
   handle → the caller DENIES;
-* the plugin never emits a client ``agent_spawn_observed``;
+* the plugin never emits the sub-agent spawn event;
 * scope derivation: ``allowed-tools`` surfaced → derived; absent →
   falls back to the operator ``default_subagent_scope``;
 * the child's own ``execution_started`` adopts the child handle's
-  server-minted ``execution_id`` + per-child ``sst_`` credential.
+  server-minted ``execution_id`` + the child's run credential.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from watchlight_claude_agent import (
     subagent_slug_from_capture,
 )
 from watchlight_core import ScopeAttenuationDenied, ScopeViolationDimension
+from watchlight_core import _wire
 from watchlight_core_testing import MockApdpClient
 
 ROOT_AGENT_SLUG = "root-agent"
@@ -101,7 +102,7 @@ class TestSpawnRoundTrip:
         )
 
         assert child is not None
-        # A real POST /v1/spawn_subagent round-trip fired.
+        # A real spawn round-trip fired.
         assert len(apdp.spawn_subagent_calls) == 1
         call = apdp.spawn_subagent_calls[-1]
         # RESOLVED child slug: agent-type "researcher" → its UUID.
@@ -125,7 +126,7 @@ class TestSpawnRoundTrip:
             root, _subagent_start(allowed_tools=["search.web"])
         )
 
-        # The PARENT's per-run sst_ credential authenticated the spawn —
+        # The PARENT's run credential authenticated the spawn —
         # never the shared tenant bearer.
         assert apdp.spawn_subagent_tokens[-1] == apdp.token_for(root.run)
         assert apdp.spawn_subagent_tokens[-1] is not None
@@ -276,15 +277,15 @@ class TestDeniedSpawnFailsClosed:
         assert apdp.spawn_subagent_calls == []
 
 
-# ─── No client-side agent_spawn_observed emitted ─────────────────────
+# ─── No client-side sub-agent spawn event emitted ────────────────────
 
 
 class TestNoClientSpawnObserved:
     @pytest.mark.asyncio
     async def test_lifecycle_emits_no_agent_spawn_observed(self):
         """A full sub-agent lifecycle (spawn → child execution_started +
-        tool call → stop) publishes NO client ``agent_spawn_observed``.
-        Spawn attestation is SERVER-emitted only; the translator
+        tool call → stop) publishes NO sub-agent spawn event from the
+        plugin: that event is the server's to emit, and the translator
         drops ``SubagentStart``."""
         plugin, apdp = _make_plugin()
         apdp.decisions[("execute", "search.web")] = "Allow"
@@ -314,7 +315,7 @@ class TestNoClientSpawnObserved:
         await plugin.on_subagent_stop(root, "sub-1")
 
         emitted_types = [e["event_type"] for e in apdp.published_events]
-        assert "agent_spawn_observed" not in emitted_types
+        assert _wire.EVENT_SPAWN_OBSERVED not in emitted_types
         # The child's execution_started DID ride the wire.
         assert "execution_started" in emitted_types
 
@@ -367,7 +368,7 @@ class TestChildLineageEmission:
             root, "sub-1", [{"hook": "UserPromptSubmit", "depth": 1}]
         )
 
-        # The emission carried the PER-CHILD sst_ credential — not the
+        # The emission carried the CHILD's run credential — not the
         # root's, not the shared bearer.
         token, _events = apdp.published_event_batches[-1]
         assert token == apdp.token_for(child.run)

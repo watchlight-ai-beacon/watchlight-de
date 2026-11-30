@@ -219,8 +219,8 @@ def intercept_tool_call(
     1. Mutates the handle's intent state via
        :func:`watchlight_core.handle_declare_intent_call` — the next
        ``authorize_action()`` call will auto-inject
-       the typed ``intent={"objective", "category"}`` into the APDP request
-       body (only when both were declared) and
+       the typed ``intent={"objective", "category"}`` into the authorize
+       request body (only when both were declared) and
        satisfy the intent-enforcement Cedar gate.
     2. Returns the LLM-visible tool response dict —
        ``{"status": "intent_declared", "objective": "...", "category": ...}``
@@ -269,7 +269,7 @@ def intercept_tool_call(
     response = handle_declare_intent_call(handle, arguments)
     # Audit trail — operator visibility. Logged at INFO so the
     # synthetic-tool firing is observable in the customer's runtime
-    # without needing the wl-apdp /v1/events round-trip. The wire-shape
+    # without needing a round-trip to the server. The wire-shape
     # audit is captured separately by translate_claude_agent_event() on
     # the PreToolUse hook capture.
     if response.get("status") == DECLARE_INTENT_RESPONSE_STATUS:

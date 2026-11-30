@@ -652,7 +652,7 @@ class GovernanceHookGate:
         scope_kwargs = {k: v for k, v in requested.items() if k in _SCOPE_KEYS}
         # The child's intent derives from the task the parent hands it: the
         # Task tool's description (else its prompt) is the objective. A
-        # scope that pins exactly one intent names the category (wl-apdp
+        # scope that pins exactly one intent names the category (the server
         # requires ``allowed_intents`` to be empty or exactly that category).
         scoped_intents = list(scope_kwargs.get("allowed_intents") or [])
         child_intent = plugin_child_intent(
