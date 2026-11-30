@@ -5,7 +5,7 @@ In a governed run the plugin admits only chat model classes whose requests
 go through a supported provider SDK, and refuses a tool-binding call of any
 other class. So tests drive a real ``ChatAnthropic``: its request is
 built and sent by the ``anthropic`` SDK, through the provider SDK gate, to
-this server on 127.0.0.1, which answers each ``POST /v1/messages`` with the
+this server on 127.0.0.1, which answers each Messages request with the
 next scripted answer as an Anthropic Messages response.
 """
 

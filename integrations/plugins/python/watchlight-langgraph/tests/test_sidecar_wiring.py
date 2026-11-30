@@ -7,7 +7,7 @@ be SKIPPED only when no proxy URL is configured. A configured proxy URL
 with no issued proxy token refuses the run.
 
 The `governed_proxy_hosts` allowlist is threaded from the pre-flight
-manifest, and the wl-proxy CA from `WATCHLIGHT_PROXY_CA_CERT`.
+manifest, and the Watchlight proxy CA from `WATCHLIGHT_PROXY_CA_CERT`.
 
 These tests mock `install_sidecar` at the import-site in the plugin
 module so we verify the call without actually spawning the binary.
@@ -97,7 +97,7 @@ async def test_does_not_install_when_connect_proxy_url_unset():
 
 
 @pytest.mark.asyncio
-async def test_refuses_run_when_proxy_configured_but_apdp_omits_proxy_token():
+async def test_refuses_run_when_proxy_configured_but_server_omits_proxy_token():
     # A configured proxy URL with no issued proxy token must refuse the
     # run, never fall back to direct egress.
     from watchlight_core import GovernanceUnavailable
@@ -142,7 +142,7 @@ def test_default_is_none_when_neither_set(monkeypatch):
     assert plugin.connect_proxy_url is None
 
 
-# A stand-in for the Rust binary (tests only): appends the token it was
+# A stand-in for the sidecar binary (tests only): appends the token it was
 # handed on stdin to STUB_TOKEN_SINK, announces a port, then idles.
 _STUB_SIDECAR = """#!/usr/bin/env python3
 import os, sys, time

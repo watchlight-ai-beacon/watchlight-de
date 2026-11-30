@@ -372,7 +372,7 @@ async def test_preflight_step_transport_failure_denies(plugin, handle):
 @pytest.mark.asyncio
 async def test_complete_is_idempotent(plugin, handle):
     await handle.complete()
-    await handle.complete()  # second call must not double-call APDP
+    await handle.complete()  # second call must not close the session twice
     assert plugin.apdp.complete_session.call_count == 1
 
 

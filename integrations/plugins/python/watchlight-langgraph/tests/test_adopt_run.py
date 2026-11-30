@@ -24,7 +24,7 @@ EID = "exec_71d67acb-7283-45ae-9818-d8c7ec0cb373"
 HANDLE = "8d50df06-fcbc-4e47-aeb1-c2d008260dcc"
 
 
-# In-process stand-in for unit tests only: an sst_-shaped run credential.
+# In-process stand-in for unit tests only: a run credential of the right shape.
 def _stand_in_grant() -> RunGrant:
     body = {"sid": SID, "aid": AGENT, "iat": 1, "exp": 2**40, "eid": EID, "tid": "t"}
     raw = base64.urlsafe_b64encode(json.dumps(body).encode()).rstrip(b"=").decode()

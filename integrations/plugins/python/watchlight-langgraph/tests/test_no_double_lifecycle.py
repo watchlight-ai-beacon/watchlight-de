@@ -2,7 +2,7 @@
 
 Verifies the end-to-end behaviour: when a translated
 ``execution_completed`` / ``execution_failed`` lands via the
-:meth:`WatchlightCallbackHandler.flush` → ``apdp.publish_events``
+:meth:`WatchlightCallbackHandler.flush` → ``publish_events``
 path AND the customer's framework subsequently closes the handle via
 :meth:`BaseRunHandle.complete` / :meth:`BaseRunHandle.terminate`, the
 audit trail carries EXACTLY ONE terminal lifecycle event for the
@@ -175,10 +175,9 @@ async def test_callback_flush_then_handle_terminate_no_double() -> None:
 @pytest.mark.asyncio
 async def test_handle_complete_without_callback_emit_still_lands() -> None:
     """The defensive SDK emit fires when the customer never wired a
-    callback handler (the historical Bedrock / MSAF / Pydantic-AI
-    top-level gap). The audit trail contains the SDK's
-    ``execution_completed`` so the row transitions from ``started``
-    to ``completed`` on the projection side.
+    callback handler. The audit trail contains the SDK's
+    ``execution_completed`` so the execution moves from ``started``
+    to ``completed``.
     """
     plugin = _Plugin()
     handle = _LangGraphLikeHandle(
@@ -206,9 +205,8 @@ async def test_callback_without_run_handle_falls_back_to_sdk_emit() -> None:
     working — its flush translates events as before; the customer's subsequent
     ``handle.complete()`` then fires the SDK's defensive emit (so
     TWO ``execution_completed`` events land for legacy code paths,
-    which is the deliberate backwards-compat trade-off: the projection
-    layer's ``ON CONFLICT`` makes both writes idempotent on the
-    ``lineage.executions`` row).
+    which is the deliberate backwards-compat trade-off: recording
+    the same completion twice is idempotent).
     """
     plugin = _Plugin()
     handle = _LangGraphLikeHandle(
@@ -249,6 +247,6 @@ async def test_callback_without_run_handle_falls_back_to_sdk_emit() -> None:
     await handler.flush()
     await handle.complete()
 
-    # Two events land — projection layer dedupes via the upsert.
+    # Two events land; recording the second is idempotent.
     events = _completion_events(plugin.apdp.published_events)
     assert len(events) == 2

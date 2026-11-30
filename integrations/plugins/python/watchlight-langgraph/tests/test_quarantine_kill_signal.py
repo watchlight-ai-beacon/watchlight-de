@@ -40,7 +40,7 @@ def _quarantine_payload() -> dict:
 class _CountingRegistry:
     """Stand-in for :class:`InterceptorKillRegistry` so we can assert
     on the cancel-call shape without instantiating the real registry
-    (which would try to talk to wl-proxy on the hard-kill path).
+    (which would try to talk to the Watchlight proxy on the hard-kill path).
     """
 
     def __init__(self) -> None:
@@ -115,7 +115,7 @@ async def test_subsequent_authorize_calls_short_circuit_and_re_fire_kill_signal(
         await asyncio.sleep(0)
 
     assert len(registry.cancel_calls) == 4
-    # Load-bearing invariant — no wl-apdp round-trip after the
+    # Load-bearing invariant — no server round-trip after the
     # first quarantine transition.
     assert len(plugin.apdp.authorize_calls) == 1
 
