@@ -56,6 +56,9 @@ Each entry links to its release, which carries the reasoning and the measurement
   limit before any entry is read, and each entry is read once into a copy that
   is both validated and matched.
 
+**Fixed**
+- `watchlight-adk`: lineage events are written when the client is assigned after the plugin is constructed. With an `InProcessClient` assigned to the plugin after construction, as the README quickstart shows, a run's lineage events were not written to `.watchlight/audit.jsonl`, and the plugin logged a warning that they were lost. Decisions were not affected. A client assigned to the plugin now receives the lineage of every run opened after the assignment. A run that is already open when the client is replaced keeps publishing its lineage through the client that opened it.
+
 **Changed**
 - `watchlight-agent-sdk`: the text of Deny reasons, exception messages and log lines is reworded to say what happened (for example, the Deny `reason` for a server that cannot be reached is now `"server unreachable"`). Reason codes, error classes and their attributes are unchanged. Code that matched on message text should match on the code or the error class instead.
 - `watchlight-deepagents`: six exception messages are reworded to say what happened ("the server", "the Watchlight proxy") instead of naming a service. One of them is also the text of the error a refused `task` tool call returns. The argument-schema description of the `watchlight.declare_intent` tool now reads "the server requires it". Error classes and their codes are unchanged. Code that matched on message text should match on the error class instead.
