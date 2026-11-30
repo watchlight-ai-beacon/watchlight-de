@@ -205,8 +205,8 @@ async def test_callback_without_run_handle_falls_back_to_sdk_emit() -> None:
     working — its flush translates events as before; the customer's subsequent
     ``handle.complete()`` then fires the SDK's defensive emit (so
     TWO ``execution_completed`` events land for legacy code paths,
-    which is the deliberate backwards-compat trade-off: recording
-    the same completion twice is idempotent).
+    which is the deliberate backwards-compat trade-off: both
+    events are sent).
     """
     plugin = _Plugin()
     handle = _LangGraphLikeHandle(
@@ -247,6 +247,6 @@ async def test_callback_without_run_handle_falls_back_to_sdk_emit() -> None:
     await handler.flush()
     await handle.complete()
 
-    # Two events land; recording the second is idempotent.
+    # Both events are sent.
     events = _completion_events(plugin.apdp.published_events)
     assert len(events) == 2

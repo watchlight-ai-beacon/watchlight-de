@@ -348,8 +348,8 @@ class RunHandle(BaseRunHandle):
            subset of this run's; on success it mints a child
            ``run_handle_id`` carrying the server-attested
            ``granted_scope``. The older path of calling
-           ``plugin.start_run(child_slug)`` is RETIRED: a sub-agent is
-           always opened by a spawn, so its scope is always validated.
+           ``plugin.start_run(child_slug)`` is RETIRED: this method
+           always opens the child through the spawn request.
         2. Mint a fresh :class:`RunHandle` whose ``session_id`` is
            the child ``run_handle_id`` and whose ``granted_scope``
            carries the server's attestation. The child is bound to
@@ -444,8 +444,8 @@ class RunHandle(BaseRunHandle):
                 non-canonical server response.
         """
         # Step -1 — quarantine short-circuit. MUST come before the
-        # resolve_agent call so a quarantined handle makes no request
-        # at all. The base class enforces this
+        # resolve_agent call so a quarantined handle resolves no slug
+        # and sends no spawn request. The base class enforces this
         # for the canonical kwargs path; the override must enforce it
         # at the same point because the plugin's flow runs additional
         # server-side work (slug resolution, audit emission) before the
