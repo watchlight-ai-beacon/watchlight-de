@@ -3473,7 +3473,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                 egress = egress_binding_for(self.apdp, self._current_run)
                 if egress is None:
                     raise GovernanceUnavailable(
-                        "a wl-proxy CONNECT URL is configured but wl-apdp "
+                        "a Watchlight proxy CONNECT URL is configured but the server "
                         "issued no proxy token for this run"
                     )
                 from watchlight_core import SidecarRunActive, install_connect_proxy
@@ -3488,7 +3488,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                     raise
                 except Exception as ee:  # noqa: BLE001
                     raise GovernanceUnavailable(
-                        "the wl-proxy CONNECT route could not be installed "
+                        "the Watchlight proxy CONNECT route could not be installed "
                         f"({type(ee).__name__})"
                     ) from None
 

@@ -441,7 +441,7 @@ class LineageEmitter:
                 continue
             published += len(group)
             logger.debug(
-                "Flushed %d lineage events to APDP (run-bound=%s)",
+                "Flushed %d lineage events to the server (run-bound=%s)",
                 len(group),
                 run is not None,
             )
