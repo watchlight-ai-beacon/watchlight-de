@@ -20,7 +20,7 @@ Coverage matrix:
 | ``run_stream_entry_point`` | streaming entry-point also stitches |
 
 Each test uses the ``MockApdpClient`` so the lifecycle exercises
-real plugin code paths without touching a live APDP.
+real plugin code paths without touching a live server.
 """
 
 from __future__ import annotations
@@ -129,9 +129,8 @@ def test_two_agent_flow_parent_tool_calls_specialist_run() -> None:
         result = await parent.run("please help")
         assert result.output is not None  # sanity: pydantic-ai ran
 
-        # The plugin does not emit ``agent_spawn_observed``:
-        # spawn attestation is SERVER-emitted by wl-apdp's ``spawn_handler``
-        # (the class is rejected at ``/v1/events`` ingest). The spawn
+        # The plugin does not emit the sub-agent spawn event: that
+        # event is the server's to emit. The spawn
         # linkage is captured on-wire via the child's ``execution_started``
         # (asserted below), whose ``agent_id`` / ``parent_execution_id``
         # tell us which handle was opened.
@@ -182,8 +181,8 @@ def test_three_deep_flow_root_propagates_through_chain() -> None:
     execution_id (NOT specialist's). Researcher's
     ``parent_execution_id`` MUST equal specialist's execution_id.
 
-    This is the load-bearing invariant for the dashboard's
-    /lineage view — without it, the deeper sub-agent renders as
+    This is the load-bearing invariant for the execution
+    tree — without it, the deeper sub-agent reads as
     its own root.
     """
 
@@ -438,8 +437,8 @@ def test_double_install_does_not_double_emit() -> None:
         await parent.run("trigger")
 
         # The spawn is signalled on-wire by the CHILD's own
-        # ``execution_started`` (agent_spawn_observed is server-attested
-        # only). Exactly one parent->specialist spawn ⇒ exactly one
+        # ``execution_started`` (the sub-agent spawn event is the
+        # server's to emit). Exactly one parent->specialist spawn ⇒ exactly one
         # child execution_started. Double-install would have produced two
         # wrappers stacked on Agent.run and we'd see double emission.
         child_started = [
@@ -500,7 +499,7 @@ def test_run_stream_entry_point_also_stitches() -> None:
     We don't actually consume the stream here — we just enter
     the async-context-manager, exit it, and verify the child's
     execution_started was emitted (the spawn signal on the wire; the
-    agent_spawn_observed attestation is server-emitted).
+    sub-agent spawn event is the server's to emit).
     """
 
     async def _run():
@@ -649,7 +648,7 @@ if __name__ == "__main__":  # pragma: no cover
 
 
 def test_refused_subagent_spawn_does_not_run_the_subagent() -> None:
-    """A nested ``specialist.run()`` whose governed spawn wl-apdp refuses
+    """A nested ``specialist.run()`` whose governed spawn is refused
     must not run: no model turn and no tool body, and nothing authorized
     under the PARENT's handle on the specialist's behalf. The refusal
     reaches the caller (the parent's tool body) as the typed error."""

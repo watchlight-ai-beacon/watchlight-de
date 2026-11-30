@@ -62,8 +62,8 @@ def test_synthetic_nested_lifecycle_propagates_root_execution_id() -> None:
     - The specialist's ``root_execution_id`` matches the
       parent's execution id (the workflow root), NOT the
       specialist's own execution id.
-    - No ``agent_spawn_observed`` is plugin-emitted (spawn
-      attestation is server-emitted only); the child's
+    - The plugin emits no sub-agent spawn event (that event is
+      the server's to emit); the child's
       ``execution_started`` names the right spawner via
       ``parent_execution_id``.
     """
@@ -72,8 +72,8 @@ def test_synthetic_nested_lifecycle_propagates_root_execution_id() -> None:
         plugin = WatchlightPydanticAIPlugin(apdp_url="http://localhost")
         mock = MockApdpClient()
         # The canonical spawn_subagent flow requires child_agent_ids
-        # to parse as UUIDs (the strict-subset validator at APDP
-        # enforces the canonical wire shape).
+        # to parse as UUIDs (the spawn request takes a UUID, not
+        # a slug).
         mock.known_agents["parent-coordinator"] = (
             "11111111-1111-4111-8111-aaaaaaaaaaaa"
         )
@@ -131,7 +131,7 @@ def test_three_deep_lineage_root_pins_to_outermost() -> None:
     """Three-deep variant of the lifecycle assertion. The deepest
     agent's events MUST carry the OUTERMOST agent's execution id
     as ``root_execution_id``. This is the load-bearing invariant
-    for the dashboard's /lineage view's recent-executions list.
+    for reading the three runs as one tree.
 
     Mirrors the LangGraph reference implementation's behaviour —
     ``RunHandle.root_execution_id`` propagates verbatim down the

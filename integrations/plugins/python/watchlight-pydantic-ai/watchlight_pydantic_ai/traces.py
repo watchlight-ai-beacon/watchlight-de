@@ -159,8 +159,8 @@ def _build_envelope(
     # Lineage linkage — when the caller threads the workflow root
     # through ``translate_pydantic_ai_event(..., root_execution_id=...)``
     # (typical for sub-agent handles minted alongside an
-    # orchestrator), every event stitches into the orchestrator's tree
-    # in ``wl-execution-graph``. Optional — standalone Pydantic AI runs
+    # orchestrator), every event stitches into the orchestrator's tree.
+    # Optional — standalone Pydantic AI runs
     # ARE their own root.
     if root_execution_id is not None:
         envelope["root_execution_id"] = root_execution_id

@@ -152,11 +152,10 @@ def test_synthetic_lifecycle_passes_all_invariants() -> None:
 
 
 def test_spawn_emits_child_started_not_agent_spawn_observed() -> None:
-    """The Pydantic AI ``spawn_subagent`` override does not emit
-    ``agent_spawn_observed``. Spawn attestation (with the server-validated
-    granted scope) is SERVER-emitted by wl-apdp's ``spawn_handler`` while
-    it processes the ``POST /v1/spawn_subagent`` round-trip, and the class
-    is REJECTED at ``/v1/events`` ingest. The plugin's on-wire spawn signal
+    """The Pydantic AI ``spawn_subagent`` override does not emit the
+    sub-agent spawn event. The server emits it (with the server-validated
+    granted scope) while it handles the spawn request, and rejects one
+    a plugin sends. The plugin's on-wire spawn signal
     is now ONLY the child's own ``execution_started``, so invariant #13
     passes VACUOUSLY — which the core check confirms.
     """
