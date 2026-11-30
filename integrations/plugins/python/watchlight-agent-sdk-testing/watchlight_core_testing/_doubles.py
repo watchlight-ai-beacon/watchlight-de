@@ -1194,8 +1194,8 @@ def assert_payload_matches_schema(event: Dict[str, Any]) -> None:
         raise ConformanceFailure(
             16,
             f"event_type {event_type!r} payload does not match the canonical "
-            f"struct wl-apdp /v1/events decodes it as — wl-apdp would reject "
-            f"the WHOLE batch with 422 and the run would never appear in "
+            f"struct the server decodes it as — the server would reject "
+            f"the WHOLE batch and the run would never appear in "
             f"lineage: {exc}",
         ) from exc
     dropped = unknown_payload_keys(event_type, payload)
@@ -1203,10 +1203,10 @@ def assert_payload_matches_schema(event: Dict[str, Any]) -> None:
         raise ConformanceFailure(
             16,
             f"event_type {event_type!r} payload carries key(s) the server "
-            f"does not model: {', '.join(dropped)}. serde DROPS them "
+            f"does not model: {', '.join(dropped)}. The server DROPS them "
             f"silently — the values never reach lineage and any consumer "
             f"reading them sees nothing. Add the field to the canonical "
-            f"struct in the wl-lineage event schema (and its mirror in "
+            f"struct in the server's event schema (and its mirror in "
             f"watchlight_core.events_schema), emit the fact on the canonical "
             f"field that already models it, or move it under the envelope's "
             f"`metadata`, which does round-trip.",

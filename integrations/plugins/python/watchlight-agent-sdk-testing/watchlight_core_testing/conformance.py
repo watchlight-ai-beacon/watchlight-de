@@ -338,7 +338,7 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "handle_short_circuits_after_quarantine",
         "after a handle transitions to Quarantined, every subsequent "
         "authorize_action / spawn_subagent call MUST short-circuit "
-        "(raise AgentQuarantinedError) without round-tripping to wl-apdp",
+        "(raise AgentQuarantinedError) without round-tripping to the server",
     ),
     (
         12,
@@ -373,9 +373,9 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "(execution_started, agent_spawn_observed, "
         "ungoverned_request_observed) are self-rooted: spawn mints a "
         "child execution, ungoverned_request_observed is the "
-        "anomaly self-rooted shape. Lineage projection's recursive CTE "
-        "cannot stitch the tree if a non-mint event lacks a started "
-        "anchor — the dashboard would render the event as an orphan. "
+        "anomaly self-rooted shape. A non-mint event that lacks a "
+        "started anchor cannot be placed in the run's lineage tree — "
+        "it would show as an orphan. "
         "Closed-set MINT_EVENTS by safe-default: any event type not in "
         "the mint set requires a preceding started (covers future "
         "plugin-emitted variants without silently downgrading the "
@@ -389,9 +389,9 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "run's captured event stream, all ROOT execution_started events "
         "(those with no parent_execution_id) MUST share a single "
         "execution_id — the orchestrator handle's own id. A second, "
-        "divergent root is the 'orphaned orchestrator execution' bug: "
-        "wl-execution-graph mints one lineage.executions row per distinct "
-        "execution_id, so two roots ⇒ two root rows ⇒ one orphan. Every "
+        "divergent root splits the run: each distinct root execution_id "
+        "is recorded as its own lineage tree, so two roots ⇒ two trees ⇒ "
+        "one orphan. Every "
         "SUB-agent execution_started (parent_execution_id set) MUST carry "
         "root_execution_id == that single root so the whole spawn tree "
         "groups under one root. Catches any emitter (SDK defensive mint, "
@@ -404,12 +404,11 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "every event's payload MUST deserialize into the canonical "
         "payload struct its event_type selects (the pydantic mirror in "
         "watchlight_core.events_schema, lockstep with "
-        "the wl-lineage event schema). wl-apdp's POST /v1/events dispatches "
-        "on event_type and fails closed on a mismatch — 422 'data did not "
-        "match any variant of untagged enum "
-        "IngestExecutionEventsRequest' — REJECTING THE WHOLE BATCH, so "
-        "one malformed event erases a whole run from lineage. Lineage "
-        "publish is fail-open by design (it must never block a run), so "
+        "the server's event schema). The server dispatches "
+        "on event_type and fails closed on a mismatch, "
+        "REJECTING THE WHOLE BATCH, so "
+        "one malformed event erases a whole run from lineage. Publishing "
+        "events must never block a run, so "
         "nothing surfaces to the operator: the emitter is the only place "
         "this can be caught. Covers the typed sub-structs (PrincipalRef "
         "needs principal_type + id, ResourceRef needs resource_type + "
@@ -986,7 +985,7 @@ def check_scope_attenuation_propagation(
                 f"is the empty dict {{}}. An empty scope is the "
                 f"fail-closed default but the "
                 f"conformance suite expects the plugin's runtime to "
-                f"stamp the server-attested scope APDP minted. If the "
+                f"stamp the server-attested scope the server minted. If the "
                 f"parent genuinely granted zero privileges, stamp the "
                 f"canonical empty-shape ({{'allowed_tools': [], "
                 f"'allowed_resources': [], 'allowed_intents': [], "
@@ -1173,10 +1172,9 @@ def check_execution_started_precedes_non_lifecycle_events(
             EXECUTION_STARTED_PRECEDES_NON_LIFECYCLE_EVENTS_INVARIANT_NUMBER,
             f"{len(violations)} execution(s) emitted non-mint event(s) "
             f"without a preceding execution_started in the captured "
-            f"stream. The lineage projection cannot stitch these "
-            f"events into a tree without an anchor row in "
-            f"lineage.executions — the dashboard /lineage view would "
-            f"render them as orphans or drop them. Closed-set mint "
+            f"stream. Without a started anchor these events cannot "
+            f"be placed in the run's lineage tree — they would "
+            f"show as orphans or not at all. Closed-set mint "
             f"events: "
             f"{sorted(EXECUTION_STARTED_PRECEDES_MINT_EVENTS)!r}. "
             f"Violations: {details}.",
@@ -1280,10 +1278,10 @@ def check_single_correlated_execution_id(
             f"{len(root_ids)} divergent ROOT execution ids in one run's "
             f"event stream: {sorted(root_ids)!r}. Exactly one root "
             f"execution_started (the orchestrator handle's own "
-            f"execution_id) is permitted — a second root is the "
-            f"'orphaned orchestrator execution' bug (two "
-            f"lineage.executions rows, one orphan). Every emitter (SDK "
-            f"defensive mint, framework callback, wl-proxy) must reuse "
+            f"execution_id) is permitted — a second root splits the "
+            f"run into two lineage trees, one of them an orphan. "
+            f"Every emitter (SDK "
+            f"defensive mint, framework callback, the Watchlight proxy) must reuse "
             f"the handle's execution_id; none may mint a fresh id for a "
             f"run that already has a root.",
         )
@@ -1310,7 +1308,7 @@ def check_single_correlated_execution_id(
                 f"{len(broken)} sub-agent execution_started event(s) "
                 f"carry a root_execution_id that does not point at the "
                 f"run's single root {root_id!r} — the spawn tree would "
-                f"not group under one root on /lineage. Propagate the "
+                f"not group under one root. Propagate the "
                 f"orchestrator's root_execution_id down every spawn. "
                 f"Violations: {details}.",
             )
@@ -1669,7 +1667,7 @@ def _assert_subagent_lineage_continuity(
                     f"execution {child_exec!r} carries "
                     f"root_execution_id={root!r}, expected {expected!r}. "
                     f"Sub-agent events MUST inherit the workflow root "
-                    f"verbatim so wl-execution-graph stitches the tree.",
+                    f"verbatim so the lineage tree is built under one root.",
                 )
             # Spawn-declaration events get a pass on parent_execution_id
             # — they're attribution events, not nodes in the tree.
@@ -2054,10 +2052,9 @@ async def check_handle_short_circuits_after_quarantine(plugin: Any) -> None:
             raise ConformanceFailure(
                 11,
                 f"authorize_action #{i + 2} on a QUARANTINED handle "
-                f"round-tripped to wl-apdp (authorize_calls advanced from "
+                f"round-tripped to the server (authorize_calls advanced from "
                 f"{baseline_calls} to {len(apdp.authorize_calls)}). "
-                f"Short-circuit invariant violated — this is the kill-"
-                f"switch bypass shape.",
+                f"Short-circuit invariant violated.",
             )
 
     # Step 3 — spawn_subagent must also raise on a QUARANTINED parent.
