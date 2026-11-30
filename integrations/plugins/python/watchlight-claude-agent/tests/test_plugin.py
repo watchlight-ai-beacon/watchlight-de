@@ -23,6 +23,7 @@ from watchlight_claude_agent import (
     WatchlightClaudeAgentSDKPlugin,
 )
 from watchlight_core import AgentNotRegistered, GovernanceUnavailable
+from watchlight_core import _wire
 from watchlight_core_testing import stub_session_info
 
 
@@ -50,7 +51,7 @@ def _plugin_with_mocked_apdp(
         session_payload = stub_session_info(
             plugin.apdp,
             "ses_test",
-            session_token="sst_test.sig",
+            session_token=f"{_wire.RUN_CREDENTIAL_PREFIX}test.sig",
             proxy_token=proxy_token_in_response,
             agent_id="agent-uuid",
         )

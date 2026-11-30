@@ -40,6 +40,7 @@ from watchlight_claude_agent import (
     subagent_slug_from_capture,
 )
 from watchlight_core import ScopeAttenuationDenied, ScopeViolationDimension
+from watchlight_core import _wire
 from watchlight_core_testing import MockApdpClient
 
 ROOT_AGENT_SLUG = "root-agent"
@@ -314,7 +315,7 @@ class TestNoClientSpawnObserved:
         await plugin.on_subagent_stop(root, "sub-1")
 
         emitted_types = [e["event_type"] for e in apdp.published_events]
-        assert "agent_spawn_observed" not in emitted_types
+        assert _wire.EVENT_SPAWN_OBSERVED not in emitted_types
         # The child's execution_started DID ride the wire.
         assert "execution_started" in emitted_types
 
