@@ -39,6 +39,7 @@ import inspect
 import math
 from dataclasses import dataclass, field
 from datetime import datetime
+from . import _wire
 from typing import (
     Any,
     Callable,
@@ -103,7 +104,14 @@ PUBLIC_SESSION_KEYS = frozenset(
 #: Prefixes of the credentials Watchlight issues (run ``sst_`` tokens,
 #: agent ``wlapdp_`` keys, ``wlsa_`` service and ``wlpa_`` plugin keys) and
 #: of HTTP authorization values.
-_CREDENTIAL_PREFIXES = ("sst_", "wlapdp_", "wlsa_", "wlpa_", "bearer ", "basic ")
+_CREDENTIAL_PREFIXES = (
+    _wire.RUN_CREDENTIAL_PREFIX,
+    _wire.ADMIN_CREDENTIAL_PREFIX,
+    _wire.SERVICE_CREDENTIAL_PREFIX,
+    _wire.PLUGIN_CREDENTIAL_PREFIX,
+    "bearer ",
+    "basic ",
+)
 
 
 def _looks_like_credential(value: str) -> bool:

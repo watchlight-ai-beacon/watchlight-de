@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import IO, Any, ClassVar, Dict, Mapping, MutableMapping, Optional
 
+from . import _wire
 from .credentials import Credential, InvalidCredential
 
 __all__ = [
@@ -55,7 +56,7 @@ RUN_PROXY_TOKEN_ENV_VAR = "WATCHLIGHT_RUN_PROXY_TOKEN"
 #: Env var carrying the run's server-minted root run-handle id (not secret).
 RUN_HANDLE_ID_ENV_VAR = "WATCHLIGHT_RUN_HANDLE_ID"
 
-_SST_PREFIX = "sst_"
+_SST_PREFIX = _wire.RUN_CREDENTIAL_PREFIX
 # A grant is small; refuse anything that is not.
 _MAX_GRANT_BYTES = 64 * 1024
 _GRANT_FIELDS = frozenset(
@@ -66,7 +67,9 @@ _GRANT_FIELDS = frozenset(
 def _decode_claims(token: str) -> Dict[str, Any]:
     """The ``sst_`` payload, UNVERIFIED — for building requests only."""
     if not isinstance(token, str) or not token.startswith(_SST_PREFIX):
-        raise InvalidCredential("a run grant needs the run's sst_ credential")
+        raise InvalidCredential(
+            f"a run grant needs the run's {_wire.RUN_CREDENTIAL_PREFIX} credential"
+        )
     body, sep, sig = token[len(_SST_PREFIX):].partition(".")
     if not sep or not body or not sig:
         raise InvalidCredential("the run credential is malformed")

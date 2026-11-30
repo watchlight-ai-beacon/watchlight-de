@@ -78,6 +78,7 @@ from .backend import (
     fire_kill_callback,
     public_session_record,
 )
+from . import _wire
 from .credentials import Credential
 from .errors import (
     CREDENTIAL_BINDS_NO_AGENT,
@@ -399,7 +400,7 @@ def _sst_expiry(token: Optional[str]) -> Optional[float]:
     """The ``exp`` claim (epoch seconds) of an ``sst_`` credential, read
     WITHOUT verification to bound how long the client keeps it; ``None``
     when absent or malformed."""
-    if not isinstance(token, str) or not token.startswith("sst_"):
+    if not isinstance(token, str) or not token.startswith(_wire.RUN_CREDENTIAL_PREFIX):
         return None
     body, sep, _sig = token[4:].partition(".")
     if not sep or not body:
@@ -1040,7 +1041,7 @@ class ApdpClient:
         headers: Dict[str, str] = {}
         if self._credential is not None:
             headers["Authorization"] = f"Bearer {self._credential.bearer_token}"
-            headers["X-Wl-Credential-Kind"] = self._credential.kind
+            headers[_wire.HEADER_CREDENTIAL_KIND] = self._credential.kind
         elif self._api_key is not None:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
@@ -1078,7 +1079,7 @@ class ApdpClient:
         round-trip on the cold path.
         """
         try:
-            resp = await self.client.get("/health")
+            resp = await self.client.get(_wire.ROUTE_HEALTH)
         except httpx.RequestError as e:
             raise CredentialProbeFailed(
                 f"ApdpClient: probe to {self._base_url}/health failed "
@@ -1220,7 +1221,7 @@ class ApdpClient:
         """
         await self._ensure_probed()
         try:
-            resp = await self.client.post("/agents/resolve", json={"slug": slug})
+            resp = await self.client.post(_wire.ROUTE_AGENT_RESOLVE, json={"slug": slug})
             if resp.status_code == 404:
                 logger.warning("agent slug '%s' not registered with Watchlight", slug)
                 return None
@@ -1238,7 +1239,7 @@ class ApdpClient:
                 logger.error(
                     "agent resolve refused (403) for slug '%s'. This is a "
                     "CREDENTIAL problem, not a missing agent — use a "
-                    "tenant-bound plugin ('wlpa_') credential",
+                    f"tenant-bound plugin ('{_wire.PLUGIN_CREDENTIAL_PREFIX}') credential",
                     slug,
                 )
                 return None
@@ -1338,9 +1339,9 @@ class ApdpClient:
         # run credential is added for THIS request only.
         req_headers: Optional[Dict[str, str]] = None
         if session_token:
-            req_headers = {"X-Wl-Run-Authorization": f"Bearer {session_token}"}
+            req_headers = {_wire.HEADER_RUN_AUTHORIZATION: f"Bearer {session_token}"}
         try:
-            resp = await self.client.post("/authorize", json=request, headers=req_headers)
+            resp = await self.client.post(_wire.ROUTE_AUTHORIZE, json=request, headers=req_headers)
             resp.raise_for_status()
             body = resp.json()
         except httpx.HTTPStatusError as e:
@@ -1443,10 +1444,10 @@ class ApdpClient:
                 return None
         req_headers: Optional[Dict[str, str]] = None
         if session_token:
-            req_headers = {"X-Wl-Run-Authorization": f"Bearer {session_token}"}
+            req_headers = {_wire.HEADER_RUN_AUTHORIZATION: f"Bearer {session_token}"}
         try:
             resp = await self.client.post(
-                "/constraints/manifest", json=body, headers=req_headers
+                _wire.ROUTE_CONSTRAINT_MANIFEST, json=body, headers=req_headers
             )
             if resp.status_code in (401, 403):
                 # The server refused this agent (revoked trust, a refused
@@ -1710,7 +1711,7 @@ class ApdpClient:
             body["declared_root"] = {"live_execution_ids": list(declared_root)}
         await self._ensure_probed()
         try:
-            resp = await self.client.post("/sessions", json=body)
+            resp = await self.client.post(_wire.ROUTE_SESSIONS, json=body)
             if declared_root is not None and resp.status_code in (403, 422):
                 refusal = _declared_root_refusal(resp)
                 if refusal is not None:
@@ -1787,7 +1788,7 @@ class ApdpClient:
         await self._ensure_probed()
         try:
             resp = await self.client.post(
-                f"/sessions/{session_id}/plan", json={"plan": plan}
+                f"{_wire.ROUTE_SESSIONS}/{session_id}{_wire.SESSION_PLAN_SUFFIX}", json={"plan": plan}
             )
             resp.raise_for_status()
             answer = resp.json()
@@ -1837,7 +1838,7 @@ class ApdpClient:
         await self._ensure_probed()
         try:
             resp = await self.client.post(
-                f"/sessions/{session_id}/preflight", json=body
+                f"{_wire.ROUTE_SESSIONS}/{session_id}{_wire.SESSION_PREFLIGHT_SUFFIX}", json=body
             )
             resp.raise_for_status()
             answer = resp.json()
@@ -1866,7 +1867,7 @@ class ApdpClient:
         """
         await self._ensure_probed()
         try:
-            resp = await self.client.get(f"/agents/{agent_id}")
+            resp = await self.client.get(f"{_wire.ROUTE_AGENTS}/{agent_id}")
             if resp.status_code == 404:
                 return {"trusted": False, "reason": f"Agent '{agent_id}' not registered"}
             resp.raise_for_status()
@@ -2049,7 +2050,7 @@ class ApdpClient:
         return await self._lineage_retry.send(
             "publish_events",
             lambda timeout: self.client.post(
-                "/v1/events", json=events, headers=request_headers, timeout=timeout
+                _wire.ROUTE_EVENTS, json=events, headers=request_headers, timeout=timeout
             ),
             client_timeout=self._timeout,
             single_attempt=single_attempt,
@@ -2396,7 +2397,7 @@ class ApdpClient:
             request_headers = {"Authorization": f"Bearer {session_token}"}
         try:
             resp = await self.client.post(
-                "/v1/spawn_subagent", json=request_body, headers=request_headers
+                _wire.ROUTE_SPAWN, json=request_body, headers=request_headers
             )
         except httpx.ConnectError as exc:
             # Error class only: the transport text carries the internal URL.
@@ -2555,7 +2556,7 @@ class ApdpClient:
     ) -> bool:
         await self._ensure_probed()
         headers = (
-            {"X-Wl-Run-Authorization": f"Bearer {session_token}"}
+            {_wire.HEADER_RUN_AUTHORIZATION: f"Bearer {session_token}"}
             if session_token
             else None
         )
@@ -2566,7 +2567,7 @@ class ApdpClient:
             outcome = await self._lineage_retry.send(
                 "complete_session",
                 lambda timeout: self.client.post(
-                    f"/sessions/{session_id}/complete",
+                    f"{_wire.ROUTE_SESSIONS}/{session_id}{_wire.SESSION_COMPLETE_SUFFIX}",
                     headers=headers,
                     timeout=timeout,
                 ),
@@ -2674,7 +2675,7 @@ class ApdpClient:
 
     async def health_check(self) -> bool:
         try:
-            resp = await self.client.get("/health")
+            resp = await self.client.get(_wire.ROUTE_HEALTH)
             return resp.status_code == 200
         except Exception:  # noqa: BLE001
             return False

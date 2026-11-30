@@ -53,6 +53,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
+from . import _wire
 from .log import get_logger
 
 logger = get_logger("watchlight_core.kill_signal")
@@ -706,7 +707,7 @@ def httpx_hard_kill_escalator(
     base = proxy_url.rstrip("/")
 
     async def escalator(session_id: str, reason: str) -> str:
-        url = f"{base}/internal/v1/connect/kill"
+        url = f"{base}{_wire.ROUTE_PROXY_KILL}"
         # trust_env=False: the internal token goes straight to wl-proxy's
         # admin port, never through the CONNECT sidecar named by HTTPS_PROXY.
         async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:

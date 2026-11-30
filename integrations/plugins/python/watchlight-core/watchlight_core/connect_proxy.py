@@ -101,6 +101,7 @@ import threading
 from typing import TYPE_CHECKING, Dict, Optional
 from urllib.parse import urlparse
 
+from . import _wire
 from .log import get_logger
 
 if TYPE_CHECKING:
@@ -144,19 +145,7 @@ _active_handle_lineage: Optional["object"] = None  # HandleLineage; typed weak.
 # short bare-hostname entries below since those services are
 # typically reached via Docker / Kubernetes DNS, not a full
 # domain).
-_DEFAULT_INTERNAL_BYPASS_HOSTS: tuple[str, ...] = (
-    "wl-apdp",
-    "wl-registry",
-    "wl-execution-graph",
-    "wl-secrets-broker",
-    "wl-drift",
-    "wl-discover",
-    "wl-auth",
-    "wl-license",
-    "wl-guardrails",
-    "localhost",
-    "127.0.0.1",
-)
+_DEFAULT_INTERNAL_BYPASS_HOSTS: tuple[str, ...] = _wire.DEFAULT_BYPASS_HOSTS
 
 
 #: Operator opt-in for a plain ``http://`` wl-proxy URL to a non-loopback

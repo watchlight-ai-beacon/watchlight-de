@@ -27,6 +27,7 @@ import re
 import secrets
 from typing import Any, Dict, Mapping, Optional
 
+from . import _wire
 from .apdp_client import ApdpClient
 from .errors import AgentNotRegistered, GovernanceUnavailable
 from .run_grant import RunGrant
@@ -149,7 +150,8 @@ async def open_bound_run(
     credential = client.credential
     if credential is None or getattr(credential, "kind", None) != "service":
         raise GovernanceUnavailable(
-            "open_bound_run needs the launcher's workload:bind service credential (wlsa_)"
+            f"open_bound_run needs the launcher's workload:bind service credential "
+            f"({_wire.SERVICE_CREDENTIAL_PREFIX})"
         )
     if "bound_by" in workload:
         raise ValueError("workload_ref.bound_by is set by wl-apdp, never by the launcher")

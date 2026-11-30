@@ -71,6 +71,7 @@ else:
     # under that Python version (per pyproject.toml).
     from typing_extensions import Self
 
+from . import _wire
 from .log import get_logger
 
 
@@ -115,8 +116,8 @@ variable *name* is logged, which is non-secret)."""
 _DEPRECATED_TOKEN_ALIASES: tuple[tuple[str, bool], ...] = (
     # (name_or_suffix, is_prefix_relative)
     ("APDP_TOKEN", True),
-    ("WL_APDP_BEARER", False),
-    ("WL_STAGING_APDP_TOKEN", False),
+    (_wire.LEGACY_BEARER_ENV, False),
+    (_wire.LEGACY_STAGING_TOKEN_ENV, False),
 )
 
 
@@ -338,7 +339,7 @@ class Credential:
                 f"no Watchlight plugin token found. Set "
                 f"{prefix}PLUGIN_TOKEN (the canonical bearer-token "
                 f"variable). The deprecated aliases {prefix}APDP_TOKEN, "
-                "WL_APDP_BEARER, and WL_STAGING_APDP_TOKEN are also "
+                f"{_wire.LEGACY_BEARER_ENV}, and {_wire.LEGACY_STAGING_TOKEN_ENV} are also "
                 "honored but should be migrated."
             )
 
@@ -563,8 +564,8 @@ class Credential:
 
         raise CredentialNotFound(
             f"no credential found. Set {prefix}PLUGIN_TOKEN (env; the "
-            f"deprecated aliases {prefix}APDP_TOKEN / WL_APDP_BEARER / "
-            "WL_STAGING_APDP_TOKEN are still honored), or write a "
+            f"deprecated aliases {prefix}APDP_TOKEN / {_wire.LEGACY_BEARER_ENV} / "
+            f"{_wire.LEGACY_STAGING_TOKEN_ENV} are still honored), or write a "
             f"credential file to {_default_file_paths()[0]}, or pass "
             "credential= explicitly to ApdpClient."
         )
@@ -634,9 +635,9 @@ class PluginCredential:
         """
         if not bearer_token:
             raise InvalidCredential("bearer_token must be non-empty")
-        if not bearer_token.startswith("wlpa_"):
+        if not bearer_token.startswith(_wire.PLUGIN_CREDENTIAL_PREFIX):
             raise InvalidCredential(
-                "plugin credential bearer must start with 'wlpa_'"
+                f"plugin credential bearer must start with '{_wire.PLUGIN_CREDENTIAL_PREFIX}'"
             )
         if not tenant_id:
             raise InvalidCredential(
@@ -668,9 +669,9 @@ class ServiceCredential:
     ) -> Credential:
         if not bearer_token:
             raise InvalidCredential("bearer_token must be non-empty")
-        if not bearer_token.startswith("wlsa_"):
+        if not bearer_token.startswith(_wire.SERVICE_CREDENTIAL_PREFIX):
             raise InvalidCredential(
-                "service credential bearer must start with 'wlsa_'"
+                f"service credential bearer must start with '{_wire.SERVICE_CREDENTIAL_PREFIX}'"
             )
         if not service_name:
             raise InvalidCredential(
@@ -696,23 +697,25 @@ def _kind_from_token_prefix(token: str) -> CredentialKind:
     Mirrors the equivalent Rust token-parsing logic.
     Both sides MUST agree on the prefix → kind mapping.
     """
-    if token.startswith("wlpa_"):
+    if token.startswith(_wire.PLUGIN_CREDENTIAL_PREFIX):
         return "plugin"
-    if token.startswith("wlsa_"):
+    if token.startswith(_wire.SERVICE_CREDENTIAL_PREFIX):
         return "service"
-    if token.startswith("wlapdp_ak_"):
+    if token.startswith(_wire.ADMIN_API_KEY_PREFIX):
         # Existing admin-API-key prefix. This client doesn't speak
         # that protocol — admin API keys go through the existing
         # bearer path the dashboard already uses (bcrypt).
         # Refuse loudly so misconfigured deployments fail fast
         # rather than silently producing 401s on every request.
         raise InvalidCredential(
-            "token prefix 'wlapdp_ak_' is the admin-API-key system; "
-            "this client expects 'wlpa_' or 'wlsa_'. Misconfigured?"
+            f"token prefix '{_wire.ADMIN_API_KEY_PREFIX}' is the admin-API-key system; "
+            f"this client expects '{_wire.PLUGIN_CREDENTIAL_PREFIX}' or "
+            f"'{_wire.SERVICE_CREDENTIAL_PREFIX}'. Misconfigured?"
         )
     raise InvalidCredential(
         "token has an unknown prefix; "
-        "expected 'wlpa_' (plugin) or 'wlsa_' (service)"
+        f"expected '{_wire.PLUGIN_CREDENTIAL_PREFIX}' (plugin) or "
+        f"'{_wire.SERVICE_CREDENTIAL_PREFIX}' (service)"
     )
 
 

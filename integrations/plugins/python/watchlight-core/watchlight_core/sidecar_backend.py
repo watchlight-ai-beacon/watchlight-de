@@ -58,6 +58,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 from urllib.parse import urlsplit
 
 from . import _wl_local as wire
+from . import _wire
 from ._lineage_retry import on_decision_path
 from .backend import (
     EgressBinding,
@@ -125,8 +126,8 @@ ENTERPRISE_ENV_VARS = (
     "WATCHLIGHT_PLUGIN_TOKEN",
     "WATCHLIGHT_SERVICE_TOKEN",
     "WATCHLIGHT_APDP_TOKEN",
-    "WL_APDP_BEARER",
-    "WL_STAGING_APDP_TOKEN",
+    _wire.LEGACY_BEARER_ENV,
+    _wire.LEGACY_STAGING_TOKEN_ENV,
     "WATCHLIGHT_API_KEY",
     "WATCHLIGHT_CREDENTIAL_FILE",
     "WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID",
@@ -201,7 +202,12 @@ def _short_reason(text: Any, fallback: str = "manual") -> str:
     return cleaned or fallback
 
 
-_TOKEN_PREFIXES = ("sst_", "wlapdp_", "wlsa_", "wlpa_")
+_TOKEN_PREFIXES = (
+    _wire.RUN_CREDENTIAL_PREFIX,
+    _wire.ADMIN_CREDENTIAL_PREFIX,
+    _wire.SERVICE_CREDENTIAL_PREFIX,
+    _wire.PLUGIN_CREDENTIAL_PREFIX,
+)
 _AUTH_VALUE = re.compile(r"(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}")
 
 
