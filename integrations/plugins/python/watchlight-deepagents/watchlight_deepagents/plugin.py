@@ -162,8 +162,7 @@ class RunHandle(BaseRunHandle):
                 if resolved is None:
                     raise AgentNotRegistered(
                         f"Sub-agent {child_agent_slug!r} is not registered "
-                        f"with Watchlight. Register via wl-registry before "
-                        f"spawning."
+                        f"with Watchlight. Register it before spawning."
                     )
                 child_uuid = UUID(resolved["id"])
 
@@ -483,7 +482,7 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
         if not apdp_url:
             raise GovernanceUnavailable(
                 "WATCHLIGHT_APDP_URL is not set. The deepagents governance "
-                "plugin requires the APDP endpoint. Set WATCHLIGHT_APDP_URL "
+                "plugin requires the server URL. Set WATCHLIGHT_APDP_URL "
                 "(and WATCHLIGHT_TENANT_ID in multi-tenant deployments) "
                 "before constructing the governed agent."
             )
@@ -553,8 +552,8 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that APDP "
-                "is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that the "
+                "server is reachable and fully configured."
             )
         session_id = session.session_id
         root_run_handle_id = session.root_run_handle_id
@@ -569,7 +568,7 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
                 # An older server ignores the field and opens a plain root
                 # no policy decided: the session is closed below.
                 raise DeclaredRootRefused(
-                    "WL-APDP opened the session without confirming the "
+                    "The server opened the session without confirming the "
                     "declared root (it may not support declared roots), so "
                     "the session was closed and the agent was not started.",
                     code=DECLARED_ROOT_UNSUPPORTED,
@@ -591,8 +590,8 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
             if self.connect_proxy_url:
                 if egress is None:
                     raise GovernanceUnavailable(
-                        "A wl-proxy URL is configured but WL-APDP issued no proxy "
-                        "token for this session; refusing to run with direct egress."
+                        "A Watchlight proxy URL is configured but the server issued no "
+                        "proxy token for this session; refusing to run with direct egress."
                     )
                 from watchlight_core import SidecarRunActive, install_sidecar
 
@@ -610,7 +609,7 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
                     raise
                 except Exception as e:  # noqa: BLE001 — any failure refuses
                     raise GovernanceUnavailable(
-                        "The wl-proxy CONNECT sidecar could not be installed "
+                        "The Watchlight proxy CONNECT sidecar could not be installed "
                         f"({type(e).__name__}); refusing to run with direct "
                         "egress."
                     ) from None
