@@ -54,17 +54,20 @@ traceability — same posture as the other framework plugins.
 
 # Failure modes
 
-Malformed captures (missing fields, unexpected types) are logged at
-``debug`` and skipped. The translator never raises. Partial coverage
-beats no coverage when MAF ships a hook-shape change.
+A capture dict that is malformed (missing fields, unexpected types) is
+logged at ``debug`` and skipped; the translator does not raise for it.
+Each capture must be a dict. Partial coverage beats no coverage when MAF
+ships a hook-shape change.
 
 # Bounded per-event size
 
-All free-form fields (tool args, error messages) are capped at the
-same limits as the other plugins (120 chars for input summaries,
-512 chars for error messages, 1024 bytes for plan rationale). An
-attacker-controlled MAF tool input cannot inflate per-event audit
-log size.
+The summaries built from free-form input are capped at the same limits
+as the other plugins: 120 chars for input summaries, outcomes and a
+pre-resolved intent objective, 256 bytes for an intent objective taken
+from messages, 512 chars for error summaries, 1024 bytes for plan
+rationale. Tool arguments reach an event only as such a summary
+(argument names and value types), so their size does not set the size
+of the event.
 """
 
 from __future__ import annotations
@@ -92,7 +95,7 @@ logger = get_logger(__name__)
 # ─── Canonical event schema constants ─────────────────────────────────
 #
 # Wire-format discriminator strings — lowercase snake_case, matching
-# the canonical event schema the Watchlight lineage pipeline expects.
+# the canonical event schema.
 
 _EVENT_TYPE_STARTED = "execution_started"
 _EVENT_TYPE_COMPLETED = "execution_completed"
@@ -157,7 +160,8 @@ def translate_msaf_event(
         Canonical ``ExecutionEvent`` dict, or ``None`` if the hook
         is intentionally unmapped or the capture was malformed.
 
-    Never raises. Malformed captures are logged at debug.
+    Does not raise for a capture dict; a malformed one is logged at
+    debug. ``capture`` must be a dict.
     """
     try:
         return _translate_one(
@@ -297,7 +301,7 @@ def _on_run_start(
       rather than re-implementing extraction.
 
     Absent everything: the canonical payload omits both fields, which
-    Cedar treats as :attr:`IntentProvenance.ABSENT`.
+    is read as :attr:`IntentProvenance.ABSENT`.
     """
     declared_objective_raw = capture.get("intent_objective")
     explicit_provenance = capture.get("intent_provenance")
@@ -319,9 +323,8 @@ def _on_run_start(
     # is a pure, stateless translator (it holds no lifecycle stack of its
     # own), so the MSAF middleware shim MUST stamp the real depth on the
     # capture: 0 for the root run, +1 per nested ``agent_step_start`` whose
-    # ``parent_run_id`` is set. The translator passes it through verbatim
-    # (wl-execution-graph stores ``payload.depth`` as-is), so a sub-agent
-    # renders at its real DEPTH. The guard below is only the root default
+    # ``parent_run_id`` is set. The translator passes it through verbatim,
+    # so a sub-agent renders at its real DEPTH. The guard below is only the root default
     # for a capture that omits the key; a sub-agent (this function was
     # called with a ``parent_execution_id``, i.e. an agent_step_start with
     # a parent) that also omits depth is at least one level deep, so we
@@ -331,12 +334,9 @@ def _on_run_start(
         depth = 1 if parent_execution_id else 0
     payload: Dict[str, Any] = {
         # Canonical ``PrincipalRef`` shape — ``principal_type`` + ``id``.
-        # wl-lineage's ``PrincipalRef`` requires
-        # BOTH, and derives the Cedar reference (``Agent::"<id>"``) itself.
-        # Emitting a pre-rendered Cedar string here fails to deserialize at
-        # ``POST /v1/events`` and takes the WHOLE batch down with it (422,
-        # ``IngestExecutionEventsRequest``), so the run never reaches
-        # lineage at all.
+        # ``PrincipalRef`` requires BOTH. A pre-rendered Cedar string here
+        # does not match the event schema, and the server rejects an event
+        # that does not match it.
         "principal": {"principal_type": "agent", "id": agent_id},
         "depth": depth,
     }

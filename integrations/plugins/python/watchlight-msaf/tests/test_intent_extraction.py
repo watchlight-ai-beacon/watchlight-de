@@ -249,8 +249,8 @@ def test_translator_extracts_from_messages_fallback():
 
 def test_translator_emits_absent_when_no_intent_anywhere():
     """No ``intent_objective``, no ``messages``, no explicit
-    provenance → both fields omitted from the payload. Cedar
-    treats absence-of-provenance as IntentProvenance.ABSENT."""
+    provenance → both fields omitted from the payload. An absent
+    provenance is read as IntentProvenance.ABSENT."""
     capture = {
         "hook": "workflow_run_start",
         "depth": 0,

@@ -496,8 +496,8 @@ def test_translate_msaf_events_drops_unmapped_silently():
 
 
 def test_all_events_are_json_serialisable():
-    """Wire contract: events must serialise via json.dumps to land
-    on the NATS subject / OTLP collector."""
+    """Wire contract: events must serialise via json.dumps to be
+    sent."""
     captures = [
         _workflow_start(),
         _tool_start(),
@@ -525,11 +525,9 @@ def test_every_translated_event_matches_the_server_payload_struct():
     canonical payload struct its ``event_type`` selects.
 
     The regression lock for the defect where ``execution_started``
-    carried ``{"principal": {"principal": 'Agent::"<id>"'}}``: wl-apdp
-    answered ``422 … data did not match any variant of untagged enum
-    IngestExecutionEventsRequest``, which rejects the WHOLE batch, and
-    because lineage publish is non-blocking the run simply never appeared
-    in the execution-lineage view.
+    carried ``{"principal": {"principal": 'Agent::"<id>"'}}``, which does
+    not match the event schema, so the server rejected it. A failed
+    report never stops the run, so nothing else showed the defect.
     """
     from watchlight_core_testing import assert_payload_matches_schema
 

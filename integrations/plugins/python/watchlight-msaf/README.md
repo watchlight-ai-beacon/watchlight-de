@@ -16,7 +16,7 @@ pip install watchlight-msaf
 
 ## Quickstart
 
-The plugin ships two pure functions, `translate_msaf_event` and `translate_msaf_events`, that turn a Microsoft Agent Framework lifecycle "capture" dict into one canonical Watchlight event (or `None` when the event isn't governed). These events feed drift detection, the lineage view, and SIEM export:
+The plugin ships two pure functions, `translate_msaf_event` and `translate_msaf_events`, that turn a Microsoft Agent Framework lifecycle "capture" dict into one canonical Watchlight event (or `None` when the hook is not mapped or the capture cannot be translated). These events feed drift detection, the lineage view, and SIEM export:
 
 ```python
 from watchlight_msaf import translate_msaf_event
@@ -40,13 +40,14 @@ event = translate_msaf_event(
 # event["metadata"]["source"]        → "msaf.callback"
 ```
 
-For a batch of captures, use `translate_msaf_events(captures=[...])` — order is preserved and ungoverned or malformed captures are dropped.
+For a batch of captures, use `translate_msaf_events(captures=[...])`. Order is preserved. A capture whose hook is not mapped, or whose fields cannot be translated, is dropped. Each capture must be a dict.
 
 ### Wiring in authorization
 
 The translator only records what happened. Authorization is something your code does: you point `watchlight-agent-sdk` at a backend, open a session, and check each action yourself before it runs. Nothing in this package performs that check for you:
 
 ```python
+import asyncio
 from watchlight_core import InProcessClient
 from watchlight_msaf import translate_msaf_events
 
@@ -58,38 +59,46 @@ POLICIES = [
      "code": 'permit(principal is Agent, action == Action::"read", resource) when { principal.name == "research-agent" };'},
 ]
 
-# Developer Edition: decisions run in-process — no server, no network.
-apdp = InProcessClient(POLICIES)
+async def main():
+    # Developer Edition: decisions run in-process — no server, no network.
+    client = InProcessClient(POLICIES)
 
-agent = await apdp.resolve_agent("research-agent")
-session = await apdp.create_session(agent_id=agent["id"])
+    agent = await client.resolve_agent("research-agent")
+    session = await client.create_session(agent_id=agent["id"])
+    if session is None:
+        raise RuntimeError("The backend did not open a session")
 
-# Gate each action against your Cedar policies before it runs.
-decision = await apdp.authorize(
-    principal=f'Agent::"{agent["id"]}"',
-    action="read",
-    resource="dataset",
-    session_id=session.session_id,
-    run=session.run,
-)
-if decision["decision"] != "Allow":
-    raise PermissionError("Denied by policy")
+    # Gate each action against your Cedar policies before it runs.
+    decision = await client.authorize(
+        principal=f'Agent::"{agent["id"]}"',
+        action="read",
+        resource="dataset",
+        session_id=session.session_id,
+        run=session.run,
+    )
+    if decision["decision"] != "Allow":
+        raise PermissionError("Denied by policy")
 
-# ... your Microsoft Agent Framework agent runs; translate its lifecycle
-# captures into canonical events and ship them as governed lineage ...
-events = translate_msaf_events(
-    captures=[...],
-    execution_id=session.execution_id,
-    agent_id=agent["id"],
-)
-await apdp.publish_events(session.run, events)
+    # ... your Microsoft Agent Framework agent runs; translate its lifecycle
+    # captures into canonical events and publish them as lineage ...
+    captures = [
+        {"hook": "tool_invocation_start", "tool_name": "fetch_news", "tool_args": {"q": "Q3 revenue"}},
+    ]
+    events = translate_msaf_events(
+        captures=captures,
+        execution_id=session.execution_id,
+        agent_id=agent["id"],
+    )
+    await client.publish_events(session.run, events)
+
+asyncio.run(main())
 ```
 
-In this sample, a denial raises `PermissionError`, and an unreachable backend makes `authorize` raise, so the action does not run. That guarantee comes from your code calling `authorize` and not swallowing the exception; an action your code does not check is not authorized. For an ergonomic run handle (`submit_plan`, `preflight_step`, `authorize_action`, `complete` / `terminate`) over the same backend, see the [`watchlight-agent-sdk`](https://pypi.org/project/watchlight-agent-sdk/) docs.
+In this sample, `authorize` answers `Deny` for a denial and for a server it cannot reach, and the sample raises `PermissionError` for any answer that is not `Allow`, so the action does not run. `create_session` returns `None` when the backend does not open a session, and the sample stops there. That guarantee comes from your code calling `authorize`, checking the answer and not swallowing the exception; an action your code does not check is not authorized. Under `InProcessClient`, `publish_events` appends the events to `.watchlight/audit.jsonl` in the current directory. For an ergonomic run handle (`submit_plan`, `preflight_step`, `authorize_action`, `complete` / `terminate`) over the same backend, see the [`watchlight-agent-sdk`](https://pypi.org/project/watchlight-agent-sdk/) docs.
 
 ### Attributing runs to an AI application
 
-With the Enterprise `ApdpClient`, attribute the run to the AI application the agent belongs to by passing `application_id="<application UUID>"` to `apdp.create_session(...)`. The id is sent on session create and bound to the run credential; wl-apdp refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. This package has no run-start of its own, so it does not read `WATCHLIGHT_APPLICATION_ID` for you — read it in your code (`os.environ.get("WATCHLIGHT_APPLICATION_ID")`) and pass it explicitly; never infer it from prompts or names. It is an Enterprise feature: the in-process `InProcessClient` refuses the field.
+With the Enterprise `ApdpClient`, attribute the run to the AI application the agent belongs to by passing `application_id="<application UUID>"` to `client.create_session(...)`. The id is sent on session create and bound to the run credential; the server refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. This package has no run-start of its own, so it does not read `WATCHLIGHT_APPLICATION_ID` for you — read it in your code (`os.environ.get("WATCHLIGHT_APPLICATION_ID")`) and pass it explicitly; never infer it from prompts or names. It is an Enterprise feature: the in-process `InProcessClient` refuses the field.
 
 ## Two backends, same code
 
@@ -105,8 +114,8 @@ from watchlight_core import ApdpClient, Credential
 
 # The plugin credential comes from your secret store or the environment
 # (WATCHLIGHT_PLUGIN_TOKEN), never from source code.
-apdp = ApdpClient(
-    "https://apdp.your-company.example",
+client = ApdpClient(
+    "https://watchlight.your-company.example",
     credential=Credential.from_default(),
 )
 ```
