@@ -1430,13 +1430,13 @@ def _build_declare_intent_callable(
         """Declare the agent's intent for this session.
 
         ``category`` is one of ``watchlight_core.INTENT_CATEGORIES`` or
-        ``custom:<name>``; wl-apdp requires it. Stamps the objective
+        ``custom:<name>``; the server requires it. Stamps the objective
         and category onto the run handle so the next
         ``authorize_action`` call auto-injects
-        the typed ``intent={"objective", "category"}`` into the APDP
+        the typed ``intent={"objective", "category"}`` into the authorize
         request body.
-        That lets the Cedar context projection see a caller-declared
-        inline intent and stamp the evaluation context with
+        That gives the policy evaluation a caller-declared
+        inline intent with
         ``provenance: "declared"``, which clears greenfield policies
         that forbid actions until an intent has been declared.
         """
