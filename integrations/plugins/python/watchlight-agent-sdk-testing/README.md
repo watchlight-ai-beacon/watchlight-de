@@ -11,9 +11,9 @@ pip install watchlight-agent-sdk-testing
 ```python
 from watchlight_core_testing import MockApdpClient
 
-apdp = MockApdpClient()              # denies every request
-apdp.default_decision = "Allow"      # a test that needs allows says so
-apdp.decisions[("execute", "fs.write")] = "Deny"
+client = MockApdpClient()              # denies every request
+client.default_decision = "Allow"      # a test that needs allows says so
+client.decisions[("execute", "fs.write")] = "Deny"
 ```
 
 `MockApdpClient` denies by default. A test that needs an allow sets
@@ -28,13 +28,13 @@ python -m watchlight_core_testing.conformance my_plugin_package
 watchlight-conformance my_plugin_package
 ```
 
-## Moving from `watchlight_core_testing`
+## Moving from `watchlight_core.testing`
 
 | Before | After |
 |---|---|
-| `from watchlight_core_testing import X` | `from watchlight_core_testing import X` |
-| `from watchlight_core_testing.conformance import X` | `from watchlight_core_testing.conformance import X` |
-| `python -m watchlight_core_testing.conformance` | `python -m watchlight_core_testing.conformance` |
+| `from watchlight_core.testing import X` | `from watchlight_core_testing import X` |
+| `from watchlight_core.conformance import X` | `from watchlight_core_testing.conformance import X` |
+| `python -m watchlight_core.conformance` | `python -m watchlight_core_testing.conformance` |
 
 A test that relied on the old allow default now sees denials. Set
 `default_decision="Allow"` where the test means to allow.

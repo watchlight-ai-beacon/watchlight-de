@@ -12,17 +12,16 @@ through it (start_run → authorize → emit events → spawn sub-agent
 → sub-agent authorize → complete), and asserts every invariant on
 the emitted event stream plus the recorded authorize() calls.
 
-Invariant 8 (sub-agent attribution) codifies the sub-agent
-governance fix. It asserts that any authorize() call attributable
-to a sub-agent's tool uses the sub-agent's principal, never the
-root's.
+Invariant 8 (sub-agent attribution) asserts that any authorize()
+call attributable to a sub-agent's tool uses the sub-agent's
+principal, never the root's.
 
 Invariant 11 (handle short-circuits after Quarantine) runs against
 a fresh plugin handle armed with a Quarantine response from
 :class:`MockApdpClient`, then asserts every subsequent
 ``authorize_action`` call raises :class:`AgentQuarantinedError`
-WITHOUT round-tripping to wl-apdp. That short-circuit is the
-load-bearing semantic for the adaptive-authorization kill switch.
+WITHOUT another request to the server. That short-circuit is what
+makes a quarantine hold on the handle.
 Plugins whose framework runtime hasn't yet wired the kill signal
 can set ``supports_m45_quarantine = False`` on the plugin class to
 mark invariant #11 SKIPPED with a warning. The opt-out is temporary
@@ -31,40 +30,35 @@ signal.
 
 Invariant 13 (scope_attenuation_propagation) is the Python lane
 mirror of the TypeScript conformance invariant. It is an IF-PRESENT
-check: any ``agent_spawn_observed`` event in the stream MUST carry a
+check: any sub-agent spawn event in the stream MUST carry a
 populated ``delegation_scope`` payload field so audit replay can
 reconstruct the effective authority at every depth in the spawn tree
 (the sub-agent scope-attenuation contract, audited at every depth).
 
-As of v0.9.12 spawn attestation is SERVER-emitted only:
-wl-apdp's ``spawn_handler`` mints the single authoritative
-``agent_spawn_observed`` — carrying the server-validated
-``granted_scope`` — as it processes the ``POST /v1/spawn_subagent``
-round-trip. Plugins MUST NOT emit ``agent_spawn_observed`` themselves;
-the class is BLOCKED at ``/v1/events`` ingest
+The sub-agent spawn event is SERVER-emitted only: the server writes
+the single authoritative one, carrying the ``granted_scope`` it
+validated, as it approves the spawn. Plugins MUST NOT emit the spawn
+event themselves; the server refuses one a plugin publishes
 (``lineage_event_class_not_permitted``). So EVERY plugin's captured
-stream now contains zero ``agent_spawn_observed`` events and this
-invariant passes VACUOUSLY across the board. The guarantee is NOT
-weakened — it is preserved server-side, where the scope is
-server-validated before attestation rather than plugin-advised. The
-invariant code is unchanged (still IF-present); it remains as a
-consumer-side lock so that if a future stream ever carries an
-``agent_spawn_observed`` event, its ``delegation_scope`` must still be
-populated.
+stream contains zero spawn events and this invariant passes
+VACUOUSLY across the board. The guarantee is NOT weakened — it is
+kept server-side, where the scope is validated before it is recorded
+rather than plugin-advised. The invariant is still IF-present; it
+remains as a consumer-side lock so that if a stream ever carries a
+spawn event, its ``delegation_scope`` must still be populated.
 
 Invariant 14 (execution_started_precedes_non_lifecycle_events)
 asserts every non-mint event in the captured stream has a preceding
 ``execution_started`` event with the same ``execution_id``. The
-closed-set mint events (``execution_started`` /
-``agent_spawn_observed`` / ``ungoverned_request_observed``) are
-self-rooted; all other event types (including any future
-plugin-emitted variants) default to non-mint and require an anchor
-— a security-first safe default. The SDK's ``BaseRunHandle``
-defensively emits ``execution_started`` before the first
-``publish_observation`` / ``authorize_action_detailed`` round-trip,
-which is the load-bearing SDK guard that makes this invariant
-satisfiable; #14 locks the contract from the consumer side so a
-future translator that bypasses the SDK lifecycle fails CI loudly.
+closed-set mint events (``execution_started``, the sub-agent spawn
+event and ``ungoverned_request_observed``) are self-rooted; all other
+event types (including any future plugin-emitted variants) default
+to non-mint and require an anchor — a security-first safe default.
+The SDK's ``BaseRunHandle`` emits ``execution_started`` before the
+first ``publish_observation`` / ``authorize_action_detailed``
+round-trip, which is what makes this invariant satisfiable; #14
+locks the contract from the consumer side so a future translator
+that does not go through the SDK lifecycle fails CI loudly.
 
 Exit code:
 
@@ -310,8 +304,8 @@ def assert_payload_schema_conformance(event: Dict[str, Any]) -> None:
 #: The canonical invariants in numbered order. Used by the CLI
 #: report and the cross-plugin conformance test.
 #:
-#: Invariant 8 (sub-agent attribution) locks in the sub-agent
-#: governance fix.
+#: Invariant 8 (sub-agent attribution) keeps each sub-agent's tool
+#: calls authorized under the sub-agent's own principal.
 INVARIANTS: List[Tuple[int, str, str]] = [
     (1, "envelope_shape", "Every event carries the 6 required envelope fields"),
     (2, "source_attribution", "metadata.source is set + framework-namespaced"),
@@ -338,7 +332,7 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "handle_short_circuits_after_quarantine",
         "after a handle transitions to Quarantined, every subsequent "
         "authorize_action / spawn_subagent call MUST short-circuit "
-        "(raise AgentQuarantinedError) without round-tripping to wl-apdp",
+        "(raise AgentQuarantinedError) without round-tripping to the server",
     ),
     (
         12,
@@ -373,9 +367,9 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "(execution_started, agent_spawn_observed, "
         "ungoverned_request_observed) are self-rooted: spawn mints a "
         "child execution, ungoverned_request_observed is the "
-        "anomaly self-rooted shape. Lineage projection's recursive CTE "
-        "cannot stitch the tree if a non-mint event lacks a started "
-        "anchor — the dashboard would render the event as an orphan. "
+        "anomaly self-rooted shape. A non-mint event that lacks a "
+        "started anchor cannot be placed in the run's lineage tree — "
+        "it would show as an orphan. "
         "Closed-set MINT_EVENTS by safe-default: any event type not in "
         "the mint set requires a preceding started (covers future "
         "plugin-emitted variants without silently downgrading the "
@@ -389,9 +383,9 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "run's captured event stream, all ROOT execution_started events "
         "(those with no parent_execution_id) MUST share a single "
         "execution_id — the orchestrator handle's own id. A second, "
-        "divergent root is the 'orphaned orchestrator execution' bug: "
-        "wl-execution-graph mints one lineage.executions row per distinct "
-        "execution_id, so two roots ⇒ two root rows ⇒ one orphan. Every "
+        "divergent root splits the run: each distinct root execution_id "
+        "is recorded as its own lineage tree, so two roots ⇒ two trees ⇒ "
+        "one orphan. Every "
         "SUB-agent execution_started (parent_execution_id set) MUST carry "
         "root_execution_id == that single root so the whole spawn tree "
         "groups under one root. Catches any emitter (SDK defensive mint, "
@@ -404,17 +398,13 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "every event's payload MUST deserialize into the canonical "
         "payload struct its event_type selects (the pydantic mirror in "
         "watchlight_core.events_schema, lockstep with "
-        "the wl-lineage event schema). wl-apdp's POST /v1/events dispatches "
-        "on event_type and fails closed on a mismatch — 422 'data did not "
-        "match any variant of untagged enum "
-        "IngestExecutionEventsRequest' — REJECTING THE WHOLE BATCH, so "
-        "one malformed event erases a whole run from lineage. Lineage "
-        "publish is fail-open by design (it must never block a run), so "
-        "nothing surfaces to the operator: the emitter is the only place "
-        "this can be caught. Covers the typed sub-structs (PrincipalRef "
+        "the server's event schema). The server rejects an event that "
+        "does not match the event schema. A failed report never stops "
+        "the run, so the emitter is the place to catch this. "
+        "Covers the typed sub-structs (PrincipalRef "
         "needs principal_type + id, ResourceRef needs resource_type + "
-        "identifier) and unknown payload keys the server would silently "
-        "drop. Enforced inside assert_canonical_event so every plugin "
+        "identifier) and unknown payload keys, which are not "
+        "recorded. Enforced inside assert_canonical_event so every plugin "
         "gets it from one check rather than a per-plugin copy.",
     ),
     (
@@ -460,7 +450,7 @@ CREDENTIAL_BOUND_ROOT_INVARIANT_NAME = "credential_bound_root"
 def check_labelled_spawn_attenuated(events: List[Dict[str, Any]]) -> None:
     """Invariant #17 — a labelled spawn is an attenuated spawn.
 
-    Every ``agent_spawn_observed`` whose payload carries ``spawned_label``
+    Every sub-agent spawn event whose payload carries ``spawned_label``
     must carry a label that passes
     :func:`watchlight_core.validate_child_label` and a ``granted_scope``
     object: an unregistered child is always spawned under its parent with
@@ -559,7 +549,7 @@ def check_hosted_tools_authorized_before_model_call(steps: List[Dict[str, Any]])
     ``steps`` is a plugin's recorded trace, in order, of two kinds of step:
 
     - ``{"step": "authorize", "context": {...}, "decision": "Allow"}``: an
-      ``/authorize`` request the plugin made (its ``context`` as sent) and
+      authorize request the plugin made (its ``context`` as sent) and
       the decision it got (``Allow``, ``Deny``, ``needs_approval``, or
       ``error`` when the request failed or timed out).
     - ``{"step": "model_call", "hosted_tools": [...]}``: a model call the
@@ -725,7 +715,7 @@ class RecordingModelClient:
 
 
 class _RecordingHandle:
-    """Wraps a run handle: a hosted-tool ``/authorize`` request (its context
+    """Wraps a run handle: a hosted-tool authorize request (its context
     carries ``hosted_tool``) gets the probe's decision and is recorded;
     every other call goes to the wrapped handle."""
 
@@ -879,7 +869,7 @@ SCOPE_ATTENUATION_PROPAGATION_INVARIANT_NAME = "scope_attenuation_propagation"
 def check_scope_attenuation_propagation(
     events: List[Dict[str, Any]],
 ) -> None:
-    """Invariant #13 — IF-PRESENT: any ``agent_spawn_observed`` event
+    """Invariant #13 — IF-PRESENT: any sub-agent spawn event
     that appears in the stream MUST carry a populated
     ``delegation_scope`` payload field.
 
@@ -889,30 +879,25 @@ def check_scope_attenuation_propagation(
     every depth* — in the cross-plugin conformance suite. See the
     Watchlight documentation for the design contract.
 
-    As of v0.9.12 spawn attestation is SERVER-emitted only —
-    wl-apdp's ``spawn_handler`` mints the authoritative
-    ``agent_spawn_observed`` (carrying the server-validated
-    ``granted_scope``) while it processes ``POST /v1/spawn_subagent``,
-    and the class is BLOCKED at ``/v1/events`` ingest. Plugins no longer
-    emit it, so every plugin's stream passes this invariant VACUOUSLY.
-    The code is intentionally UNCHANGED: it stays as a consumer-side
-    lock so that if a stream ever DID carry an ``agent_spawn_observed``
-    event, its ``delegation_scope`` would still be required present +
-    non-empty. The guarantee is preserved server-side, not weakened.
+    The spawn event is SERVER-emitted only: the server writes the
+    authoritative one (carrying the ``granted_scope`` it validated)
+    as it approves the spawn, and refuses one a plugin publishes.
+    Plugins do not emit it, so every plugin's stream passes this
+    invariant VACUOUSLY. The check stays as a consumer-side lock so
+    that if a stream ever DID carry a spawn event, its
+    ``delegation_scope`` would still be required present + non-empty.
+    The guarantee is kept server-side, not weakened.
 
     The check is structural: ``delegation_scope`` MUST be a non-empty
-    dict. The wire schema (the wl-lineage event schema) accepts the
-    field as ``Option<serde_json::Value>`` on the legacy
-    ``delegation_scope`` channel and ``Option<GrantedScope>`` on the
-    renamed ``granted_scope`` channel, both intentionally loose
-    so historical audit rows replay cleanly. This conformance check
-    tightens the per-call expectation: present + non-empty.
+    dict. The event schema (``watchlight_core.events_schema``) accepts
+    both ``delegation_scope`` and ``granted_scope`` as optional
+    objects, intentionally loose so older audit records still read.
+    This conformance check tightens the per-call expectation:
+    present + non-empty.
 
-    Vacuous pass when no ``agent_spawn_observed`` events appear in
-    the stream — which, today, is EVERY plugin (spawn attestation
-    is server-emitted, never plugin-emitted). The dashboard lineage
-    overlay still renders the parent's granted scope on each
-    spawn edge, sourced from the server-attested event wl-apdp emits.
+    Vacuous pass when no spawn event appears in the stream — which,
+    today, is EVERY plugin (the spawn event is server-emitted, never
+    plugin-emitted).
 
     The empty-object case (``delegation_scope == {}``) is also
     rejected — an empty scope is the fail-closed default, and
@@ -926,7 +911,7 @@ def check_scope_attenuation_propagation(
             synthetic lifecycle.
 
     Raises:
-        ConformanceFailure: when any ``agent_spawn_observed`` event in
+        ConformanceFailure: when any sub-agent spawn event in
             the stream has a missing / null / non-dict / empty
             ``delegation_scope`` payload field.
     """
@@ -986,7 +971,7 @@ def check_scope_attenuation_propagation(
                 f"is the empty dict {{}}. An empty scope is the "
                 f"fail-closed default but the "
                 f"conformance suite expects the plugin's runtime to "
-                f"stamp the server-attested scope APDP minted. If the "
+                f"stamp the server-attested scope the server minted. If the "
                 f"parent genuinely granted zero privileges, stamp the "
                 f"canonical empty-shape ({{'allowed_tools': [], "
                 f"'allowed_resources': [], 'allowed_intents': [], "
@@ -1016,7 +1001,7 @@ EXECUTION_STARTED_PRECEDES_NON_LIFECYCLE_EVENTS_INVARIANT_NAME = (
 #: subtree:
 #:
 #:   - ``execution_started`` — the canonical mint, by definition.
-#:   - ``agent_spawn_observed`` — minted by the parent on behalf of the
+#:   - the sub-agent spawn event — minted by the parent on behalf of the
 #:     spawned child; the parent emits this BEFORE the child's own
 #:     ``execution_started`` lands, so a stream-window snapshot can
 #:     legitimately contain a spawn-only edge for a child execution_id.
@@ -1033,10 +1018,8 @@ EXECUTION_STARTED_PRECEDES_NON_LIFECYCLE_EVENTS_INVARIANT_NAME = (
 #: event type NOT in this set is treated as non-lifecycle and requires
 #: a preceding ``execution_started``. Custom plugin event types — if
 #: one ever lands — fall into the non-mint bucket so a new event type
-#: cannot silently bypass the contract. The Cedar/lineage contract
-#: explicitly limits future additions: a new mint requires adding the
-#: name here AND extending the Rust ``EventType`` enum + the lineage
-#: projection sql triggers in lock-step.
+#: is held to the contract too. A new mint event type is added here
+#: and to the server's event schema in lock-step.
 EXECUTION_STARTED_PRECEDES_MINT_EVENTS: frozenset[str] = frozenset(
     {
         "execution_started",
@@ -1053,16 +1036,15 @@ def check_execution_started_precedes_non_lifecycle_events(
     have a preceding ``execution_started`` event with the same
     ``execution_id``.
 
-    The lineage projection's recursive CTE
-    (``wl-execution-graph::projection``) cannot stitch a non-mint event
-    into a tree node when no row exists in ``lineage.executions`` for
-    its ``execution_id``. The dashboard ``/lineage`` view then renders
-    the event as an orphan (or drops it). The SDK's ``BaseRunHandle``
-    defensively emits ``execution_started`` before the first
+    A non-mint event whose ``execution_id`` has no
+    ``execution_started`` cannot be placed in the run's lineage tree:
+    it shows as an orphan, or not at all. The SDK's ``BaseRunHandle``
+    emits ``execution_started`` before the first
     ``publish_observation`` / ``authorize_action_detailed`` round-trip;
     this invariant locks in the contract from the consumer side so
-    future plugins / translators that bypass the SDK lifecycle (or a
-    customer-direct emitter that forgets the mint) fail CI loudly.
+    future plugins / translators that do not go through the SDK
+    lifecycle (or a customer-direct emitter that forgets the mint)
+    fail CI loudly.
 
     The check is per-execution_id, by-timestamp:
 
@@ -1072,7 +1054,7 @@ def check_execution_started_precedes_non_lifecycle_events(
          invariant operates on the wire-form timestamp, not the
          iteration order.
       3. Walk each group; the first event MUST be a mint event
-         (``execution_started`` / ``agent_spawn_observed`` /
+         (``execution_started``, the sub-agent spawn event or
          ``ungoverned_request_observed``) unless the group contains
          only mint events (handled implicitly — every event is mint).
       4. Once a mint event is seen in the group, the group is
@@ -1087,8 +1069,7 @@ def check_execution_started_precedes_non_lifecycle_events(
         require an anchor).
       - **Duplicate ``execution_started`` for the same
         ``execution_id``**: counts as "seen mint" for invariant #14;
-        deduplication is a separate concern (covered by the lineage
-        projection's idempotency layer).
+        deduplication is a separate concern, not checked here.
       - **Multiple executions in one stream**: each ``execution_id``
         verified independently. A root execution and a spawned child
         each get their own anchor check.
@@ -1173,10 +1154,9 @@ def check_execution_started_precedes_non_lifecycle_events(
             EXECUTION_STARTED_PRECEDES_NON_LIFECYCLE_EVENTS_INVARIANT_NUMBER,
             f"{len(violations)} execution(s) emitted non-mint event(s) "
             f"without a preceding execution_started in the captured "
-            f"stream. The lineage projection cannot stitch these "
-            f"events into a tree without an anchor row in "
-            f"lineage.executions — the dashboard /lineage view would "
-            f"render them as orphans or drop them. Closed-set mint "
+            f"stream. Without a started anchor these events cannot "
+            f"be placed in the run's lineage tree — they would "
+            f"show as orphans or not at all. Closed-set mint "
             f"events: "
             f"{sorted(EXECUTION_STARTED_PRECEDES_MINT_EVENTS)!r}. "
             f"Violations: {details}.",
@@ -1200,10 +1180,9 @@ def check_single_correlated_execution_id(
     """Invariant #15 — ONE canonical execution_id per run across every
     emitter (the execution-id correlation contract).
 
-    This is the through-line of the "orphaned orchestrator execution"
-    fix: a single logical run must reassemble into ONE lineage tree with
-    a single root. wl-execution-graph upserts one ``lineage.executions``
-    row per distinct ``execution_id``, so two divergent root ids for the
+    A single logical run must reassemble into ONE lineage tree with
+    a single root. Each distinct root ``execution_id`` is recorded as
+    its own tree, so two divergent root ids for the
     same run render as two roots — one of them an orphan carrying only
     the orchestrator node, the other the real tree. See the
     Watchlight documentation.
@@ -1213,7 +1192,7 @@ def check_single_correlated_execution_id(
       1. A ROOT ``execution_started`` is one with no
          ``parent_execution_id``. Every emitter that legitimately roots
          the run (SDK ``__aenter__`` defensive mint, the framework
-         callback's ``on_chain_start``, and wl-proxy's gateway emit when
+         callback's ``on_chain_start``, and the Watchlight proxy when
          it reuses the propagated id) emits ``execution_started`` for the
          SAME id — so the set of distinct root ids MUST have size ≤ 1.
          Two or more distinct root ids = a divergent-root violation.
@@ -1229,10 +1208,8 @@ def check_single_correlated_execution_id(
     events (a translator-only capture with no lifecycle mint).
 
     Note on scope: this guards the in-process SDK/plugin emit stream.
-    The cross-service boundary (wl-proxy reusing vs. minting an
-    ``execution_id``) is guarded by wl-proxy's own
-    ``should_emit_execution_started`` unit test — the two lanes together
-    enforce the full contract.
+    Whether the Watchlight proxy reuses the propagated ``execution_id``
+    or mints one is outside this check.
 
     Args:
         events: canonical events captured during ONE run's lifecycle.
@@ -1280,10 +1257,10 @@ def check_single_correlated_execution_id(
             f"{len(root_ids)} divergent ROOT execution ids in one run's "
             f"event stream: {sorted(root_ids)!r}. Exactly one root "
             f"execution_started (the orchestrator handle's own "
-            f"execution_id) is permitted — a second root is the "
-            f"'orphaned orchestrator execution' bug (two "
-            f"lineage.executions rows, one orphan). Every emitter (SDK "
-            f"defensive mint, framework callback, wl-proxy) must reuse "
+            f"execution_id) is permitted — a second root splits the "
+            f"run into two lineage trees, one of them an orphan. "
+            f"Every emitter (SDK "
+            f"defensive mint, framework callback, the Watchlight proxy) must reuse "
             f"the handle's execution_id; none may mint a fresh id for a "
             f"run that already has a root.",
         )
@@ -1310,7 +1287,7 @@ def check_single_correlated_execution_id(
                 f"{len(broken)} sub-agent execution_started event(s) "
                 f"carry a root_execution_id that does not point at the "
                 f"run's single root {root_id!r} — the spawn tree would "
-                f"not group under one root on /lineage. Propagate the "
+                f"not group under one root. Propagate the "
                 f"orchestrator's root_execution_id down every spawn. "
                 f"Violations: {details}.",
             )
@@ -1329,26 +1306,24 @@ async def _run_synthetic_lifecycle(
 
     Conformance is exercised through this lifecycle because it's
     the same shape every real plugin invocation follows. A plugin
-    that passes here passes a real APDP run.
+    that passes here follows that lifecycle against a real server.
 
     Returns a tuple of ``(events, mock_client, root_agent_uuid,
     subagent_uuid)`` so invariant 8 (sub-agent authz attribution)
     can assert which principal each authorize() call was made
     under.
     """
-    # Inject a mock APDP client so the lifecycle doesn't touch a
+    # Inject a mock client so the lifecycle doesn't touch a
     # real server. The lifecycle drives the allow path, so it says so:
     # the double denies by default.
     mock = MockApdpClient(default_decision="Allow")
     # Use canonical UUIDs so the plugins that override
     # ``spawn_subagent`` (LangGraph, Pydantic AI) can pass
     # through the strict-UUID validation in
-    # :meth:`BaseRunHandle._perform_spawn_apdp_roundtrip`. The previous
-    # ``f"uuid-root-{...}"`` slug-style ids were rejected by ``UUID()``,
-    # which silently bailed the spawn step and let invariant #13 pass
-    # vacuously on plugins that DO emit ``agent_spawn_observed``. With
-    # real UUIDs the spawn succeeds end-to-end, the audit event lands,
-    # and invariant #13 exercises the load-bearing assertion path.
+    # the SDK's spawn round-trip. A slug-style
+    # id is rejected by ``UUID()``, the spawn step is then skipped, and
+    # the invariants that need a sub-agent pass vacuously. With real
+    # UUIDs the spawn succeeds end-to-end against the double.
     root_uuid = str(uuid.uuid4())
     subagent_uuid = str(uuid.uuid4())
     mock.known_agents["test-agent"] = root_uuid
@@ -1412,21 +1387,13 @@ async def _run_synthetic_lifecycle(
             try:
                 if hasattr(handle, "spawn_subagent"):
                     # LangGraph reference path — use the explicit
-                    # primitive so the spawn event lands in the audit
-                    # trail alongside the per-handle authz.
+                    # primitive so the spawn goes through the double
+                    # alongside the per-handle authz.
                     #
-                    # The canonical scope kwargs are
-                    # passed so the LangGraph + Pydantic AI overrides'
-                    # ``_build_audit_scope_payload`` emits a populated
-                    # ``delegation_scope`` on the ``agent_spawn_observed``
-                    # audit event. Invariant #13 reads this field; if
-                    # we passed no scope kwargs, the audit shape would
-                    # be ``delegation_scope = None`` and the invariant
-                    # would fail — that would be a false positive on
-                    # the conformance synthetic lifecycle, not on the
-                    # plugin. Real customer code declares scope at
-                    # every spawn (the demo workloads do this); the
-                    # synthetic lifecycle now mirrors that contract.
+                    # The canonical scope kwargs are passed so the
+                    # spawn request carries a declared scope. Real
+                    # customer code declares scope at every spawn;
+                    # the synthetic lifecycle mirrors that contract.
                     #
                     # ``parent_execution_id`` is derived from the
                     # handle's own ``execution_id`` when present
@@ -1434,9 +1401,9 @@ async def _run_synthetic_lifecycle(
                     # LangGraph handle does not — for LangGraph we
                     # mint a fresh one). This keeps invariant 9's
                     # lineage-continuity check happy across both
-                    # plugins: the spawn event's ``execution_id``
-                    # matches the parent's own ``execution_id``, and
-                    # the child's events inherit the same root.
+                    # plugins: the spawn names the parent's own
+                    # ``execution_id``, and the child's events inherit
+                    # the same root.
                     parent_exec = getattr(
                         handle, "execution_id", None
                     ) or f"exec_{uuid.uuid4()}"
@@ -1523,8 +1490,8 @@ def _assert_subagent_authz_attribution(
     Skipped when the lifecycle never authorized against a sub-agent
     (e.g. the plugin's start_run path rejected the sub-agent slug or
     the plugin doesn't support a second concurrent handle). In that
-    case the invariant passes vacuously — the sub-agent governance
-    bug shape needs an actual sub-agent authz call to manifest.
+    case the invariant passes vacuously — the check needs an actual
+    sub-agent authz call to look at.
     """
     # Did the plugin make any authz call attributed to the sub-agent?
     sub_principal_marker = subagent_uuid
@@ -1540,7 +1507,7 @@ def _assert_subagent_authz_attribution(
 
     # If a sub-agent authz call DID happen, NO authz call may have
     # been made carrying the sub-agent's tool but the ROOT's
-    # principal — that's the sub-agent privilege-escalation bug shape.
+    # principal — that is what invariant 8 forbids.
     for call in mock.authorize_calls:
         resource = call.get("resource", "")
         principal = call.get("principal", "")
@@ -1559,10 +1526,10 @@ def _assert_subagent_lineage_continuity(
 ) -> None:
     """Invariant 9 — sub-agent lineage continuity.
 
-    When the synthetic lifecycle emits an ``agent_spawn_observed``
-    event for a sub-agent S from parent P, every subsequent event
+    When the synthetic lifecycle's stream shows a sub-agent S spawned
+    from parent P, every subsequent event
     emitted by S (``execution_started``, ``tool_call_observed``,
-    ``execution_completed``, ``agent_spawn_observed`` when S itself
+    ``execution_completed``, a spawn event when S itself
     becomes a spawner) MUST carry:
 
       - ``root_execution_id`` — the workflow root; the SAME value
@@ -1574,13 +1541,12 @@ def _assert_subagent_lineage_continuity(
         ``root_execution_id``. At depth 2+, it points at the
         intermediate sub-agent, NOT the root.
 
-    Without this linkage, ``wl-execution-graph``'s recursive CTE
-    cannot reconstruct the full delegation tree from one root row —
-    the dashboard ``/lineage`` view renders the sub-agent as an
-    orphan tree separate from the orchestrator.
+    Without this linkage the full delegation tree cannot be rebuilt
+    from its root — the sub-agent shows as an orphan tree separate
+    from the orchestrator.
 
-    Passes vacuously when the lifecycle never emits
-    ``agent_spawn_observed`` (the plugin's framework has no
+    Passes vacuously when the stream shows no spawn (the plugin's
+    framework has no
     sub-agent primitive, or the synthetic lifecycle didn't spawn).
     The LangGraph plugin (``watchlight-langgraph``) is the reference
     implementation.
@@ -1594,15 +1560,14 @@ def _assert_subagent_lineage_continuity(
 
     # Collect every spawn declaration: (parent_exec_id, child_exec_id).
     #
-    # Spawn attestation is now SERVER-emitted only, so plugin
-    # streams no longer carry ``agent_spawn_observed``. To keep this
-    # invariant's coverage (rather than passing vacuously the moment the
-    # spawn event moved server-side), we ALSO derive the (parent, child)
+    # The spawn event is SERVER-emitted only, so plugin streams do
+    # not carry it. To keep this invariant's coverage (rather than
+    # passing vacuously), we ALSO derive the (parent, child)
     # pair from the child's own ``execution_started`` — which the plugin
     # still emits, carrying ``parent_execution_id`` (the direct spawner)
-    # and ``root_execution_id``. Both sources are unioned; the legacy
-    # ``agent_spawn_observed`` path stays so a stream that somehow still
-    # carries one (replay of historical audit rows) is checked too.
+    # and ``root_execution_id``. Both sources are unioned; the
+    # spawn-event path stays so a stream that still carries one
+    # (replay of historical audit records) is checked too.
     spawn_set: set[Tuple[str, str]] = set()
     for ev in events:
         etype = ev.get("event_type")
@@ -1646,14 +1611,12 @@ def _assert_subagent_lineage_continuity(
     for child_exec in children:
         expected = expected_root(child_exec)
         # Every event emitted by this child must carry the linkage.
-        # EXCEPTION: an ``agent_spawn_observed`` event emitted FROM
+        # EXCEPTION: a spawn event emitted FROM
         # this execution declares a FURTHER spawn (child becoming a
         # spawner). Its own ``parent_execution_id`` is allowed to be
         # absent — the spawn event is an attribution boundary, not a
-        # node in the tree. The LangGraph reference omits it
-        # intentionally (`watchlight_langgraph/plugin.py` —
-        # ``_emit_spawn_pair``). Its ``root_execution_id`` MUST still
-        # be set so the graph builder back-fill walks the right tree.
+        # node in the tree. Its ``root_execution_id`` MUST still
+        # be set so the event lands in the right tree.
         child_events = [e for e in events if e.get("execution_id") == child_exec]
         if not child_events:
             # No follow-up events for this spawned child. The spawn
@@ -1669,7 +1632,7 @@ def _assert_subagent_lineage_continuity(
                     f"execution {child_exec!r} carries "
                     f"root_execution_id={root!r}, expected {expected!r}. "
                     f"Sub-agent events MUST inherit the workflow root "
-                    f"verbatim so wl-execution-graph stitches the tree.",
+                    f"verbatim so the lineage tree is built under one root.",
                 )
             # Spawn-declaration events get a pass on parent_execution_id
             # — they're attribution events, not nodes in the tree.
@@ -1900,15 +1863,14 @@ async def check_handle_short_circuits_after_quarantine(plugin: Any) -> None:
     across every shipped plugin.
 
     The invariant: once a :class:`watchlight_core.BaseRunHandle`
-    transitions to ``RunHandleState.QUARANTINED`` (because wl-apdp
+    transitions to ``RunHandleState.QUARANTINED`` (because the server
     returned a Quarantine decision, or because a parent handle
     propagated quarantine down), every subsequent
     ``authorize_action`` / ``spawn_subagent`` call MUST raise
-    :class:`AgentQuarantinedError` WITHOUT round-tripping to wl-apdp.
-    This locks the bagged-agent semantics — a
-    quarantined agent cannot silently fall through to a fresh
-    Allow decision even if the wl-apdp anomaly cache has been
-    cleared.
+    :class:`AgentQuarantinedError` WITHOUT round-tripping to the server.
+    A quarantined handle stays quarantined: no later request can
+    return it a fresh Allow decision, whatever the server would
+    answer.
 
     Verification recipe (used by the conformance harness):
 
@@ -1933,7 +1895,7 @@ async def check_handle_short_circuits_after_quarantine(plugin: Any) -> None:
 
     Raises:
         ConformanceFailure: when the short-circuit invariant is
-            violated (the handle round-tripped to wl-apdp after
+            violated (the handle round-tripped to the server after
             being quarantined).
     """
     # Local imports keep the module's import graph lean — testing
@@ -2054,10 +2016,9 @@ async def check_handle_short_circuits_after_quarantine(plugin: Any) -> None:
             raise ConformanceFailure(
                 11,
                 f"authorize_action #{i + 2} on a QUARANTINED handle "
-                f"round-tripped to wl-apdp (authorize_calls advanced from "
+                f"round-tripped to the server (authorize_calls advanced from "
                 f"{baseline_calls} to {len(apdp.authorize_calls)}). "
-                f"Short-circuit invariant violated — this is the kill-"
-                f"switch bypass shape.",
+                f"Short-circuit invariant violated.",
             )
 
     # Step 3 — spawn_subagent must also raise on a QUARANTINED parent.
@@ -2304,14 +2265,13 @@ async def run_conformance(
     # passes if and only if (a) the first call raises
     # AgentQuarantinedError, (b) the handle transitions to
     # QUARANTINED, (c) every subsequent call short-circuits with the
-    # cached error WITHOUT round-tripping to wl-apdp.
+    # cached error WITHOUT round-tripping to the server.
     #
     # OPT-OUT (TEMPORARY): plugins that haven't yet wired their
     # framework runtime to consume AgentQuarantinedError can set
     # `supports_m45_quarantine = False` on the plugin class. Invariant
     # #11 is then SKIPPED with a warning. The opt-out is removed once
-    # the kill-signal wiring lands across every plugin — we finish what
-    # we start rather than leave a permanent escape valve.
+    # the kill-signal wiring lands across every plugin.
     #
     # SKIP (NO `start_run`): plugins whose framework lifecycle doesn't
     # expose `plugin.start_run(slug)` (e.g. ADK, whose BasePlugin
@@ -2394,8 +2354,7 @@ async def run_conformance(
     # hasn't shipped yet (ADK / MSAF / OpenClaw) can set
     # ``supports_m46_intent_extraction = False`` on the plugin class.
     # Invariant #12 is then SKIPPED with a warning. The opt-out is
-    # removed once intent extraction lands across every plugin — we
-    # finish what we start rather than leave a permanent escape valve.
+    # removed once intent extraction lands across every plugin.
     supports_intent = getattr(
         plugin_cls, SUPPORTS_M46_INTENT_EXTRACTION_ATTR, True
     )
@@ -2428,28 +2387,19 @@ async def run_conformance(
         )
 
     # --- Step 5f: assert invariant 13 (scope_attenuation_propagation) ─
-    # Every ``agent_spawn_observed`` event in the captured
+    # Every sub-agent spawn event in the captured
     # lifecycle stream MUST carry a populated ``delegation_scope``
     # payload field so audit replay can reconstruct the effective
     # authority at every depth in the spawn tree (the scope-attenuation
     # contract, audited at every depth).
     #
-    # Plugins whose framework has no sub-agent primitive (Bedrock,
-    # ADK, OpenClaw, MSAF, Claude Agent SDK / Plugin) emit no
-    # ``agent_spawn_observed`` events from the synthetic lifecycle
-    # and pass vacuously. Plugins that DO spawn (LangGraph + Pydantic
-    # AI) MUST stamp the server-attested granted scope on
-    # the wire event — the synthetic lifecycle drives a scoped spawn
-    # through ``spawn_subagent`` so the override's
-    # ``_build_audit_scope_payload`` lands a populated dict.
+    # The spawn event is server-emitted, so a plugin's stream from
+    # the synthetic lifecycle carries none and passes vacuously; a
+    # stream that does carry one MUST have the granted scope on it.
     #
     # Mirrors the TS lane's invariant #13
     # (the TypeScript SDK's conformance module). No
-    # opt-out hatch — the propagation work has already
-    # completed across the two Python plugins that override
-    # ``spawn_subagent``, so no in-flight tracking issue blocks
-    # adoption. Every plugin clears this gate (vacuously or by
-    # stamping the scope) immediately.
+    # opt-out hatch: every plugin clears this gate.
     try:
         check_scope_attenuation_propagation(events)
     except ConformanceFailure as exc:
@@ -2517,7 +2467,7 @@ async def run_conformance(
     # Every non-mint event in the captured stream
     # MUST have a preceding ``execution_started`` event with the same
     # ``execution_id``. The closed-set mint events
-    # (``execution_started`` / ``agent_spawn_observed`` /
+    # (``execution_started``, the sub-agent spawn event and
     # ``ungoverned_request_observed``) are self-rooted; all other
     # event types (including future custom plugin variants) default
     # to non-mint and require an anchor.
@@ -2526,11 +2476,10 @@ async def run_conformance(
     # defensively emits ``execution_started`` before the first
     # ``publish_observation`` / ``authorize_action_detailed``
     # round-trip — this invariant locks in the contract from the
-    # consumer side so a future translator that bypasses the SDK
-    # lifecycle, or a customer-direct emitter that forgets the mint,
-    # fails CI loudly. No opt-out hatch — the guard has
-    # already shipped across every plugin, so no in-flight tracking
-    # issue blocks adoption.
+    # consumer side so a future translator that does not go through
+    # the SDK lifecycle, or a customer-direct emitter that forgets the
+    # mint, fails CI loudly. No opt-out hatch: every plugin has the
+    # guard.
     try:
         check_execution_started_precedes_non_lifecycle_events(events)
     except ConformanceFailure as exc:
@@ -2557,9 +2506,8 @@ async def run_conformance(
     # differentiator): ONE canonical execution_id per run across every
     # emitter. All root execution_started events for the run share one
     # id; every sub-agent's root_execution_id points at that single
-    # root. Catches any emitter that mints a divergent root — the
-    # "orphaned orchestrator execution" bug. See the Watchlight
-    # documentation.
+    # root. Catches any emitter that mints a divergent root. See the
+    # Watchlight documentation.
     try:
         check_single_correlated_execution_id(events)
     except ConformanceFailure as exc:
