@@ -5,7 +5,7 @@ goes through one ``WatchlightPlugin``. Per-run state used to live on the
 instance: two runs that overlapped (one awaiting its identity while the
 other opened) both opened as roots, the second overwrote the first, and
 the first run's model turns and tool calls were authorized and
-published under the second run's execution and ``sst_`` credential.
+published under the second run's execution and run credential.
 The first run never recorded a terminal event.
 
 Driven through ADK's real ``InMemoryRunner``s sharing one plugin, with
@@ -48,9 +48,9 @@ pytestmark = pytest.mark.usefixtures("probe_tool_args")
 
 
 class _ConcurrentApdp(_Apdp):
-    """The stand-in, minting a distinct execution and ``sst_`` per run
-    (``exec_runN`` / ``sst_runN``, a child ``exec_runN_child`` /
-    ``sst_runN_child``), and yielding inside identity resolution and
+    """The stand-in, minting a distinct execution and run credential per run
+    (``exec_runN`` and a credential named after run N, and the same pair
+    with a ``_child`` suffix for a child), and yielding inside identity resolution and
     session creation so overlapping runs interleave."""
 
     def __init__(self) -> None:
@@ -224,7 +224,7 @@ async def test_many_concurrent_runs_one_with_an_agent_tool_child():
 @pytest.mark.asyncio
 async def test_a_callback_for_another_invocation_is_refused_locally():
     """A callback naming an ADK invocation that is not this context's
-    run is refused without reaching wl-apdp, even with a frame open."""
+    run is refused without reaching the server, even with a frame open."""
     apdp = _ConcurrentApdp()
     plugin = _plugin(apdp)
     plugin._begin_run("inv-a")

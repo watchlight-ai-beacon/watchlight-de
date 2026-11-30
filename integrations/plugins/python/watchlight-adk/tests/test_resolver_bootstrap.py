@@ -29,7 +29,7 @@ pytestmark = pytest.mark.usefixtures("governed_run_live")
 
 @pytest.mark.asyncio
 async def test_resolve_agent_returns_dict_on_200():
-    client = ApdpClient(base_url="https://apdp.test")
+    client = ApdpClient(base_url="https://watchlight.test")
     stub = AsyncMock()
     stub.post = AsyncMock(
         return_value=MagicMock(
@@ -52,7 +52,7 @@ async def test_resolve_agent_returns_dict_on_200():
 
 @pytest.mark.asyncio
 async def test_resolve_agent_returns_none_on_404():
-    client = ApdpClient(base_url="https://apdp.test")
+    client = ApdpClient(base_url="https://watchlight.test")
     stub = AsyncMock()
     stub.post = AsyncMock(return_value=MagicMock(status_code=404))
     with patch.object(ApdpClient, "client", new_callable=lambda: property(lambda self: stub)):
@@ -64,7 +64,7 @@ async def test_resolve_agent_returns_none_on_404():
 async def test_resolve_agent_raises_governance_unavailable_on_5xx():
     """A server error is not "not registered": it raises, and the
     run is refused."""
-    client = ApdpClient(base_url="https://apdp.test")
+    client = ApdpClient(base_url="https://watchlight.test")
     err_response = MagicMock(status_code=500, text="upstream error")
 
     def raise_500():
@@ -83,7 +83,7 @@ async def test_resolve_agent_raises_governance_unavailable_on_5xx():
 @pytest.mark.asyncio
 async def test_resolve_agent_raises_governance_unavailable_on_connect_error():
     """No answer is not "not registered"."""
-    client = ApdpClient(base_url="https://apdp.test")
+    client = ApdpClient(base_url="https://watchlight.test")
     stub = AsyncMock()
     stub.post = AsyncMock(side_effect=httpx.ConnectError("unreachable"))
     with patch.object(ApdpClient, "client", new_callable=lambda: property(lambda self: stub)):
@@ -96,22 +96,22 @@ async def test_resolve_agent_raises_governance_unavailable_on_connect_error():
 
 @pytest.fixture
 def plugin():
-    """A WatchlightPlugin instance with the apdp + lineage + registry
+    """A WatchlightPlugin instance with the governance client, lineage and registry
     methods stubbed. We don't need real network calls — we're testing
     the bootstrap logic, not the I/O."""
     from watchlight_adk import WatchlightPlugin
 
     p = WatchlightPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         agent_slug="agent-research-analyst",
         root_agent_name="research_analyst",
     )
-    # Replace the apdp client methods used by before_agent_callback.
+    # Replace the governance client methods used by before_agent_callback.
     p.apdp.resolve_agent = AsyncMock()
     p.apdp.check_agent_trust = AsyncMock(return_value={"trusted": True, "reason": ""})
     p.lineage.connect = AsyncMock()
     p.lineage.emit_execution_started = AsyncMock()
-    # _open_session_and_manifest does its own apdp calls; stub the inner ones.
+    # _open_session_and_manifest makes its own client calls; stub the inner ones.
     p.apdp.create_session = AsyncMock(
         return_value=stub_session_info(p.apdp, "ses_test", session_token="sst_test")
     )
@@ -210,7 +210,7 @@ async def test_bootstrap_uuid_propagates_to_session_creation(plugin, adk_agent, 
 
     await plugin.before_agent_callback(agent=adk_agent, callback_context=callback_ctx)
 
-    # _open_session_and_manifest calls apdp.create_session with the UUID
+    # _open_session_and_manifest calls create_session with the UUID
     plugin.apdp.create_session.assert_called_once()
     kwargs = plugin.apdp.create_session.call_args.kwargs
     assert kwargs["agent_id"] == "1d2bdf18-1a89-4bd1-81ad-33269b484266"

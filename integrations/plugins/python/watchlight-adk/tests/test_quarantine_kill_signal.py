@@ -3,11 +3,11 @@
 ADK uses the BasePlugin callback model rather than
 :class:`watchlight_core.BaseRunHandle`, so the SDK's automatic
 quarantine wiring doesn't fire here. The plugin wires the kill signal
-explicitly inside ``before_tool_callback`` when wl-apdp returns
+explicitly inside ``before_tool_callback`` when the server returns
 Quarantine.
 
 These tests drive the ``before_tool_callback`` hook directly with
-a mocked APDP client that returns Quarantine; the assertion is that
+a mocked governance client that returns Quarantine; the assertion is that
 the kill-signal registry's ``cancel("quarantine")`` was invoked and
 the callback returned a strongly-worded block message (so the agent
 halts).
@@ -43,7 +43,7 @@ def _stub_tool(name: str = "fetch_data") -> Any:
 
 def _plugin_armed_for_quarantine() -> tuple:
     """Construct an ADK plugin with a counting kill-signal registry and
-    a mocked APDP client that returns Quarantine on ``authorize``.
+    a mocked governance client that returns Quarantine on ``authorize``.
     """
     plugin = WatchlightPlugin(
         apdp_url="http://localhost:8081",
@@ -81,7 +81,7 @@ def _plugin_armed_for_quarantine() -> tuple:
 
 @pytest.mark.asyncio
 async def test_before_tool_callback_quarantine_fires_kill_signal() -> None:
-    """When wl-apdp returns Quarantine, ``before_tool_callback`` MUST
+    """When the server returns Quarantine, ``before_tool_callback`` MUST
     invoke the kill-signal registry's ``cancel("quarantine")`` so any
     in-flight LLM call from the agent's framework is aborted.
     """

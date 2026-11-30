@@ -362,9 +362,9 @@ def test_error_message_truncated_at_512_chars():
 
 
 def test_policy_decision_hook_is_dropped_server_attested():
-    """``policy_decision_made`` is SERVER-attested only (wl-apdp
-    is the sole decision authority) and is BLOCKED at ``/v1/events``
-    ingest. The translator therefore DROPS the ``policy_decision`` hook
+    """``policy_decision_made`` is SERVER-attested only (the server
+    is the sole decision authority) and is refused from a plugin.
+    The translator therefore DROPS the ``policy_decision`` hook
     rather than producing a rejected event."""
     result = translate_adk_event(
         capture=_policy_decision("Deny"),
@@ -501,15 +501,13 @@ def test_envelope_extras_propagate():
 
 
 def test_every_translated_event_matches_the_server_payload_struct():
-    """Every event this translator builds must deserialize into the
-    canonical payload struct its ``event_type`` selects.
+    """Every event this translator builds must match the
+    canonical payload schema its ``event_type`` selects.
 
     The regression lock for the defect where ``execution_started``
-    carried ``{"principal": {"agent_id": ...}}``: wl-apdp answered
-    ``422 … data did not match any variant of untagged enum
-    IngestExecutionEventsRequest``, which rejects the WHOLE batch, and
-    because lineage publish is fail-open the run simply never appeared
-    in the execution-lineage view.
+    carried ``{"principal": {"agent_id": ...}}``, which does not match
+    the event schema, so the server rejected it. A failed report never
+    stops the run, so nothing else showed the defect.
     """
     from watchlight_core_testing import assert_payload_matches_schema
 

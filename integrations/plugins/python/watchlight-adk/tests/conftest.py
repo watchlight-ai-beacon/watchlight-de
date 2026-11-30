@@ -64,7 +64,7 @@ PROBE_KEY = "test_probe_args"
 @pytest.fixture
 def probe_tool_args(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test-only probe: the plugin sends value-free argument metadata to
-    wl-apdp. Tests that trace each authorization back to the run that
+    the server. Tests that trace each authorization back to the run that
     made it through the argument values swap in a probe that adds the
     raw text next to the real metadata. Never used in shipped code."""
     import watchlight_adk.plugin as plugin_module
@@ -86,7 +86,7 @@ def probed_args(context) -> str:  # type: ignore[no-untyped-def]
 # ── Stand-in run references (the backend keeps the credentials) ───────
 #
 # The plugin names a run only by its opaque ``RunRef``. The hand-written
-# APDP stand-ins in these tests keep their stand-in ``sst_`` values in the
+# server stand-ins in these tests keep their stand-in credential values in the
 # reference itself (``run::<token>``) so a test can still assert which
 # run's credential a request would have carried.
 

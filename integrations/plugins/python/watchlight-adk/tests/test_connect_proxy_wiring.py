@@ -2,7 +2,7 @@
 
 ADK uses BasePlugin callbacks rather than BaseRunHandle, so the
 install hook lives in `_open_session_and_manifest`. The test
-pattern is the same: mock APDP + assert `install_connect_proxy`
+pattern is the same: mock the governance client + assert `install_connect_proxy`
 is called (or not called) per the configuration permutations.
 """
 
@@ -65,7 +65,7 @@ async def test_does_not_install_when_connect_proxy_url_unset():
 
 
 @pytest.mark.asyncio
-async def test_refuses_the_run_when_apdp_omits_proxy_token():
+async def test_refuses_the_run_when_the_server_omits_proxy_token():
     """A configured CONNECT URL is a hard requirement: with no proxy
     token issued, the run would egress directly, so it is refused."""
     plugin = _plugin_with_mocked_apdp(
@@ -80,7 +80,7 @@ async def test_refuses_the_run_when_apdp_omits_proxy_token():
 
 @pytest.mark.asyncio
 async def test_install_failure_refuses_the_run():
-    """If install_connect_proxy raises (e.g. wl-proxy unreachable at
+    """If install_connect_proxy raises (e.g. the Watchlight proxy unreachable at
     install time), the run is refused and its session closed: it never
     continues with direct egress."""
     plugin = _plugin_with_mocked_apdp(

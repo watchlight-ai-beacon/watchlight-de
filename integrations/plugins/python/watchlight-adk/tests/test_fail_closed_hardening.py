@@ -1,12 +1,12 @@
 """Fail-closed hardening for the ADK plugin.
 
-* There is no option that turns an unreachable wl-apdp into Allow.
+* There is no option that turns an unreachable server into Allow.
 * A root run whose governance session cannot be opened never runs: no
   model turn, no tool call.
-* A configured wl-proxy CONNECT URL is a hard requirement: a failed
+* A configured Watchlight proxy CONNECT URL is a hard requirement: a failed
   install, or a session that issued no proxy token, refuses the run
   instead of letting the agent egress directly.
-* Tool arguments reach wl-apdp and the lineage translator as value-free
+* Tool arguments reach the server and the lineage translator as value-free
   metadata only.
 * A root whose handle fails to build after its session opened is refused
   and the session is closed; a degraded run (no manifest,
@@ -92,7 +92,7 @@ async def _run(plugin: WatchlightPlugin, agent: LlmAgent, text: str = "Go.") -> 
     return texts
 
 
-# ── No fail-open option (unreachable wl-apdp never becomes Allow) ─────
+# ── No fail-open option (an unreachable server never becomes Allow) ───
 
 
 def test_the_fail_closed_option_no_longer_exists():
@@ -106,7 +106,7 @@ def test_the_fail_closed_option_no_longer_exists():
 
 
 class _UnreachableToolApdp(_DeadlineAwareApdp):
-    """Model turns are allowed; every tool authorize reports wl-apdp as
+    """Model turns are allowed; every tool authorize reports the server as
     unreachable, the way the client used to synthesize it."""
 
     def __init__(self) -> None:
@@ -116,13 +116,13 @@ class _UnreachableToolApdp(_DeadlineAwareApdp):
             self.authorize_calls.append({"resource": resource, **_kw})
             if resource.startswith("Model::"):
                 return {"decision": "Allow", "reason": "", "details": {}}
-            return {"decision": "Deny", "reason": "APDP unreachable: connection refused", "details": {}}
+            return {"decision": "Deny", "reason": "server unreachable: connection refused", "details": {}}
 
         self.authorize.side_effect = _authorize
 
 
 @pytest.mark.asyncio
-async def test_an_unreachable_apdp_never_lets_a_tool_run_even_with_the_old_flag_forced():
+async def test_an_unreachable_server_never_lets_a_tool_run_even_with_the_old_flag_forced():
     EXECUTED.clear()
     apdp = _UnreachableToolApdp()
     plugin = _plugin(apdp)
@@ -138,10 +138,10 @@ async def test_an_unreachable_apdp_never_lets_a_tool_run_even_with_the_old_flag_
 
 
 @pytest.mark.asyncio
-async def test_an_unreachable_apdp_never_lets_a_model_turn_through_even_with_the_old_flag_forced():
+async def test_an_unreachable_server_never_lets_a_model_turn_through_even_with_the_old_flag_forced():
     apdp = MagicMock()
     apdp.authorize = AsyncMock(
-        return_value={"decision": "Deny", "reason": "APDP unreachable: connection refused", "details": {}}
+        return_value={"decision": "Deny", "reason": "server unreachable: connection refused", "details": {}}
     )
     apdp.publish_events = AsyncMock(return_value=True)
     plugin = _plugin(apdp)
@@ -164,7 +164,7 @@ class _NoSessionApdp(_DeadlineAwareApdp):
 
         async def _create_session(**_kw: Any) -> Dict[str, Any]:
             if failure == "raise":
-                raise ConnectionError("wl-apdp unreachable")
+                raise ConnectionError("server unreachable")
             return {}
 
         self.create_session.side_effect = _create_session
@@ -494,7 +494,7 @@ class _DegradedDenyingApdp(_DeadlineAwareApdp):
 @pytest.mark.asyncio
 async def test_a_degraded_run_still_authorizes_every_tool_call(monkeypatch):
     """Degraded mode (no manifest, explicit opt-in) drops plan governance
-    only: every tool call still goes to wl-apdp under the run, and a deny
+    only: every tool call still goes to the server under the run, and a deny
     still blocks it. Degraded is never ungoverned."""
     monkeypatch.setenv("WATCHLIGHT_PLAN_GOVERNANCE_MODE", "degrade")
     EXECUTED.clear()

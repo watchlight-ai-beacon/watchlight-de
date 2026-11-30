@@ -2,10 +2,10 @@
 
 Driven through ADK's real ``InMemoryRunner`` with the real plugin. The
 ROOT run's ``execution_completed`` (or ``execution_failed``) must be
-emitted under the ROOT agent, bound to the root run's own ``sst_``
+emitted under the ROOT agent, bound to the root run's own run
 credential, and PUBLISHED by the time the runner returns: the demo
 workload can exit without ever calling ``plugin.close()``, so a terminal
-event that only reaches ``/v1/events`` on close is a missing one.
+event that is only published on close is a missing one.
 
 On ADK 2.x a ``transfer_to_agent`` ends the orchestrator's agent run
 without its ``after_agent_callback``, which is where the plugin used to
@@ -187,7 +187,7 @@ def _assert_every_run_closes_under_its_own_agent(apdp: _Apdp) -> None:
     that published an ``execution_started`` has exactly one terminal
     event of its OWN, under the agent that started it and on the
     credential that started it. A completion from another agent (an
-    ancestor's, or wl-proxy's on the root credential) does not end a
+    ancestor's, or the Watchlight proxy's on the root credential) does not end a
     run, so it would not count here either."""
     published = apdp.published()
     starts = {
@@ -329,7 +329,7 @@ def _agent_tool_tree(child_tools=None) -> LlmAgent:
 
 
 def _assert_never_blank(apdp: _Apdp) -> None:
-    """No call ever reaches wl-apdp without an identity, an execution
+    """No call ever reaches the server without an identity, an execution
     and a run credential."""
     for kwargs in _authorize_kwargs(apdp):
         assert kwargs["principal"] not in ('Agent::""', "Agent::\"\""), kwargs
@@ -432,7 +432,7 @@ async def test_an_unrecovered_tool_error_names_the_tool_hook():
 @pytest.mark.asyncio
 async def test_a_call_outside_any_run_is_refused_without_authorizing():
     """With no open frame the plugin refuses locally; it never sends
-    wl-apdp a call with a blank principal, execution or credential."""
+    the server a call with a blank principal, execution or credential."""
     apdp = _Apdp()
     plugin = _plugin(apdp)
 

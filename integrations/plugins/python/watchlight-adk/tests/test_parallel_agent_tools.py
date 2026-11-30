@@ -10,7 +10,7 @@ The child's next calls were then authorized as the root, under the
 root's full, unattenuated scope.
 
 Each agent now has a frame of its own in its own context. These tests
-drive ADK's real ``InMemoryRunner`` with stand-in model, APDP and
+drive ADK's real ``InMemoryRunner`` with stand-in model, server and
 lineage transport, with yields inside resolution, spawn and
 authorization so the children interleave.
 """
@@ -83,7 +83,7 @@ def _parallel_calls(*calls: Tuple[str, Dict[str, Any]]) -> LlmResponse:
 class _InterleavingApdp(_Apdp):
     """The stand-in, plus: the writer and the fact checker resolve; every
     resolution, spawn and authorization yields, so parallel agents
-    interleave; each run gets its own root execution and ``sst_``; and
+    interleave; each run gets its own root execution and run credential; and
     each spawn records the credential of the handle it was made under."""
 
     def __init__(self) -> None:
@@ -252,7 +252,7 @@ AGENT_OF_MARKER = {
 def _assert_every_call_under_its_own_agent(apdp: _InterleavingApdp) -> Dict[str, Tuple[str, str]]:
     """Every authorize and every published event carries the identity
     of the agent that made it; each execution closes exactly once.
-    Returns execution -> (agent, sst_)."""
+    Returns execution -> (agent, run credential)."""
     published = apdp.published()
     identity: Dict[str, Tuple[str, str]] = {}
     for event, token in published:

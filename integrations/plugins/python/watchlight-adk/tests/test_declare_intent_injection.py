@@ -17,13 +17,13 @@ invariants the implementation guide lists:
    which stamps :attr:`IntentProvenance.DECLARED` on the plugin's
    mirror state.
 4. ``synthetic_tool_call_bypasses_authorize`` — the declare-intent
-   carve-out: the synthetic tool's invocation MUST NOT round-trip to
-   APDP ``/authorize`` (the greenfield gate would forbid the very first
+   carve-out: the synthetic tool's invocation MUST NOT make an
+   authorize round-trip (the greenfield gate would forbid the very first
    ``declare_intent`` call before the agent could declare).
 5. ``subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate``
    — the LOAD-BEARING integration test: after the synthetic tool
    fires, the NEXT non-synthetic tool's ``before_tool_callback``
-   auto-injects ``intent={"objective": <stored>}`` into the APDP
+   auto-injects ``intent={"objective": <stored>}`` into the authorize
    request body, which is the wire shape the greenfield Cedar gate
    treats as ``provenance: "declared"``.
 """
@@ -101,17 +101,17 @@ def _stub_callback_ctx() -> Any:
 @pytest.fixture
 def greenfield_plugin(monkeypatch):
     """A :class:`WatchlightPlugin` constructed in GREENFIELD mode with
-    apdp + lineage + registry methods stubbed.
+    governance client, lineage and registry methods stubbed.
 
     Resolver is wired to return a valid agent so ``before_agent_callback``
     progresses past the bootstrap and reaches the synthetic-tool
-    injection. ``apdp.authorize`` is stubbed to return Allow so
+    injection. The client's ``authorize`` is stubbed to return Allow so
     ``before_tool_callback`` doesn't short-circuit on a Deny.
     """
     # Make sure no leftover env var bleeds into the test.
     monkeypatch.delenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, raising=False)
     p = WatchlightPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         intent_enforcement_mode="greenfield",
         log_decisions=False,
         agent_slug="agent-research-analyst",
@@ -149,7 +149,7 @@ def brownfield_plugin(monkeypatch):
     NOT injected when greenfield is off."""
     monkeypatch.delenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, raising=False)
     p = WatchlightPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         intent_enforcement_mode="brownfield",
         log_decisions=False,
         agent_slug="agent-research-analyst",
@@ -340,8 +340,8 @@ async def test_declare_intent_call_stamps_provenance_to_declared(greenfield_plug
 @pytest.mark.asyncio
 async def test_synthetic_tool_call_bypasses_authorize(greenfield_plugin):
     """Test 4 — the declare-intent carve-out. The synthetic
-    ``watchlight.declare_intent`` invocation MUST NOT round-trip to
-    APDP ``/authorize``. The greenfield Cedar gate FORBIDS Custodial
+    ``watchlight.declare_intent`` invocation MUST NOT make an
+    authorize round-trip. The greenfield Cedar gate FORBIDS Custodial
     actions in greenfield until ``provenance == "declared"``; the
     agent's very first ``declare_intent`` call would be denied
     before it could declare. The plugin's ``before_tool_callback``
@@ -367,12 +367,12 @@ async def test_synthetic_tool_call_bypasses_authorize(greenfield_plugin):
 
     assert isinstance(result, dict)
     assert result.get("status") == "intent_declared"
-    # The load-bearing assertion: APDP ``/authorize`` was NOT called
+    # The load-bearing assertion: ``authorize`` was NOT called
     # for the synthetic tool. The audit trail is still produced
     # (via ``after_tool_callback``) but the authorize hop is elided.
     greenfield_plugin.apdp.authorize.assert_not_called()
     # And the preflight hop is also skipped — the short-circuit
-    # happens before any APDP I/O.
+    # happens before any request to the server.
     greenfield_plugin.apdp.preflight_step.assert_not_called()
 
 
@@ -387,15 +387,15 @@ async def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_
 
     After the synthetic tool fires, the NEXT non-synthetic tool's
     ``before_tool_callback`` MUST auto-inject
-    ``intent={"objective": "<stored>"}`` into the APDP
-    ``/authorize`` request body. APDP's Cedar context projection
-    reads ``request.intent.objective`` and stamps
-    the evaluation context with ``provenance: "declared"`` —
+    ``intent={"objective": "<stored>"}`` into the
+    authorize request body. The server
+    reads ``request.intent.objective`` and evaluates
+    the call with ``provenance: "declared"`` —
     which CLEARS the greenfield-Custodial Cedar gate (the policy that
     forbids Custodial actions until intent is declared).
 
     This test proves the per-framework wiring closes the greenfield gate
-    end-to-end on ADK by asserting the exact wire shape APDP receives
+    end-to-end on ADK by asserting the exact wire shape the server receives
     on the authorize request body for a subsequent tool call.
     """
     agent = _stub_adk_agent()
@@ -426,11 +426,11 @@ async def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_
         tool_context=None,
     )
 
-    # Step 3 — verify the APDP authorize request body carries the
-    # declared intent. This is the wire shape APDP's Cedar context
-    # projection treats as Declared, which clears the greenfield gate.
+    # Step 3 — verify the authorize request body carries the
+    # declared intent. This is the wire shape the server
+    # treats as Declared, which clears the greenfield gate.
     assert greenfield_plugin.apdp.authorize.called, (
-        "non-synthetic tool MUST round-trip to APDP authorize"
+        "non-synthetic tool MUST make an authorize round-trip"
     )
     call_kwargs = greenfield_plugin.apdp.authorize.call_args.kwargs
     assert call_kwargs.get("intent") == {
@@ -453,7 +453,7 @@ async def test_env_var_alone_enables_greenfield_injection(monkeypatch):
     """
     monkeypatch.setenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, "greenfield")
     p = WatchlightPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         log_decisions=False,
         agent_slug="agent-research-analyst",
         root_agent_name="research_analyst",
@@ -493,7 +493,7 @@ async def test_default_mode_is_brownfield_no_injection(monkeypatch):
     """
     monkeypatch.delenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, raising=False)
     p = WatchlightPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         log_decisions=False,
         agent_slug="agent-research-analyst",
         root_agent_name="research_analyst",
@@ -525,14 +525,14 @@ async def test_default_mode_is_brownfield_no_injection(monkeypatch):
     )
 
 
-# ─── Typed intent: wl-apdp requires objective AND category ──────────
+# ─── Typed intent: the server requires objective AND category ──────────
 
 
 @pytest.mark.asyncio
 async def test_a_declare_without_a_category_is_rejected_and_no_intent_is_sent(
     greenfield_plugin,
 ):
-    """wl-apdp answers a category-less intent with 422, so a declaration
+    """The server answers a category-less intent with 422, so a declaration
     without a category is refused and the next authorize carries NO
     intent (never an objective-only one)."""
     agent = _stub_adk_agent()

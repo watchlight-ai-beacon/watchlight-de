@@ -104,8 +104,8 @@ async def test_an_allowed_model_turn_proceeds():
 
 
 @pytest.mark.asyncio
-async def test_an_unreachable_apdp_fails_closed_by_default():
-    plugin = _plugin(_ScriptedApdp("Deny", "APDP unreachable: connection refused"))
+async def test_an_unreachable_server_fails_closed_by_default():
+    plugin = _plugin(_ScriptedApdp("Deny", "server unreachable: connection refused"))
 
     result = await plugin.before_model_callback(
         callback_context=non_live_context(), llm_request=MagicMock()
@@ -115,8 +115,8 @@ async def test_an_unreachable_apdp_fails_closed_by_default():
 
 
 def test_there_is_no_fail_open_option():
-    """``fail_closed=False`` used to turn an unreachable wl-apdp into
+    """``fail_closed=False`` used to turn an unreachable server into
     Allow on the tool and model paths. The option is gone: an unreachable
-    wl-apdp is always a Deny."""
+    server is always a Deny."""
     with pytest.raises(TypeError):
         _plugin(_ScriptedApdp("Allow"), fail_closed=False)

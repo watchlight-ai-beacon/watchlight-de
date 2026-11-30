@@ -154,7 +154,7 @@ async def test_flush_with_empty_buffer_returns_zero_no_post():
 @pytest.mark.asyncio
 async def test_flush_clears_buffer_even_on_publish_failure():
     """Best-effort lineage: a publish failure must NOT leave the
-    buffer unbounded. We clear regardless so sustained APDP
+    buffer unbounded. We clear regardless so sustained server
     unavailability doesn't OOM the host."""
     emitter, _ = _make_emitter(succeed=False)
     await emitter.emit_execution_started("exec", "agent-1")
@@ -221,9 +221,9 @@ class _RecordingOtlp:
 
 
 @pytest.mark.asyncio
-async def test_lineage_routes_to_otlp_after_apdp_publish():
+async def test_lineage_routes_to_otlp_after_server_publish():
     """When an `otlp_exporter` is wired, `flush()` publishes to
-    APDP AND routes the same translated events to OTLP."""
+    the server AND routes the same translated events to OTLP."""
     apdp = _StubApdp()
     otlp = _RecordingOtlp()
     emitter = LineageEmitter(apdp_client=apdp, otlp_exporter=otlp)
@@ -238,14 +238,14 @@ async def test_lineage_routes_to_otlp_after_apdp_publish():
     await emitter.emit_execution_completed("exec_1", "agent-1", duration_ms=10, actions_taken=1)
     await emitter.flush()
 
-    # APDP got one batch; OTLP got the same one batch.
+    # The server got one batch; OTLP got the same one batch.
     assert len(apdp.published_batches) == 1
     assert len(otlp.batches) == 1
     assert otlp.batches[0] == apdp.published_batches[0]
 
 
 @pytest.mark.asyncio
-async def test_otlp_export_failure_does_not_affect_apdp_outcome():
+async def test_otlp_export_failure_does_not_affect_publish_outcome():
     """OTLP is opt-in customer observability; its failure cannot
     regress the lineage publish result (the source of truth for
     Watchlight). Same invariant the langgraph + bedrock tests
@@ -259,7 +259,7 @@ async def test_otlp_export_failure_does_not_affect_apdp_outcome():
     emitter = LineageEmitter(apdp_client=apdp, otlp_exporter=_FailingOtlp())
     await emitter.emit_execution_started("exec_1", "agent-1")
     emitted = await emitter.flush()
-    # Customer sees a successful flush count from APDP regardless
+    # Customer sees a successful flush count from the server regardless
     # of OTLP outcome.
     assert emitted >= 1
 
@@ -277,8 +277,8 @@ async def test_no_otlp_exporter_keeps_emitter_otlp_free():
 
 
 @pytest.mark.asyncio
-async def test_otlp_path_only_runs_after_apdp_publish_succeeds():
-    """If the APDP publish fails, the OTLP path should NOT run —
+async def test_otlp_path_only_runs_after_server_publish_succeeds():
+    """If the publish to the server fails, the OTLP path should NOT run —
     OTLP is a downstream tap on the lineage stream, not a
     parallel destination. Without successful lineage, there's
     nothing to observe operationally."""
@@ -287,7 +287,7 @@ async def test_otlp_path_only_runs_after_apdp_publish_succeeds():
     emitter = LineageEmitter(apdp_client=apdp, otlp_exporter=otlp)
     await emitter.emit_execution_started("exec_1", "agent-1")
     await emitter.flush()
-    # APDP attempted (and failed); OTLP never invoked
+    # The publish to the server was attempted (and failed); OTLP never invoked
     assert len(apdp.published_batches) == 1
     assert otlp.batches == []
 
@@ -299,15 +299,15 @@ async def test_otlp_path_only_runs_after_apdp_publish_succeeds():
 async def test_nested_runs_publish_as_separate_token_bound_batches():
     """One emitter buffer can hold captures from
     MULTIPLE runs (a root plus a nested sub-agent, each of which opened
-    its OWN session with its OWN ``sst_``). ``flush`` MUST group by the
+    its OWN session with its OWN run credential). ``flush`` MUST group by the
     bound ``run`` and publish each group under that run —
-    batching cross-run events under one token would make wl-apdp's
-    ``/v1/events`` identity-binding gate refuse whichever events don't
+    batching cross-run events under one token would make the server
+    refuse whichever events don't
     match. This locks in that grouping with a dedicated test."""
     emitter, apdp = _make_emitter()
 
-    # Root run events (token sst_root), then a nested sub-agent's events
-    # (token sst_child) interleaved back to the root — mirrors ADK firing
+    # Root run events (the root's token), then a nested sub-agent's events
+    # (the child's token) interleaved back to the root — mirrors ADK firing
     # root → sub-agent → back-to-root within one buffer.
     await emitter.emit_execution_started(
         "exec_root", "agent-root", depth=0, run=run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}root")

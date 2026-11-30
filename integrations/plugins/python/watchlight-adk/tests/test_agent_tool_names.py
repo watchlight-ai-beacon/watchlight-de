@@ -9,7 +9,7 @@ precedence (``get_callable_name``): a ``BaseTool`` under ``.name``, any
 other callable under ``__name__``, else its class name. That name is the
 ``Tool::"<name>"`` resource ``before_tool_callback`` authorizes, the
 registry catalogue entry, and — as the spawn scope — the identifier
-wl-apdp's strict-subset check compares against the parent's effective
+the server's strict-subset check compares against the parent's effective
 ``allowed_tools``.
 """
 
@@ -119,7 +119,7 @@ def test_derived_scope_reads_function_tool_instances():
 
 
 def test_derived_scope_is_tool_names_not_action_verbs():
-    # The requested scope carries no verb: wl-apdp compares each entry
+    # The requested scope carries no verb: the server compares each entry
     # literally against the parent's effective allowed_tools (tool
     # names). An action_map override changes the verb a call authorizes
     # under, never the requested spawn scope.

@@ -102,7 +102,7 @@ async def test_an_empty_env_var_is_treated_as_unset(monkeypatch):
 # Both entry points go through ``watchlight_core.resolve_application_id``:
 # ``""`` and whitespace mean unset, surrounding whitespace is trimmed,
 # and a non-UUID is refused at construction. Format check only —
-# wl-apdp stays the authority on membership.
+# the server stays the authority on membership.
 
 
 @pytest.mark.asyncio

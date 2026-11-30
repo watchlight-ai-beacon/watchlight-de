@@ -26,7 +26,7 @@ class _Agent:
 
 def _plugin() -> WatchlightPlugin:
     p = WatchlightPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         agent_slug="agent-adk-orchestrator",
         root_agent_name="adk_orchestrator",
     )

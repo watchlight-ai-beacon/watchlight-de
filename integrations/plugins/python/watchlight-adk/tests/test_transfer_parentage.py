@@ -9,7 +9,7 @@ credential and scope: the child's attenuation and ``max_depth`` were
 bypassed. The parent is now read from ADK's agent tree
 (``agent.parent_agent``) in the agent's own invocation.
 
-The APDP stand-in models wl-apdp's spawn checks: a child's requested
+The server stand-in models the server's spawn checks: a child's requested
 tools must be a subset of its spawner's grant, and a spawner granted
 ``max_depth`` 0 may spawn nothing.
 """
@@ -62,11 +62,11 @@ EDITOR_NAME, EDITOR_SLUG, EDITOR_UUID = (
 
 
 class _AttenuatingApdp(_InterleavingApdp):
-    """Spawns are checked against the spawner's grant, as wl-apdp does."""
+    """Spawns are checked against the spawner's grant, as the server does."""
 
     def __init__(self) -> None:
         super().__init__()
-        # sst_ of a spawned child -> its grant (allowed_tools, max_depth).
+        # credential of a spawned child -> its grant (allowed_tools, max_depth).
         self.grants: Dict[str, Dict[str, Any]] = {}
         self.refused: List[Dict[str, Any]] = []
         resolve = self.resolve_agent.side_effect
