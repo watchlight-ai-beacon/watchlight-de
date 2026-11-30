@@ -2,7 +2,7 @@
 canonical ``execution_completed`` / ``execution_failed`` events
 idempotently.
 
-Closes the lineage-projection gap where ``lineage.executions`` rows
+Closes the lineage gap where an execution
 would stay at ``status='started'`` indefinitely for any plugin lane
 whose framework didn't already emit the terminal event via its own
 callback (Bedrock, MSAF, Pydantic-AI, …). The defensive SDK emit is
@@ -26,7 +26,7 @@ The tests cover the full edge-case enumeration from the design:
   6. complete-then-terminate → execution_completed lands; terminate
      is a no-op (existing ``_completed`` guard)
   7. Sub-agent complete() emits child's execution_id (not root's)
-  8. NATS down → emit failure logged + close still completes
+  8. Server unreachable → emit failure logged + close still completes
   9. __aexit__ normal path calls complete()
  10. __aexit__ exception path calls terminate()
  11. Quarantine path: ``execution_quarantined`` + the quarantined
@@ -181,7 +181,7 @@ async def test_complete_idempotent_when_framework_already_emitted(
     duplicate.
     """
     # Simulate the framework's own emit landing in the audit stream
-    # via the plugin's APDP client (mirrors what LangGraph's
+    # via the plugin's server client (mirrors what LangGraph's
     # ``flush()`` does at the end of on_chain_end translation).
     framework_event = {
         "event_id": "evt_framework_emit_001",
@@ -292,7 +292,7 @@ async def test_subagent_complete_emits_child_execution_completed(
     assert not root._completed
 
 
-# ─── Test 7 — NATS down: emit fails, close still completes ────────────
+# ─── Test 7 — server unreachable: emit fails, close still completes ───
 
 
 @pytest.mark.asyncio
@@ -301,7 +301,7 @@ async def test_complete_with_publish_failure_logs_warning_and_continues(
     handle: _M47Handle,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """When the APDP transport fails the lifecycle emit, ``complete()``
+    """When the server transport fails the lifecycle emit, ``complete()``
     logs a warning and still flips the handle's ``_completed`` flag —
     the customer's framework cleanup MUST complete even when
     observability is degraded.
@@ -416,7 +416,7 @@ async def test_quarantine_event_uses_handle_execution_id(
 ) -> None:
     """The ``execution_quarantined`` event now carries the handle's
     stable :attr:`execution_id` (not a freshly-minted phantom). This
-    closes the wl-execution-graph phantom-row pattern that the
+    closes the lineage service phantom-row pattern that the
     audit surfaced.
     """
     from watchlight_core.decision import QuarantineDecision
@@ -499,7 +499,7 @@ async def test_terminate_serialises_via_lifecycle_lock(
     """The lifecycle lock prevents interleaving of complete and
     terminate. The second caller observes ``_completed=True`` after
     the first releases the lock and short-circuits without a second
-    APDP round-trip.
+    the server round-trip.
     """
 
     async def run_complete() -> None:
@@ -510,7 +510,7 @@ async def test_terminate_serialises_via_lifecycle_lock(
 
     # Schedule both; the lock ensures the second one short-circuits.
     await asyncio.gather(run_complete(), run_terminate())
-    # APDP's mock records calls — there must be exactly ONE
+    # The server's mock records calls — there must be exactly ONE
     # complete_session call (the first one).
     assert len(plugin.apdp._closed_sessions) + len(
         plugin.apdp._terminated_sessions
@@ -522,7 +522,7 @@ async def test_execution_started_carries_the_goal_id_when_the_run_has_one(
     plugin: _Plugin,
 ) -> None:
     """``start_run(goal_id=...)`` reaches lineage: ``execution_started``
-    carries ``goal_id`` so wl-execution-graph can render the goal per
+    carries ``goal_id`` so the lineage service can render the goal per
     execution without a session lookup. Absent when the run has none."""
     with_goal = _M47Handle(
         plugin=plugin,

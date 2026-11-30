@@ -58,7 +58,7 @@ async def handle(plugin: Any) -> BaseRunHandle:
 
 
 def _allow_with_attenuation() -> dict:
-    """wl-apdp's Attenuate wire shape: the Cedar Deny is downgraded to a
+    """The server's Attenuate wire shape: the Cedar Deny is downgraded to a
     top-level ``Allow`` with the attenuation recorded additively (the
     narrowing was applied server-side)."""
     return {

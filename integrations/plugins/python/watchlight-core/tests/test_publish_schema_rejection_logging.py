@@ -1,22 +1,17 @@
 """A lineage publish REJECTED for its schema must not read like a
 transport blip.
 
-Lineage publish is fail-open by design — it must never block a run — so a
-rejected batch produces no error anywhere the workload can see. The only
-operator-visible trace is the log line, and before this change a 422 from
-``POST /v1/events`` looked exactly like a 502 or a timeout: one WARNING,
-same wording, and the whole run silently missing from the
-execution-lineage view.
+If an event does not match the event schema, the server rejects it. A
+failed report never stops the run, so the log line is what the operator
+sees, and a 422 must not read like a 502 or a timeout.
 
 A 4xx schema rejection is a BUG IN THE EMITTER, not a transient failure,
 and the two must be distinguishable:
 
-  * 400 / 422 → ERROR, naming the event types that were dropped and
-    saying the run will not appear in lineage.
+  * 400 / 422 → ERROR, naming the event types that were sent.
   * anything else non-2xx → WARNING, unchanged.
 
-Fail-open behaviour itself is unchanged: both branches return ``False``
-and neither raises.
+Both branches return ``False`` and neither raises.
 """
 
 from __future__ import annotations
@@ -80,8 +75,8 @@ def test_schema_rejection_logs_at_error_and_names_the_dropped_events(caplog):
     with caplog.at_level(logging.DEBUG, logger=LOGGER):
         ok = _publish(apdp)
 
-    # Fail-open is preserved: no raise, and the caller just learns it
-    # didn't land.
+    # A failed report never stops the run: no raise, and the caller
+    # just learns it didn't land.
     assert ok is False
 
     errors = [r for r in _own(caplog) if r.levelno >= logging.ERROR]
@@ -91,7 +86,7 @@ def test_schema_rejection_logs_at_error_and_names_the_dropped_events(caplog):
     # Says what it is, so the operator isn't hunting a network problem.
     assert "emitter schema bug" in message
     assert "not a transport failure" in message
-    # Names what was lost.
+    # Names what was sent.
     assert "execution_started" in message
     assert "tool_call_observed" in message
     assert "2 event(s)" in message

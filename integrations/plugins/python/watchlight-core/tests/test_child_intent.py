@@ -5,7 +5,7 @@ derived from the parent's. These tests pin the SDK side:
 
 - a spawn without ``child_intent`` fails before any network call;
 - the request body carries it in the wire shape;
-- the ``derived_intent`` wl-apdp returns is kept on the child and stamped on
+- the ``derived_intent`` the server returns is kept on the child and stamped on
   the child's ``execution_started``, with a provenance never above the
   derived one (at most ``plugin_derived``);
 - :func:`plugin_child_intent` bounds and cleans the framework's objective and
@@ -113,7 +113,7 @@ async def test_spawn_with_missing_or_malformed_child_intent_is_refused_locally(
     root = _root()
     with pytest.raises(ValueError):
         await root.spawn_subagent(CHILD_UUID, child_intent=bad)
-    # Refused before the wire: nothing reached wl-apdp.
+    # Refused before the wire: nothing reached the server.
     assert root._plugin.apdp.spawn_subagent_calls == []
 
 

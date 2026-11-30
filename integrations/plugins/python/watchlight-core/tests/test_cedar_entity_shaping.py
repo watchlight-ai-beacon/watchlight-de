@@ -19,7 +19,7 @@ where the engine is what decides:
    tightening.
 
 Plus the wire lane's counterpart: ``ApdpClient`` must still put the wrapped form
-on the wire, because wl-apdp branches on whether a term carries ``::`` when it
+on the wire, because the server branches on whether a term carries ``::`` when it
 resolves entity types.
 """
 
@@ -130,7 +130,7 @@ def _recording_client(recorder: list) -> ApdpClient:
 
 
 def _drive_run_handle(apdp, action: str, resource: str) -> None:
-    """Drive a real ``BaseRunHandle`` over ``apdp`` for one authorize call."""
+    """Drive a real ``BaseRunHandle`` over the client for one authorize call."""
     from watchlight_core.telemetry import GovernanceTelemetry
     from watchlight_core_testing import bind_test_run, stub_handle
 
@@ -165,7 +165,7 @@ def test_wire_body_end_to_end_from_a_run_handle_is_unchanged_for_bare_terms():
     """THE backward-compatibility proof for the networked lane: drive a real
     ``BaseRunHandle`` over a real ``ApdpClient`` and assert the ``/authorize``
     body byte-for-byte. ``RunHandle`` still applies the wrapping for a backend
-    that declares nothing, so the body an operator's wl-apdp receives is
+    that declares nothing, so the body an operator's server receives is
     identical to before."""
     seen: list = []
     _drive_run_handle(_recording_client(seen), "read", "dataset")
@@ -196,7 +196,7 @@ def test_wire_body_end_to_end_from_a_run_handle_is_unchanged_for_typed_terms():
 #
 # ``ApdpClient`` is published on PyPI as ``watchlight-agent-sdk`` and
 # ``authorize`` is a public method. It must put a direct caller's terms on the
-# wire UNTOUCHED — wl-apdp gives a BARE term one fixed type for its position
+# wire UNTOUCHED — the server gives a BARE term one fixed type for its position
 # (``User`` / ``Action`` / ``Resource``) but takes a TYPED one at face
 # value, so quietly wrapping a caller's bare terms here could flip their
 # decision. These two tests are the

@@ -1,7 +1,7 @@
 """Wire-shape parity tests for the Python `scope` module.
 
 These tests pin the JSON wire shape so it stays equivalent to the
-**canonical Rust shapes in wl-lineage** (re-exported by wl-apdp) and the
+**canonical Rust shapes in the event schema** (re-exported by the server) and the
 TypeScript SDK mirror (``watchlight-agent-sdk-ts/src/scope.ts``).
 
 The fixture timestamps and UUIDs match the Rust test fixtures
@@ -50,7 +50,7 @@ NIL_UUID = UUID("00000000-0000-0000-0000-000000000000")
 def test_requested_scope_default_is_empty_fail_closed() -> None:
     """Locked invariant #2 — bare ``RequestedScope()`` must grant
     zero privileges along every dimension. Mirrors the canonical
-    wl-lineage shape semantics: empty allowlists + 0 depth, and no time
+    the event schema shape semantics: empty allowlists + 0 depth, and no time
     budget (the child inherits the parent's remaining time, never more)."""
     s = RequestedScope()
     assert s.allowed_tools == []
@@ -111,7 +111,7 @@ def test_requested_scope_wire_shape_is_snake_case() -> None:
 
 @pytest.mark.parametrize("value", [1.5, "10", True, -1, 2**32, 10**20])
 def test_requested_scope_refuses_a_budget_that_is_not_an_integer_in_range(value) -> None:
-    """wl-apdp reads the budget as a ``u32`` and answers 422 to anything
+    """The server reads the budget as a ``u32`` and answers 422 to anything
     else; the decoder refuses it the same way instead of coercing it."""
     with pytest.raises(ValueError):
         requested_scope_from_dict({"time_budget_seconds": value})
@@ -139,7 +139,7 @@ def test_requested_scope_decode_tolerates_explicit_none_lists() -> None:
 
 
 def test_requested_scope_resources_are_canonical_objects() -> None:
-    """The canonical wl-lineage shape encodes resources as
+    """The canonical event schema shape encodes resources as
     ``{"matcher": "..."}`` objects, NOT bare strings."""
     s = RequestedScope(
         allowed_resources=[ResourceMatcher(matcher="doc::*")],
@@ -194,8 +194,7 @@ def test_granted_scope_round_trip() -> None:
 
 
 def test_granted_scope_skips_none_deadline_and_handle() -> None:
-    """Mirror parity with Rust
-    ``#[serde(skip_serializing_if = "Option::is_none")]`` — ``None``
+    """Parity with the server's wire shape: ``None``
     ``deadline`` and ``parent_run_handle_id`` MUST be omitted."""
     g = GrantedScope(
         allowed_tools=[],
@@ -219,7 +218,7 @@ def test_granted_scope_emits_present_deadline() -> None:
 
 
 def test_granted_scope_wire_shape_canonical() -> None:
-    """The canonical wl-lineage `GrantedScope` carries `deadline` +
+    """The canonical event schema `GrantedScope` carries `deadline` +
     `parent_run_handle_id` + `depth` (NOT the early-preview
     `expires_at` / `parent_signature`)."""
     d = granted_scope_to_dict(_granted())
@@ -339,8 +338,8 @@ def test_spawn_subagent_request_decodes_with_omitted_scope_fields() -> None:
 #
 # When the plugin passes ``child_execution_id`` + ``parent_execution_id``
 # + ``root_execution_id`` through the request, the wire shape must
-# carry them. APDP uses them to stamp the
-# ``agent_spawn_observed`` envelope so the dashboard renders ONE
+# carry them. The server uses them to stamp the
+# sub-agent spawn envelope so the dashboard renders ONE
 # child execution row, not the orphan top-level card the previous
 # behaviour produced.
 

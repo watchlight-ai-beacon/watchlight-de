@@ -1,8 +1,8 @@
-"""A wl-apdp refusal reaches the caller with its typed code.
+"""A server refusal reaches the caller with its typed code.
 
 - A refused spawn surfaces both codes the server may send (``error`` and
   ``reason``), so ``{"error": "delegation_chain_not_trusted"}`` is no longer
-  reported as a bare ``APDP returned 403``.
+  reported as a bare ``the server returned 403``.
 - A refused constraint-manifest fetch (a revoked agent) raises
   :class:`GovernanceRefused` with the server's code instead of turning into
   "no manifest", which degraded mode would let through.

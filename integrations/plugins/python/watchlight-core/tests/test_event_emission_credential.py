@@ -1,8 +1,8 @@
 """Execution-lineage integrity — the SDK emits
-execution events under a PER-RUN ``sst_`` session token, never the shared,
+execution events under a PER-RUN run session token, never the shared,
 long-lived tenant plugin/service bearer.
 
-wl-apdp's ``POST /v1/events`` gate requires a run-scoped credential and
+The event publish request gate requires a run-scoped credential and
 binds every event's identity (``agent_id`` / ``execution_id`` /
 ``root_execution_id`` / ``session_id``) to the session that credential was
 issued for — refusing cross-run / forged events fail-closed. These tests

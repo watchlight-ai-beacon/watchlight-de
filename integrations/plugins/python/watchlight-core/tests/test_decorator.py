@@ -5,8 +5,8 @@ Coverage:
   - Sync function emits execution_started → execution_completed
   - Exception path emits execution_failed with bounded error message
   - Return value passthrough preserved
-  - Optional OTLP exporter routed alongside APDP
-  - APDP failure does not abort the wrapped function (best-effort lineage)
+  - Optional OTLP exporter routed alongside the server
+  - A server failure does not abort the wrapped function (best-effort lineage)
 """
 
 from __future__ import annotations
@@ -136,8 +136,8 @@ class TestAsyncDecorator:
         assert "XXXX" not in failed["payload"]["error"]
 
     @pytest.mark.asyncio
-    async def test_apdp_failure_does_not_abort_function(self):
-        """Lineage emission is best-effort. APDP failure must not
+    async def test_server_failure_does_not_abort_function(self):
+        """Lineage emission is best-effort. A server failure must not
         propagate to the customer's agent — that would couple
         their availability to ours."""
         apdp = _RecordingApdp(fail=True)
@@ -159,7 +159,7 @@ class TestAsyncDecorator:
             return "done"
 
         await run()
-        # OTLP receives the same events APDP did, once per emit
+        # OTLP receives the same events the server did, once per emit
         assert len(otlp.batches) == 2
         assert otlp.batches[0][0]["event_type"] == "execution_started"
         assert otlp.batches[1][0]["event_type"] == "execution_completed"

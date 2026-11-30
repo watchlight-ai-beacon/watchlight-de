@@ -3,7 +3,7 @@ the documented escape hatch for legitimate cross-execution observations.
 
 The strict :meth:`publish_observation` method refuses any divergent
 ``execution_id`` kwarg by design — the locked contract in
-``project_ungoverned_request_gate_locked`` forbids loosening the main
+the ungoverned-request gate forbids loosening the main
 helper. The dedicated escape hatch is this method, with intentional
 naming (``_for_execution`` is the deliberate intent signal at the
 call site).
@@ -31,19 +31,19 @@ The cases below cover every contract surface of the escape hatch:
    can stamp the lineage tree hints on the envelope.
 7. **extra_metadata propagates** — same merge semantics as the
    strict ``publish_observation`` helper.
-8. **APDP transport failure** — fail-loud per
-   ``feedback_enterprise_agent_runtime_governance_bar`` (the
+8. **A server transport failure** — fail-loud per
+   the rule that every event belongs to an execution (the
    observation is NOT silently dropped; the error propagates).
 9. **Pydantic validation runs BEFORE the network call** — a shape
    mismatch surfaces at the call site, not asynchronously from
-   APDP's reject.
+   the server's reject.
 10. **Identity attribution stays with the handle** — the wire
     envelope carries this handle's ``agent_id`` / ``session_id``
     regardless of the cross-execution ``execution_id`` (per
-    ``feedback_subagents_must_be_governed``).
+    the rule that sub-agents are governed).
 
-Per ``feedback_security_first`` and
-``feedback_enterprise_agent_runtime_governance_bar`` the escape
+Per the fail-closed rule and
+the rule that every event belongs to an execution the escape
 hatch ships with the same fail-closed guards as the strict method
 on every surface where the contract is unambiguous; the only
 loosening is the one explicitly required by the locked contract
@@ -162,7 +162,7 @@ async def test_happy_path_cross_execution_id_lands_on_target(
     # The observation lands on the TARGET id, not the handle's own id.
     assert plan_events[0]["execution_id"] == target_execution_id
     # A parent equal to the event's own execution is dropped
-    # (wl-apdp would refuse the whole /v1/events batch).
+    # (the server rejects such an event).
     assert "parent_execution_id" not in plan_events[0]
     # Identity attribution stays with the calling handle.
     assert plan_events[0]["agent_id"] == handle.agent_uuid
@@ -307,7 +307,7 @@ async def test_parent_and_root_execution_id_propagate_on_envelope(
     plugin: _Plugin,
 ) -> None:
     """``parent_execution_id`` and ``root_execution_id`` MUST be stamped
-    on the envelope so wl-execution-graph stitches the event into the
+    on the envelope so the lineage service stitches the event into the
     correct lineage tree position. Both are optional per the schema
     (``events_schema.ExecutionEvent``).
     """
@@ -335,8 +335,8 @@ async def test_parent_and_root_execution_id_propagate_on_envelope(
 
 @pytest.mark.asyncio
 async def test_a_root_handle_never_stamps_a_parent(plugin: _Plugin) -> None:
-    """A ROOT run's credential disproves any parent (wl-apdp
-    refuses the whole batch), so a root handle drops a caller parent."""
+    """A ROOT run's credential disproves any parent (the server
+    rejects such an event), so a root handle drops a caller parent."""
     handle = _entered_handle(plugin, execution_id="exec_root_handle_006")
 
     await handle.publish_observation_for_execution(
@@ -395,11 +395,11 @@ async def test_extra_metadata_merges_into_envelope_metadata(
     assert md.get("tls_handling") == "passthrough"
 
 
-# ─── Case 8 — APDP transport failure is fail-loud ────────────────────
+# ─── Case 8 — the server transport failure is fail-loud ────────────────────
 
 
 class _FailingApdp(MockApdpClient):
-    """Mock APDP that returns False (publish rejected) for every call.
+    """Mock server that returns False (publish rejected) for every call.
     Used to assert the escape hatch propagates a typed
     :class:`WatchlightError` instead of silently swallowing.
     """
@@ -412,11 +412,11 @@ class _FailingApdp(MockApdpClient):
 
 
 @pytest.mark.asyncio
-async def test_apdp_transport_failure_propagates_watchlight_error() -> None:
-    """If APDP rejects the publish, the escape hatch MUST raise
+async def test_server_transport_failure_propagates_watchlight_error() -> None:
+    """If the server rejects the publish, the escape hatch MUST raise
     :class:`WatchlightError` so the workload can branch on the
     failure. Fail-loud per
-    ``feedback_enterprise_agent_runtime_governance_bar``: an
+    the rule that every event belongs to an execution: an
     observation is never silently dropped.
     """
     plugin = _Plugin()
@@ -445,7 +445,7 @@ async def test_invalid_payload_shape_raises_validation_error_before_emit(
     """A payload that does not match the canonical event-type variant
     MUST raise a Pydantic :class:`ValidationError` BEFORE any wire
     I/O. The diagnostic lands at the call site, not asynchronously
-    from APDP's 422.
+    from the server's 422.
     """
     handle = _entered_handle(plugin, execution_id="exec_handle_owned_008")
 
@@ -475,7 +475,7 @@ async def test_identity_attribution_stays_with_calling_handle(
 ) -> None:
     """Cross-execution attribution changes the ``execution_id`` on the
     envelope but NOT the ``agent_id`` / ``session_id``. Per
-    ``feedback_subagents_must_be_governed`` the principal identity is
+    the rule that sub-agents are governed the principal identity is
     a load-bearing audit-trail field; emitting an event with the
     target execution's id but THIS handle's identity is the correct
     semantics (the caller is observing something about the target
@@ -509,7 +509,7 @@ async def test_identity_attribution_stays_with_calling_handle(
 @pytest.mark.asyncio
 async def test_tenant_id_propagates_from_plugin_context() -> None:
     """Multi-tenant safety: the envelope MUST carry the plugin's
-    ``tenant_id`` so wl-apdp's tenant scope filter applies on the
+    ``tenant_id`` so the server's tenant scope filter applies on the
     cross-execution emit too.
     """
     plugin = _Plugin(tenant_id="tenant-multi-abc")

@@ -3,9 +3,9 @@
 A spawn that names a ``time_budget_seconds``
 larger than its parent can give, whether more than the parent's granted
 budget, more than the parent's REMAINING time, or more than the tenant
-threshold, is refused with a typed ``TimeBudget`` scope violation. wl-apdp
+threshold, is refused with a typed ``TimeBudget`` scope violation. The server
 and the in-process path must agree, so these cases mirror the Rust validator
-tests (wl-apdp's sub-agent attenuation validator) and run against
+tests (the server's sub-agent attenuation validator) and run against
 the REAL compiled engine (skipped when it is not installed).
 
 The in-process root has no tenant threshold of its own: the client's

@@ -2,10 +2,9 @@
 
 The defect this file locks: the LangGraph and Pydantic-AI spawn helpers
 put ``depth`` and ``spawned_by_agent_id`` on the ``execution_completed``
-payload. ``wl_lineage::events::ExecutionCompletedPayload`` models
-neither, and the Rust payload structs do not set
-``deny_unknown_fields`` — so serde ACCEPTED the event and dropped both
-keys on the floor. Nothing was rejected, nothing was logged, and the
+payload. The event schema's ``ExecutionCompletedPayload`` models
+neither — so the server ACCEPTED the event and did not record
+either key. Nothing was rejected, and the
 dashboard timeline's "sub-agent completed: X · depth N · spawned by Y"
 branch read two fields that had never once arrived.
 
@@ -15,9 +14,8 @@ Both facts already have a canonical home, so the fix is to use it:
     ``EventEnvelope`` models for exactly this, which ``BaseRunHandle``
     already stamps on every event a spawned agent emits and which the
     lineage signature covers;
-  * the depth is computed SERVER-side by wl-execution-graph from the
-    child's ``execution_started`` and its position in the tree, and
-    served on ``lineage.executions.depth``.
+  * the depth is computed SERVER-side from the
+    child's ``execution_started`` and its position in the tree.
 
 The dashboard's timeline view pins the same contract with the event
 asserted here. Change one, change both.
@@ -108,7 +106,7 @@ async def test_child_completion_payload_carries_no_key_the_server_drops(
     plugin_cls: Any,
 ) -> None:
     """The regression lock. ``depth`` and ``spawned_by_agent_id`` on
-    this payload were discarded by serde; the payload must now carry
+    this payload were not recorded; the payload must now carry
     only fields the canonical struct models."""
     event = _child_completion(await _spawn_and_complete(plugin_cls))
     payload = event["payload"]
@@ -125,8 +123,8 @@ async def test_child_completion_survives_the_canonical_model(
     plugin_cls: Any,
 ) -> None:
     """The payload deserializes into the pydantic mirror of the Rust
-    struct wl-apdp decodes it as — with ``extra='forbid'``, so a key
-    the server would silently drop fails here instead."""
+    struct the server decodes it as — with ``extra='forbid'``, so a key
+    the server would not record fails here instead."""
     event = _child_completion(await _spawn_and_complete(plugin_cls))
     model = ExecutionCompletedPayload.model_validate(event["payload"])
     assert model.duration_ms >= 0

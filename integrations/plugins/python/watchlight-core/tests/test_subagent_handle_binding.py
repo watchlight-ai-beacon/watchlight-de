@@ -174,7 +174,7 @@ class _UnclearableVar(_BrokenVar):
 @pytest.mark.asyncio
 async def test_subagent_contextvar_clear_failure_refuses_spawn_typed(monkeypatch) -> None:
     """A binding that cannot even be cleared before the spawn refuses it
-    with the typed governance error, before any wl-apdp round-trip."""
+    with the typed governance error, before any server round-trip."""
     plugin = _Plugin()
     root = _root(plugin)
     monkeypatch.setattr(

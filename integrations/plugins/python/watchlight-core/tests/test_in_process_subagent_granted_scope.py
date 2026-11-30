@@ -1,12 +1,12 @@
 """The in-process backend checks every sub-agent call against its grant.
 
-wl-apdp refuses a sub-agent's call outside the tools (resources, intents)
+The server refuses a sub-agent's call outside the tools (resources, intents)
 its spawn granted, before Cedar runs, invalidates the sub-agent's run handle
 on such a violation (every later call is refused) and records
 ``scope_violation_observed``; preflight previews the same check without
 invalidating. The Developer Edition's ``InProcessClient`` does the same,
 through the engine's ``check_scope_membership``, which parses the intent with
-wl-apdp's own type, so the category comes only from the typed ``intent``.
+the server's own type, so the category comes only from the typed ``intent``.
 """
 
 import json
@@ -90,7 +90,7 @@ async def test_a_violation_invalidates_the_child_and_is_recorded(tmp_path):
     _root, child, handle = await _child(client, ["web_search"])
 
     assert (await _decide(client, child, "send_email"))["decision"] == "Deny"
-    # As wl-apdp: the handle is invalidated, so even a granted tool is
+    # As the server: the handle is invalidated, so even a granted tool is
     # refused from now on, with the server's reason.
     later = await _decide(client, child, "web_search")
     assert later["decision"] == "Deny"
@@ -145,7 +145,7 @@ async def test_the_intent_category_comes_only_from_the_typed_intent(tmp_path):
 async def test_a_custom_category_matches_as_the_server_renders_it(tmp_path):
     client = InProcessClient(ALLOW_ALL, audit_path=str(tmp_path / "a.jsonl"))
     _root, child, _ = await _child(client, ["web_search"], intents=["foo"])
-    # wl-apdp cannot parse a bare "foo" category, so it refuses the request.
+    # The server cannot parse a bare "foo" category, so it refuses the request.
     raw = await _decide(client, child, "web_search", intent={"objective": "x", "category": "foo"})
     assert raw["decision"] == "Deny"
     assert raw["reason"].startswith("invalid_intent")
@@ -204,7 +204,7 @@ async def test_an_engine_without_the_check_refuses_the_spawn(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_root_naming_a_child_handle_neither_borrows_nor_invalidates_it(tmp_path):
-    """As wl-apdp (run_handle_principal_mismatch): another run's handle named
+    """As the server (run_handle_principal_mismatch): another run's handle named
     in the context is refused before any scope check, so that call does not
     invalidate it."""
     client = InProcessClient(ALLOW_ALL, audit_path=str(tmp_path / "a.jsonl"))
@@ -402,7 +402,7 @@ async def test_a_spawn_from_an_invalidated_handle_names_the_server_code(tmp_path
 
 @pytest.mark.asyncio
 async def test_an_unknown_run_handle_is_refused(tmp_path):
-    """As wl-apdp: a supplied run_handle_id with no record is refused
+    """As the server: a supplied run_handle_id with no record is refused
     (run_handle_not_found), on a run or on a call naming no run."""
     client = InProcessClient(ALLOW_ALL, audit_path=str(tmp_path / "a.jsonl"))
     root, _child_run, _ = await _child(client, ["web_search"])

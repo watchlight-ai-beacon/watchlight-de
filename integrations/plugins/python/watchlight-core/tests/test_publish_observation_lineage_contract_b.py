@@ -35,8 +35,8 @@ The eight cases below mirror the contract surfaces:
    is NOT silently published when the started emit fails; the error
    propagates to the caller.
 
-Per ``feedback_security_first`` (fail-closed on ambiguity) and
-``feedback_enterprise_agent_runtime_governance_bar`` (every event
+Per the fail-closed rule (fail-closed on ambiguity) and
+the rule that every event belongs to an execution (every event
 attached to an execution), the SDK refuses unsafe states at the
 boundary rather than producing orphans.
 """
@@ -128,7 +128,7 @@ async def test_happy_path_emits_execution_started_then_observation(
     """An open RunHandle → ``publish_observation`` MUST emit BOTH the
     defensive ``execution_started`` (idempotent) AND the observation
     event itself. The two events MUST carry the same ``execution_id``
-    so wl-execution-graph stitches the observation under the right
+    so the lineage service stitches the observation under the right
     parent.
     """
     handle = _entered_handle(plugin)
@@ -170,7 +170,7 @@ async def test_publish_observation_without_run_handle_raises_contract_error(
     """A standalone ``publish_observation`` call on a handle that has
     NOT been entered (``_aentered = False``) MUST raise
     :class:`WatchlightContractError`. Per the locked direction in
-    ``project_ungoverned_request_gate_locked`` there is NO
+    the ungoverned-request gate there is NO
     ``allow_no_run_handle=True`` escape hatch.
     """
     handle = BaseRunHandle(
@@ -339,7 +339,7 @@ async def test_concurrent_publish_observation_calls_emit_started_once(
 async def test_subagent_publish_observation_emits_child_execution_started(
     plugin: _Plugin,
 ) -> None:
-    """``feedback_subagents_must_be_governed`` — when
+    """The rule that sub-agents are governed — when
     ``publish_observation`` is called on a sub-agent handle, the
     defensive ``execution_started`` MUST be emitted for the CHILD's
     ``execution_id`` and attributed to the CHILD's identity, NEVER
@@ -385,7 +385,7 @@ async def test_subagent_publish_observation_emits_child_execution_started(
         assert event["session_id"] == "ses_child"
         assert event["execution_id"] == "exec_child_001"
     # The started event carries the canonical parent linkage so
-    # wl-execution-graph stitches the row under the parent's tree.
+    # the lineage service stitches the row under the parent's tree.
     assert started[0]["parent_execution_id"] == "exec_parent_001"
 
 
@@ -440,12 +440,12 @@ async def test_publish_observation_fails_loud_when_started_emit_fails(
     plugin: _Plugin,
 ) -> None:
     """When the defensive ``execution_started`` emit fails (transport
-    failure, APDP unreachable, NATS down), the observation MUST NOT
+    failure, the server unreachable), the observation MUST NOT
     be silently published. The error propagates to the caller so a
     flaky transport surfaces as a clean failure rather than an
     orphan event the operator would have to debug.
 
-    Per ``feedback_enterprise_agent_runtime_governance_bar``: every
+    Per the rule that every event belongs to an execution: every
     event attached to an execution — no exceptions.
     """
     handle = _entered_handle(plugin)
@@ -501,7 +501,7 @@ async def test_publish_observation_fails_loud_when_observation_publish_fails(
 ) -> None:
     """When the observation's own publish fails (started emit
     succeeded), the SDK raises :class:`WatchlightError` with the
-    canonical "APDP rejected publish_observation" message so workload
+    canonical "the server rejected publish_observation" message so workload
     code can branch on the failure mode distinctly from the started
     emit failure path.
     """

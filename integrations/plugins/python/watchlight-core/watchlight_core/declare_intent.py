@@ -485,7 +485,7 @@ def handle_declare_intent_call(
         objective. Must be the handle for the EXACT sub-agent that
         called the tool — using the root handle on a sub-agent's
         call is a privilege escalation
-        (``feedback_subagents_must_be_governed``).
+        (the rule that sub-agents are governed).
     arguments:
         The tool's argument dict as the LLM emitted it. Expected
         shape: ``{"objective": "<string>"}``. Any other shape (or a

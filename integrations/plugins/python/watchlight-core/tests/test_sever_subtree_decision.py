@@ -4,7 +4,7 @@ These tests pin down the SeverSubtree enforcement effect
 (A · Halt/contain) as it wires through the decision parser and
 ``BaseRunHandle``:
 
-- The wl-apdp SeverSubtree wire shape (``decision: "SeverSubtree"`` +
+- The server SeverSubtree wire shape (``decision: "SeverSubtree"`` +
   ``details.enforcement`` with ``effect == "sever_subtree"``)
   deserialises into a typed :class:`SeverSubtreeDecision` carrying the
   ``policy_id``.
@@ -109,7 +109,7 @@ async def handle(plugin: _Plugin) -> BaseRunHandle:
 
 
 def _sever_wire_payload() -> dict:
-    """The exact wire shape wl-apdp emits on a policy-driven SeverSubtree.
+    """The exact wire shape the server emits on a policy-driven SeverSubtree.
 
     Mirrors the enforcement-effects wire contract.
     """
@@ -315,7 +315,7 @@ async def test_sever_from_mid_tree_collapses_below_and_spares_ancestor() -> None
         leaf_plugin, agent_uuid="uuid-leaf", session_id="ses_leaf", parent=mid
     )
 
-    # Only the MID node's APDP severs — it is the offender.
+    # Only the MID node's server severs — it is the offender.
     mid_plugin.apdp.default_decision = "SeverSubtree"
 
     with pytest.raises(SubtreeSeveredError) as exc_info:
@@ -419,7 +419,7 @@ async def test_descendants_severed_counts_only_active_transitions() -> None:
 async def test_severed_descendant_short_circuits_further_calls() -> None:
     """A descendant severed transitively MUST fail closed on any further
     ``authorize_action`` — it short-circuits with
-    :class:`SubtreeSeveredError` WITHOUT round-tripping to wl-apdp.
+    :class:`SubtreeSeveredError` WITHOUT round-tripping to the server.
     """
     root_plugin = _Plugin(kill_signal_registry=_CountingKillRegistry())
     child_plugin = _Plugin(kill_signal_registry=_CountingKillRegistry())
@@ -435,14 +435,14 @@ async def test_severed_descendant_short_circuits_further_calls() -> None:
     await asyncio.sleep(0)
     assert child.state == RunHandleState.SEVERED
 
-    # The child now short-circuits — even if wl-apdp would Allow, the
+    # The child now short-circuits — even if the server would Allow, the
     # severed handle never round-trips. Prove it by making the child's
     # mock Allow: the call MUST still raise.
     child_plugin.apdp.default_decision = "Allow"
     calls_before = len(child_plugin.apdp.authorize_calls)
     with pytest.raises(SubtreeSeveredError):
         await child.authorize_action("execute", "Tool::scanner")
-    # No new round-trip to wl-apdp — the short-circuit came first.
+    # No new round-trip to the server — the short-circuit came first.
     assert len(child_plugin.apdp.authorize_calls) == calls_before
 
 
@@ -559,7 +559,7 @@ async def test_sever_marks_run_terminal_idempotently(
 ) -> None:
     """After a sever the run is already terminal — a subsequent
     ``terminate()`` / ``complete()`` is an idempotent no-op that does
-    not round-trip to wl-apdp for a fresh session-close.
+    not round-trip to the server for a fresh session-close.
     """
     plugin.apdp.default_decision = "SeverSubtree"
 

@@ -2,7 +2,7 @@
 
 ``resolve_agent(slug)`` registers ``{"name": slug, "slug": slug}`` for
 ``Agent::"<uuid5(slug)>"`` with the engine (``set_principal_attributes``), the
-in-process stand-in for the registry record wl-apdp reads. A policy scoped by
+in-process stand-in for the registry record the server reads. A policy scoped by
 ``principal.name`` or ``principal.slug`` then applies to that agent only, and
 nothing in a request can set or change either.
 """

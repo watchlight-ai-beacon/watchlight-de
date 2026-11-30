@@ -169,7 +169,7 @@ def test_connect_proxy_reinstall_keeps_customer_env_for_uninstall() -> None:
     assert _sidecar_threads() == []
 
 
-# ─── TLS to wl-proxy, never a cleartext token ─────────────────
+# ─── TLS to the Watchlight proxy, never a cleartext token ─────────────────
 
 
 def test_https_proxy_url_never_sends_token_in_cleartext() -> None:

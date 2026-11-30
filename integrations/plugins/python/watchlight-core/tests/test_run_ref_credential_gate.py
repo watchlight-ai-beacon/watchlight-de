@@ -1,7 +1,7 @@
 """Gate: run credentials stay inside the governance backend.
 
-A run handle names its run by an opaque ``RunRef``. The run's ``sst_``
-session token and its wl-proxy token live only in ``ApdpClient``'s run
+A run handle names its run by an opaque ``RunRef``. The run's
+session token and its Watchlight proxy token live only in ``ApdpClient``'s run
 table, which attaches them to the wire itself. These tests drive a full
 governed run (root and child) over a recording transport and check that:
 
@@ -60,7 +60,7 @@ SECRET_MARKERS = ("ROOTSECRET", "CHILDSECRET", "ROOTPROXYSECRET", "CHILDPROXYSEC
 
 
 class _Wire:
-    """A stand-in wl-apdp: answers every route the run uses and records
+    """A stand-in server: answers every route the run uses and records
     each request with the run credential it carried."""
 
     def __init__(self) -> None:

@@ -1,7 +1,7 @@
 """Lineage and run-end reporting retry a transient answer, in order,
 without ever holding up the governance decision.
 
-wl-apdp answers ``503`` + ``Retry-After`` while a replica cannot yet know
+The server answers ``503`` + ``Retry-After`` while a replica cannot yet know
 a run's state, and ``429`` when a run-end budget is spent; a gateway
 answers ``502`` / ``504``. All are transient; dropping a lineage batch on
 them loses audit evidence. These tests pin the contract:

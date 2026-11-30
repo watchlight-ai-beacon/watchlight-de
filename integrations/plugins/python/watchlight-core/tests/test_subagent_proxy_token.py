@@ -1,5 +1,5 @@
 """A sub-agent's egress binding resolves the egress (proxy) token
-wl-apdp minted for the CHILD session at spawn, never its parent's. The
+the server minted for the CHILD session at spawn, never its parent's. The
 token stays in the backend's run table; neither handle holds it.
 """
 

@@ -10,7 +10,7 @@ decision-resolution order REAL-DENY > GATE > ALLOW-DOWNGRADE).
   recorded/observable surface on the run handle). There is NO terminal
   error — the action proceeds. The observation is recorded EVEN when a
   co-occurring hard forbid kept the deny (the fail-closed invariant).
-- **RequireApproval** REUSES the existing NeedsApproval surface (wl-apdp
+- **RequireApproval** REUSES the existing NeedsApproval surface (the server
   emits ``decision:"Deny"`` + ``escalation_required`` +
   ``approval_request_id``) — the SDK already collapses that to
   :class:`NeedsApprovalDecision`, so there is NO new error type.
@@ -58,7 +58,7 @@ async def handle(plugin: Any) -> BaseRunHandle:
 
 
 def _allow_with_observation() -> dict:
-    """wl-apdp's Observe wire shape: the Cedar Deny is downgraded to a
+    """The server's Observe wire shape: the Cedar Deny is downgraded to a
     top-level ``Allow`` with the observation recorded additively."""
     return {
         "decision": "Allow",
@@ -112,7 +112,7 @@ def _quarantine_with_observation() -> dict:
 
 
 def _needs_approval_wire() -> dict:
-    """wl-apdp's RequireApproval wire shape — the EXISTING NeedsApproval
+    """The server's RequireApproval wire shape — the EXISTING NeedsApproval
     surface (Deny + escalation_required + approval_request_id)."""
     return {
         "decision": "Deny",

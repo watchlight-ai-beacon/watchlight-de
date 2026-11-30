@@ -3,14 +3,14 @@
 A README policy is an instruction: a reader copies it. On every backend the
 principal of a governed call is the agent's id, ``Agent::"<agent uuid>"``:
 ``start_run`` resolves the slug first (``InProcessClient.resolve_agent`` derives
-a UUID from it; wl-apdp returns the registry id). A policy that names the slug
+a UUID from it; the server returns the registry id). A policy that names the slug
 as the id, ``principal == Agent::"research-agent"``, therefore never matches.
 As a ``permit`` it allows nothing. As a ``forbid`` it forbids nothing, so the
 example teaches a rule that silently does not apply.
 
 An agent-scoped policy uses the agent's trusted attributes instead:
 ``principal.name`` (``InProcessClient`` registers the slug as the agent's name
-with the engine, as wl-apdp reads the name from the registry record).
+with the engine, as the server reads the name from the registry record).
 
 This test reads every Cedar statement in the Markdown under ``plugins/`` (a
 ``cedar`` block, a quoted policy in a code sample, or a ``"code"`` value in a

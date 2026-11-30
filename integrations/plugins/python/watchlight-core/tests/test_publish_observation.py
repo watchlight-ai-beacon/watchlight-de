@@ -8,7 +8,7 @@ helper:
   handle's session / agent / tenant context.
 * Validates the result via :class:`watchlight_core.events_schema.ExecutionEvent`
   BEFORE the network call so shape mismatches raise at the call site
-  rather than asynchronously from APDP's 422 reject.
+  rather than asynchronously from the server's 422 reject.
 * Stamps ``envelope.metadata.source`` from the handle subclass's
   :attr:`_observation_source` so downstream consumers can attribute
   events to the originating framework without parsing the payload.
@@ -16,7 +16,7 @@ helper:
 
 This suite covers each of these contract surfaces. Sub-agent
 governance (the load-bearing
-``feedback_subagents_must_be_governed`` invariant) is exercised in
+the rule that sub-agents are governed invariant) is exercised in
 :func:`test_publish_observation_attributes_to_subagent_identity`.
 """
 
@@ -39,7 +39,7 @@ class _Plugin(GovernanceTelemetry):
     """Minimal :class:`GovernedPlugin` for the helper tests.
 
     The helper reads ``tenant_id`` off the plugin and routes the
-    publish through ``plugin.apdp.publish_events(None, [event])``.
+    publish through the plugin's backend ``publish_events(None, [event])``.
     """
 
     def __init__(self, tenant_id: Optional[str] = "tenant-acme") -> None:
@@ -123,8 +123,7 @@ async def test_publish_observation_emits_canonical_envelope_with_default_source(
     assert len(obs) == 1
     event = obs[0]
 
-    # Envelope keys at the top level (flat shape per Rust's
-    # ``#[serde(flatten)]`` wire layout).
+    # Envelope keys at the top level (the wire layout is flat).
     assert event["event_type"] == "tool_call_observed"
     assert event["execution_id"] == "exec_canonical_001"
     assert event["agent_id"] == "agent-uuid-001"
@@ -246,7 +245,7 @@ async def test_publish_observation_raises_on_payload_shape_mismatch(
             },
         )
 
-    # APDP must NOT have been called — validation runs before the
+    # The server must NOT have been called — validation runs before the
     # network round-trip.
     assert plugin.apdp.published_events == []
 
@@ -342,11 +341,11 @@ async def test_publish_observation_auto_mints_execution_id_when_omitted(
     assert exec_id.startswith("exec_")
 
 
-# ─── Test 7 — APDP rejection raises WatchlightError ───────────────────
+# ─── Test 7 — the server rejection raises WatchlightError ───────────────────
 
 
 @pytest.mark.asyncio
-async def test_publish_observation_raises_watchlight_error_on_apdp_reject(
+async def test_publish_observation_raises_watchlight_error_on_server_reject(
     plugin: _Plugin,
     handle: BaseRunHandle,
 ) -> None:
@@ -358,7 +357,7 @@ async def test_publish_observation_raises_watchlight_error_on_apdp_reject(
 
     Pre-mark the handle's ``execution_started`` as
     emitted so the only failing publish is the observation itself —
-    isolating the ``"APDP rejected publish_observation"`` branch.
+    isolating the ``"the server rejected publish_observation"`` branch.
     The transport-failure-on-started-emit branch is covered by
     ``test_publish_observation_fails_loud_when_started_emit_fails`` in
     ``test_publish_observation_lineage_contract_b.py``.
@@ -392,7 +391,7 @@ async def test_publish_observation_raises_watchlight_error_on_apdp_reject(
 async def test_publish_observation_attributes_to_subagent_identity(
     plugin: _Plugin,
 ) -> None:
-    """``feedback_subagents_must_be_governed`` — when the helper is
+    """The rule that sub-agents are governed — when the helper is
     called on a sub-agent handle, the event MUST be attributed to the
     SUB-AGENT's agent_uuid/session_id, NEVER the parent's. Using the
     parent's identity would be a privilege-attribution bug that
@@ -432,7 +431,7 @@ async def test_publish_observation_attributes_to_subagent_identity(
             f"publish_observation event {event['event_type']!r} must "
             f"attribute to the SUB-AGENT's identity, never the parent's "
             f"— privilege attribution invariant "
-            f"(feedback_subagents_must_be_governed)"
+            f"(sub-agents are governed)"
         )
         assert event["session_id"] == "ses_child"
 
@@ -447,7 +446,7 @@ async def test_publish_observation_timestamp_is_rfc3339_utc_with_z_suffix(
 ) -> None:
     """The wire timestamp is RFC3339 UTC. Rust's chrono parser expects
     a trailing ``Z`` for UTC; Python's ``isoformat()`` emits ``+00:00``.
-    The helper normalises to the ``Z`` shape so APDP's deserialiser
+    The helper normalises to the ``Z`` shape so the server's deserialiser
     accepts the event without an additional canonicaliser.
     """
     await handle.publish_observation(

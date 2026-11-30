@@ -7,7 +7,7 @@
   run) instead of raising on a timeout-class or non-JSON answer.
 * The backend httpx client ignores ``HTTP(S)_PROXY`` from the
   environment, so backend credentials never traverse the CONNECT
-  sidecar / wl-proxy.
+  sidecar or the Watchlight proxy.
 """
 
 from __future__ import annotations
@@ -135,7 +135,7 @@ async def test_preflight_and_plan_return_none_on_an_uncertain_answer(call, make_
 
 
 def test_backend_client_ignores_proxy_environment(monkeypatch) -> None:
-    """Backend calls (carrying the plugin bearer and ``sst_`` run
+    """Backend calls (carrying the plugin bearer and run
     credentials) must never be routed through the CONNECT sidecar."""
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
@@ -149,7 +149,7 @@ def test_backend_client_ignores_proxy_environment(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_hard_kill_escalator_ignores_proxy_environment(monkeypatch) -> None:
-    """The wl-proxy internal token must not be sent through the CONNECT
+    """The Watchlight proxy internal token must not be sent through the CONNECT
     sidecar either."""
     from watchlight_core.kill_signal import httpx_hard_kill_escalator
 

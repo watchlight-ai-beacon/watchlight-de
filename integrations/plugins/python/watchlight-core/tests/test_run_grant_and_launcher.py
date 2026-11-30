@@ -50,8 +50,8 @@ WREF = {
 }
 
 
-# In-process stand-in for unit tests only: an sst_-shaped token. The client
-# decodes its payload for ids and never verifies it — wl-apdp does.
+# In-process stand-in for unit tests only: a run-credential-shaped token. The client
+# decodes its payload for ids and never verifies it — the server does.
 def _stand_in_run_token(**claims) -> str:
     body = {"sid": SID, "aid": AGENT, "iat": 1, "exp": 2**40, "eid": EID, **claims}
     raw = base64.urlsafe_b64encode(json.dumps(body).encode()).rstrip(b"=").decode()

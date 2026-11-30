@@ -3,7 +3,7 @@
 This module is the **single source of truth** for the canonical
 `ExecutionEvent` wire shape. Every framework plugin (LangGraph /
 Bedrock / ADK / future MSAF) and every non-plugin emitter
-(`wl-proxy` MCP decoding) MUST satisfy the invariants asserted
+(the Watchlight proxy MCP decoding) MUST satisfy the invariants asserted
 here.
 
 The bilateral and three-way cross-emitter checks that previously
@@ -196,15 +196,14 @@ def _bedrock_tool_response() -> Dict[str, Any]:
 
 
 def _wl_proxy_mcp_event() -> Dict[str, Any]:
-    """**Hand-written canonical wl-proxy MCP-emitted event.**
+    """**Hand-written canonical Watchlight proxy MCP-emitted event.**
 
-    wl-proxy's Rust MCP translator
+    The Watchlight proxy's Rust MCP translator
     produces this exact JSON shape when it decodes an MCP
     `tools/call` request body. We inline it here so the Python
     conformance harness can assert the cross-language wire
     contract holds — the Rust emitter must serialize to bytes
-    that match this fixture's shape (the Rust-side test
-    `on_wire_envelope_matches_framework_plugin_schema` pins
+    that match this fixture's shape (a Rust-side test pins
     the other side).
 
     This is the **fourth emitter** in the harness alongside
@@ -298,7 +297,7 @@ def _msaf_events(**envelope_extras: Any) -> List[Dict[str, Any]]:
 
 
 def _all_emitter_events() -> Dict[str, List[Dict[str, Any]]]:
-    """Materialize one event per emitter. The wl-proxy MCP event is
+    """Materialize one event per emitter. The Watchlight proxy MCP event is
     a fixture (not generated from Python); the four plugins' events
     come from their actual translators."""
     return {
@@ -367,9 +366,9 @@ def test_all_emitters_produce_namespaced_resource_uris():
     call from an adk tool call.
 
     The location of the URI differs slightly by emitter — Python
-    plugins use `payload.tool.resource` (a string); wl-proxy MCP
+    plugins use `payload.tool.resource` (a string); the Watchlight proxy MCP
     uses `payload.tool.endpoint` (the `ResourceRef` shape from
-    `wl-lineage`). The invariant is the prefix, not the path."""
+    `the event schema`). The invariant is the prefix, not the path."""
     expected_prefixes = {
         "adk": "adk://",
         "langgraph": "langgraph://",
@@ -386,8 +385,8 @@ def test_all_emitters_produce_namespaced_resource_uris():
 
         tool_payload = tool_ev["payload"]["tool"]
         # The URI lives at `payload.tool.resource` (Python plugins'
-        # ResourceRef shape) OR `payload.tool.endpoint` (wl-proxy
-        # MCP via the wl-lineage Rust ResourceRef). Either is OK
+        # ResourceRef shape) OR `payload.tool.endpoint` (the Watchlight proxy
+        # MCP via the event schema Rust ResourceRef). Either is OK
         # as long as the URI itself uses the expected prefix.
         uri = tool_payload.get("resource") or tool_payload.get("endpoint")
         assert isinstance(uri, str), (
@@ -538,10 +537,10 @@ def test_all_framework_plugins_emit_plan_observed_with_canonical_shape():
     - ``rationale``: optional, ≤1024 bytes when present
 
     Drift here (a plugin emitting a different field name or a
-    free-form plan shape) silently breaks the wl-execution-graph
-    plan-vs-act correlator. wl-proxy MCP is intentionally
+    free-form plan shape) silently breaks the lineage service
+    plan-vs-act correlator. The Watchlight proxy MCP is intentionally
     excluded — direct MCP traffic has no plan signal (``inferred``
-    is reserved for that case in the wl-execution-graph
+    is reserved for that case in the lineage service
     correlator's mismatch logic).
     """
     from watchlight_core import (
@@ -592,17 +591,16 @@ def test_all_framework_plugins_emit_plan_observed_with_canonical_shape():
         assert plan_ev["metadata"]["source"], f"{emitter} plan event missing source"
 
 
-# ─── wl-proxy MCP cross-language parity ──────────────────────────────
+# ─── the Watchlight proxy MCP cross-language parity ──────────────────────────────
 
 
-def test_wl_proxy_mcp_event_satisfies_canonical_envelope():
-    """Pin the cross-language contract: the JSON wl-proxy MCP
+def test_proxy_mcp_event_satisfies_canonical_envelope():
+    """Pin the cross-language contract: the JSON the Watchlight proxy MCP
     produces from Rust must satisfy every Python-plugin invariant.
 
     If the Rust translator's output drifts away from this fixture,
     this test fails — even though no Python code changed. The
-    sibling Rust test
-    wl-proxy's ``on_wire_envelope_matches_framework_plugin_schema`` test
+    sibling Rust test in the Watchlight proxy
     asserts the same envelope from the Rust side; the two tests
     are the two ends of the same wire contract."""
     ev = _wl_proxy_mcp_event()
@@ -621,9 +619,9 @@ def test_wl_proxy_mcp_event_satisfies_canonical_envelope():
 
 def test_invariant_13_vacuous_for_non_spawning_translators():
     """Invariant #13 (scope_attenuation_propagation) requires
-    every ``agent_spawn_observed`` event to carry a populated
+    every sub-agent spawn event to carry a populated
     ``delegation_scope`` payload field. Plugins whose framework has no
-    sub-agent primitive emit zero ``agent_spawn_observed`` events and
+    sub-agent primitive emit zero sub-agent spawn events and
     pass invariant #13 vacuously.
 
     Locks the vacuous-pass contract for ADK, Bedrock, MSAF (the
@@ -780,17 +778,12 @@ def test_no_emitter_carries_forbidden_payload_keys():
 # ─── Invariant 16 — payload schema conformance ───────────────────────
 #
 # The regression lock for the defect where a plugin's
-# ``execution_started`` carried a non-canonical ``principal`` and wl-apdp
-# answered:
+# ``execution_started`` carried a non-canonical ``principal`` and the server
+# answered 422.
 #
-#   422 Failed to deserialize the JSON body into the target type:
-#   data did not match any variant of untagged enum
-#   IngestExecutionEventsRequest
-#
-# One malformed event rejects the WHOLE batch, and lineage publish is
-# fail-open, so the entire run vanished from the execution-lineage view
-# with only a WARNING in the plugin's log. The same defect had already
-# been fixed once in the LangGraph plugin (see plugins/CHANGELOG.md) and
+# If an event does not match the event schema, the server rejects it. A
+# failed report never stops the run. The same defect had already
+# been fixed once in the LangGraph plugin and
 # survived in two others, so the check lives here — one place, every
 # emitter — rather than as a per-plugin assertion.
 
@@ -835,7 +828,7 @@ def test_every_emitter_execution_started_matches_the_server_struct():
     """Pins the exact server contract: the ``execution_started``
     payload each plugin builds validates against
     ``events_schema.ExecutionStartedPayload``, the Python mirror of the
-    Rust struct ``POST /v1/events`` decodes it as."""
+    Rust struct the event publish request decodes it as."""
     from watchlight_core.events_schema import ExecutionStartedPayload
 
     for emitter, event in _execution_started_by_emitter().items():
@@ -876,7 +869,7 @@ def test_legacy_principal_shapes_fail_the_server_struct(legacy_principal):
 def test_every_emitted_event_payload_matches_its_event_type_struct():
     """Invariant 16 across every emitter and every event type — not
     just ``execution_started``. ``assert_payload_matches_schema``
-    dispatches on ``event_type`` exactly as wl-apdp does."""
+    dispatches on ``event_type`` exactly as the server does."""
     from watchlight_core_testing import assert_payload_matches_schema
 
     streams = dict(_all_emitter_events())
@@ -898,10 +891,9 @@ def test_every_emitted_event_payload_matches_its_event_type_struct():
 def test_no_emitter_payload_carries_a_key_the_server_does_not_model():
     """Conformance invariant 16, silent-data-loss half.
 
-    Rust's payload structs do NOT set ``deny_unknown_fields``, so an
-    unknown payload key is not rejected at ingest: serde accepts the
-    event and drops the key. Nothing is logged, nothing 4xxs, and a
-    consumer written against the key reads nothing forever. That
+    For these event types an unknown payload key is not rejected: the
+    server accepts the event and the key is not recorded. A
+    consumer written against the key reads nothing. That
     happened once — two plugins put ``depth`` and
     ``spawned_by_agent_id`` on an ``execution_completed`` payload and
     the dashboard timeline composed "depth N · spawned by Y" from two

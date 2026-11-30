@@ -5,7 +5,7 @@ They pin the Developer-Edition contract:
 
 - a root's first delegation is validated by the engine against the root's
   effective scope (the requested tools, resources, intents and depth, and the
-  root's time ceiling), as wl-apdp validates a root spawn;
+  root's time ceiling), as the server validates a root spawn;
 - every DESCENDANT is strict-subset-validated by the engine;
 - an overreach raises the typed ``ScopeAttenuationDenied`` (mirroring the
   networked 403 path), never a silent allow;
@@ -368,7 +368,7 @@ async def test_run_handle_spawns_are_attenuated_end_to_end(tmp_path):
 @pytest.mark.asyncio
 async def test_a_root_run_naming_an_unknown_handle_is_refused(tmp_path):
     """A root run's handle is minted by ``create_session``; a root spawn
-    naming any other id is refused, as wl-apdp refuses an unknown handle."""
+    naming any other id is refused, as the server refuses an unknown handle."""
     audit = tmp_path / ".watchlight" / "audit.jsonl"
     client = InProcessClient(policies=None, audit_path=str(audit))
     parent = await _parent(client)
@@ -430,7 +430,7 @@ async def test_a_malformed_request_body_is_a_typed_refusal(tmp_path):
 @pytest.mark.asyncio
 async def test_a_spawn_without_a_child_intent_is_refused_in_process(tmp_path):
     """The in-process path refuses a spawn that declares
-    no child intent, like wl-apdp, and records the refusal."""
+    no child intent, like the server, and records the refusal."""
     audit = tmp_path / "a.jsonl"
     client = InProcessClient(policies=None, audit_path=str(audit))
     parent = await _parent(client)

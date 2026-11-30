@@ -1,9 +1,9 @@
 """Execution-lineage integrity — the SDK adopts the
-canonical root ``execution_id`` from its OWN wl-apdp proxy token so the
-in-process emit stream and the wl-proxy egress lineage share one root id.
+canonical root ``execution_id`` from its OWN server proxy token so the
+in-process emit stream and the Watchlight proxy egress lineage share one root id.
 
-wl-apdp mints the id server-side and binds it into the signed proxy token
-(``exec_id`` claim); wl-proxy derives the emitted ``execution_id`` from
+The server mints the id server-side and binds it into the signed proxy token
+(``exec_id`` claim); the Watchlight proxy derives the emitted ``execution_id`` from
 that VERIFIED claim (never a client-settable header). These tests pin the
 SDK adoption side.
 """
@@ -30,7 +30,7 @@ def _stub_proxy_token(claims: dict) -> str:
     """Build a syntactically-valid (unsigned) JWT carrying ``claims``.
 
     The SDK reads its OWN token's payload without signature verification
-    (it is learning the id wl-apdp assigned, not making a trust
+    (it is learning the id the server assigned, not making a trust
     decision), so an unsigned 3-part token is sufficient for these tests.
     """
 
