@@ -1,8 +1,8 @@
 """Canonical ``plan_observed`` event-payload helpers.
 
 Every framework plugin (LangGraph, Bedrock, ADK) emits the same
-canonical ``plan_observed`` event shape so the lineage service
-plan-vs-act correlator sees one wire contract regardless of
+canonical ``plan_observed`` event shape so a run's plan is compared
+with what it did through one wire contract regardless of
 provenance. This module owns the validation + bounds; plugins
 import it instead of re-implementing the constraints.
 

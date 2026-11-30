@@ -537,11 +537,10 @@ def test_all_framework_plugins_emit_plan_observed_with_canonical_shape():
     - ``rationale``: optional, ≤1024 bytes when present
 
     Drift here (a plugin emitting a different field name or a
-    free-form plan shape) silently breaks the lineage service
-    plan-vs-act correlator. The Watchlight proxy MCP is intentionally
+    free-form plan shape) breaks the comparison of a run's plan with
+    what it did. The Watchlight proxy MCP is intentionally
     excluded — direct MCP traffic has no plan signal (``inferred``
-    is reserved for that case in the lineage service
-    correlator's mismatch logic).
+    is reserved for that case).
     """
     from watchlight_core import (
         PLAN_TOOL_NAME_RE,
@@ -828,7 +827,7 @@ def test_every_emitter_execution_started_matches_the_server_struct():
     """Pins the exact server contract: the ``execution_started``
     payload each plugin builds validates against
     ``events_schema.ExecutionStartedPayload``, the Python mirror of the
-    Rust struct the event publish request decodes it as."""
+    event schema."""
     from watchlight_core.events_schema import ExecutionStartedPayload
 
     for emitter, event in _execution_started_by_emitter().items():
@@ -909,8 +908,8 @@ def test_no_emitter_payload_carries_a_key_the_server_does_not_model():
             dropped = unknown_payload_keys(ev.get("event_type"), ev.get("payload"))
             assert not dropped, (
                 f"{emitter} builds a {ev.get('event_type')!r} payload carrying "
-                f"key(s) the server does not model: {dropped}. serde drops "
-                f"them silently. Add the field to the lineage event schema and "
+                f"key(s) the server does not model: {dropped}. They are "
+                f"not recorded. Add the field to the lineage event schema and "
                 f"its mirror in watchlight_core.events_schema, emit the fact on "
                 f"the canonical field that already models it, or move it under "
                 f"the envelope's `metadata`, which does round-trip."

@@ -597,7 +597,8 @@ async def test_publish_events_accepts_200_for_backcompat():
 @pytest.mark.asyncio
 async def test_publish_events_rejects_non_2xx():
     """A genuine server error (5xx) is still reported as a failed
-    publish so the fail-open lineage path can log + drop it."""
+    publish. A failed report never stops the run: the caller logs it
+    and carries on."""
     client = _publish_events_client_with_status(500, {})
     assert await client.publish_events(register_test_run(client, "sst_test"), [{"event_id": "evt_x"}]) is False
 

@@ -65,9 +65,9 @@ class WatchlightContractError(WatchlightError):
       handle's own ``execution_id``. The wire envelope MUST attribute
       every event to the open handle's execution; a divergent value
       would emit an orphan into a different execution's tree.
-      Workloads with a genuine cross-execution observation need will
-      get a dedicated ``publish_observation_for_execution(...)``
-      method (a planned follow-up). There is NO
+      Workloads with a genuine cross-execution observation need use
+      the dedicated ``publish_observation_for_execution(...)``
+      method. There is NO
       ``allow_no_run_handle`` escape hatch on
       ``publish_observation`` — the contract is locked at the
       boundary.

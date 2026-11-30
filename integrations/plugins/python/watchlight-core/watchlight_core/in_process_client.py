@@ -564,8 +564,8 @@ class InProcessClient:
         execution_id: Optional[str] = None,
         session_id: Optional[str] = None,
         intent: Optional[Dict[str, Any]] = None,
-        # DE runs the engine IN-PROCESS: no network, no Watchlight proxy, no
-        # the lineage service, no lineage projection. The run reference only
+        # DE runs the engine IN-PROCESS: no network, no Watchlight proxy and
+        # no server-side lineage. The run reference only
         # binds a decision's lineage to a run OVER THE WIRE (Enterprise);
         # there is no wire and no lineage graph here. Accepted for
         # GovernanceBackend signature-compatibility; only checked: an

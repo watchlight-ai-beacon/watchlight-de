@@ -307,7 +307,7 @@ async def test_parent_and_root_execution_id_propagate_on_envelope(
     plugin: _Plugin,
 ) -> None:
     """``parent_execution_id`` and ``root_execution_id`` MUST be stamped
-    on the envelope so the lineage service stitches the event into the
+    on the envelope so the event is recorded at the
     correct lineage tree position. Both are optional per the schema
     (``events_schema.ExecutionEvent``).
     """

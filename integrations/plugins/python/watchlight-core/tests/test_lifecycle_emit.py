@@ -415,9 +415,8 @@ async def test_quarantine_event_uses_handle_execution_id(
     plugin: _Plugin,
 ) -> None:
     """The ``execution_quarantined`` event now carries the handle's
-    stable :attr:`execution_id` (not a freshly-minted phantom). This
-    closes the lineage service phantom-row pattern that the
-    audit surfaced.
+    stable :attr:`execution_id`, never a freshly-minted one, so the
+    event is recorded under the run it belongs to.
     """
     from watchlight_core.decision import QuarantineDecision
 
@@ -522,8 +521,8 @@ async def test_execution_started_carries_the_goal_id_when_the_run_has_one(
     plugin: _Plugin,
 ) -> None:
     """``start_run(goal_id=...)`` reaches lineage: ``execution_started``
-    carries ``goal_id`` so the lineage service can render the goal per
-    execution without a session lookup. Absent when the run has none."""
+    carries ``goal_id`` so the goal is shown with its execution.
+    Absent when the run has none."""
     with_goal = _M47Handle(
         plugin=plugin,
         agent_uuid="agent-uuid-001",

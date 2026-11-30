@@ -192,10 +192,8 @@ async def test_subsequent_authorize_calls_short_circuit_without_server_call(
     calls all raise :class:`AgentQuarantinedError` AND the
     ``MockApdpClient.authorize_calls`` counter MUST NOT advance.
 
-    A regression here would let a quarantined agent silently regain
-    Allow decisions whenever the server anomaly cache is cleared
-    (transient connectivity blip, a server restart, operator-misclick).
-    The SDK is the last line of defence — it cannot fall through.
+    The invariant: a quarantined handle never calls the server again
+    until an operator lifts the quarantine.
     """
     plugin.apdp.default_decision = "Quarantine"
     plugin.apdp.quarantine_payload = _quarantine_wire_payload()["details"]["quarantine"]

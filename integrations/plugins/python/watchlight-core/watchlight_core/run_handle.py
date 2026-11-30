@@ -525,9 +525,8 @@ class BaseRunHandle:
         # sub-agent spawn lineage events.
         self.granted_scope: Optional[GrantedScope] = granted_scope
         # Depth in the spawn tree — AUTO-CALCULATED, never hardcoded. This is
-        # the value stamped on every ``execution_started`` payload and stored
-        # verbatim by the lineage service (it does not recompute), so the
-        # dashboard's SUB-AGENT · DEPTH badge reflects exactly this. Precedence:
+        # the value stamped on every ``execution_started`` payload, so it
+        # must be the real depth. Precedence:
         #   1. the server-authoritative depth the server's spawn-tree walker
         #      stamped on the granted scope (``granted_scope.depth``);
         #   2. otherwise derive from the in-process parent chain
@@ -1257,9 +1256,7 @@ class BaseRunHandle:
             "principal": principal_payload,
             # AUTO-CALCULATED spawn-tree depth (see ``__init__``). Root = 0,
             # each sub-agent = its server-attested / parent-derived depth.
-            # The lineage service stores this verbatim (the graph builder reads
-            # ``payload.depth`` directly), so it MUST be the real depth, never
-            # a literal.
+            # It MUST be the real depth, never a literal.
             "depth": self.depth,
         }
         if self._goal_id:
@@ -1323,8 +1320,8 @@ class BaseRunHandle:
             },
         }
         # Sub-agent envelope linkage: a child handle stamps the
-        # canonical parent/root pointers so the lineage service
-        # stitches the row under the right tree.
+        # canonical parent/root pointers so the run is recorded
+        # under the right tree.
         if self.parent_execution_id is not None:
             event["parent_execution_id"] = self.parent_execution_id
         if (
@@ -1690,13 +1687,9 @@ class BaseRunHandle:
             )
 
         # ── quarantine short-circuit ────────────────────────────────────
-        # Load-bearing security invariant: a quarantined handle MUST
-        # NOT round-trip to the server. If we silently fell through, an
-        # attacker who knows the server anomaly cache has been
-        # cleared (e.g. via a transient connectivity blip that purged
-        # in-memory state) could regain Allow decisions on a
-        # quarantined agent. The plugin's view of quarantine is
-        # authoritative until operator lift via the dashboard.
+        # Load-bearing security invariant: a quarantined handle never
+        # calls the server again. Every later call raises here, until
+        # an operator lifts the quarantine.
         if self._state == RunHandleState.QUARANTINED:
             assert self._quarantine_decision is not None, (
                 "RunHandleState.QUARANTINED reached without a stored "
@@ -1832,8 +1825,8 @@ class BaseRunHandle:
         # Fail closed, never delayed: the mint is ONE direct attempt that
         # bypasses the run's lineage lane (never behind a retry). Any
         # failure raises, so authorize does not proceed without its
-        # execution_started (the lineage service would drop the decision
-        # as an orphan). A transient failure is also queued for
+        # execution_started (the decision would not be recorded under
+        # its run). A transient failure is also queued for
         # background delivery; dedup on event_id makes that harmless.
         effective_execution_id = await self._ensure_execution_started_emitted(
             execution_id, direct=True
@@ -2171,9 +2164,8 @@ class BaseRunHandle:
                 BEFORE the network call — a shape mismatch raises
                 ``ValidationError`` here, not at the receiving service.
             parent_execution_id: Optional parent execution_id stamped
-                on the envelope so downstream consumers
-                (the lineage service, dashboard lineage tree)
-                can stitch the event into the correct parent context.
+                on the envelope so the event is shown in the correct
+                parent context.
                 ``None`` when omitted.
             execution_id: Optional override that MUST equal the
                 handle's own :attr:`execution_id`. The kwarg is kept
@@ -2360,13 +2352,12 @@ class BaseRunHandle:
                 corresponding payload variant in
                 :mod:`watchlight_core.events_schema`.
             parent_execution_id: Optional parent execution_id stamped
-                on the envelope so the lineage service can stitch the
-                event into the right parent context. ``None`` when
+                on the envelope so the event is recorded in the
+                right parent context. ``None`` when
                 omitted (the event is rooted at ``execution_id``).
             root_execution_id: Optional root execution_id for the
                 lineage tree. ``None`` defaults to ``execution_id``
-                (the event is the root of its own tree from
-                the lineage service's point of view).
+                (the event is the root of its own tree).
             extra_metadata: Additional fields merged into
                 ``envelope.metadata`` (which always carries
                 ``metadata.source = self._observation_source``).
@@ -3283,8 +3274,7 @@ class BaseRunHandle:
         Per the lifecycle-emit edge-case enumeration: server unavailability
         during a lifecycle emit logs a warning and continues — the
         customer's framework finishes its cleanup, the operator sees
-        the gap in the audit trail, and the existing
-        the lineage service "stuck-state row" alerting surfaces it.
+        the missing event in the audit trail.
         """
         event_type = event.get("event_type", "<unknown>")
         detail = ""
@@ -3522,8 +3512,8 @@ class BaseRunHandle:
             # quarantined-complete event lands on the SAME
             # execution record the ``execution_started`` /
             # ``execution_quarantined`` events wrote. Earlier this
-            # minted a fresh ``exec_<uuid>`` and the lineage service
-            # rendered a phantom orphan row.
+            # minted a fresh ``exec_<uuid>``, which was shown as a
+            # separate run.
             "execution_id": self.execution_id,
             "agent_id": self.agent_uuid,
             "session_id": self.session_id,

@@ -90,7 +90,7 @@ def test_schema_rejection_logs_at_error_and_names_the_dropped_events(caplog):
     assert "execution_started" in message
     assert "tool_call_observed" in message
     assert "2 event(s)" in message
-    assert "the server rejects it" in message
+    assert "were not recorded" in message
 
 
 def test_bad_request_is_treated_as_a_schema_rejection_too(caplog):

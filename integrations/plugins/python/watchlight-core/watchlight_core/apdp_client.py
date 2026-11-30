@@ -2209,8 +2209,8 @@ class ApdpClient:
             logger.error(
                 "The server rejected the lineage events as malformed: "
                 "%d. This is an emitter schema bug, not a transport "
-                "failure. %d event(s) were in the rejected request "
-                "(types: %s). If an event does not match the event "
+                "failure. The %d event(s) in the rejected request were "
+                "not recorded (types: %s). If an event does not match the event "
                 "schema, the server rejects it. Validate the built "
                 "event against watchlight_core.events_schema "
                 "(conformance invariant 16) to find the offending "

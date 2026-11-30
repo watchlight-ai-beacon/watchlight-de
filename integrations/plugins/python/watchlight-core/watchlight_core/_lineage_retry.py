@@ -129,9 +129,8 @@ def lineage_direct_attempt() -> Iterator[None]:
     """Make publishes in this context one direct attempt.
 
     Used for the ``execution_started`` mint in front of ``authorize``,
-    which must be accepted before the decision may proceed (the server does
-    not check that ``execution_started`` exists, and the lineage service
-    drops an action whose execution was never started). The attempt
+    which must be accepted before the decision may proceed, so that the
+    decision is recorded under a run that has started. The attempt
     bypasses the run's lane, so it never waits behind a retry, and is not
     retried inline. A transient failure also queues the batch for
     background delivery (harmless: the event plane deduplicates on

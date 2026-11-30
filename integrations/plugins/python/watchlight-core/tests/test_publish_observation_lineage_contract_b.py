@@ -128,7 +128,7 @@ async def test_happy_path_emits_execution_started_then_observation(
     """An open RunHandle → ``publish_observation`` MUST emit BOTH the
     defensive ``execution_started`` (idempotent) AND the observation
     event itself. The two events MUST carry the same ``execution_id``
-    so the lineage service stitches the observation under the right
+    so the observation is recorded under the right
     parent.
     """
     handle = _entered_handle(plugin)
@@ -385,7 +385,7 @@ async def test_subagent_publish_observation_emits_child_execution_started(
         assert event["session_id"] == "ses_child"
         assert event["execution_id"] == "exec_child_001"
     # The started event carries the canonical parent linkage so
-    # the lineage service stitches the row under the parent's tree.
+    # the run is recorded under the parent's tree.
     assert started[0]["parent_execution_id"] == "exec_parent_001"
 
 
