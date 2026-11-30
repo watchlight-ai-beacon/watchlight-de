@@ -5,9 +5,9 @@ RunHandle, never the root's":
 
 1. **At the parent**, the governance middleware intercepts the ``task``
    tool call and calls ``parent_handle.spawn_subagent(child_slug, ...)``
-   — wl-apdp's strict-subset validator gates the spawn
-   server-side and mints the child ``run_handle_id`` with the
-   server-attested ``granted_scope``. This module resolves the
+   — the server decides the spawn and returns the child
+   ``run_handle_id`` with the ``granted_scope`` it granted. This module
+   resolves the
    deepagents ``subagent_type`` → the registered child slug and the
    per-subagent **attenuated** requested scope. Scope is declared in
    plugin config, **never** inferred from the ``task`` call's free-text

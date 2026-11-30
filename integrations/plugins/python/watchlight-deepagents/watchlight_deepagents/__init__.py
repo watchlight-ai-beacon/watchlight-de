@@ -43,7 +43,7 @@ Two integration surfaces:
 With the factory, every model turn, every FS/tool/task call, and every
 sub-agent action is governed, authorized against the correct (root or
 attenuated-child) RunHandle, audited, and — with ``WATCHLIGHT_PROXY_URL``
-set — egress-enforced at wl-proxy.
+set — egress-enforced at the Watchlight proxy.
 """
 
 from watchlight_core.langchain_tool_backstop import (

@@ -7,17 +7,17 @@ LangChain v1 ``AgentMiddleware`` protocol — **no monkey-patching**
 ===========================  =========================================
 Hook                         Governance concern
 ===========================  =========================================
-``before_agent``             ``start_run`` — open the APDP session,
+``before_agent``             ``start_run`` — open the session,
                              fetch the pre-flight ConstraintManifest,
                              mint the root ``RunHandle``, install the
-                             sidecar. Fail-closed: APDP down /
+                             sidecar. Fail-closed: server down /
                              unregistered slug ⇒ raise, the model loop
                              never starts.
 ``before_model``             Quarantine check — halt if the handle was
                              quarantined mid-run.
 ``wrap_model_call``          ``api_request_observed`` (the real egress
                              governance of the LLM HTTP call is done
-                             out-of-process at the wl-proxy sidecar).
+                             out-of-process at the Watchlight proxy).
 ``wrap_tool_call``           ``authorize_action`` — the authoritative
                              Cedar gate. Deny ⇒ a ``ToolMessage`` error
                              instead of running the tool. Special-cases
@@ -31,8 +31,8 @@ Hook                         Governance concern
 ===========================  =========================================
 
 The load-bearing sub-agent invariant: the ``task`` tool interception
-spawns an **attenuated child handle** (strict-subset gated server-side
-at wl-apdp) and the child governance middleware injected into each
+spawns an **attenuated child handle** (the server decides the
+strict-subset check) and the child governance middleware injected into each
 ``SubAgent.middleware`` authorizes every child action against the
 **child's** handle, never the root's.
 
@@ -252,7 +252,7 @@ def _within_granted_tools(
     is never matched: it is a generic verb (``execute``, ``read``,
     ``write``) that says how a tool is invoked, not which tool, so a grant
     naming the sandbox shell tool ``execute`` must not pass every call this
-    plugin authorizes as ``execute`` (wl-apdp matches on the tool identity
+    plugin authorizes as ``execute`` (the server matches on the tool identity
     the same way). An empty list grants nothing. A spawned handle with no
     readable granted scope is refused (fail-closed).
     """
@@ -493,8 +493,8 @@ def _make_middleware_class(base_cls: type) -> type:
 
         async def _root_before_agent(self, state: Any, runtime: Any) -> Dict[str, Any]:
             # start_run establishes the root execution_id BEFORE any
-            # model / tool call can fire (ungoverned-request gate). A
-            # failure here (APDP down, unregistered agent) propagates —
+            # model / tool call can fire. A
+            # failure here (server down, unregistered agent) propagates —
             # the agent graph never enters the model loop.
             #
             # Admitted first: while a governed run is live in the
@@ -596,7 +596,7 @@ def _make_middleware_class(base_cls: type) -> type:
         async def awrap_model_call(self, request: Any, handler: Any) -> Any:
             # Observe the model turn. The authoritative egress governance
             # of the actual LLM HTTP call is done out-of-process by the
-            # wl-proxy sidecar; this hook is the in-process observe point.
+            # Watchlight proxy; this hook is the in-process observe point.
             state = getattr(request, "state", None)
             handle = _resolve_handle(state)
             if handle is None:
@@ -661,15 +661,14 @@ def _make_middleware_class(base_cls: type) -> type:
                         "action": {"action": action},
                         "decision": decision,
                         # Value-free summary (arg names + types only).
-                        # Never stringify raw arg VALUES onto a persisted
-                        # ExecutionEvent: a truncated prefix can still
+                        # Never stringify raw arg VALUES onto a recorded
+                        # event: a truncated prefix can still
                         # capture a bearer token / PII. Redaction ≠
                         # truncation.
                         "input_summary": redacted_input_summary(tool_args),
                         # Sorted, comma-joined argument KEYS (never values
-                        # or types) — the behavioural feature wl-drift's
-                        # arg-shape scorer keys its distribution on. None
-                        # (field omitted) when tool_args isn't a mapping.
+                        # or types). None (field omitted) when tool_args
+                        # isn't a mapping.
                         **(
                             {"arg_key_summary": _aks}
                             if (_aks := summarize_arg_keys(tool_args))
@@ -739,7 +738,7 @@ def _make_middleware_class(base_cls: type) -> type:
                     return await handler(request)
 
             # The ``task`` tool = sub-agent spawn. Intercept it and let
-            # wl-apdp gate the strict-subset attenuation server-side.
+            # the server decide the strict-subset attenuation.
             if tool_name == TASK_TOOL_NAME:
                 return await self._govern_task_spawn(
                     handle, request, handler, tool_args, tool_call_id
@@ -785,7 +784,7 @@ def _make_middleware_class(base_cls: type) -> type:
                     action=action,
                     resource=resource,
                     # Send only value-free arg METADATA (key names, count,
-                    # types) to APDP. Raw arg values may carry secrets /
+                    # types) to the server. Raw arg values may carry secrets /
                     # PII; truncating a ``str(tool_args)`` prefix is NOT
                     # redaction and must never reach the authorize context
                     # or the audit log.
@@ -874,7 +873,7 @@ def _make_middleware_class(base_cls: type) -> type:
 
             # The child's intent derives from the task the parent hands it:
             # the ``task`` tool's description is the objective. A scope that
-            # pins exactly one intent names the category (wl-apdp requires
+            # pins exactly one intent names the category (the server requires
             # ``allowed_intents`` to be empty or exactly that category).
             from watchlight_core import plugin_child_intent
 
@@ -908,7 +907,7 @@ def _make_middleware_class(base_cls: type) -> type:
                     raise
                 root_admission.register_run(child)
             except ScopeAttenuationDenied as exc:
-                # wl-apdp's strict-subset validator rejected the spawn —
+                # The server rejected the spawn —
                 # the requested scope was not a strict subset. No child
                 # graph runs.
                 return self._deny_tool_message(
