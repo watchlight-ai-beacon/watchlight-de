@@ -68,7 +68,7 @@ Not enforced:
 - A tool you do not decorate runs without a Watchlight decision.
 - Model turns are not authorized.
 - A failed lineage report does not stop the run.
-- `auto_instrument=False` does not install the `Agent` instrumentation. If no other plugin in the process installed it, `Agent.run` opens no governed run, and a guarded tool called with no live governed run is refused with `GovernanceUnavailable`.
+- `auto_instrument=False` does not install the `Agent` instrumentation. If no other plugin in the process installed it, `Agent.run` opens no governed run, and a guarded tool called with no live governed run is refused with `GovernanceUnavailable`. If another plugin installed it, that plugin governs every `Agent` run and the guarded tools called in them; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process).
 
 ## Settings
 
@@ -87,7 +87,7 @@ the plugin reads. Where both exist, the argument wins.
 | `application_id` | `WATCHLIGHT_APPLICATION_ID` | Enterprise: the AI application every run belongs to. `start_run(application_id=...)` sets it for one run. See [Attributing runs to an AI application](#attributing-runs-to-an-ai-application). |
 | `nested_agent_time_budget_seconds` | | A time budget, in seconds, for the nested agents the plugin spawns. Unset: a nested agent inherits its parent's remaining time. See [Nested runs and declared roots](#nested-runs-and-declared-roots). |
 | `child_intent_category` | | The intent category declared for the nested agents the plugin spawns. |
-| `auto_instrument` | | `True` (the default) instruments the `Agent` entry points when the plugin is constructed. |
+| `auto_instrument` | | `True` (the default) instruments the `Agent` entry points when the plugin is constructed. Only one plugin per process can do so; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process). |
 | `tenant_id` | | A tenant id stamped on the events the plugin reports. |
 | `log_decisions` | | `True` (the default) logs the governance mode of each run that opens. |
 | | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` (the default) or `greenfield`. In `greenfield`, the plugin adds the `watchlight.declare_intent` tool to each agent it governs. |
@@ -98,6 +98,30 @@ the resource is the function's name. The other settings of the SDK, such as
 the log format, are listed in the
 [SDK README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#settings).
 
+### One instrumenting plugin per process
+
+The instrumentation is installed on the `Agent` class, so one plugin opens
+every governed `Agent` run in the process, with its backend, credential,
+tenant and application.
+
+- Constructing a second `WatchlightPydanticAIPlugin` (or calling
+  `install_instrumentation(plugin)` with a different plugin) while one is
+  installed raises `GovernanceUnavailable`. Nothing is replaced.
+- To switch plugins, call `uninstall_instrumentation()` first, then construct
+  the new plugin. It governs the `Agent` runs that start after that. Do this
+  between tests that each build a plugin, and before rebuilding a plugin on a
+  reload or a configuration change.
+- `install_instrumentation(plugin)` for the plugin that is already installed
+  does nothing.
+- A plugin built with `auto_instrument=False` does not take part: it opens
+  runs only through `start_run`. If another plugin is installed when it is
+  constructed, a warning is logged. A tool decorated with the deprecated
+  `handle.guarded_tool()` of one plugin's run and called inside an `Agent`
+  run that a different plugin opened is refused with `GovernanceUnavailable`,
+  and the tool body does not run.
+- To run agents under different policies, tenants or applications at the same
+  time, use separate processes.
+
 ## Errors
 
 Branch on the error class, not on the message text.
@@ -106,7 +130,7 @@ Branch on the error class, not on the message text.
 |---|---|
 | `PermissionError` | A guarded tool call was not allowed; the tool body did not run. |
 | `AgentNotRegistered` | An `Agent` run or `spawn_subagent` named an agent that is not registered. |
-| `GovernanceUnavailable` | A governed run could not be opened, governed egress could not be set up, a guarded tool was called with no live governed run, or a terminated stream was read further. Do not proceed. |
+| `GovernanceUnavailable` | A governed run could not be opened, governed egress could not be set up, a guarded tool was called with no live governed run, or a terminated stream was read further. Also raised when a plugin is constructed (or installed) while a different plugin instruments `Agent`, and when a tool bound to one plugin's run is called inside an `Agent` run that a different plugin opened: call `uninstall_instrumentation()` first. Do not proceed. |
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
 | `NestedRunEscapedError` | A run that would open a root outside the governed run it came from was refused before its first model turn. |
 | `SpawnRefusedRootRunError` | `root_run()` was used for an agent whose sub-agent spawn was refused while that run tree is live. A kind of `NestedRunEscapedError`. |
