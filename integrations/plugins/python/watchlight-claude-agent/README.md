@@ -1,16 +1,60 @@
 # watchlight-claude-agent
 
-Governed Claude Agent SDK agents with Watchlight: every tool call and every sub-agent launch is authorized before it runs, and refused on any doubt.
+Governed Claude Agent SDK agents with Watchlight: every tool call and every sub-agent launch is authorized by your Cedar policies before it runs, and refused on any doubt. The same code runs against the Developer Edition engine inside your process and against Watchlight Beacon (Enterprise).
+
+The plugin is open source (Apache-2.0). It is an independent integration; see [Trademarks](#trademarks).
+
+## Install
 
 ```bash
-pip install watchlight-claude-agent
+pip install "watchlight-claude-agent[claude]" "watchlight-engine>=0.2.5,<0.3"
 ```
 
-> **Independent third-party plugin.** This is an independent integration built by Watchlight AI. It is **not affiliated with, endorsed by, or sponsored by** Anthropic. `Claude Agent SDK` and related names are trademarks of Anthropic, used here nominatively only to describe compatibility.
+`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The `claude` extra installs `claude-agent-sdk` 0.2.140 or later; the plugin itself needs Python 3.10 or later. CI tests it on Python 3.12 and 3.13, with the `claude-agent-sdk` version in the lock.
 
-## What it enforces
+## Quickstart
 
-The Python Claude Agent SDK has no plugin loader, so the plugin ships its enforcement as a hook map. `plugin.governed_options(handle, options)` (or `plugin.governance_hooks(handle)`) adds these hooks to your `ClaudeAgentOptions`:
+```python
+import asyncio
+from watchlight_core import InProcessClient
+from watchlight_claude_agent import WatchlightClaudeAgentSDKPlugin
+
+POLICIES = [{"name": "tools", "code": 'permit(principal is Agent, action == Action::"execute", resource) when { principal.name == "research-agent" };'}]
+
+async def decide(agent_slug):
+    plugin = WatchlightClaudeAgentSDKPlugin(governance=InProcessClient(POLICIES))  # decisions are made in-process
+    async with await plugin.start_run(agent_slug) as handle:
+        print(await handle.authorize_action("execute", "Read"))  # what the gate asks for a `Read` tool call
+
+asyncio.run(decide("research-agent"))
+asyncio.run(decide("another-agent"))
+```
+
+```text
+True
+False
+```
+
+The policy lets the research agent execute tools, so its `Read` call is allowed; no policy permits the other agent, so the same call is denied. The principal is the agent's id, `Agent::"<agent uuid>"`; `principal.name` is its registered name (under `InProcessClient`, the slug it was started with). The quickstart also appends each decision to `.watchlight/audit.jsonl` in the current directory.
+
+To govern a Claude Agent SDK session, pass the handle to `governed_query`. It runs the SDK's `query()` with Watchlight's hooks, so every tool call and sub-agent launch of the session gets that decision before it runs:
+
+```python
+from claude_agent_sdk import ClaudeAgentOptions
+
+async def run_agent(question: str):
+    async with await plugin.start_run("research-agent") as handle:
+        async for message in plugin.governed_query(handle, prompt=question, options=ClaudeAgentOptions()):
+            print(message)
+```
+
+Each tool call is authorized as action `execute` on a resource named after the tool (for example `Read`, `Bash`, `mcp__server__tool`).
+
+## What is and is not enforced
+
+The Python Claude Agent SDK has no plugin loader, so the plugin ships its enforcement as a hook map. `plugin.governed_options(handle, options)` (or `plugin.governance_hooks(handle)`) adds these hooks to your `ClaudeAgentOptions`.
+
+Enforced:
 
 - **Every tool call** goes through a `PreToolUse` gate. The call is authorized on the handle of the agent that made it: a sub-agent's own handle for a sub-agent's call, the root handle otherwise. A deny, a needs-approval decision, an unreachable backend or any other error returns a `deny` decision, so the tool does not run. Only argument names and value types are sent for authorization, never argument values.
 - **Sub-agent launches** (the `Task` / `Agent` tool) perform the governed spawn in the same `PreToolUse` gate, before the tool runs. The child gets its own credential with a scope that the server narrows to a subset of the parent's. When the spawn is refused, the sub-agent type is not a registered agent, or anything else goes wrong, the tool call is denied: the sub-agent never starts and never gets a model turn.
@@ -28,51 +72,73 @@ The Python Claude Agent SDK has no plugin loader, so the plugin ships its enforc
 - **What a session you start yourself does not get.** When you pass `governed_options` to `query()` or a `ClaudeSDKClient` yourself, your code chooses how Claude Code is reached, and Watchlight cannot check that choice. A custom transport there (`query(..., transport=...)`, `ClaudeSDKClient(options, transport=...)`) can drop the hooks and the permission rule, and then only the watcher (`watch_messages`) is left, which detects after tools may have run. Use `governed_query` when you can; if you start the session yourself, use the SDK's own transport and read its messages through `watch_messages`.
 - Each `PreToolUse` decision has a 45-second deadline, inside the 60-second timeout the plugin sets on its hook matchers; a decision that is not made in time is a deny.
 - **Run start fails closed.** `start_run` raises `AgentNotRegistered` for an unknown agent and `GovernanceUnavailable` when the backend does not open the session. It also refuses the run, and closes the session it opened, when the backend issues no constraint manifest, unless the operator explicitly set `WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade`.
-- **Egress.** When a wl-proxy URL is configured (`connect_proxy_url=` or `WATCHLIGHT_PROXY_URL`), `start_run` installs a local CONNECT proxy and sets `HTTPS_PROXY` / `HTTP_PROXY` for this process, so Python HTTP clients that honour those variables go through wl-proxy. If the backend issued no proxy token, or the proxy cannot be installed, `start_run` raises `GovernanceUnavailable` instead of running with direct egress. Clients that ignore `HTTPS_PROXY` are not covered. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its proxy answers every new CONNECT with 403, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
+- **Egress.** When a Watchlight proxy URL is configured (`connect_proxy_url=` or `WATCHLIGHT_PROXY_URL`), `start_run` installs a local CONNECT proxy and sets `HTTPS_PROXY` / `HTTP_PROXY` for this process, so Python HTTP clients that honour those variables go through the Watchlight proxy. If the backend issued no proxy token, or the proxy cannot be installed, `start_run` raises `GovernanceUnavailable` instead of running with direct egress. Clients that ignore `HTTPS_PROXY` are not covered. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its proxy answers every new CONNECT with 403, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
 
-What it does not do: model turns themselves are not authorized (only the tools they call), and plan validation (`handle.submit_plan`) runs only when you call it. Your own hooks are kept, but they run alongside Watchlight's: a deny from any hook stops the call, so they cannot turn a Watchlight deny into an allow.
+Not enforced:
+
+- Model turns themselves are not authorized, only the tools they call.
+- Plan validation (`handle.submit_plan`) runs only when you call it.
+- Your own hooks are kept, but they run alongside Watchlight's: a deny from any hook stops the call, so they cannot turn a Watchlight deny into an allow.
 
 **A query opened inside a tool is not governed.** The hooks govern only the `query()` or `ClaudeSDKClient` whose options you passed through `governed_options(...)`. If one of your tools opens another `query()` or builds another `ClaudeSDKClient` inside its body with plain options, that inner agent loop runs its tools with no authorization, and its activity is not recorded under your run. The plugin does not see it and does not refuse it. The SDK has no process-wide hook the plugin could use to reach it.
 
 - To delegate work to another agent, use the SDK's own sub-agents (the `Task` / `Agent` tool). Those are governed: the spawn is authorized, the child gets a narrowed scope, and a refused spawn never starts.
 - Do not open a nested `query()` or `ClaudeSDKClient` in a tool body. If you must, open it on its own governed run (`plugin.start_run(...)` and `plugin.governed_options(...)`). That run is a separate root run under its own agent identity, not a narrowed child of the outer run, so register and scope that agent explicitly.
 
-The policy decisions run on Watchlight's compiled engine, either in-process for local development or against the governed control plane in production.
+## Settings
 
-## Quickstart
+Arguments of `WatchlightClaudeAgentSDKPlugin(...)`, and the environment variables the plugin reads. Where both exist, the argument wins.
 
-For local development, the zero-infrastructure **Developer Edition** runs the compiled engine in-process (requires the `watchlight-engine` package):
+| Argument | Variable | What it sets |
+|---|---|---|
+| `governance` | | The backend that decides: `InProcessClient(...)` for the Developer Edition. When it is given, `apdp_url` and `apdp_api_key` are not used. |
+| `apdp_url` | | Enterprise: the server's URL. The default is `http://localhost:8081`. |
+| `apdp_api_key` | | Enterprise: a key for the server. When it is not given, the default credential is loaded (see below). Never put a key in source. |
+| `connect_proxy_url` | `WATCHLIGHT_PROXY_URL` | Enterprise: the Watchlight proxy for governed egress. When it is set, a run starts only if governed egress is set up. |
+| `application_id` | `WATCHLIGHT_APPLICATION_ID` | Enterprise: the AI application every run belongs to. `start_run(application_id=...)` sets it for one run. See [Attributing runs to an AI application](#attributing-runs-to-an-ai-application). |
+| `default_subagent_scope` | `WATCHLIGHT_DEFAULT_SUBAGENT_SCOPE` | The scope requested for a sub-agent whose `Task` / `Agent` call names no tools. The variable holds a JSON object. Empty by default. See [Sub-agents](#sub-agents). |
+| `child_intent_category` | | The intent category declared for a sub-agent. When it is not set, a sub-agent spawned by a sub-agent gets its spawner's derived category, and any other sub-agent gets `custom:delegated_task`. A requested scope with exactly one `allowed_intents` entry names the category instead. |
+| `intent_enforcement_mode` | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` (the default) or `greenfield`. In `greenfield`, `plugin.synthetic_tools()` returns the `watchlight.declare_intent` tool definition, and the gate handles a call of that tool as an intent declaration by the acting run instead of authorizing it. |
+| `tenant_id` | | A tenant id the plugin puts in the session metadata and on the events it translates. |
+| `log_decisions` | | `True` (the default) logs the governance mode of each run that opens. |
+| | `WATCHLIGHT_PLAN_GOVERNANCE_MODE` | `degrade` lets a run start without a constraint manifest. For development only. |
 
-```bash
-pip install watchlight-claude-agent "watchlight-engine>=0.2.5,<0.3"
-```
+`start_run(agent_slug, goal_id=None, max_actions=None, ttl_seconds=3600, application_id=None)` opens a run.
+
+With no `apdp_api_key=` and no `governance=` backend, the plugin loads the default Watchlight credential (`Credential.from_default()`): AWS Secrets Manager when `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` is set, then `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, then the credential file (`WATCHLIGHT_CREDENTIAL_FILE`, else `/etc/watchlight/plugin.cred`). A credential that is present but cannot be loaded (a malformed token, or a corrupt or unreadable credential file, including one at the default path) raises `CredentialNotFound` when the plugin is built, before any request; it never falls back to no credential. Only when no credential source exists at all does the plugin send no credential, and the server refuses the run. Never put a key in source.
+
+The other settings of the SDK, such as the credential file and the log format, are listed in the [SDK README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#settings).
+
+## Errors
+
+Branch on the error class, not on the message text.
+
+| Error | Meaning |
+|---|---|
+| `AgentNotRegistered` | `start_run` could not resolve the agent slug to a registered agent. |
+| `GovernanceUnavailable` | The backend did not open the run or could not be reached, it issued no constraint manifest, or governed egress could not be set up. Do not proceed. A credential the server refuses, a licence refusal, a server error and no answer raise this error, not `AgentNotRegistered`. |
+| `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
+| `UngovernableSession` | `governed_options` or `governed_query` refused a session before it started: its options or settings would run Claude Code without the Watchlight gate. `watch_messages` raises it for a run whose session was not built with `governed_options`. A kind of `GovernanceUnavailable`. |
+| `GovernanceBypassDetected` | The session watcher saw a session that started without Watchlight's hooks, or a tool result for a call the gate did not decide. The session was ended and the run terminated. A kind of `GovernanceUnavailable`. |
+| `CredentialNotFound` | A configured credential could not be loaded when the plugin was built. |
+| `ValueError` | An `application_id` that is not a UUID. |
+| `TypeError` | `governed_options` was given options that are neither a `ClaudeAgentOptions` nor a dict. |
+
+All of these except `CredentialNotFound`, `ValueError` and `TypeError` are `WatchlightError`s from `watchlight_core`.
+
+A tool call the gate refuses does not raise in your code. The hook answers `deny` with a short reason, for example `Denied by Watchlight policy.` The policy's own reason is not in that answer.
+
+## Moving to Watchlight Beacon (Enterprise)
+
+The Developer Edition decides with the engine inside your process. Watchlight Beacon is the Enterprise server. Your agent and your plugin calls stay the same. You change the backend:
 
 ```python
-from claude_agent_sdk import ClaudeAgentOptions
-from watchlight_claude_agent import WatchlightClaudeAgentSDKPlugin
-from watchlight_core import InProcessClient
-
-# A Cedar policy: the research agent may execute tools. Anything not
-# permitted is denied.
-# The principal is the agent's id, Agent::"<agent uuid>"; `principal.name` is
-# its registered name (under InProcessClient, the slug it was started with).
-POLICIES = [
-    {"name": "tools",
-     "code": 'permit(principal is Agent, action == Action::"execute", resource) when { principal.name == "research-agent" };'},
-]
-
-plugin = WatchlightClaudeAgentSDKPlugin(governance=InProcessClient(POLICIES))
-
-async def run_agent(question: str):
-    async with await plugin.start_run("research-agent") as handle:
-        # Every tool call and sub-agent launch now goes through Watchlight.
-        async for message in plugin.governed_query(
-            handle, prompt=question, options=ClaudeAgentOptions()
-        ):
-            print(message)
+plugin = WatchlightClaudeAgentSDKPlugin(apdp_url="https://watchlight.your-company.example")
 ```
 
-Each tool call is authorized as action `execute` on a resource named after the tool (for example `Read`, `Bash`, `mcp__server__tool`).
+The plugin credential comes from your secret store or the environment, never from source code. What changes when you move (configuration, identity, agent ids, lineage and the features the Developer Edition refuses) is described once, in the SDK README: [Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).
+
+## Running a session
 
 ### Your own tools
 
@@ -97,36 +163,23 @@ options = ClaudeAgentOptions(
 
 Pass these options to `plugin.governed_query(handle, prompt=..., options=options)`. Each call is authorized as action `execute` on resource `mcp__orders__lookup_order`, so a policy names that resource. The same holds for a stdio or HTTP MCP server. A host tool that is not served through MCP is not classified and is refused (`unclassified_tool`).
 
+### Sub-agents
+
 Sub-agents must be registered Watchlight agents (the `subagent_type` of the `Task` call is resolved to a registered agent). Their requested scope comes from `default_subagent_scope=` (or `WATCHLIGHT_DEFAULT_SUBAGENT_SCOPE`); when that is empty the sub-agent starts with no tools and its first tool call is denied.
 
 ### Attributing runs to an AI application
 
-Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightClaudeAgentSDKPlugin(...)`, or per run to `start_run(...)`, or set `WATCHLIGHT_APPLICATION_ID` in the environment — an explicit argument wins over the env var. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; wl-apdp refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
+Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightClaudeAgentSDKPlugin(...)`, or per run to `start_run(...)`, or set `WATCHLIGHT_APPLICATION_ID` in the environment — an explicit argument wins over the env var. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; the server refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
 
-## Two backends, same code
+## Learn more
 
-|  | Backend | Runs |
-|---|---|---|
-| **Developer Edition** | `InProcessClient` | The compiled engine, **in-process** — no server, no network |
-| **Enterprise** | `ApdpClient` | The governed control plane — signed lineage, drift detection, fleet-wide governance |
-
-Moving from local to production means dropping `governance=` and pointing the plugin at the control plane:
-
-```python
-plugin = WatchlightClaudeAgentSDKPlugin("https://apdp.your-company.example")
-# The credential is loaded from the environment or your credential provider
-# (for example WATCHLIGHT_CREDENTIAL_FILE); never put a key in source.
-```
-
-With no `apdp_api_key=` and no `governance=` backend, the plugin loads the default Watchlight credential (`Credential.from_default()`): AWS Secrets Manager when `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` is set, then `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, then the credential file (`WATCHLIGHT_CREDENTIAL_FILE`, else `/etc/watchlight/plugin.cred`). A credential that is present but cannot be loaded (a malformed token, or a corrupt or unreadable credential file, including one at the default path) raises `CredentialNotFound` when the plugin is built, before any request; it never falls back to no credential. Only when no credential source exists at all does the plugin send no credential, and the server refuses the run. Never put a key in source.
-
-A run is refused with `AgentNotRegistered` only when the agent is not registered. When wl-apdp refuses the credential, refuses the request for its licence, or cannot be reached, `start_run` raises `GovernanceUnavailable` instead, so the reason is not mistaken for a missing agent.
-
-## Links
-
-- Documentation: https://docs.watchlight.ai/de
-- Website: https://watchlight.ai
+- **Documentation:** https://docs.watchlight.ai/de
+- **Developer Edition** and **Enterprise:** https://watchlight.ai
 
 ## License
 
-Apache-2.0
+Apache-2.0.
+
+## Trademarks
+
+This is an independent integration built by Watchlight AI. It is not affiliated with, endorsed by or sponsored by Anthropic. Claude, Claude Code, the Claude Agent SDK and other product names in this README belong to their respective owners. They are used only to describe compatibility.

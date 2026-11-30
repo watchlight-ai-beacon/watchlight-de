@@ -54,8 +54,10 @@ dependencies = [
 # Floor 0.2.140: governed_options passes a `can_use_tool` callback,
 # which releases before 0.2.140 refuse with a plain string prompt. Those
 # earlier than 0.2.121 also pass `resume` to the Claude CLI unvalidated, so
-# a value starting with `-` injects CLI flags (CVE-2026-96620). Floors are
-# audited in CI.
+# a value starting with `-` injects CLI flags (CVE-2026-96620). CI runs the
+# tests on the version in the hash-pinned lock (ci/plugins.txt), not on this
+# floor; the publish workflow checks that the watchlight-agent-sdk floor is
+# on PyPI.
 claude = ["claude-agent-sdk>=0.2.140"]
 # The tests drive the real Claude Code CLI that claude-agent-sdk bundles,
 # so dev installs it too.
