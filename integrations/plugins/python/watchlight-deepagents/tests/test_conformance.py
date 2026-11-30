@@ -5,6 +5,7 @@ set) via ``watchlight_core_testing.assert_canonical_event``."""
 
 from __future__ import annotations
 
+from watchlight_core import _wire
 from watchlight_core_testing import assert_canonical_event
 
 from conftest import (
@@ -51,12 +52,11 @@ async def test_all_emitted_events_are_canonical(plugin, mock_apdp):
     assert "api_request_observed" in seen_types
     assert "tool_call_observed" in seen_types
     assert "execution_started" in seen_types
-    # The plugin no longer emits ``agent_spawn_observed``. Spawn
-    # attestation is SERVER-emitted by wl-apdp's ``spawn_handler`` (the
-    # class is rejected at ``/v1/events`` ingest). The ``task`` sub-agent
-    # spawn now surfaces on the wire only as the child's own
+    # The plugin emits no spawn event: the server records the spawn, and
+    # rejects a spawn event sent by a plugin. The ``task`` sub-agent
+    # spawn surfaces on the wire only as the child's own
     # ``execution_started`` (already asserted above).
-    assert "agent_spawn_observed" not in seen_types
+    assert _wire.EVENT_SPAWN_OBSERVED not in seen_types
     assert "policy_decision_made" not in seen_types
 
 

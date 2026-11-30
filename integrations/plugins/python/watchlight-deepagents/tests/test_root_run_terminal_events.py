@@ -2,9 +2,8 @@
 
 A governed run closes under its OWN handle: ``execution_completed`` (or
 ``execution_failed``) for the run's execution, under the run's own
-agent, published with the run's own ``sst_`` credential, before the hook
-returns. Before the fix the live deepagents lane had 9 root runs and 0
-terminal events:
+agent, published with the run's own credential, before the hook
+returns. Two cases used to record no terminal event:
 
 * on a real ``deepagents`` graph the run token ``abefore_agent`` returned
   was dropped (no middleware declared the state key), so ``aafter_agent``
@@ -303,7 +302,7 @@ async def test_a_real_graph_run_records_the_root_completion(plugin, mock_apdp):
     assert [(e["event_type"], e["agent_id"]) for e, _ in terminals] == [
         ("execution_completed", ROOT_UUID)
     ]
-    assert terminals[0][1] is not None  # rode the run's own sst_
+    assert terminals[0][1] is not None  # rode the run's own credential
 
 
 async def test_a_real_graph_run_that_raises_records_the_root_failure(plugin, mock_apdp):

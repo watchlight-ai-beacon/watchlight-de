@@ -438,7 +438,7 @@ def test_an_async_handler_raise_would_not_stop_a_tool():
     assert RAN == ["inner_danger"]
 
 
-# ─── Review follow-ups ───────────────────────────────────────────────
+# ─── Further cases ───────────────────────────────────────────────────
 
 
 async def test_a_refusal_that_cannot_be_recorded_still_stands_and_is_counted(

@@ -138,7 +138,7 @@ async def test_a_sub_agent_calls_only_its_granted_tools(tmp_path):
         # The grant names the tool in the namespace the call's resource uses
         # (``deepagents://tool/<name>``, as the plugin's README and example
         # do): the in-process engine checks the grant against the call's
-        # action and resource, as wl-apdp does, so a bare tool name would
+        # action and resource, as the server does, so a bare tool name would
         # match nothing there.
         subagent_scopes={
             "researcher": {"allowed_tools": ["deepagents://tool/search_web"], "max_depth": 0}

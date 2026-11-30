@@ -1,5 +1,5 @@
-"""The fail-closed matrix (proposal §5): missing config, unregistered
-agent, APDP unreachable, no-handle tool call, and the synchronous
+"""The fail-closed matrix: missing config, unregistered
+agent, server unreachable, no-handle tool call, and the synchronous
 invocation path all refuse rather than run ungoverned."""
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ async def test_start_run_unregistered_agent_refuses(plugin, mock_apdp):
         await mw.abefore_agent({}, runtime=None)
 
 
-async def test_apdp_unreachable_at_start_refuses(plugin, mock_apdp):
+async def test_server_unreachable_at_start_refuses(plugin, mock_apdp):
     async def _no_session(*a, **k):
         return None
 

@@ -76,7 +76,7 @@ async def test_synthetic_tool_stamps_intent_on_active_handle(mock_apdp):
     assert handle.declared_intent_objective == "summarize the Q3 filings"
 
 
-# ─── Typed intent (wl-apdp requires objective AND category) ──────────
+# ─── Typed intent (the server requires objective AND category) ───────
 
 
 async def _greenfield(mock_apdp):
@@ -107,7 +107,7 @@ async def test_declare_without_a_valid_category_is_rejected_and_sends_no_intent(
     result = mw.tools[0].func(objective="summarize the Q3 filings", category="filings")
     assert result.get("status") == "rejected"
     await _call_tool(mw, state)
-    # wl-apdp answers a category-less intent with 422: none is sent.
+    # The server refuses a category-less intent: none is sent.
     assert mock_apdp.authorize_calls[-1]["intent"] is None
 
 
