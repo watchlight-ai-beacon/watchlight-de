@@ -6,7 +6,7 @@ framework plugin. Provides:
   - :class:`MockApdpClient` — drop-in replacement for
     :class:`watchlight_core.ApdpClient` that returns canned
     Allow / Deny / needs_approval responses. Lets plugin tests
-    run without a live APDP server.
+    run without a live server.
   - :func:`capture_events` — async context manager that intercepts
     every event published via the mock client's
     ``publish_events`` and records them for later assertion.
@@ -71,7 +71,7 @@ __all__ = [
 ]
 
 
-# ─── Canned-response APDP client ──────────────────────────────────────
+# ─── Canned-response client ───────────────────────────────────────────
 
 
 class MockApdpClient:
@@ -99,7 +99,7 @@ class MockApdpClient:
         bound to (``None``: bound to no agent, like a tenant plugin
         credential). ``create_session()`` with no agent opens the run as
         it, or raises :class:`~watchlight_core.CredentialBindsNoAgent`;
-        a named agent that differs is refused (``None``), as wl-apdp
+        a named agent that differs is refused (``None``), as the server
         refuses it.
       - ``subagent_label_map``: ``Dict[str, str]`` label → agent UUID, the
         tenant's label mapping. A spawn by ``child_label`` alone runs as
@@ -157,34 +157,34 @@ class MockApdpClient:
         # Like ``ApdpClient``, the mock keeps each run's stand-in
         # credentials in its own run table (RunRef -> record); handles
         # hold only the RunRef. ``token_for(run)`` reads one back for
-        # assertions. The ``sst_``-shaped value is a stand-in, unique per
-        # run.
+        # assertions. The value is a stand-in shaped like a run
+        # credential, unique per run.
         self.session_token_prefix: str = "sst_mock"
         self._runs: Dict[str, Dict[str, Any]] = {}
         self._kill_subs = KillSubscriptions()
         # Proxy (egress) tokens, off by default like a deployment without
-        # wl-proxy. Set a prefix to have ``create_session`` return a
+        # the Watchlight proxy. Set a prefix to have ``create_session`` return a
         # ``proxy_token`` and every approved spawn its own
         # ``child_proxy_token``, each unique to its session.
         self.proxy_token_prefix: Optional[str] = None
         self._closed_sessions: List[str] = []
         self._terminated_sessions: List[tuple] = []  # [(session_id, reason)]
         # Recording for the sub-agent governance invariant — tests can
-        # assert which principal each authorize() call was made under
-        # to catch the "sub-agent's tool call authorized against the
-        # root's principal" privilege-escalation bug.
+        # assert which principal each authorize() call was made under,
+        # so a sub-agent's tool call is shown to be authorized under the
+        # sub-agent's own principal.
         # Each entry: {"principal": str, "action": str, "resource": str}.
         self.authorize_calls: List[Dict[str, Any]] = []
-        # Record every ``POST /v1/spawn_subagent`` body so tests
+        # Record every spawn request body so tests
         # can assert the wire shape of the requested scope and the
         # parent identity. Each entry is the dict the SDK sent on the
-        # wire (canonical snake_case form). ``spawn_response`` is the
-        # canned response — tests override to inject 403 / 404 /
-        # custom granted_scope by raising the matching typed
-        # exception or returning a tailored dict.
+        # wire (canonical snake_case form). Tests set
+        # ``spawn_error_override`` to raise a typed refusal, or
+        # ``spawn_response_override`` to return a tailored response
+        # (a custom granted_scope, say).
         self.spawn_subagent_calls: List[Dict[str, Any]] = []
-        # Execution-lineage integrity — the PARENT `sst_` token the
-        # SDK attached to each spawn call (parallel to spawn_subagent_calls).
+        # Execution-lineage integrity — the PARENT run's stand-in
+        # credential for each spawn call (parallel to spawn_subagent_calls).
         self.spawn_subagent_tokens: List[Optional[str]] = []
         self.spawn_response_override: Optional[Dict[str, Any]] = None
         self.spawn_error_override: Optional[Exception] = None
@@ -361,7 +361,7 @@ class MockApdpClient:
         application_id: Optional[str] = None,
         declared_root: Optional[Sequence[str]] = None,
     ) -> Optional[SessionInfo]:
-        # The credential-bound root, as wl-apdp decides it: no agent named
+        # The credential-bound root, as the server decides it: no agent named
         # runs as the credential's agent; a credential bound to none is a
         # typed refusal; a named agent the credential does not match is
         # refused (opaquely: ``None``, as ``ApdpClient`` reports it).
@@ -384,7 +384,7 @@ class MockApdpClient:
         # Execution-lineage integrity. Surface a per-run
         # ``session_token`` and the server-minted canonical
         # ``execution_id`` so handles built through the mock carry the
-        # run credential the SDK attaches on ``POST /v1/events``.
+        # run credential the SDK attaches when it publishes events.
         #
         # ``application_id`` is accepted with the same signature
         # as ``ApdpClient.create_session`` — a plugin that forwards it
@@ -603,7 +603,7 @@ class MockApdpClient:
         parent: RunRef,
         request: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Stub for the ``POST /v1/spawn_subagent`` round-trip.
+        """Stub for the sub-agent spawn round-trip.
 
         Execution-lineage integrity. ``parent`` names the PARENT run; the
         stand-in credential the mock holds for it is recorded on
@@ -616,7 +616,7 @@ class MockApdpClient:
 
         Records ``request_body`` into ``spawn_subagent_calls`` so tests
         can assert the wire shape. Returns ``spawn_response_override``
-        if set; otherwise mints a default 200-OK response that mirrors
+        if set; otherwise mints a default approval that mirrors
         the stub's pass-through semantics (granted_scope ==
         requested_scope; fresh ``child_run_handle_id``).
 
@@ -624,8 +624,8 @@ class MockApdpClient:
         ``spawn_error_override`` to a
         :class:`watchlight_core.errors.ScopeAttenuationDenied` /
         :class:`RunHandleInvalidated` instance — the mock raises it
-        verbatim. This mirrors how the production client surfaces the
-        wire-level 403 / 404 as a typed exception.
+        verbatim. This mirrors how the production client surfaces a
+        refused spawn as a typed exception.
         """
         # Record the call BEFORE side effects so tests asserting on
         # the body can run their assertions even when the mock raises.
@@ -636,9 +636,9 @@ class MockApdpClient:
         if self.spawn_error_override is not None:
             raise self.spawn_error_override
 
-        # Mirror wl-apdp: a spawn without the child's intent is refused.
-        # The SDK refuses it locally first; this catches
-        # a caller that bypassed the SDK's request builder.
+        # Like the server: a spawn without the child's intent is refused.
+        # The SDK refuses it locally first; this covers
+        # a caller that did not use the SDK's request builder.
         child_intent = request_body.get("child_intent")
         if not isinstance(child_intent, dict):
             from watchlight_core.errors import ScopeAttenuationDenied
@@ -649,7 +649,7 @@ class MockApdpClient:
                 reason_code="CHILD_INTENT_REQUIRED",
             )
 
-        # Mirror wl-apdp: the requested intents are empty or exactly the
+        # Like the server: the requested intents are empty or exactly the
         # declared category.
         requested_intents = list(
             (request_body.get("requested_scope") or {}).get("allowed_intents") or []
@@ -666,7 +666,7 @@ class MockApdpClient:
         if self.spawn_response_override is not None:
             return self._register_child(dict(self.spawn_response_override), request_body)
 
-        # Default 200-OK pass-through — granted_scope equals
+        # Default approval, pass-through — granted_scope equals
         # requested_scope; deadline omitted (the SDK tolerates None);
         # depth is 0.
         requested = request_body.get("requested_scope") or {}
@@ -676,7 +676,7 @@ class MockApdpClient:
                 dict(r) if isinstance(r, dict) else {"matcher": str(r)}
                 for r in (requested.get("allowed_resources") or [])
             ],
-            # wl-apdp grants exactly the derived category.
+            # The server grants exactly the derived category.
             "allowed_intents": [child_intent.get("category")],
             "max_depth": int(requested.get("max_depth") or 0),
             "time_budget_seconds": int(
@@ -690,17 +690,17 @@ class MockApdpClient:
         if parent_handle is not None:
             granted["parent_run_handle_id"] = parent_handle
         # Execution-lineage integrity. Echo the child's
-        # execution ids and mint a per-child ``sst_``-shaped token so the
+        # execution ids and mint a per-child stand-in run credential so the
         # child handle presents its own run credential on emission.
         child_handle_id = str(uuid.uuid4())
         child_exec = request_body.get("child_execution_id") or f"exec_{uuid.uuid4()}"
         root_exec = request_body.get("root_execution_id")
-        # Execution-lineage integrity. Mirror the real
-        # server: the child session id is the SERVER-derived
-        # ``ses_<child-run-handle>`` and is the SINGLE value the credential
-        # ``sid`` and the child's ``envelope.session_id`` share.
+        # Execution-lineage integrity. Like the real server, the child
+        # session id is derived from the child run handle
+        # (``ses_<child-run-handle>``), and the response carries that one
+        # value as ``child_session_id``.
         child_session_id = f"ses_{child_handle_id}"
-        # Who the child runs as, as wl-apdp decides it: the named agent;
+        # Who the child runs as, as the server decides it: the named agent;
         # else the agent its label is mapped to; else its parent's agent.
         label = request_body.get("child_label")
         if request_body.get("child_agent_id"):
@@ -721,7 +721,7 @@ class MockApdpClient:
             "root_execution_id": root_exec,
             "child_session_id": child_session_id,
             "child_session_token": f"{self.session_token_prefix}_child_{child_handle_id}",
-            # What wl-apdp returns for a validated derivation. The stand-in
+            # What the server returns for a validated derivation. The stand-in
             # does not check the category against a parent bound.
             "derived_intent": {
                 "intent_category": child_intent.get("category"),
@@ -1151,15 +1151,13 @@ def assert_payload_matches_schema(event: Dict[str, Any]) -> None:
     This is the check that pins the SERVER contract. It covers two
     distinct failure modes, and BOTH are failures.
 
-    **The payload does not deserialize.** wl-apdp's
-    ``POST /v1/events`` dispatches on the envelope's ``event_type`` and
-    decodes the payload as that type's struct, failing closed on a
-    mismatch (``422 Failed to deserialize the JSON body into the target
-    type: data did not match any variant of untagged enum
-    IngestExecutionEventsRequest``). One malformed event rejects the
-    WHOLE batch, and because lineage publish failures are fail-open by
-    design, the run just disappears from the execution-lineage view with
-    nothing surfaced to the operator. Typical violations:
+    **The payload does not deserialize.** The server reads the
+    envelope's ``event_type`` and decodes the payload as that type's
+    struct, refusing a payload that does not match. One malformed event
+    rejects the WHOLE batch it was published in. Publishing events never
+    blocks a run, so the run goes on, its events are missing from the
+    execution-lineage view, and nothing is surfaced to the operator.
+    Typical violations:
 
     * ``{"principal": {"agent_id": ...}}`` or
       ``{"principal": {"principal": "Agent::\\"...\\""}}`` instead of the
@@ -1168,16 +1166,12 @@ def assert_payload_matches_schema(event: Dict[str, Any]) -> None:
       ``ResourceRef`` (``resource_type`` + ``identifier``
       [+ ``endpoint``]).
 
-    **The payload carries a key the struct does not model.** Rust's
-    payload structs do NOT set ``deny_unknown_fields``, so this one is
-    not rejected at all: serde accepts the event and drops the key on
-    the floor. That is worse than a rejection, not better — nothing
+    **The payload carries a key the struct does not model.** The server
+    does not reject an unknown payload key: it accepts the event and
+    drops the key. That is worse than a rejection, not better — nothing
     surfaces anywhere, and a consumer written against the key reads
-    nothing forever. That happened once: two plugins put ``depth``
-    and ``spawned_by_agent_id`` on an ``execution_completed`` payload,
-    the dashboard timeline composed "depth N, spawned by Y" from them,
-    and neither value ever existed. Silent data loss on an audit record
-    is not the lesser bug, so this raises rather than warns.
+    nothing forever. Silent data loss on an audit record is not the
+    lesser failure, so this raises rather than warns.
 
     Either way the emitter is the only place this can be caught, and it
     has to be caught loudly.
