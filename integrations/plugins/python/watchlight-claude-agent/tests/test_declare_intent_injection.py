@@ -13,15 +13,14 @@ Five load-bearing tests:
    run-handle's ``_intent_provenance`` flips to ``DECLARED`` and the
    stored objective matches the (truncated) input.
 4. ``synthetic_tool_call_bypasses_authorize`` — the interceptor MUST
-   NOT round-trip to APDP ``/authorize`` when it handles a synthetic
+   NOT send an authorize request when it handles a synthetic
    tool capture (the intentional authorization carve-out).
 5. ``subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate``
    — load-bearing integration: after the synthetic tool fires, the
    next ``authorize_action()`` call auto-injects
-   ``intent={"objective": "<stored>"}`` into the APDP request body —
-   the exact wire shape ``compute_execution_intent_projection`` treats
-   as ``provenance: "declared"``, which clears the greenfield-Custodial
-   Cedar gate that forbids privileged actions unless intent was declared.
+   ``intent={"objective": "<stored>"}`` into the authorize request
+   body, which is how a declared intent is sent. The governance client
+   is mocked: the test pins the request, not the decision.
 
 Test #5 is the intent-enforcement gate-closure proof for the Claude
 Agent SDK (Python) lane.
@@ -65,7 +64,7 @@ def _build_plugin(
         tenant_id="tenant-test",
         intent_enforcement_mode=intent_enforcement_mode,
     )
-    # Mock the APDP transport so the test never hits the network and we
+    # Mock the governance client so the test never hits the network and we
     # can assert call-counts + request bodies precisely.
     plugin.apdp.resolve_agent = AsyncMock(  # type: ignore[method-assign]
         return_value={"id": "agent-uuid-test"}
@@ -129,7 +128,7 @@ def test_greenfield_mode_injects_synthetic_tool_at_construction():
     # load-bearing parameter shape is preserved through the plugin's
     # injection surface.
     assert "objective" in tools[0]["parameters"]["required"]
-    # wl-apdp's intent requires a category too.
+    # The server requires a category too.
     assert "category" in tools[0]["parameters"]["required"]
     assert tools[0]["parameters"]["additionalProperties"] is False
 
@@ -277,10 +276,10 @@ async def test_synthetic_tool_call_bypasses_authorize(
     greenfield_plugin_and_handle,
 ):
     """Test 4 — authorization carve-out: the synthetic tool MUST NOT
-    round-trip to APDP ``/authorize``.
+    send an authorize request.
 
     Calling ``intercept_tool_call`` on a synthetic capture mutates
-    handle state in-process WITHOUT calling ``plugin.apdp.authorize``.
+    handle state in-process WITHOUT calling the client's ``authorize``.
     The Cedar gate would forbid the call before the agent could declare;
     the bypass is the load-bearing escape valve.
 
@@ -337,8 +336,9 @@ async def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_
     """Test 5 — LOAD-BEARING INTEGRATION TEST for the intent-enforcement
     gate.
 
-    End-to-end proof that the synthetic-tool path closes the
-    intent-enforcement Cedar gate for the Claude Agent SDK (Python) lane:
+    The synthetic-tool path from declaration to the next authorize
+    request, for the Claude Agent SDK (Python) lane, against a mocked
+    governance client:
 
     1. Agent calls ``watchlight.declare_intent({"objective": "audit Q3"})``
        through the SDK's PreToolUse hook.
@@ -346,15 +346,13 @@ async def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_
        mutates handle state to provenance=Declared, NO authorize call.
     3. Agent's next privileged call goes through the customer's normal
        loop: ``await handle.authorize_action("read", "Document::ledger")``.
-    4. The wire shape APDP receives includes
-       ``intent={"objective": "audit Q3 invoices"}`` — the exact field
-       ``compute_execution_intent_projection`` reads to stamp
-       ``provenance: "declared"`` on the evaluation context.
-    5. That projection clears the greenfield-Custodial Cedar gate that
-       forbids privileged actions unless intent was declared, and the
-       action is Allowed.
+    4. The authorize request carries
+       ``intent={"objective": "audit Q3 invoices", ...}`` — the field
+       a declared intent is sent in.
+    5. The mocked client answers Allow. The decision is not under test
+       here.
 
-    This test pins the wire shape APDP receives so a regression to the
+    This test pins the authorize request so a regression to the
     auto-inject path or to the synthetic-tool mutator surface fails CI
     loudly.
     """
@@ -372,19 +370,18 @@ async def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_
     # Step 3 — agent's next privileged call.
     await handle.authorize_action("read", "Document::ledger")
 
-    # Step 4 — verify the wire shape APDP saw the declared intent.
+    # Step 4 — verify the authorize request carried the declared intent.
     plugin.apdp.authorize.assert_called_once()
     call_kwargs = plugin.apdp.authorize.call_args.kwargs
     assert call_kwargs["intent"] == {
         "objective": "audit Q3 invoices",
         "category": "data_analysis",
     }
-    # Cedar context projection's load-bearing input — the field name
-    # the intent-enforcement projection treats as Declared.
+    # The field that carries the declared objective.
     assert call_kwargs["intent"]["objective"] == "audit Q3 invoices"
 
 
-# ─── Typed intent (wl-apdp requires objective AND category) ──────────
+# ─── Typed intent (the server requires objective AND category) ───────
 
 
 @pytest.mark.asyncio
@@ -404,5 +401,5 @@ async def test_declare_without_a_valid_category_is_rejected_and_sends_no_intent(
     assert response["status"] == "rejected"
     assert handle.declared_intent_provenance is None
     await handle.authorize_action("read", "Document::ledger")
-    # wl-apdp answers a category-less intent with 422: none is sent.
+    # An intent without a category is not sent.
     assert plugin.apdp.authorize.call_args.kwargs["intent"] is None

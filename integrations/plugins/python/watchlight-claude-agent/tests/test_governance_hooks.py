@@ -297,7 +297,7 @@ class TestEveryToolGate:
         plugin, apdp = _plugin()
 
         async def boom(*a, **k):
-            raise RuntimeError("APDP unreachable")
+            raise RuntimeError("server unreachable")
 
         apdp.authorize = boom  # type: ignore[method-assign]
         root = await _root(plugin)

@@ -67,9 +67,9 @@ async def test_authorize_action_fires_kill_signal_on_quarantine() -> None:
 
 
 @pytest.mark.asyncio
-async def test_short_circuit_re_fires_kill_signal_and_no_apdp_round_trip() -> None:
+async def test_short_circuit_re_fires_kill_signal_and_no_server_round_trip() -> None:
     """After the first quarantine raise, subsequent calls short-circuit
-    AND re-fire the kill signal AND do not round-trip to wl-apdp.
+    AND re-fire the kill signal AND do not round-trip to the server.
     Load-bearing for the "no round-trip after quarantine" conformance
     invariant.
     """
@@ -93,5 +93,5 @@ async def test_short_circuit_re_fires_kill_signal_and_no_apdp_round_trip() -> No
         await asyncio.sleep(0)
 
     assert len(registry.cancel_calls) == 4
-    # Invariant: no wl-apdp round-trip after first quarantine.
+    # Invariant: no server round-trip after first quarantine.
     assert len(plugin.apdp.authorize_calls) == 1
