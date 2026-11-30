@@ -1153,11 +1153,9 @@ def assert_payload_matches_schema(event: Dict[str, Any]) -> None:
 
     **The payload does not deserialize.** The server reads the
     envelope's ``event_type`` and decodes the payload as that type's
-    struct, refusing a payload that does not match. One malformed event
-    rejects the WHOLE batch it was published in. Publishing events never
-    blocks a run, so the run goes on, its events are missing from the
-    execution-lineage view, and nothing is surfaced to the operator.
-    Typical violations:
+    struct. If an event does not match the event schema, the server
+    rejects it. A failed report never stops the run, so the emitter's
+    own tests are where this is caught. Typical violations:
 
     * ``{"principal": {"agent_id": ...}}`` or
       ``{"principal": {"principal": "Agent::\\"...\\""}}`` instead of the
@@ -1166,12 +1164,9 @@ def assert_payload_matches_schema(event: Dict[str, Any]) -> None:
       ``ResourceRef`` (``resource_type`` + ``identifier``
       [+ ``endpoint``]).
 
-    **The payload carries a key the struct does not model.** The server
-    does not reject an unknown payload key: it accepts the event and
-    drops the key. That is worse than a rejection, not better — nothing
-    surfaces anywhere, and a consumer written against the key reads
-    nothing forever. Silent data loss on an audit record is not the
-    lesser failure, so this raises rather than warns.
+    **The payload carries a key the struct does not model.** An unknown
+    payload key is not recorded, and a consumer written against the key
+    reads nothing, so this raises rather than warns.
 
     Either way the emitter is the only place this can be caught, and it
     has to be caught loudly.
@@ -1187,19 +1182,17 @@ def assert_payload_matches_schema(event: Dict[str, Any]) -> None:
     except PayloadSchemaError as exc:
         raise ConformanceFailure(
             16,
-            f"event_type {event_type!r} payload does not match the canonical "
-            f"struct the server decodes it as — the server would reject "
-            f"the WHOLE batch and the run would never appear in "
-            f"lineage: {exc}",
+            f"event_type {event_type!r} payload does not match the event "
+            f"schema, and the server rejects an event that does not match "
+            f"it: {exc}",
         ) from exc
     dropped = unknown_payload_keys(event_type, payload)
     if dropped:
         raise ConformanceFailure(
             16,
             f"event_type {event_type!r} payload carries key(s) the server "
-            f"does not model: {', '.join(dropped)}. The server DROPS them "
-            f"silently — the values never reach lineage and any consumer "
-            f"reading them sees nothing. Add the field to the canonical "
+            f"does not model: {', '.join(dropped)}. They are not "
+            f"recorded. Add the field to the canonical "
             f"struct in the server's event schema (and its mirror in "
             f"watchlight_core.events_schema), emit the fact on the canonical "
             f"field that already models it, or move it under the envelope's "

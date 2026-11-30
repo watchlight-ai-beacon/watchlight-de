@@ -398,16 +398,13 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "every event's payload MUST deserialize into the canonical "
         "payload struct its event_type selects (the pydantic mirror in "
         "watchlight_core.events_schema, lockstep with "
-        "the server's event schema). The server dispatches "
-        "on event_type and fails closed on a mismatch, "
-        "REJECTING THE WHOLE BATCH, so "
-        "one malformed event erases a whole run from lineage. Publishing "
-        "events must never block a run, so "
-        "nothing surfaces to the operator: the emitter is the only place "
-        "this can be caught. Covers the typed sub-structs (PrincipalRef "
+        "the server's event schema). The server rejects an event that "
+        "does not match the event schema. A failed report never stops "
+        "the run, so the emitter is the place to catch this. "
+        "Covers the typed sub-structs (PrincipalRef "
         "needs principal_type + id, ResourceRef needs resource_type + "
-        "identifier) and unknown payload keys the server would silently "
-        "drop. Enforced inside assert_canonical_event so every plugin "
+        "identifier) and unknown payload keys, which are not "
+        "recorded. Enforced inside assert_canonical_event so every plugin "
         "gets it from one check rather than a per-plugin copy.",
     ),
     (
@@ -1323,7 +1320,7 @@ async def _run_synthetic_lifecycle(
     # Use canonical UUIDs so the plugins that override
     # ``spawn_subagent`` (LangGraph, Pydantic AI) can pass
     # through the strict-UUID validation in
-    # :meth:`BaseRunHandle._perform_spawn_apdp_roundtrip`. A slug-style
+    # the SDK's spawn round-trip. A slug-style
     # id is rejected by ``UUID()``, the spawn step is then skipped, and
     # the invariants that need a sub-agent pass vacuously. With real
     # UUIDs the spawn succeeds end-to-end against the double.
@@ -1570,7 +1567,7 @@ def _assert_subagent_lineage_continuity(
     # still emits, carrying ``parent_execution_id`` (the direct spawner)
     # and ``root_execution_id``. Both sources are unioned; the
     # spawn-event path stays so a stream that still carries one
-    # (replay of historical audit rows) is checked too.
+    # (replay of historical audit records) is checked too.
     spawn_set: set[Tuple[str, str]] = set()
     for ev in events:
         etype = ev.get("event_type")
