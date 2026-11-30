@@ -57,6 +57,15 @@ _CHILD_UUID = "11111111-1111-4111-8111-bbbbbbbbbbbb"
 _EXPECTED_PAYLOAD_KEYS = {"duration_ms", "actions_taken", "actions_denied"}
 
 
+@pytest.fixture(autouse=True)
+def _no_instrumentation_left_installed():
+    """The Pydantic AI plugin allows one instrumenting plugin per process;
+    each test builds its own, so the previous one is released."""
+    WatchlightPydanticAIPlugin.uninstall_instrumentation()
+    yield
+    WatchlightPydanticAIPlugin.uninstall_instrumentation()
+
+
 def _make_plugin(cls: Any) -> Any:
     plugin = cls(apdp_url="http://localhost")
     plugin.apdp = MockApdpClient()

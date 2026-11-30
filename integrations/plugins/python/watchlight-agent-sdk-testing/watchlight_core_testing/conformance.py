@@ -2118,6 +2118,24 @@ async def check_handle_short_circuits_after_quarantine(plugin: Any) -> None:
 # ─── Public runner ────────────────────────────────────────────────────
 
 
+def _build_plugin(plugin_cls: type) -> Any:
+    """Build a plugin instance for one part of the run.
+
+    A plugin that instruments its framework for the whole process allows
+    one instrumenting instance at a time and exposes
+    ``uninstall_instrumentation()`` to release it. The runner builds
+    several instances in turn, so it releases the instrumentation before
+    each one; the instance built last is the one left installed.
+
+    Uses ``http://localhost`` so the client's channel-safety check accepts
+    the URL. The runner never opens a connection.
+    """
+    release = getattr(plugin_cls, "uninstall_instrumentation", None)
+    if callable(release):
+        release()
+    return plugin_cls(apdp_url="http://localhost")
+
+
 async def check_required_hosted_tool_plugin(module_name: str) -> str:
     """Invariant #19 for one plugin in :data:`HOSTED_TOOL_PLUGINS_REQUIRED`,
     without the rest of the suite (some required plugins never call
@@ -2152,7 +2170,7 @@ async def check_required_hosted_tool_plugin(module_name: str) -> str:
     if getattr(plugin_cls, SUPPORTS_HOSTED_TOOLS_ATTR, False) is True:
         factory = getattr(plugin_cls, HOSTED_TOOL_CONFORMANCE_FACTORY, None)
         try:
-            plugin = factory() if callable(factory) else plugin_cls(apdp_url="http://localhost")
+            plugin = factory() if callable(factory) else _build_plugin(plugin_cls)
         except Exception as exc:  # noqa: BLE001 - a build error fails, never skips
             raise ConformanceFailure(
                 HOSTED_TOOLS_AUTHORIZED_INVARIANT_NUMBER,
@@ -2212,7 +2230,7 @@ async def run_conformance(
     # connection (the MockApdpClient takes over after instantiation),
     # but the constructor still validates the URL.
     try:
-        plugin = plugin_cls(apdp_url="http://localhost")
+        plugin = _build_plugin(plugin_cls)
     except Exception as exc:  # noqa: BLE001
         report.append(f"FAIL: could not instantiate plugin: {exc}")
         return False, report
@@ -2323,7 +2341,7 @@ async def run_conformance(
         # steps and complicate the round-trip count assertion that's
         # load-bearing for the short-circuit invariant.
         try:
-            inv11_plugin = plugin_cls(apdp_url="http://localhost")
+            inv11_plugin = _build_plugin(plugin_cls)
         except Exception as exc:  # noqa: BLE001
             report.append(
                 f"FAIL invariant 11: could not re-instantiate plugin for "
@@ -2471,7 +2489,7 @@ async def run_conformance(
     # with a recording model client. A plugin that does not declare it is
     # skipped (each plugin's own hosted-tool change wires its hook).
     try:
-        inv19_plugin = plugin_cls(apdp_url="http://localhost")
+        inv19_plugin = _build_plugin(plugin_cls)
         inv19 = await check_hosted_tool_gate_wired(inv19_plugin, module_name)
     except ConformanceFailure as exc:
         inv_num, reason = exc.args
