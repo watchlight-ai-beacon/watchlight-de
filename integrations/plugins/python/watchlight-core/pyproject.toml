@@ -43,7 +43,7 @@ classifiers = [
 
 # Strictly minimal. Pydantic v2 is required (events_schema mirror); the
 # floor is 2.4.0, the first v2 release without CVE-2024-3772 (a ReDoS in
-# email validation). Floors are audited in CI.
+# email validation). CI checks each floor is published.
 # Framework plugins add their own deps (langgraph, google-adk, boto3,
 # pydantic-ai, …).
 dependencies = [
