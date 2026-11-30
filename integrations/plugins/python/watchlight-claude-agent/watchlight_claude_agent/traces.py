@@ -199,9 +199,8 @@ def _build_envelope(
     # caller threads it through `translate_claude_agent_event(...,
     # root_execution_id=...)` from a sub-agent's run, every event the
     # sub-agent emits stitches into the orchestrator's tree.
-    # The server fills it in for root events (where the
-    # parent is absent), so leaving it `None` for top-level runs is
-    # safe — but explicit is better.
+    # A top-level run has no parent, so the plugin leaves it `None`
+    # there unless the caller passes one.
     if root_execution_id is not None:
         envelope["root_execution_id"] = root_execution_id
 

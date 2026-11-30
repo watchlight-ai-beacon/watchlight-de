@@ -35,9 +35,9 @@ True
 False
 ```
 
-The policy lets the research agent execute tools, so its `Read` call is allowed; no policy permits the other agent, so the same call is denied. The principal is the agent's id, `Agent::"<agent uuid>"`; `principal.name` is its registered name (under `InProcessClient`, the slug it was started with). The quickstart also appends each decision to `.watchlight/audit.jsonl` in the current directory.
+The policy lets the research agent execute tools, so its `Read` call is allowed; no policy permits the other agent, so the same call is denied. The principal is the agent's id, `Agent::"<agent uuid>"`; `principal.name` is its registered name (under `InProcessClient`, the slug it was started with). The quickstart also writes each run's start and completion events to `.watchlight/audit.jsonl` in the current directory; the completion event carries the counts of allowed and denied actions.
 
-To govern a Claude Agent SDK session, pass the handle to `governed_query`. It runs the SDK's `query()` with Watchlight's hooks, so every tool call and sub-agent launch of the session gets that decision before it runs:
+To govern a Claude Agent SDK session, pass the handle to `governed_query`. Here `plugin` is a `WatchlightClaudeAgentPlugin` built as in the quickstart, kept where this function can reach it. It runs the SDK's `query()` with Watchlight's hooks, so every tool call and sub-agent launch of the session gets that decision before it runs:
 
 ```python
 from claude_agent_sdk import ClaudeAgentOptions
@@ -116,7 +116,7 @@ Branch on the error class, not on the message text.
 | Error | Meaning |
 |---|---|
 | `AgentNotRegistered` | `start_run` could not resolve the agent slug to a registered agent. |
-| `GovernanceUnavailable` | The backend did not open the run or could not be reached, it issued no constraint manifest, or governed egress could not be set up. Do not proceed. A credential the server refuses, a licence refusal, a server error and no answer raise this error, not `AgentNotRegistered`. |
+| `GovernanceUnavailable` | The backend did not open the run or could not be reached, it issued no constraint manifest, or governed egress could not be set up. Do not proceed. A licence refusal, a server error and no answer raise this error, not `AgentNotRegistered`. So does a credential the server does not accept (401) when the agent is looked up; a lookup the server forbids (403) raises `AgentNotRegistered`. |
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
 | `UngovernableSession` | `governed_options` or `governed_query` refused a session before it started: its options or settings would run Claude Code without the Watchlight gate. `watch_messages` raises it for a run whose session was not built with `governed_options`. A kind of `GovernanceUnavailable`. |
 | `GovernanceBypassDetected` | The session watcher saw a session that started without Watchlight's hooks, or a tool result for a call the gate did not decide. The session was ended and the run terminated. A kind of `GovernanceUnavailable`. |
