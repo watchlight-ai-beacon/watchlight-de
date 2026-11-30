@@ -30,7 +30,7 @@ agent = create_governed_deep_agent(model=model, tools=[search_web, send_email], 
 result = await agent.ainvoke({"messages": [{"role": "user", "content": "Find the Q3 filings and email them."}]})
 ```
 
-Here `model` is your LangChain chat model and `search_web` and `send_email` are your own tools. The policy lets the research agent read and nothing else, so a `search_web` call runs and a `send_email` call is refused: the model gets an error message in place of the tool's result, and the tool never runs. DeepAgents runs on the async LangGraph runtime, so invoke the agent with `await`. The quickstart also appends each decision to `.watchlight/audit.jsonl` in the current directory.
+Here `model` is your LangChain chat model and `search_web` and `send_email` are your own tools. The policy lets the research agent read and nothing else, so a `search_web` call runs and a `send_email` call is refused: the model gets an error message in place of the tool's result, and the tool never runs. DeepAgents runs on the async LangGraph runtime, so invoke the agent with `await`. The quickstart also writes the run's events to `.watchlight/audit.jsonl` in the current directory: the run's start and completion, one event per model call, and one event per tool call with its decision (Allow or Deny).
 
 ## What is and is not enforced
 

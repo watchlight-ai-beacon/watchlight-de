@@ -47,8 +47,9 @@ False
 The policy lets the research agent read and nothing else, so `delete` is
 denied. The principal is the agent's id, `Agent::"<agent uuid>"`;
 `principal.name` is its registered name (under `InProcessClient`, the slug it
-was started with). The quickstart also appends each decision to
-`.watchlight/audit.jsonl` in the current directory.
+was started with). The quickstart also writes the run's start and completion
+events to `.watchlight/audit.jsonl` in the current directory; the completion
+event carries the counts of actions taken and denied.
 
 Inside the `async with` block, run your graph as usual: every tool its
 `ToolNode` runs is decided for this run.
