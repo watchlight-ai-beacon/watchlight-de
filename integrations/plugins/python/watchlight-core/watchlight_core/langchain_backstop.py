@@ -35,7 +35,9 @@ Governed context, as in the SDK gate:
 * no marker while a governed run is live in the process: an unknown class
   is refused when the call binds tools, with
   :class:`~watchlight_core.provider_sdk_gate.UnmarkedToolBindingRefused`
-  (logged and counted; the live run goes on);
+  (logged and counted, and queued for the governed run's lineage the way
+  the LangChain tool backstop queues its own refusals; the live run goes
+  on);
 * no governed run live: nothing changes.
 
 A chat model that calls its provider without reporting a start (a direct
@@ -268,7 +270,32 @@ def _model_class(frame: Any) -> Optional[type]:
     return type(model) if model is not None else None
 
 
-def _check(frame: Any, params: Any) -> None:
+def _record_unmarked(serialized: Any, kwargs: Mapping[str, Any]) -> None:
+    """Queue an unmarked refusal for lineage, the way the LangChain tool
+    backstop queues the model starts it refuses (this check runs first, so
+    the backstop never sees the start): under the governed tool body it was
+    made in, else under every governed run live now. The plugin that owns
+    the run publishes it. Never stops the refusal."""
+    try:
+        from . import langchain_tool_backstop as tool_backstop
+
+        tool_backstop._queue(
+            "model",
+            tool_backstop._tool_name(serialized, dict(kwargs)),
+            tool_backstop.tool_body_handle(),
+        )
+    except Exception:  # noqa: BLE001 - the refusal stands; the gap is logged
+        logger.warning(
+            "an unmarked model-call refusal could not be queued for lineage", exc_info=True
+        )
+
+
+def _check(
+    frame: Any,
+    params: Any,
+    serialized: Any = None,
+    kwargs: Optional[Mapping[str, Any]] = None,
+) -> None:
     marker = provider_sdk_gate._RUN.get()
     if marker is None and not provider_sdk_gate.live():
         return
@@ -277,6 +304,7 @@ def _check(frame: Any, params: Any) -> None:
         return
     if marker is None:
         if binds_tools(params):
+            _record_unmarked(serialized, kwargs or {})
             provider_sdk_gate._refuse_unmarked()
         return
     tools = binds_tools(params)
@@ -301,7 +329,7 @@ def _wrap_sync(original: Any) -> Any:
     def on_chat_model_start(
         self: Any, serialized: Any, messages: Any, *args: Any, **kwargs: Any
     ) -> Any:
-        _check(sys._getframe(1), kwargs.get("invocation_params"))
+        _check(sys._getframe(1), kwargs.get("invocation_params"), serialized, kwargs)
         return original(self, serialized, messages, *args, **kwargs)
 
     setattr(on_chat_model_start, _MARK, True)
@@ -313,7 +341,7 @@ def _wrap_async(original: Any) -> Any:
     async def on_chat_model_start(
         self: Any, serialized: Any, messages: Any, *args: Any, **kwargs: Any
     ) -> Any:
-        _check(sys._getframe(1), kwargs.get("invocation_params"))
+        _check(sys._getframe(1), kwargs.get("invocation_params"), serialized, kwargs)
         return await original(self, serialized, messages, *args, **kwargs)
 
     setattr(on_chat_model_start, _MARK, True)

@@ -28,6 +28,7 @@ pytest.importorskip("deepagents", reason="deepagents not installed")
 langchain_anthropic = pytest.importorskip("langchain_anthropic")
 
 import anthropic  # noqa: E402
+from langchain.agents.middleware import AgentMiddleware  # noqa: E402
 from langchain_core.callbacks.manager import CallbackManager  # noqa: E402
 from langchain_core.language_models.fake_chat_models import (  # noqa: E402
     GenericFakeChatModel,
@@ -213,6 +214,42 @@ async def test_an_unregistered_mcp_server_is_refused_before_it_is_sent(mock_apdp
     await _sent_anyway(agent(_plugin(mock_apdp, registered_mcp_servers={MCP_URL: "docs"})))
     assert _decisions(mock_apdp, "mcp://docs/"), "the server is decided by its registered name"
     assert listener.connections == 1
+
+
+async def test_a_hosted_capability_set_on_the_model_refuses_deep_agents_summarization(
+    mock_apdp, listener
+):
+    """Known limit: deepagents' summarization middleware sits ahead of the
+    governance middleware and calls the main model itself, outside the
+    governed model call. A hosted capability set on the model object (here
+    ``mcp_servers``) goes on that request too, so it is refused as an
+    unmarked tool binding (fail closed) and the run ends. Bind hosted tools
+    with ``tools=[...]`` instead: summarization does not send those."""
+    from langchain_core.messages import HumanMessage
+
+    mock_apdp.default_decision = "Allow"
+    model = _claude(
+        listener,
+        mcp_servers=[{"type": "url", "url": MCP_URL, "name": "docs"}],
+        betas=["mcp-client-2025-04-04"],
+        # A tiny context window, so deepagents summarizes on the first turn.
+        profile={"max_input_tokens": 50},
+    )
+    agent = create_governed_deep_agent(
+        model=model,
+        tools=[],
+        agent_slug=ROOT_SLUG,
+        plugin=_plugin(mock_apdp, registered_mcp_servers={MCP_URL: "docs"}),
+    )
+    history = [
+        HumanMessage(content="word " * 200),
+        AIMessage(content="ok " * 100),
+        HumanMessage(content="again " * 100),
+    ]
+    with pytest.raises(UnmarkedToolBindingRefused):
+        await agent.ainvoke({"messages": history})
+    assert listener.connections == 0
+    assert _decisions(mock_apdp, "mcp://") == [], "the summary call is refused, not decided"
 
 
 # ── the chat model class ─────────────────────────────────────────────
@@ -453,6 +490,168 @@ async def test_a_cancelled_run_stops_counting_as_live(plugin, mock_apdp):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not provider_sdk_gate.live()
+
+
+class _RaisingAfterModel(AgentMiddleware):
+    """Another middleware whose hook fails, outside the governance wraps."""
+
+    async def aafter_model(self, state: Any, runtime: Any) -> Any:
+        raise _Boom("after_model failed")
+
+
+class _BlockingBeforeModel(AgentMiddleware):
+    """Another middleware whose hook waits, outside the governance wraps."""
+
+    def __init__(self, entered: asyncio.Event) -> None:
+        super().__init__()
+        self.entered = entered
+
+    async def abefore_model(self, state: Any, runtime: Any) -> Any:
+        self.entered.set()
+        await asyncio.Event().wait()
+
+
+def _root_terminals(mock_apdp: Any) -> List[str]:
+    return [
+        e["event_type"]
+        for e in mock_apdp.published_events
+        if e.get("event_type") in ("execution_completed", "execution_failed")
+        and e.get("agent_id") == ROOT_UUID
+    ]
+
+
+async def test_a_recursion_limit_closes_the_run(plugin, mock_apdp):
+    """LangGraph runs no hook when the graph hits its recursion limit."""
+    from langgraph.errors import GraphRecursionError
+
+    mock_apdp.default_decision = "Allow"
+
+    @tool
+    def ping(query: str) -> str:
+        """Ping."""
+        return "pong"
+
+    calls = [{"name": "ping", "args": {"query": "q"}, "id": f"c{i}"} for i in range(50)]
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(messages=_turns(*calls)), tools=[ping], agent_slug=ROOT_SLUG, plugin=plugin
+    )
+    with pytest.raises(GraphRecursionError):
+        await agent.ainvoke(PROMPT, {"recursion_limit": 6})
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_failed"]
+
+
+async def test_another_middlewares_error_closes_the_run(plugin, mock_apdp):
+    mock_apdp.default_decision = "Allow"
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(messages=iter([AIMessage(content="done")])),
+        tools=[],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        middleware=[_RaisingAfterModel()],
+    )
+    with pytest.raises(_Boom):
+        await agent.ainvoke(PROMPT)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_failed"]
+
+
+async def test_a_cancel_in_another_middleware_closes_the_run(plugin, mock_apdp):
+    mock_apdp.default_decision = "Allow"
+    entered = asyncio.Event()
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(messages=iter([AIMessage(content="done")])),
+        tools=[],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        middleware=[_BlockingBeforeModel(entered)],
+    )
+    task = asyncio.ensure_future(agent.ainvoke(PROMPT))
+    await asyncio.wait_for(entered.wait(), 10)
+    assert provider_sdk_gate.live()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+
+
+async def test_a_sub_agent_that_fails_outside_the_wraps_is_closed(plugin, mock_apdp):
+    """The sub-agent's graph fails in another middleware's hook: its own run
+    and the root's are both closed."""
+    mock_apdp.default_decision = "Allow"
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(
+            messages=_turns(
+                {"name": "task", "args": {"description": "find", "subagent_type": "researcher"}, "id": "t1"}
+            )
+        ),
+        tools=[],
+        subagents=[
+            {
+                "name": "researcher",
+                "description": "research",
+                "system_prompt": "research",
+                "model": _ScriptedModel(messages=iter([AIMessage(content="found")])),
+                "middleware": [_RaisingAfterModel()],
+            }
+        ],
+        subagent_scopes={"researcher": {"allowed_tools": [], "max_depth": 0}},
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+    )
+    with pytest.raises(_Boom):
+        await agent.ainvoke(PROMPT)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+
+
+async def test_a_stream_the_caller_stops_reading_closes_the_run(plugin, mock_apdp):
+    mock_apdp.default_decision = "Allow"
+
+    @tool
+    def ping(query: str) -> str:
+        """Ping."""
+        return "pong"
+
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(messages=_turns({"name": "ping", "args": {"query": "q"}, "id": "c1"})),
+        tools=[ping],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+    )
+    stream = agent.astream(PROMPT)
+    while not _HANDLE_REGISTRY:  # read until the root run is open
+        await stream.__anext__()
+    assert provider_sdk_gate.live()
+    await stream.aclose()
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+
+
+async def test_an_interrupted_run_stays_open_for_its_resume(plugin, mock_apdp):
+    """A graph that pauses on an interrupt returns normally: its run is
+    paused, not ended, so it stays open (and live) for the resume."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    mock_apdp.default_decision = "Allow"
+
+    @tool
+    def ping(query: str) -> str:
+        """Ping."""
+        return "pong"
+
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(messages=_turns({"name": "ping", "args": {"query": "q"}, "id": "c1"})),
+        tools=[ping],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        interrupt_on={"ping": True},
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "t"}}
+    await agent.ainvoke(PROMPT, config)
+    assert provider_sdk_gate.live() and len(_HANDLE_REGISTRY) == 1
+    await agent.ainvoke(Command(resume={"decisions": [{"type": "approve"}]}), config)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
 
 
 async def test_a_completed_run_stops_counting_as_live(plugin, mock_apdp):

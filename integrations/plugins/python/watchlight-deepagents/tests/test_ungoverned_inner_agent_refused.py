@@ -207,8 +207,12 @@ async def test_a_raw_agent_binding_hosted_tools_is_refused_at_its_model_start(pl
     assert RAN == []
     # Outside any governed model call while the run is live, a model start
     # that binds tools is refused by the provider SDK gate's LangChain
-    # check, which runs before the tool backstop's handler.
+    # check, which runs before the tool backstop's handler. It is recorded in
+    # the run's lineage all the same, as the backstop's refusal was.
     assert [type(e) for e in SEEN] == [UnmarkedToolBindingRefused]
+    (event,) = _backstop_events(mock_apdp)
+    assert event["payload"]["response_status"] == 403
+    assert (event.get("metadata") or {}).get("decision") == "Deny"
 
 
 async def test_the_outer_call_id_reused_by_an_inner_tool_is_refused(plugin, mock_apdp):
@@ -429,8 +433,10 @@ async def test_direct_model_use_allows_a_tool_less_model_call(plugin, mock_apdp)
     await _governed(outer, plugin, mock_apdp)
     assert RAN == ["a"]
     # The call that binds tools is refused before the tool backstop sees it:
-    # outside a governed model call, while the run is live.
+    # outside a governed model call, while the run is live. Both refusals
+    # are recorded in the run's lineage.
     assert [type(e) for e in SEEN] == [UngovernedModelCall, UnmarkedToolBindingRefused]
+    assert len(_backstop_events(mock_apdp)) == 2
 
 
 def test_nothing_is_refused_with_no_governed_run_live(plugin):

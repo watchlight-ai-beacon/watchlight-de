@@ -26,9 +26,14 @@ inject child governance); use this factory whenever the agent delegates.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
-from .middleware import build_governance_middleware
+from .middleware import (
+    build_governance_middleware,
+    close_invocation,
+    end_invocation,
+    open_invocation,
+)
 from .plugin import WatchlightDeepAgentsPlugin
 from .subagents import (
     ensure_general_purpose_subagent,
@@ -117,11 +122,48 @@ def create_governed_deep_agent(
     )
 
     merged_middleware = [root_mw, *middleware]
-    return create_deep_agent(
+    graph = create_deep_agent(
         middleware=merged_middleware,
         subagents=governed_subagents,
         **create_deep_agent_kwargs,
     )
+    _close_runs_when_the_graph_raises(graph)
+    return graph
+
+
+def _close_runs_when_the_graph_raises(graph: Any) -> None:
+    """Close the runs an invocation opened when the graph exits by an
+    exception that no governance hook saw.
+
+    The governance middleware closes a run in ``after_agent``, and when an
+    exception escapes its model or tool wrap. A graph can also end
+    elsewhere: a recursion limit, an exception from another middleware's
+    hook, a cancel while another middleware runs. LangGraph runs no hook
+    then, so without this the root stayed open, and stayed counted as a
+    live governed run, refusing every tool-binding provider request in the
+    process. Every async entry point of a compiled graph (``ainvoke``,
+    ``abatch``, ``astream_events``) runs through ``astream``, so the graph
+    object this factory returns gets its own ``astream`` that records the
+    runs each invocation opens and closes those still open when it raises
+    (including a cancel, or a consumer that stops iterating). A normal
+    return closes nothing: the graph either ran ``after_agent`` or paused
+    on an interrupt, which a later invocation resumes. Only this instance
+    is changed; no framework class is patched.
+    """
+    astream = graph.astream
+
+    async def governed_astream(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        invocation, token = open_invocation()
+        try:
+            async for part in astream(*args, **kwargs):
+                yield part
+        except BaseException as exc:
+            await close_invocation(invocation, exc)
+            raise
+        finally:
+            end_invocation(token)
+
+    graph.astream = governed_astream
 
 
 __all__ = ["create_governed_deep_agent"]

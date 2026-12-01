@@ -426,6 +426,34 @@ def test_a_model_that_binds_tools_is_refused_off_the_runs_context_and_allowed_wi
     assert len(errors) == 1 and isinstance(errors[0], UngovernedModelCall)
 
 
+def test_an_unknown_class_binding_tools_off_the_runs_context_is_recorded_in_lineage() -> None:
+    """The provider SDK gate's LangChain check refuses this start before the
+    backstop's handler sees it; the refusal still reaches the run's lineage."""
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from watchlight_core.provider_sdk_gate import UnmarkedToolBindingRefused
+
+    apdp = _Apdp()
+    errors: List[BaseException] = []
+
+    async def main() -> None:
+        async with await _plugin(apdp).start_run(agent_slug="research-analyst"):
+
+            def bare() -> None:
+                model = GenericFakeChatModel(messages=iter([AIMessage(content="x")]))
+                try:
+                    model.bind(tools=[{"type": "web_search_20250305", "name": "web_search"}]).invoke("hi")
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    errors.append(exc)
+
+            thread = threading.Thread(target=bare)
+            thread.start()
+            thread.join(10)
+
+    asyncio.run(main())
+    assert len(errors) == 1 and isinstance(errors[0], UnmarkedToolBindingRefused)
+    assert len(_backstop_refusals(apdp, kind="model")) == 1
+
+
 # ── the documented manual path keeps working ────────────────────────
 
 

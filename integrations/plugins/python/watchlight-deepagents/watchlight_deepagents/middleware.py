@@ -55,8 +55,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import uuid
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
 from watchlight_core import GovernanceUnavailable, get_logger, summarize_arg_keys
 
@@ -106,6 +106,57 @@ _HANDLE_REGISTRY: Dict[str, _RunEntry] = {}
 _ACTIVE_HANDLE: contextvars.ContextVar[Optional[RunHandle]] = contextvars.ContextVar(
     "watchlight_deepagents._active_handle", default=None
 )
+
+
+@dataclass
+class _Invocation:
+    """The run tokens registered during one invocation of a governed
+    graph (its root and every sub-agent it spawned), so the invocation can
+    close what is still open when the graph exits by an exception that no
+    governance hook saw (see :func:`close_invocation`)."""
+
+    tokens: List[str] = field(default_factory=list)
+
+
+#: Set by :func:`watchlight_deepagents.create_governed_deep_agent`'s graph
+#: for the life of one invocation. LangGraph copies it into every node it
+#: runs, so ``_register`` records each run the invocation opens.
+_INVOCATION: contextvars.ContextVar[Optional[_Invocation]] = contextvars.ContextVar(
+    "watchlight_deepagents._invocation", default=None
+)
+
+
+def open_invocation() -> "tuple[_Invocation, contextvars.Token]":
+    """Start recording the runs this context's graph invocation opens."""
+    invocation = _Invocation()
+    return invocation, _INVOCATION.set(invocation)
+
+
+def end_invocation(token: contextvars.Token) -> None:
+    try:
+        _INVOCATION.reset(token)
+    except (ValueError, LookupError):  # ended in another context
+        pass
+
+
+async def close_invocation(invocation: _Invocation, exc: BaseException) -> None:
+    """Close every run ``invocation`` opened that is still open, after the
+    graph exited with ``exc``: LangGraph never runs ``after_agent`` for a
+    graph that raised (a recursion limit, another middleware's error, a
+    cancel outside the model and tool wraps). Sub-agents close first, then
+    the root, each under its own handle. Every live count is released
+    before any await, so a close that is itself cancelled still releases
+    them. A graph control-flow exception (an interrupt) closes nothing: the
+    run is paused, not ended."""
+    if _is_graph_control_flow(exc):
+        return
+    open_tokens = [t for t in reversed(invocation.tokens) if t in _HANDLE_REGISTRY]
+    for token in open_tokens:
+        entry = _HANDLE_REGISTRY.get(token)
+        if entry is not None:
+            _release_hosted_gate(entry.handle)
+    for token in open_tokens:
+        await _close_run_on_escape({STATE_TOKEN_KEY: token}, exc)
 
 
 @dataclass
@@ -607,6 +658,9 @@ def _make_middleware_class(base_cls: type) -> type:
             token = f"wlrun_{uuid.uuid4().hex}"
             cvtoken = _ACTIVE_HANDLE.set(handle)
             _HANDLE_REGISTRY[token] = _RunEntry(handle, cvtoken, is_root)
+            invocation = _INVOCATION.get()
+            if invocation is not None:
+                invocation.tokens.append(token)
             return {STATE_TOKEN_KEY: token}
 
         async def aafter_agent(
