@@ -78,7 +78,7 @@ Not enforced:
 - **Reporting is best-effort.** A model-turn or tool-call event that the plugin cannot publish does not stop the run.
 - **The check on agents built inside a tool has limits.** They are listed with it, above.
 
-- **One LangChain-governing plugin per process.** `watchlight-langgraph` and `watchlight-deepagents` govern the same LangChain surfaces. While one of them has a governed run live, or opening, in the process, the other refuses to open one with `OtherPluginGoverns` (a `GovernanceUnavailable`) that names both plugins, and it works again once that run has ended. This covers a deepagents-governed agent invoked inside a `watchlight-langgraph` run, the reverse, and a run in another task. Two plugins on one agent would decide each tool call twice, under two resource names, in two root runs. Use one of them per process; runs of the same plugin are not affected.
+- **One LangChain-governing plugin per process.** `watchlight-langgraph` and `watchlight-deepagents` govern the same LangChain surfaces. While one of them has a governed run live, or opening, in the process, the other refuses to open one with `OtherPluginGoverns` (a `GovernanceUnavailable`) that names both plugins, and it works again once that run has ended (completed or severed; a quarantined run still counts, and so does a run that was started and never completed, so complete or terminate every run). This covers a deepagents-governed agent invoked inside a `watchlight-langgraph` run, the reverse, and a run in another task. Two plugins on one agent would decide each tool call twice, under two resource names, in two root runs. Use one of them per process; runs of the same plugin are not affected.
 
 ## Settings
 

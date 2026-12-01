@@ -1625,17 +1625,21 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
                 "grant (ApdpClient(url, credential=grant.credential())), never a "
                 "plugin or service token"
             )
-        # The grant's credentials move into the client's run table; the
-        # handle names the run only.
-        info = self.apdp.adopt_run_grant(grant)
-        return await self._open_run_handle(
-            agent_uuid=info.agent_id,
-            session_id=info.session_id,
-            goal_id=None,
-            run=info.run,
-            root_run_handle_id=info.root_run_handle_id,
-            execution_id=info.execution_id,
-        )
+        # One LangChain-governing plugin per process, as in start_run: an
+        # adopted run is refused while another plugin has a run live or
+        # opening, and the claim holds until the run is registered.
+        with backstop.owner_claim(tool_gate.OWNER):
+            # The grant's credentials move into the client's run table; the
+            # handle names the run only.
+            info = self.apdp.adopt_run_grant(grant)
+            return await self._open_run_handle(
+                agent_uuid=info.agent_id,
+                session_id=info.session_id,
+                goal_id=None,
+                run=info.run,
+                root_run_handle_id=info.root_run_handle_id,
+                execution_id=info.execution_id,
+            )
 
     async def _open_run_handle(
         self,

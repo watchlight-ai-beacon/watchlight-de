@@ -78,14 +78,17 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.tracers.context import register_configure_hook
 
 from .errors import GovernanceUnavailable
+
+logger = logging.getLogger(__name__)
 
 
 class UngovernedToolCall(GovernanceUnavailable):
@@ -105,13 +108,22 @@ class OtherPluginGoverns(GovernanceUnavailable):
     root runs.
     """
 
-    def __init__(self, owner: str, governing: str) -> None:
+    def __init__(self, owner: str, governing: str, *, unknown: bool = False) -> None:
         self.owner = owner
         self.governing = governing
+        if unknown:
+            reason = (
+                f"Watchlight could not tell whether {governing} has a governed run "
+                f"live in this process, so {owner} cannot open one (fail closed)."
+            )
+        else:
+            reason = (
+                f"Watchlight refused the run: {governing} has a governed run live or "
+                f"opening in this process, so {owner} cannot open one until that run "
+                "ends. Complete or terminate that run first."
+            )
         super().__init__(
-            f"Watchlight refused the run: {governing} governs a run that is live "
-            f"in this process, so {owner} cannot open one until that run ends. "
-            "Use one LangChain-governing Watchlight plugin per process."
+            reason + " Use one LangChain-governing Watchlight plugin per process."
         )
 
 
@@ -424,21 +436,38 @@ def grant_tool_start(
         _TOOL_GRANT.reset(grant_token)
 
 
-def _governing_owner(owner: str) -> Optional[str]:
-    """Another owner with a live or opening run, or ``None``. Call with
-    ``_owner_lock`` held."""
+#: Handle states that have ended: such a handle no longer governs, even if
+#: its plugin has not dropped it from its live list yet. Any other state,
+#: QUARANTINED included, and a handle with no readable state count as live.
+_ENDED_STATES = frozenset({"completed", "severed"})
+
+
+def _still_governs(handle: Any) -> bool:
+    state = getattr(handle, "state", None)
+    return getattr(state, "value", state) not in _ENDED_STATES
+
+
+def _governing_owner(owner: str) -> Optional[Tuple[str, bool]]:
+    """Another owner with a live or opening run, as ``(owner, unknown)``,
+    or ``None``. ``unknown`` is True when that owner's runs could not be
+    listed (counted as live: fail closed). Call with ``_owner_lock`` held."""
     for other, sources in _owner_sources.items():
         if other == owner:
             continue
         if _owner_pending.get(other, 0):
-            return other
+            return other, False
         for source in sources:
             try:
                 live = source()
-            except Exception:  # noqa: BLE001 - unknown state counts as live (fail closed)
-                return other
-            if live:
-                return other
+            except Exception as exc:  # noqa: BLE001 - unknown state counts as live (fail closed)
+                logger.warning(
+                    "could not list %s's governed runs (%s); counting them as live",
+                    other,
+                    type(exc).__name__,
+                )
+                return other, True
+            if any(_still_governs(handle) for handle in live):
+                return other, False
     return None
 
 
@@ -448,7 +477,7 @@ def refuse_other_owner(owner: str) -> None:
     with _owner_lock:
         governing = _governing_owner(owner)
     if governing is not None:
-        raise OtherPluginGoverns(owner, governing)
+        raise OtherPluginGoverns(owner, governing[0], unknown=governing[1])
 
 
 @contextlib.contextmanager
@@ -465,7 +494,7 @@ def owner_claim(owner: str) -> Iterator[None]:
     with _owner_lock:
         governing = _governing_owner(owner)
         if governing is not None:
-            raise OtherPluginGoverns(owner, governing)
+            raise OtherPluginGoverns(owner, governing[0], unknown=governing[1])
         _owner_pending[owner] = _owner_pending.get(owner, 0) + 1
     try:
         yield
