@@ -291,7 +291,7 @@ class RunHandle(BaseRunHandle):
         the tree comes from this run's verified credential.
 
         ``child_intent`` is required: the child's own intent and goal, which
-        wl-apdp accepts only within this run's intent bounds (see
+        the server accepts only within this run's intent bounds (see
         :meth:`watchlight_core.BaseRunHandle.spawn_subagent`).
 
         ``child_label`` names an unregistered child; it is passed through
@@ -689,10 +689,9 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
     ``GraphBuilder().set_plugins([...])``) or a ``HookProvider``
     (``hooks=[...]``), and attaches itself to every child the root reaches.
 
-    Identity (see the module docstring): the credential's agent, else
-    ``agent_slug`` / ``WATCHLIGHT_AGENT_SLUG`` for the root, else
-    ``agent_map`` / ``WATCHLIGHT_AGENT_MAP`` by name; children spawn under
-    their parent. ``subagent_scopes`` maps a child's name to the scope it
+    Identity (see the module docstring): ``agent_slug`` /
+    ``WATCHLIGHT_AGENT_SLUG`` for the root, else ``agent_map`` /
+    ``WATCHLIGHT_AGENT_MAP`` by name; children spawn under their parent. ``subagent_scopes`` maps a child's name to the scope it
     requests (keys ``allowed_tools``, ``allowed_resources``,
     ``allowed_intents``, ``max_depth``, ``time_budget_seconds``); by default
     a child requests its own tool names.
@@ -742,8 +741,8 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
 
         setattr(_hosted_tool_gate, GATE_MARKER, True)
         self._hosted_tool_gate = _hosted_tool_gate
-        # The run's declared intent, typed as wl-apdp requires (objective AND
-        # category). Every run of this plugin declares it, so its authorize
+        # The run's declared intent, typed as the server requires (objective
+        # AND category). Every run of this plugin declares it, so its authorize
         # calls carry it and an approval can be redeemed on retry.
         self._declared_intent: Optional[Dict[str, Any]] = None
         if any(v is not None for v in (intent_objective, intent_category, intent_justification)):
@@ -753,7 +752,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             if self._declared_intent is None:
                 raise ValueError(
                     "intent_objective and intent_category must be given together: a "
-                    "non-empty objective and a category wl-apdp accepts (see "
+                    "non-empty objective and a category the server accepts (see "
                     "watchlight_core.INTENT_CATEGORIES, or custom:NAME)"
                 )
         if agent_slug is None:
@@ -778,10 +777,10 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             or normalize_intent_category(child_intent_category) is None
         ):
             raise ValueError(
-                "child_intent_category must be a category wl-apdp accepts (see "
+                "child_intent_category must be a category the server accepts (see "
                 "watchlight_core.INTENT_CATEGORIES, or custom:NAME)"
             )
-        # The intent category a spawned child declares; wl-apdp refuses one
+        # The intent category a spawned child declares; the server refuses one
         # outside the parent's intent bounds.
         self.child_intent_category: Optional[str] = (
             child_intent_category.strip() if child_intent_category else None
@@ -867,12 +866,12 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             value = scope.get(key)
             if value is not None and not isinstance(value, (list, tuple)):
                 raise ValueError(f"{key} must be a list")
-        # A pinned intent becomes the child's category: refuse one wl-apdp
-        # would not accept here, not at the spawn.
+        # A pinned intent becomes the child's category: refuse one the
+        # server would not accept here, not at the spawn.
         for intent in scope.get("allowed_intents") or ():
             if not isinstance(intent, str) or normalize_intent_category(intent) is None:
                 raise ValueError(
-                    f"allowed_intents entry {intent!r} is not a category wl-apdp accepts "
+                    f"allowed_intents entry {intent!r} is not a category the server accepts "
                     "(see watchlight_core.INTENT_CATEGORIES, or custom:NAME)"
                 )
         return {k: (list(v) if isinstance(v, tuple) else v) for k, v in scope.items()}
@@ -912,7 +911,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that it is "
+                "The server did not accept the session create. Check that it is "
                 "reachable and configured."
             )
         session_id = session.session_id
@@ -924,7 +923,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             if self.connect_proxy_url:
                 if egress is None:
                     raise GovernanceUnavailable(
-                        "A wl-proxy URL is configured but WL-APDP issued no proxy "
+                        "A Watchlight proxy URL is configured but the server issued no proxy "
                         "token for this session; refusing to run with direct egress."
                     )
                 from watchlight_core import SidecarRunActive, install_sidecar
@@ -1183,10 +1182,11 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
     def _child_intent(self, owner: Any, parent_handle: Any, scope: Dict[str, Any]) -> ChildIntent:
         """The intent a child declares, derived from what Strands gives: the
         agent's ``description`` is the objective. A scope that pins exactly
-        one intent names the category (wl-apdp requires ``allowed_intents``
-        to be empty or exactly that category); else ``child_intent_category``,
-        else the parent's own derived category, else the core default (the
-        same order as every other plugin, through ``plugin_child_intent``).
+        one intent names the category (the server requires
+        ``allowed_intents`` to be empty or exactly that category); else
+        ``child_intent_category``, else the parent's own derived category,
+        else the core default (the same order as every other plugin, through
+        ``plugin_child_intent``).
         The server refuses a category outside the parent's bounds, so the
         child then never runs."""
         description = getattr(owner, "description", None)
@@ -1282,9 +1282,9 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         try:
             # The intent the run's calls carry. A root run carries the
             # declared run intent (when configured). A child always carries
-            # its own derived intent: wl-apdp grants it exactly that category
-            # and refuses (and ends) a child whose call names another, so its
-            # calls stay inside its grant and an approval stays redeemable.
+            # its own derived intent: the server grants it exactly that
+            # category, so its calls stay inside its grant and an approval
+            # stays redeemable.
             if child_intent is not None:
                 handle.record_declared_intent(child_intent.objective, child_intent.category)
             elif self._declared_intent is not None:
@@ -1617,10 +1617,9 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
                     self._refuse_tool(event, _APPROVAL_REFUSED_TEXT)
                     await self._observe(run, tool_name, tool_type, tool_args, "Deny")
                     return
-                # wl-apdp reads the token from the request's typed intent and
-                # binds the approval to that intent's objective: the retry
-                # carries the run's declared intent with the token, never a
-                # bare token (an untyped intent is answered 422).
+                # An approval is bound to the typed intent it was requested
+                # under: the retry carries the run's declared intent with the
+                # token, never a bare token.
                 # The handle completes the token-only intent with the run's
                 # declared objective, category and justification.
                 if run.handle.declared_intent_category is None:

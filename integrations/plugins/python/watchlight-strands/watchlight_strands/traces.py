@@ -67,7 +67,7 @@ def redacted_arg_metadata(tool_args: Any) -> Dict[str, Any]:
     A mapping surfaces its key names (sorted, at most 32), the count and
     each value's type name. Anything else surfaces only its type and a
     count of one. No value is ever rendered, so the result is safe to send
-    to wl-apdp as authorize context and to put on a lineage event.
+    to the server as authorize context and to put on a lineage event.
     """
     if isinstance(tool_args, Mapping):
         names: List[str] = [str(k) for k in tool_args]

@@ -314,7 +314,7 @@ def test_a_held_agent_is_still_governed_as_a_child(make_plugin: Any, mock_apdp: 
     assert len(mock_apdp.spawn_subagent_calls) == 1
 
 
-# ── review round 1: direct_model_use, tools loaded during a turn, shared state ──
+# ── direct_model_use, tools loaded during a turn, shared state ──────────
 
 
 def _indirect_agent_class() -> Any:

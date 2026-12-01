@@ -72,7 +72,7 @@ def test_an_agent_used_as_a_tool_is_attached_and_spawned(make_plugin, mock_apdp:
     [spawn] = mock_apdp.spawn_subagent_calls
     assert spawned_agents(mock_apdp) == [AGENTS["agent-root"]]
     if labelled_spawn_supported():
-        # Sent under its Strands name; wl-apdp picks the agent.
+        # Sent under its Strands name; the server picks the agent.
         assert spawn_labels(mock_apdp) == ["researcher"]
         assert not spawn.get("child_agent_id")
     assert spawn["requested_scope"]["allowed_tools"] == ["search"]
@@ -357,7 +357,7 @@ def test_a_child_without_a_description_or_category_uses_the_core_derivation(
     make_plugin, mock_apdp: MockApdpClient
 ):
     """No description: a fixed objective naming the child; no configured
-    category: watchlight-core's derived default, which wl-apdp refuses
+    category: watchlight-core's derived default, which the server refuses
     outside the parent's intent bounds (the child then never runs)."""
     from watchlight_core.scope import DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY
 
@@ -429,7 +429,7 @@ def test_a_child_carries_its_own_derived_intent_not_the_runs(make_plugin, mock_a
     """As every plugin: the run's declared intent is the root's. A child
     derives its category (scope pin, child_intent_category, the parent's
     derived category, the core default) and its calls carry its own derived
-    intent, the one wl-apdp grants it, never the root's."""
+    intent, the one the server grants it, never the root's."""
     from watchlight_core.scope import DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY
 
     _declared_intent_parent(make_plugin)("go")
@@ -456,7 +456,7 @@ def test_a_child_with_a_configured_category_carries_it(make_plugin, mock_apdp: M
 
 def test_a_grandchild_derives_its_category_from_its_parent(make_plugin, mock_apdp: MockApdpClient):
     """An unpinned grandchild derives from its parent's derived category,
-    never from the root's declared one (wl-apdp would refuse that as
+    never from the root's declared one (the server would refuse that as
     outside the parent's bounds)."""
     grandchild = Agent(
         name="digger",
