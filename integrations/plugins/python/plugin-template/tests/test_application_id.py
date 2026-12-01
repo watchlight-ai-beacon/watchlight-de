@@ -23,7 +23,7 @@ OTHER_APP = "7d3e9a10-2b4c-4f6e-8a1b-3c5d7e9f0a2b"
 
 def _plugin(sent: List[Dict[str, Any]], **kwargs: Any) -> WatchlightTemplatePlugin:
     """A plugin on the SDK's mock client, recording every ``create_session`` call."""
-    plugin = WatchlightTemplatePlugin(apdp_url="https://localhost:8081", **kwargs)
+    plugin = WatchlightTemplatePlugin(apdp_url="https://watchlight.test", **kwargs)
     mock = MockApdpClient()
     mock.known_agents["agent-x"] = "11111111-1111-1111-1111-111111111111"
     original = mock.create_session
