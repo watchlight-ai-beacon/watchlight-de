@@ -1055,9 +1055,10 @@ class RunHandle(BaseRunHandle):
         flush drains the buffer it publishes.
 
         A cancel during the delivery is caught and returned, so the
-        caller finishes the close and raises it afterwards. On a run that
-        has already closed nothing is published (its session is gone);
-        events captured after the close are logged at WARNING with their
+        caller finishes the close and raises it afterwards. On a run whose
+        session is already closed (a terminate, revoke or sever decision
+        closes it mid-run) nothing is published, because the server would
+        refuse it; the events still held are logged at WARNING with their
         count.
         """
         handlers = list(self._callback_handlers or ())
@@ -1067,9 +1068,10 @@ class RunHandle(BaseRunHandle):
             late = sum(h.buffered_count() for h in handlers)
             if late:
                 logger.warning(
-                    "callback events not delivered: %d callback event(s) were "
-                    "captured after the run closed and are missing from the "
-                    "run's lineage",
+                    "callback events not delivered: the run's session was "
+                    "already closed (for example by a terminate or revoke "
+                    "decision) while %d callback event(s) were still held; "
+                    "they are missing from the run's lineage",
                     late,
                 )
             return None

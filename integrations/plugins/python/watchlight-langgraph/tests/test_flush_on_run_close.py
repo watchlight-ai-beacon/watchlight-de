@@ -358,7 +358,7 @@ async def test_a_cancel_during_the_close_flush_still_closes_the_run(
 
 
 @pytest.mark.asyncio
-async def test_events_captured_after_the_close_are_logged(
+async def test_events_held_when_the_session_is_already_closed_are_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     backend = _Backend()
@@ -372,6 +372,6 @@ async def test_events_captured_after_the_close_are_logged(
 
     assert len(backend.published_events) == published, "nothing is sent after the close"
     assert any(
-        "1 callback event(s) were captured after the run closed" in r.getMessage()
+        "while 1 callback event(s) were still held" in r.getMessage()
         for r in caplog.records
     ), [r.getMessage() for r in caplog.records]
