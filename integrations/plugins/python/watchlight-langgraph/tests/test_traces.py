@@ -390,6 +390,31 @@ def test_llm_start_emits_api_request_observed():
     assert result["metadata"]["model"] == "gpt-4-turbo"
 
 
+@pytest.mark.parametrize("hook", ["on_llm_start", "on_chat_model_start"])
+def test_a_model_call_records_the_model_and_no_http_request(hook):
+    """The callback hook sees the model turn, never an HTTP request: the
+    model may be any provider's, or a local one that makes no request. The
+    event names the model, carries an empty ``method`` and ``path`` (the
+    event schema requires both as strings) and no ``response_status``."""
+    from watchlight_core_testing import assert_canonical_event, assert_payload_matches_schema
+
+    result = translate_langgraph_event(
+        event={**_llm_start("scripted-local-model"), "hook": hook},
+        execution_id="exec_1",
+        agent_id="agent-1",
+    )
+    assert result is not None
+    assert result["event_type"] == "api_request_observed"
+    payload = result["payload"]
+    assert payload["method"] == ""
+    assert payload["path"] == ""
+    assert "response_status" not in payload
+    assert payload["resource"]["identifier"] == "scripted-local-model"
+    assert payload["resource"]["endpoint"] == "langgraph://llm/scripted-local-model"
+    assert_payload_matches_schema(result)
+    assert_canonical_event(result, expected_uri_prefix="langgraph://")
+
+
 def test_chat_model_start_emits_api_request_observed():
     """on_chat_model_start is the chat-model variant of
     on_llm_start. Both produce ApiRequestObserved with the same

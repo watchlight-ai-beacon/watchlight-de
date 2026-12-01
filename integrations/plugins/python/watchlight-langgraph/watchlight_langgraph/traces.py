@@ -98,6 +98,13 @@ _EVENT_TYPE_PLAN = "plan_observed"
 _RESOURCE_PREFIX_TOOL = "langgraph://tool/"
 _RESOURCE_PREFIX_LLM = "langgraph://llm/"
 
+#: A model call is observed at the callback hook, where no HTTP request is
+#: visible: the model may be any provider's, or a local one that makes no
+#: request at all. The event schema requires ``method`` and ``path`` as
+#: strings, so both are sent empty: a method or path this module never saw
+#: is not recorded.
+_NO_HTTP_REQUEST: Dict[str, str] = {"method": "", "path": ""}
+
 # Bounded sizes — matched across the Watchlight translators for
 # cross-plugin shape consistency. Tests pin these.
 _MAX_INPUT_SUMMARY_LEN = 120
@@ -600,8 +607,7 @@ def _on_llm_start(
             "identifier": model_name,
             "endpoint": f"{_RESOURCE_PREFIX_LLM}{model_name}",
         },
-        "method": "POST",
-        "path": "/completion",
+        **_NO_HTTP_REQUEST,
     }
     if prompt_summary:
         # Stash prompt summary in metadata; the canonical payload

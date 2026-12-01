@@ -15,9 +15,12 @@ Hook                         Governance concern
                              never starts.
 ``before_model``             Quarantine check — halt if the handle was
                              quarantined mid-run.
-``wrap_model_call``          ``api_request_observed`` (the real egress
-                             governance of the LLM HTTP call is done
-                             out-of-process at the Watchlight proxy).
+``wrap_model_call``          ``api_request_observed`` naming the model.
+                             No HTTP request is visible at this hook,
+                             so the event records no method or path
+                             (the real egress governance of the
+                             LLM HTTP call is done out-of-process at
+                             the Watchlight proxy).
 ``wrap_tool_call``           ``authorize_action`` — the authoritative
                              Cedar gate. Deny ⇒ a ``ToolMessage`` error
                              instead of running the tool. Special-cases
@@ -303,6 +306,17 @@ def _resolve_agent_middleware_base() -> type:
     return AgentMiddleware
 
 
+#: A model call is observed at the middleware hook, where no HTTP request
+#: is visible: the model may be any provider's, or a local one that makes no
+#: request at all. The event schema requires ``method`` and ``path`` as
+#: strings, so both are sent empty: a method or path this module never saw
+#: is not recorded. A model call the backstop refused also carries
+#: ``response_status`` 403, the code that marks the event as a refusal
+#: (no HTTP response was observed), with ``decision`` ``"Deny"`` in its
+#: metadata. An allowed model call carries no status.
+_NO_HTTP_REQUEST: Dict[str, str] = {"method": "", "path": ""}
+
+
 def _live_handles() -> list:
     """The governed runs live in this process (for the backstop)."""
     return [entry.handle for entry in list(_HANDLE_REGISTRY.values())]
@@ -335,8 +349,8 @@ async def _publish_backstop_refusals(handle: RunHandle) -> None:
                             "identifier": refusal.name,
                             "endpoint": f"deepagents://model/{refusal.name}",
                         },
-                        "method": "POST",
-                        "path": "/v1/messages",
+                        **_NO_HTTP_REQUEST,
+                        # Marks the refusal; not an observed HTTP response.
                         "response_status": 403,
                     },
                     extra_metadata={"backstop": True, "decision": "Deny"},
@@ -633,8 +647,7 @@ def _make_middleware_class(base_cls: type) -> type:
                             "identifier": str(model_name),
                             "endpoint": f"deepagents://model/{model_name}",
                         },
-                        "method": "POST",
-                        "path": "/v1/messages",
+                        **_NO_HTTP_REQUEST,
                     },
                 )
             except Exception:  # noqa: BLE001 — observability is best-effort

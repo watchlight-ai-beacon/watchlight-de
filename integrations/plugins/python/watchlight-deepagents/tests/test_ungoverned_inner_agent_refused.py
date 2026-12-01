@@ -253,6 +253,34 @@ async def test_a_refused_model_turn_is_recorded(plugin, mock_apdp):
     assert "secret-value" not in repr(event)
 
 
+async def test_a_refused_model_turn_records_the_refusal_and_no_http_request(plugin, mock_apdp):
+    """The refused model was never called, so there is no request to record:
+    the event names the model and carries the refusal (status 403 and the
+    Deny decision)."""
+    from watchlight_core_testing import assert_canonical_event
+
+    @tool
+    def outer(query: str) -> str:
+        """Runs a raw deep agent."""
+        _run_inner()
+        return "outer"
+
+    await _governed(outer, plugin, mock_apdp)
+    assert [type(e) for e in SEEN] == [UngovernedModelCall]
+    (event,) = _backstop_events(mock_apdp)
+    assert event["event_type"] == "api_request_observed"
+    assert event["metadata"]["decision"] == "Deny"
+    assert event["metadata"]["backstop"] is True
+    payload = event["payload"]
+    assert payload["method"] == ""
+    assert payload["path"] == ""
+    assert payload["response_status"] == 403
+    assert payload["resource"]["resource_type"] == "model"
+    assert payload["resource"]["identifier"]
+    assert payload["resource"]["endpoint"] == f"deepagents://model/{payload['resource']['identifier']}"
+    assert_canonical_event(event, expected_uri_prefix="deepagents://")
+
+
 async def test_the_grant_binds_the_tool_name(plugin, mock_apdp):
     """A different tool started under the authorized call's id is refused,
     even before the authorized tool itself starts."""
