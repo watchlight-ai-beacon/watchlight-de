@@ -108,7 +108,7 @@ def test_missing_manifest_refuses_and_closes_the_session(make_plugin, mock_apdp:
 
 def test_proxy_configured_without_a_proxy_token_refuses(make_plugin, mock_apdp: MockApdpClient):
     model = ScriptedModel()
-    plugin = make_plugin("agent-root", connect_proxy_url="https://wl-proxy.example:8443")
+    plugin = make_plugin("agent-root", connect_proxy_url="https://proxy.watchlight.test:8443")
     agent = Agent(model=model, plugins=[plugin], callback_handler=None)
 
     with pytest.raises(GovernanceUnavailable):
@@ -126,7 +126,7 @@ def test_sidecar_install_failure_refuses(make_plugin, mock_apdp: MockApdpClient,
     monkeypatch.setattr(watchlight_core, "install_sidecar", broken_install)
     mock_apdp.proxy_token_prefix = "wlp_standin"
     model = ScriptedModel()
-    plugin = make_plugin("agent-root", connect_proxy_url="https://wl-proxy.example:8443")
+    plugin = make_plugin("agent-root", connect_proxy_url="https://proxy.watchlight.test:8443")
     agent = Agent(model=model, plugins=[plugin], callback_handler=None)
 
     with pytest.raises(GovernanceUnavailable):
@@ -144,11 +144,11 @@ def test_sidecar_is_installed_with_the_runs_proxy_token(make_plugin, mock_apdp: 
 
     monkeypatch.setattr(watchlight_core, "install_sidecar", record_install)
     mock_apdp.proxy_token_prefix = "wlp_standin"
-    plugin = make_plugin("agent-root", connect_proxy_url="https://wl-proxy.example:8443")
+    plugin = make_plugin("agent-root", connect_proxy_url="https://proxy.watchlight.test:8443")
     agent = Agent(model=ScriptedModel(), plugins=[plugin], callback_handler=None)
 
     agent("go")
-    assert installed == [("https://wl-proxy.example:8443", True)]
+    assert installed == [("https://proxy.watchlight.test:8443", True)]
 
 
 def test_hook_provider_attachment_is_equivalent(make_plugin, mock_apdp: MockApdpClient):

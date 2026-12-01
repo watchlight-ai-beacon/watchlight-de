@@ -96,7 +96,7 @@ def test_denied_tool_never_runs(make_plugin, mock_apdp: MockApdpClient):
 
 def test_transport_error_cancels_the_call(make_plugin, mock_apdp: MockApdpClient, monkeypatch):
     async def broken(*args: Any, **kwargs: Any) -> Any:
-        raise ConnectionError("wl-apdp unreachable")
+        raise ConnectionError("server unreachable")
 
     monkeypatch.setattr(mock_apdp, "authorize", broken)
     model = ScriptedModel([[tool_call("lookup", {"q": "a"})], [text("ok")]])

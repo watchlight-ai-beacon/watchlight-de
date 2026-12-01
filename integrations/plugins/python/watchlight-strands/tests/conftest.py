@@ -172,7 +172,7 @@ def events_of(mock: MockApdpClient, event_type: str) -> List[Dict[str, Any]]:
 
 
 def spawned_agents(mock: MockApdpClient) -> List[str]:
-    """The agent each child run started as, in start order: what wl-apdp
+    """The agent each child run started as, in start order: what the server
     decided (the named agent, else the agent the label is mapped to, else
     the parent's agent), read from the child's own ``execution_started``."""
     return [e["agent_id"] for e in events_of(mock, "execution_started") if e.get("parent_execution_id")]

@@ -34,7 +34,7 @@ def _interrupted(make_plugin, mock_apdp: MockApdpClient, **plugin_kwargs: Any):
     mock_apdp.decisions[("execute", "wire_funds")] = "needs_approval"
     model = ScriptedModel([[tool_call("wire_funds", {"amount": 100})], [text("done")]])
     if not plugin_kwargs:
-        # wl-apdp binds an approval to the typed intent it was requested
+        # An approval is bound to the typed intent it was requested
         # under, so the run declares one (objective AND category).
         plugin_kwargs = {
             "intent_objective": INTENT["objective"],
@@ -80,7 +80,7 @@ def test_approved_resume_retries_on_the_same_run(make_plugin, mock_apdp: MockApd
     assert resumed.stop_reason == "end_turn"
     assert ran == ["wire:100"]
     retry = mock_apdp.authorize_calls[-1]
-    # The token rides inside the run's typed intent, where wl-apdp reads it.
+    # The token rides inside the run's typed intent.
     assert retry["intent"]["approval_token"].startswith("appr_")
     assert {k: retry["intent"][k] for k in ("objective", "category")} == INTENT
     assert mock_apdp.authorize_calls[0]["intent"] == INTENT
@@ -112,9 +112,8 @@ def test_an_approval_the_server_does_not_honour_never_runs_the_tool(make_plugin,
 
 
 def test_an_approval_without_a_declared_intent_is_refused_locally(make_plugin, mock_apdp: MockApdpClient):
-    """Without a typed intent the token has nowhere wl-apdp reads it from
-    (a bare token is a category-less intent, answered 422): the plugin
-    refuses clearly instead of sending a request that can only fail."""
+    """An approval is redeemed inside the run's typed intent. Without a
+    declared intent the plugin refuses clearly and makes no authorize call."""
     agent, model, result = _interrupted(make_plugin, mock_apdp, log_decisions=False)
     calls_before = len(mock_apdp.authorize_calls)
     mock_apdp.decisions[("execute", "wire_funds")] = "Allow"
