@@ -609,11 +609,12 @@ async def test_a_graph_invoked_inside_a_runs_step_is_governed_as_part_of_the_run
         handler = handle.callback_handler(async_handler=True)
         with pytest.raises(HostedToolRefused):
             await app.ainvoke({"q": "search"})
+        # Read before the block exits: the run's close flushes the handler.
+        starts = [e for e in handler.snapshot() if e["hook"] == "on_chain_start"]
     assert listener.connections == 0
     assert _decisions(apdp, 'Tool::"web_search"'), (
         "the nested graph's call must be decided as the run's"
     )
-    starts = [e for e in handler.snapshot() if e["hook"] == "on_chain_start"]
     assert sum(1 for e in starts if e.get("parent_run_id")) >= 2, (
         "the nested graph must be a child chain"
     )
