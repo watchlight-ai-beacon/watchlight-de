@@ -68,16 +68,13 @@ class RunHandle(BaseRunHandle):
     #             resource=ev.tool_name,
     #         )
     #
-    # Pick the attachment point by whether the HOST can displace it,
+    # Pick the attachment point by whether the host can replace it,
     # not by which one is easiest to write. Enforcement must not
-    # depend on a value the caller supplies per invocation — a list
-    # on a config object, a `hooks=` kwarg, a mutable registry the
-    # host rebuilds — because the host may replace it and the run
-    # then proceeds ungoverned with nothing raised and nothing
-    # logged. That is what happened to the LangGraph plugin's
-    # `callbacks=[handler]` attach: LangChain lets an explicit
-    # `callbacks` value replace the inherited manager, so a host
-    # passing its own list silently dropped the handler.
+    # depend on a value the caller supplies per invocation (a list
+    # on a config object, a `hooks=` kwarg, a registry the host
+    # rebuilds): the host can replace that value, and a hook that
+    # was replaced is not called. The tool then runs with no
+    # authorization check, and nothing raises or logs.
     #
     # Prefer, in order:
     #   1. an append-only registry the caller cannot rebuild (e.g.
@@ -97,7 +94,7 @@ class WatchlightTemplatePlugin(GovernanceTelemetry):
     Usage::
 
         plugin = WatchlightTemplatePlugin(
-            apdp_url="https://apdp.your-org",
+            apdp_url="https://watchlight.example.com",
             tenant_id="your-tenant",
         )
 
@@ -116,11 +113,12 @@ class WatchlightTemplatePlugin(GovernanceTelemetry):
         ca_bundle: Optional[Union[str, Path]] = None,
     ):
         super().__init__()  # initialises the seven `last_*` telemetry attrs
-        # ``apdp_url`` has no default: the operator names the policy
-        # service, over ``https://``. The client refuses plain ``http://``
-        # unless the operator opts in for local development. The CA that
-        # signed the policy service's certificate comes from ``ca_bundle``,
-        # then ``WATCHLIGHT_APDP_TLS_CA_BUNDLE``, then the system store.
+        # ``apdp_url`` has no default: the operator names the server,
+        # over ``https://``. The client refuses plain ``http://`` to any
+        # host other than the local machine unless the operator
+        # explicitly opts in. The CA that signed the server's
+        # certificate comes from ``ca_bundle``, then
+        # ``WATCHLIGHT_APDP_TLS_CA_BUNDLE``, then the system store.
         # Verification is always on; only the trusted CA is configurable.
         if ca_bundle is None:
             ca_bundle = os.environ.get("WATCHLIGHT_APDP_TLS_CA_BUNDLE") or None
@@ -128,15 +126,15 @@ class WatchlightTemplatePlugin(GovernanceTelemetry):
         self.tenant_id = tenant_id
         self.log_decisions = log_decisions
         # AI application attribution: the application every run
-        # opened by this plugin belongs to; forwarded on session create
-        # so wl-apdp binds it to the run credential. Explicit
-        # configuration only — never inferred from prompts or names.
+        # opened by this plugin belongs to; sent on session create.
+        # Explicit configuration only — never inferred from prompts or
+        # names.
         # ``start_run(application_id=...)`` overrides per run. Env
         # fallback: ``WATCHLIGHT_APPLICATION_ID``. ``None`` / empty /
         # whitespace ⇒ unset, the field is not sent (an agent in exactly
         # one application needs nothing here). A non-UUID raises
-        # ``ValueError`` here (client-side format check only — wl-apdp
-        # stays the authority on membership).
+        # ``ValueError`` here. That is a format check only: the server
+        # decides whether the agent belongs to the application.
         self.application_id = (
             resolve_application_id(application_id) or application_id_from_env()
         )
@@ -160,7 +158,7 @@ class WatchlightTemplatePlugin(GovernanceTelemetry):
         only when set.
 
         Fail-closed: unknown slug raises ``AgentNotRegistered``;
-        unreachable APDP raises ``GovernanceUnavailable``.
+        a server that cannot be reached raises ``GovernanceUnavailable``.
         """
         self._reset_telemetry()
 
@@ -168,7 +166,7 @@ class WatchlightTemplatePlugin(GovernanceTelemetry):
         if resolved is None:
             raise AgentNotRegistered(
                 f"Agent {agent_slug!r} is not registered with Watchlight. "
-                f"Register via wl-registry's /api/v1/agents/register before "
+                f"Register the agent before "
                 f"invoking it."
             )
         agent_uuid = resolved["id"]
@@ -185,14 +183,14 @@ class WatchlightTemplatePlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "The policy service did not accept the session create. Check that "
-                "APDP is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that "
+                "the server is reachable and the data plane is configured."
             )
         session_id = session.session_id
-        # The server-minted ROOT run-handle id (present when
-        # wl-apdp has a run-handle store). Presented on every authorize so
-        # runtime Attenuate applies to the root run; ``None`` on older
-        # wl-apdp → prior behaviour (client-minted id, never presented).
+        # The root run-handle id the server issued, when it issued one.
+        # The handle presents it on every authorize call. ``None`` when
+        # the server issued none: the handle then uses an id it makes
+        # itself and never presents it.
         root_run_handle_id = session.root_run_handle_id
         # The run credential bounds the manifest by the run's grant.
         # A missing manifest refuses the run unless the operator explicitly

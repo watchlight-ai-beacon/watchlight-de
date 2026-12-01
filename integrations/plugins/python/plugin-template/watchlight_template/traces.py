@@ -38,10 +38,12 @@ __all__ = [
     "translate_template_events",
 ]
 
-# A dropped event is missing lineage. It must be visible: every drop is
-# logged at ERROR and counted here by reason, so an operator (or a test)
-# can see that the record of what the agent did is incomplete. Never drop
-# an event quietly.
+# A dropped event is missing from the record of what the agent did, so a
+# drop must be visible. When the translator raises on an event, or a plan
+# is malformed or fails validation, the drop is logged at ERROR and
+# counted here by reason, so an operator (or a test) can see that the
+# record is incomplete. Do the same for every drop you add. A callback
+# type this plugin does not translate returns ``None`` and is not counted.
 _drops: Dict[str, int] = {}
 _drops_lock = threading.Lock()
 
@@ -57,11 +59,13 @@ def dropped_event_counts() -> Dict[str, int]:
         return dict(_drops)
 
 
-#: T-RD9 source-tag for this plugin. The conformance suite asserts
-#: ``metadata.source`` starts with this value on every emitted event.
-#: When you fork the template, change ``template`` to your framework's
-#: name (e.g. ``"myframework.callback"``) and update the conformance
-#: registry in ``watchlight_core_testing/conformance.py`` accordingly.
+#: Source tag for this plugin. The conformance run checks that
+#: ``metadata.source`` starts with the framework tag on every emitted
+#: event. When you fork the template, change ``template`` to your
+#: framework's name (e.g. ``"myframework.callback"``). The conformance
+#: run takes the framework tag from the module name
+#: (``watchlight_myframework`` gives ``myframework``) or from its
+#: ``--framework-tag`` option.
 SOURCE_TAG: str = "template.callback"
 
 #: Resource URI scheme for tool references in
@@ -85,9 +89,8 @@ def translate_template_event(
     """Map one framework callback dict to one canonical
     ExecutionEvent.
 
-    Returns the event dict (ready to ``POST`` to APDP's
-    ``/v1/events``) on success, or ``None`` to drop the event
-    (e.g. for callback types your plugin doesn't care about).
+    Returns the event dict on success, or ``None`` to drop the
+    event (e.g. for callback types your plugin doesn't care about).
 
     TODO 3: dispatch on ``hook_dict`` to the right
     ``_build_*`` helper below. The reference plugins use a
@@ -196,7 +199,7 @@ def _build_envelope(
     metadata_extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build the common envelope dict shared across every event
-    type. The T-RD9 ``metadata.source`` tag is always set here so
+    type. The ``metadata.source`` tag is always set here so
     plugin authors can't accidentally omit it (and silently fail
     conformance invariant 2).
     """
@@ -254,7 +257,7 @@ def _build_tool_call_observed(
             "endpoint": f"{URI_SCHEME}://tool/{tool_name}",
         },
         "action": {"action": action_verb},
-        # Optional: APDP authorization outcome if your plugin
+        # Optional: the authorization outcome if your plugin
         # already knows it (e.g. the before_tool callback called
         # `handle.authorize_action` synchronously and you have the
         # result here).
