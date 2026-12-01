@@ -401,7 +401,7 @@ async def publish_tool_gate_refusals(handle: Any) -> None:
     logged, never raised."""
     from watchlight_core import get_logger
 
-    from .traces import _RESOURCE_PREFIX_TOOL, NO_HTTP_REQUEST
+    from .traces import _RESOURCE_PREFIX_TOOL, _NO_HTTP_REQUEST
 
     for refusal in backstop.take_refusals(handle):
         try:
@@ -428,7 +428,7 @@ async def publish_tool_gate_refusals(handle: Any) -> None:
                             "identifier": refusal.name,
                             "endpoint": f"langgraph://model/{refusal.name}",
                         },
-                        **NO_HTTP_REQUEST,
+                        **_NO_HTTP_REQUEST,
                         # Marks the refusal; not an observed HTTP response.
                         "response_status": 403,
                     },

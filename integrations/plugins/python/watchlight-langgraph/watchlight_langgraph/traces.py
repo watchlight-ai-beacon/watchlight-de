@@ -103,7 +103,7 @@ _RESOURCE_PREFIX_LLM = "langgraph://llm/"
 #: request at all. The event schema requires ``method`` and ``path`` as
 #: strings, so both are sent empty: a method or path this module never saw
 #: is not recorded.
-NO_HTTP_REQUEST: Dict[str, str] = {"method": "", "path": ""}
+_NO_HTTP_REQUEST: Dict[str, str] = {"method": "", "path": ""}
 
 # Bounded sizes — matched across the Watchlight translators for
 # cross-plugin shape consistency. Tests pin these.
@@ -607,7 +607,7 @@ def _on_llm_start(
             "identifier": model_name,
             "endpoint": f"{_RESOURCE_PREFIX_LLM}{model_name}",
         },
-        **NO_HTTP_REQUEST,
+        **_NO_HTTP_REQUEST,
     }
     if prompt_summary:
         # Stash prompt summary in metadata; the canonical payload
