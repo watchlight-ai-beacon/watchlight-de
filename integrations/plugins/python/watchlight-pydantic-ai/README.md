@@ -62,11 +62,12 @@ Enforced:
 - **Run start.** `Agent.run`, `run_sync`, `run_stream`, `iter` and `run_stream_sync` are instrumented directly, and `run_stream_events` is governed through `run`, which pydantic-ai drives it with. Each call opens a governed run first: a root session for a top-level call, a sub-agent spawn for a call made inside another agent's tool. If that fails, the call raises before the model is called, and the agent's tools do not run. See [Runs that cannot be governed do not run](#runs-that-cannot-be-governed-do-not-run).
 - **Sub-agents.** A refused sub-agent does not run on its parent's run. A nested run that loses its run's context is refused; it is not opened as a root. See [Nested runs and declared roots](#nested-runs-and-declared-roots).
 - **Egress.** When a Watchlight proxy URL is configured, a run starts only if governed egress is set up. See [Governed egress](#governed-egress).
+- **Provider-hosted tools.** Every hosted tool a model request of a governed run enables (web search, code execution, file search, a remote MCP server, ...) is decided before the request is sent, on the body the provider SDK actually sends. A request that carries native tools to a model the gate cannot see is refused. See [Provider-hosted tools](#provider-hosted-tools).
 
 Not enforced:
 
 - A tool you do not decorate runs without a Watchlight decision.
-- Model turns are not authorized.
+- Model turns are not authorized; only the provider-hosted tools a model request enables are decided.
 - A failed lineage report does not stop the run.
 - `auto_instrument=False` does not install the `Agent` instrumentation. If no other plugin in the process installed it, `Agent.run` opens no governed run, and a guarded tool called with no live governed run is refused with `GovernanceUnavailable`. If another plugin installed it, that plugin governs every `Agent` run and the guarded tools called in them; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process).
 
@@ -88,6 +89,7 @@ the plugin reads. Where both exist, the argument wins.
 | `application_id` | `WATCHLIGHT_APPLICATION_ID` | Enterprise: the AI application every run belongs to. `start_run(application_id=...)` sets it for one run. See [Attributing runs to an AI application](#attributing-runs-to-an-ai-application). |
 | `nested_agent_time_budget_seconds` | | A time budget, in seconds, for the nested agents the plugin spawns. Unset: a nested agent inherits its parent's remaining time. See [Nested runs and declared roots](#nested-runs-and-declared-roots). |
 | `child_intent_category` | | The intent category declared for the nested agents the plugin spawns. |
+| `registered_mcp_servers` | | The remote MCP servers a provider-hosted MCP tool may name: a mapping of server URL to the name policy sees. A hosted MCP server that is not listed is refused before the model request is sent. Unset: every hosted MCP server is refused. See [Provider-hosted tools](#provider-hosted-tools). |
 | `auto_instrument` | | `True` (the default) instruments the `Agent` entry points when the plugin is constructed. Only one plugin per process can do so; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process). |
 | `tenant_id` | | A tenant id stamped on the events the plugin reports. |
 | `log_decisions` | | `True` (the default) logs the governance mode of each run that opens. |
@@ -140,11 +142,17 @@ Branch on the error class, not on the message text.
 | `RunHandleInvalidated` | A sub-agent was refused because its parent's run handle is no longer valid. |
 | `AgentQuarantinedError` | The run was quarantined; it cannot act or spawn. |
 | `CredentialNotFound` | A credential that is explicitly configured could not be loaded. |
-| `ValueError` | An `application_id` that is not a UUID, a `nested_agent_time_budget_seconds` that is not a positive integer, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
+| `HostedToolRefused` | A provider-hosted tool on a model request was denied, needs an approval, is a remote MCP server not in `registered_mcp_servers`, or could not be decided. The request was not sent. |
+| `NativeToolModelRefused` | A model request carried Pydantic AI native tools to a model whose requests do not go through a provider SDK Watchlight wraps. The request was not sent. |
+| `ProviderApiRefused` | A provider API whose tools live server-side (stored assistants, a Responses call that continues a stored response, realtime sessions) or an API the gate does not know was called in a governed run. The request was not sent. |
+| `UnmarkedToolBindingRefused` | While a governed run is live, a provider request that binds tools was made outside any governed run's context (for example from a fresh `contextvars.Context` or a raw thread). The request was not sent. |
+| `ValueError` | An `application_id` that is not a UUID, a `nested_agent_time_budget_seconds` that is not a positive integer, a `registered_mcp_servers` that is not a mapping of URL to name, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
 
 All of these except `PermissionError`, `AgentQuarantinedError`,
 `CredentialNotFound` and `ValueError` are `WatchlightError`s from
-`watchlight_core`.
+`watchlight_core` (`ProviderApiRefused` and `UnmarkedToolBindingRefused` from
+`watchlight_core.provider_sdk_gate`), except `NativeToolModelRefused`, which
+is a `WatchlightError` from this package.
 
 ## Moving to Watchlight Beacon (Enterprise)
 
@@ -177,6 +185,50 @@ Use a generic verb (`execute`, `read`, `search`, `write`) or the tool's own name
 Each instrumented entry point opens a governed run before the model is called. A refusal from Watchlight (for example `ScopeAttenuationDenied` when the delegation depth is exceeded, or `AgentNotRegistered`) is raised as is. Any other failure, such as an unreachable backend, is raised as `GovernanceUnavailable`. A call made from a run that has ended (for example from a task a tool started that outlives the run) is refused with `GovernanceUnavailable`.
 
 When a run returns, its session is completed and `execution_completed` is emitted; a run that raises is terminated. For `run_stream_sync` the run closes with its result: it completes when the stream is fully consumed or `get_output()` returns, and it is terminated when consuming it raises, when the caller stops iterating before the run finished, or, as a last resort, when the result object is dropped unconsumed (reason `pydantic_ai_stream_abandoned`). Once the run is terminated, reading the result further (`get_output()`, the `stream_*` methods, `validate_response_output()`) raises `GovernanceUnavailable` instead of driving the run. The result is still a `StreamedRunResultSync`.
+
+## Provider-hosted tools
+
+A provider runs a hosted tool (web search, code execution, file search, a
+remote MCP server, ...) on its own servers, inside the model call. Pydantic AI
+calls these native tools (`WebSearchTool`, `CodeExecutionTool`,
+`MCPServerTool`, `WebFetchTool`, ...), and the model class turns them into
+fields of its provider request. No `@guarded_tool` sees them.
+
+Every governed run (root or nested, from `run`, `run_sync`, `run_stream`,
+`iter` or `run_stream_sync`) marks its context for the provider SDK gate of
+`watchlight-agent-sdk` until the run ends, however it ends. Each request the
+`openai`, `anthropic` or `google-genai` SDK sends in that context is decided
+on the body it is about to send, under the handle of the run that makes it (a
+nested agent's request under the nested agent's handle): each hosted tool it
+enables needs an allow (`execute` on the tool's name, for example
+`web_search`). A deny, a required approval, an error, a timeout, or a remote
+MCP server that is not in `registered_mcp_servers` raises `HostedToolRefused`
+and the request is not sent. The gate never removes a tool to make a request
+pass.
+
+```python
+wl = WatchlightPydanticAIPlugin(
+    registered_mcp_servers={"https://mcp.example.com/mcp": "docs-mcp"},
+)
+```
+
+The model rule: native tools are allowed only on a model whose requests go
+through one of those SDKs: `OpenAIChatModel`, `OpenAIResponsesModel`,
+`AnthropicModel` or `GoogleModel`, with the SDK's own client (a client
+subclass that replaces its request method does not count), or a
+`FallbackModel`, `InstrumentedModel`, `ConcurrencyLimitedModel` or
+`WrapperModel` over such models only. A class is known only as itself: a
+subclass of one of these, a `FunctionModel` or `TestModel`, a custom model, a
+model on another provider SDK, or a durable-execution wrapper can send hosted
+tools the gate never sees, so a request of it that carries native tools is
+refused with `NativeToolModelRefused` before it is made. A request with no
+native tools is not affected by this rule, whatever the model.
+
+While a governed run is live in the process, a provider request that binds
+tools outside any governed run's context is refused with
+`UnmarkedToolBindingRefused`. If a Watchlight wrap (of an SDK or of Pydantic
+AI's model request) was replaced, the run is refused with
+`GovernanceUnavailable` before the model is called.
 
 ## Nested runs and declared roots
 

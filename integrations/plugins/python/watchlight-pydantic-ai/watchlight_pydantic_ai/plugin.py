@@ -21,7 +21,7 @@ import functools
 import uuid
 import warnings
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Union
 from uuid import UUID
 
 from watchlight_core import (
@@ -975,6 +975,16 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
     remove the patch, then construct the plugin that should govern.
     """
 
+    #: Invariant 19: every provider-hosted tool a model request of a
+    #: governed run sends is authorized before the request is sent, by the
+    #: provider SDK gate (``watchlight_core.provider_sdk_gate``), and a
+    #: request that carries Pydantic AI native tools to a model the gate
+    #: does not see is refused (``hosted_tool_gate``). The conformance hook
+    #: sends the probe through the ``openai`` SDK, which the gate reads as
+    #: ``openai``.
+    supports_hosted_tools = True
+    hosted_tool_provider: Optional[str] = "openai"
+
     def __init__(
         self,
         apdp_url: str = "http://localhost:8081",
@@ -987,8 +997,25 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         application_id: Optional[str] = None,
         nested_agent_time_budget_seconds: Optional[int] = None,
         child_intent_category: Optional[str] = None,
+        registered_mcp_servers: Optional[Mapping[str, str]] = None,
     ):
         super().__init__()
+        # The remote MCP servers a provider-hosted MCP tool may name: server
+        # URL -> the name policy sees. A hosted MCP server not listed here
+        # is refused before the model request is sent.
+        if registered_mcp_servers is not None and (
+            not isinstance(registered_mcp_servers, Mapping)
+            or not all(
+                isinstance(k, str) and isinstance(v, str)
+                for k, v in registered_mcp_servers.items()
+            )
+        ):
+            raise ValueError(
+                "registered_mcp_servers must map server URLs to names (str -> str) or be None"
+            )
+        self.registered_mcp_servers: Optional[Dict[str, str]] = (
+            dict(registered_mcp_servers) if registered_mcp_servers is not None else None
+        )
         if auto_instrument:
             # One instrumenting plugin per process. Refused before any
             # credential is loaded or client built; the install at the end
@@ -1317,6 +1344,14 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
 
         uninstall_instrumentation()
 
+    async def conformance_hosted_tool_call(self, probe: Any) -> None:
+        """Invariant 19: one governed model call of ``probe.request``, made
+        by a real ``pydantic_ai.Agent`` run through the plugin's own wiring:
+        the run's context is marked as the instrumentation marks it, and
+        the request goes through the real ``openai`` SDK, whose transport
+        hands the body actually sent to the probe's recording client."""
+        await _conformance_hosted_tool_call(self, probe)
+
     @staticmethod
     def supports_nested_runtime_instrumentation() -> bool:
         """Capability signal for the conformance harness.
@@ -1335,3 +1370,82 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         check sees nothing).
         """
         return True
+
+
+# ─── Invariant 19 conformance hook ───────────────────────────────────
+
+
+class _ConformanceHandle:
+    """The run handle under the hosted-tool conformance probe: the probe
+    answers the hosted-tool decisions; anything else is refused. It reads
+    as a live run to the instrumentation's pass-through."""
+
+    _completed = False
+    state = None
+
+    async def authorize_action_detailed(self, *_args: Any, **_kw: Any) -> Any:
+        from watchlight_core.results import AuthorizeResult
+
+        return AuthorizeResult("deny", reason="conformance_probe_only")
+
+
+async def _conformance_hosted_tool_call(plugin: Any, probe: Any) -> None:
+    import json
+
+    import openai
+    from openai import _base_client
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from . import hosted_tool_gate
+    from .instrumentation import _current_handle, _governing_agent
+
+    hx = getattr(_base_client, "httpx2", None) or _base_client.httpx
+
+    async def send(request: Any) -> Any:
+        await probe.model_client.call(json.loads(request.content or b"{}"))
+        return hx.Response(
+            200,
+            json={
+                "id": "conformance-probe",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    client = openai.AsyncOpenAI(
+        api_key="conformance-probe",
+        max_retries=0,
+        http_client=hx.AsyncClient(transport=hx.MockTransport(send)),
+    )
+    agent = Agent(
+        OpenAIChatModel("gpt-4o", provider=OpenAIProvider(openai_client=client)),
+        name="conformance-probe",
+    )
+    handle = probe.wrap(_ConformanceHandle())
+    # There is no server to open a run with, so the run is opened here as
+    # the instrumentation opens one, and ``agent.run`` goes on as that run
+    # (the instrumentation's pass-through for the agent driving the run).
+    gate = hosted_tool_gate.attach(
+        plugin, handle, registered_mcp_servers=probe.registered_mcp_servers
+    )
+    agent_token = _governing_agent.set(id(agent))
+    handle_token = _current_handle.set(handle)
+    try:
+        # The probe request rides in ``extra_body``, which the SDK merges
+        # into the body it sends (and the gate reads the same merge).
+        await agent.run("probe", model_settings={"extra_body": probe.request})
+    finally:
+        _current_handle.reset(handle_token)
+        _governing_agent.reset(agent_token)
+        hosted_tool_gate.detach(gate)
+        await client.close()

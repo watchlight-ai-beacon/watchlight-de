@@ -24,6 +24,9 @@ Public surface:
   * :class:`root_run` — declare an independent governed root while
     other governed runs are live (``asyncio.gather``, worker threads);
     an undeclared one is refused.
+  * :class:`NativeToolModelRefused` — a model request carrying
+    provider-hosted (native) tools to a model whose requests the provider
+    SDK gate cannot see was refused (see :mod:`.hosted_tool_gate`).
   * :func:`uninstall_instrumentation` — restore the original
     ``pydantic_ai.Agent`` entry points. Useful for tests + customer
     cleanup paths.
@@ -42,6 +45,7 @@ from .instrumentation import (
     root_run,
     uninstall_instrumentation,
 )
+from .hosted_tool_gate import NativeToolModelRefused
 from .intent import extract_intent_from_pydantic_args
 from .plugin import RunHandle, WatchlightPydanticAIPlugin, guarded_tool
 from .state_adapter import state_from_pydantic_ai_plugin
@@ -56,6 +60,7 @@ __all__ = [
     "WatchlightPydanticAIPlugin",
     "RunHandle",
     "guarded_tool",
+    "NativeToolModelRefused",
     "current_handle",
     "extract_intent_from_pydantic_args",
     "inject_synthetic_tools",
