@@ -42,6 +42,8 @@ plugin.apdp = InProcessClient(POLICIES)   # the one line that differs from produ
 runner = InMemoryRunner(agent=my_agent, app_name="research", plugins=[plugin])   # Watchlight first
 ```
 
+`WatchlightPlugin(...)` loads the default Watchlight credential when it is constructed, before `plugin.apdp` is replaced. With no credential configured it loads none. A credential that is present but incomplete, such as `WATCHLIGHT_PLUGIN_TOKEN` without `WATCHLIGHT_TENANT_ID`, or a credential file at the default path that cannot be read, stops construction with `CredentialNotFound`, in the Developer Edition too. Unset it, or fix it.
+
 Here `my_agent` is your ADK agent whose `name` is `research_agent`. Run it as usual (`runner.run_async(...)`). With these policies a `read_report` tool call runs. A `delete_report` call is refused: the tool body does not run, and the model receives a Watchlight refusal as the tool's result. Every model turn is authorized too, as action `chat` on `Model::"gemini-chat"`; without the `model` policy the agent's first model turn is refused.
 
 The quickstart also writes the run's lineage to `.watchlight/audit.jsonl` in the current directory: an `execution_started` event, an `api_request_observed` event for each model request, a `tool_call_observed` event for each tool call with the decision it got (`Allow` for the read, `Deny` for the delete), and an `execution_completed` event with the counts of actions taken and denied.
@@ -137,7 +139,7 @@ plugin = WatchlightPlugin(
 )
 ```
 
-The plugin credential comes from your secret store or the environment, never from source code. Lineage events then go to the server. What changes when you move (configuration, identity, agent ids, lineage and the features the Developer Edition refuses) is described once, in the SDK README: [Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).
+The plugin credential comes from your secret store or the environment, never from source code: `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, a credential file (`WATCHLIGHT_CREDENTIAL_FILE`) or an AWS secret (`WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID`). A credential that is present but incomplete stops construction with `CredentialNotFound` and names what is missing. Lineage events then go to the server. What changes when you move (configuration, identity, agent ids, lineage and the features the Developer Edition refuses) is described once, in the SDK README: [Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).
 
 ## Python version
 

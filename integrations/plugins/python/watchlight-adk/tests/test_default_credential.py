@@ -5,6 +5,8 @@ of degrading to an unauthenticated client whose 401 hides the cause."""
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from watchlight_core import CredentialNotFound
@@ -89,4 +91,24 @@ def test_an_explicit_key_still_wins(monkeypatch):
 def test_nothing_configured_sends_no_credential():
     # Unchanged: no credential, so the server refuses the run (fail closed).
     assert "Authorization" not in _plugin().apdp.client.headers
+
+
+def test_nothing_configured_logs_nothing(caplog):
+    with caplog.at_level(logging.WARNING):
+        _plugin()
+    assert not [r for r in caplog.records if "credential" in r.getMessage().lower()]
+
+
+def test_an_unreadable_configured_aws_secret_raises(monkeypatch):
+    # Reaches no network: the endpoint is a closed local port.
+    monkeypatch.setenv("WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID", "no-such-secret")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "invalid")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "invalid")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "1")
+    monkeypatch.setenv("AWS_RETRY_MODE", "standard")
+    with pytest.raises(CredentialNotFound) as err:
+        _plugin()
+    assert err.value.__cause__ is None
 
