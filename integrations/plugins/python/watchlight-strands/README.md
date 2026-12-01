@@ -12,7 +12,7 @@ pip install watchlight-strands
 
 `watchlight-strands` puts a Watchlight authorization decision in front of every tool call a Strands agent makes, so each call is allowed or denied *before* it runs. You add one plugin, to the root agent or the root Swarm or Graph. The plugin then attaches itself to every agent and orchestrator the root reaches and governs them too: agents used as tools, agents a tool function calls, and Swarm and Graph nodes, including nested ones. Each child runs as a governed sub-agent under its parent's run, with a narrower scope.
 
-Tool calls are governed through Strands' public hook API: the plugin registers its callbacks on each agent's public hook registry (`agent.hooks.add_callback`). The plugin also wraps `stream` and `structured_output` on Strands model classes (see the backstop below); it changes no other Strands function, and your tools, prompts and agent code stay as they are. The policy decisions run on Watchlight's engine, in-process for local development or on the governed control plane in production.
+Tool calls are governed through Strands' public hook API: the plugin registers its callbacks on each agent's public hook registry (`agent.hooks.add_callback`). The plugin also wraps `stream` and `structured_output` on Strands model classes, and adds a subclass hook to the Strands `Model` base class so that model classes defined later are wrapped too (see the backstop below); it changes nothing else in Strands, and your tools, prompts and agent code stay as they are. The policy decisions run on Watchlight's engine, in-process for local development or on the governed control plane in production.
 
 ## Setup: one line, at the root
 
