@@ -60,6 +60,7 @@ another route. A failed lineage report never stops the run.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -95,32 +96,36 @@ logger = get_logger("watchlight_langgraph.callbacks")
 # and async handlers. Keeping the buffering logic out of the
 # callback methods keeps both handler classes thin.
 class _EventBuffer:
-    """Thread-safe-enough buffer for callback events.
+    """Thread-safe buffer for callback events.
 
-    LangChain callback methods can fire from multiple threads in
-    async-paired-with-sync setups. We use a list + lock pattern
-    rather than a queue because the consumer (``flush``) wants the
-    whole batch at once, and we never drain incrementally.
+    LangChain callback methods fire from worker threads (a sync graph
+    runs tools in a thread pool) while the run's close drains the buffer
+    on the event loop. ``append`` and ``drain`` hold one lock: without
+    it an ``append`` could read the old list, lose the race with the
+    swap in ``drain``, and add its event to a list that has already been
+    translated, so the event would be lost with no warning. A list is
+    used rather than a queue because ``flush`` takes the whole batch.
     """
 
     def __init__(self) -> None:
         self._events: List[Dict[str, Any]] = []
-        # No explicit Lock: CPython's GIL serializes list appends,
-        # which is enough for our use (we never iterate while
-        # appending; ``flush`` swaps the whole list atomically).
+        self._lock = threading.Lock()
 
     def append(self, event: Dict[str, Any]) -> None:
-        self._events.append(event)
+        with self._lock:
+            self._events.append(event)
 
     def drain(self) -> List[Dict[str, Any]]:
-        """Atomically swap the buffer for an empty list, returning
-        the prior contents."""
-        prior = self._events
-        self._events = []
+        """Swap the buffer for an empty list, returning the prior
+        contents."""
+        with self._lock:
+            prior = self._events
+            self._events = []
         return prior
 
     def __len__(self) -> int:
-        return len(self._events)
+        with self._lock:
+            return len(self._events)
 
 
 def _capture_chain_start(
@@ -426,10 +431,6 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
     )
     if not events:
         return 0
-    # Declare lifecycle emissions on the owning handle BEFORE the
-    # network publish so a concurrent close path's defensive SDK
-    # emit is suppressed without a race.
-    handler._mark_lifecycle_on_handle(events)  # noqa: SLF001
     # Execution-lineage integrity. Name the owning run, so the backend
     # attaches that run's credential and the server binds these
     # translated events to the run's session (it refuses events for
@@ -462,6 +463,15 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
             len(events),
         )
         return 0
+    # Tell the owning handle which terminal lifecycle events landed, only
+    # now that the publish was accepted, so its close skips its own
+    # execution_completed / execution_failed. A publish that failed,
+    # raised or was cancelled marks nothing, and the close sends its own
+    # terminal event: the run never stays "started". (The run's close
+    # flushes before it completes, in sequence. Only a caller's own
+    # flush() racing the close could now send a terminal event twice; a
+    # duplicate is visible, a missing one is not.)
+    handler._mark_lifecycle_on_handle(events)  # noqa: SLF001
     # Optional OTLP export — runs only if customer wired an exporter.
     # OTLP failure does not affect the publish outcome we report back.
     otlp = handler._otlp  # noqa: SLF001
@@ -883,15 +893,12 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         self, events: List[Dict[str, Any]]
     ) -> None:
         """Scan the translated events and tell the owning
-        :class:`BaseRunHandle` which lifecycle event types are about to
-        land via this flush so the SDK's defensive lifecycle emit
-        suppresses itself.
+        :class:`BaseRunHandle` which lifecycle event types landed via
+        this flush so the SDK's defensive lifecycle emit suppresses
+        itself.
 
-        Called BEFORE the events are published so the suppression
-        decision is in place by the time the framework's close path
-        invokes :meth:`BaseRunHandle.complete` /
-        :meth:`BaseRunHandle.terminate` — even if the close runs
-        concurrently with this flush.
+        Called only AFTER the publish was accepted, so a failed
+        publish leaves the SDK's own terminal emit in place.
 
         No-op when no :attr:`_run_handle` is wired (e.g. callers that
         constructed the handler by hand without this plumbing).

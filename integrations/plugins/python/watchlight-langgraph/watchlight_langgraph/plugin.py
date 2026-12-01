@@ -682,9 +682,11 @@ class RunHandle(BaseRunHandle):
         as in flight.
 
         First delivers what this run's callback handlers still hold
-        (bounded; see :meth:`_deliver_callback_events`).
+        (bounded; see :meth:`_deliver_callback_events`). A cancel that
+        arrives during that delivery does not skip the close: the rest
+        of it runs, then the cancel is raised.
         """
-        await self._deliver_callback_events()
+        cancelled = await self._deliver_callback_events()
         if not self._completed and self.spawned_execution_id is not None:
             # Declare the lifecycle emission BEFORE the manual
             # publish so :meth:`BaseRunHandle.complete` (via
@@ -719,15 +721,19 @@ class RunHandle(BaseRunHandle):
         finally:
             self._release_hosted_gate()
             tool_gate.unregister(self)
+        if cancelled is not None:
+            raise cancelled
 
     async def terminate(self, reason: str = "manual") -> None:
         """Abnormal close. Emit ``execution_failed`` for spawned
         handles so the lineage view reflects the bad path.
 
         First delivers what this run's callback handlers still hold
-        (bounded; see :meth:`_deliver_callback_events`).
+        (bounded; see :meth:`_deliver_callback_events`). As in
+        :meth:`complete`, a cancel during that delivery is raised only
+        after the rest of the close has run.
         """
-        await self._deliver_callback_events()
+        cancelled = await self._deliver_callback_events()
         if not self._completed and self.spawned_execution_id is not None:
             # See complete() for rationale.
             self.mark_execution_failed_emitted()
@@ -752,6 +758,8 @@ class RunHandle(BaseRunHandle):
         finally:
             self._release_hosted_gate()
             tool_gate.unregister(self)
+        if cancelled is not None:
+            raise cancelled
 
     def _spawn_duration_ms(self) -> int:
         """Wall-clock ms since ``spawn_subagent`` minted this handle.
@@ -1034,7 +1042,7 @@ class RunHandle(BaseRunHandle):
         if not any(h is handler for h in handlers):
             handlers.append(handler)
 
-    async def _deliver_callback_events(self) -> None:
+    async def _deliver_callback_events(self) -> Optional[asyncio.CancelledError]:
         """Flush every callback handler made for this run that still holds
         events, before the run's close is sent. Runs on ``async with``
         exit (body returned, raised or was cancelled) and on an explicit
@@ -1045,10 +1053,35 @@ class RunHandle(BaseRunHandle):
         the close goes on (a failed lineage report never stops the run).
         Events an earlier ``flush()`` delivered are not sent again: each
         flush drains the buffer it publishes.
+
+        A cancel during the delivery is caught and returned, so the
+        caller finishes the close and raises it afterwards. On a run that
+        has already closed nothing is published (its session is gone);
+        events captured after the close are logged at WARNING with their
+        count.
         """
         handlers = list(self._callback_handlers or ())
-        if handlers:
+        if not handlers:
+            return None
+        if self._completed:
+            late = sum(h.buffered_count() for h in handlers)
+            if late:
+                logger.warning(
+                    "callback events not delivered: %d callback event(s) were "
+                    "captured after the run closed and are missing from the "
+                    "run's lineage",
+                    late,
+                )
+            return None
+        try:
             await deliver_buffered_events(handlers)
+        except asyncio.CancelledError as exc:
+            logger.warning(
+                "the run's close was cancelled while it delivered callback "
+                "events; the close goes on and the cancel is raised after it"
+            )
+            return exc
+        return None
 
     def _attach_callback_handler(self, handler: Any) -> None:
         """Install ``handler`` on the current context for the rest of
