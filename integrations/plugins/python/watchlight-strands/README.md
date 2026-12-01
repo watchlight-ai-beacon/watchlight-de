@@ -159,6 +159,8 @@ WatchlightStrandsPlugin("https://watchlight.your-company.example", agent_slug="a
 # (for example WATCHLIGHT_CREDENTIAL_FILE); never put a key in source.
 ```
 
+The credential is `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, a credential file (`WATCHLIGHT_CREDENTIAL_FILE`) or an AWS secret (`WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID`). A credential that is present but incomplete, such as a token without `WATCHLIGHT_TENANT_ID`, stops construction with `CredentialNotFound` and names what is missing. With `governance=` no credential is read.
+
 ## Compatibility
 
 `strands-agents` 1.55 to 1.62. The test suite asserts the Strands hook surface the plugin relies on, so a Strands release that moves it fails the tests instead of silently weakening governance.

@@ -5,6 +5,8 @@ of degrading to an unauthenticated client whose 401 hides the cause."""
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from watchlight_core import CredentialNotFound
@@ -84,6 +86,12 @@ def test_an_explicit_key_still_wins(monkeypatch):
 def test_nothing_configured_sends_no_credential():
     # Unchanged: no credential, so the server refuses the run (fail closed).
     assert "Authorization" not in _plugin().apdp.client.headers
+
+
+def test_nothing_configured_logs_nothing(caplog):
+    with caplog.at_level(logging.WARNING):
+        _plugin()
+    assert not [r for r in caplog.records if "credential" in r.getMessage().lower()]
 
 
 def test_a_caller_supplied_backend_does_not_read_the_credential(monkeypatch):
