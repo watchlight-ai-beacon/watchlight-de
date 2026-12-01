@@ -13,8 +13,9 @@ packages are listed in [`../README.md`](../README.md).
 - A `tests/` directory that `python -m pytest`, run from the package directory,
   collects. A package with no tests fails CI rather than passing silently.
 - A `dev` extra listing whatever the tests need beyond the package's own
-  dependencies. CI installs the package with `pip install -e '<package>[dev]'`
-  together with `pytest`.
+  dependencies. CI installs those from the lock described below, which is
+  compiled from the `-e ../<package>[dev]` lines in
+  [`ci/plugins.in`](ci/plugins.in).
 - A `README.md` and a `CHANGELOG.md` for the package.
 
 Directory names use lowercase letters, digits, `.`, `_` and `-` only. CI refuses
@@ -63,6 +64,7 @@ any other directory.
 ## Working on a package
 
 ```bash
+python3 -m venv .venv
 .venv/bin/pip install -e integrations/plugins/python/watchlight-core
 .venv/bin/pip install -e integrations/plugins/python/watchlight-agent-sdk-testing
 .venv/bin/pip install -e 'integrations/plugins/python/<package>[dev]'
