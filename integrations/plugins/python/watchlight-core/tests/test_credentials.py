@@ -787,7 +787,7 @@ def test_load_default_credential_raises_for_a_corrupt_file_at_the_default_path(m
 
 def test_load_default_credential_names_what_an_incomplete_credential_lacks(monkeypatch):
     """A plugin token without its tenant raises with the reason, so the user
-    is not left with a server 401 that hides the cause (#3673). The reason
+    is not left with a server 401 that hides the cause. The reason
     names the setting, never the token."""
     from watchlight_core import _wire, load_default_credential
 

@@ -79,7 +79,8 @@ the plugin reads. Where both exist, the argument wins.
 |---|---|---|
 | `governance` | | The backend that decides: `InProcessClient(...)` for the Developer Edition. When it is given, `apdp_url` is not used. |
 | `apdp_url` | | Enterprise: the server's URL. The default is `http://localhost:8081`. |
-| | `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential, loaded with `Credential.from_default()`. If no credential is found, the client sends none and the server refuses. |
+| | `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential, loaded with `Credential.from_default()`. If no credential is found, the client sends none and the server refuses. A credential that is present but incomplete, such as a token without `WATCHLIGHT_TENANT_ID`, or a malformed token, stops construction with `CredentialNotFound` and names what is missing. |
+| | `WATCHLIGHT_TENANT_ID` | Enterprise: the tenant the plugin credential belongs to. Required with `WATCHLIGHT_PLUGIN_TOKEN`. |
 | | `WATCHLIGHT_CREDENTIAL_FILE`, `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` | Enterprise: where `Credential.from_default()` reads the credential from. If one of these is set and the credential cannot be loaded, constructing the plugin raises `CredentialNotFound`. |
 | `apdp_api_key` | | Enterprise: a bearer passed directly; the credential is then not loaded. Never put a key in source code. |
 | `connect_proxy_url` | `WATCHLIGHT_PROXY_URL` | Enterprise: the Watchlight proxy for governed egress. When it is set, a run starts only if governed egress is set up. |

@@ -115,6 +115,7 @@ from watchlight_core import (
     require_manifest,
     resolve_application_id,
     typed_intent,
+    load_default_credential,
 )
 from watchlight_core.backend import egress_binding_for
 from watchlight_core.hosted_tools import HostedToolTurn, require_hosted_request_allowed
@@ -787,33 +788,18 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         )
 
         # Authentication (as the other Watchlight plugins): an explicit
-        # ``apdp_api_key`` wins; else a configured credential; else the
-        # unauthenticated client. An explicitly configured credential that
-        # cannot be loaded raises; it never degrades silently.
-        credential = None
-        if apdp_api_key is None and governance is None:
-            from watchlight_core import Credential, CredentialNotFound
-
-            explicitly_configured = bool(
-                os.environ.get("WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID", "").strip()
-                or os.environ.get("WATCHLIGHT_CREDENTIAL_FILE", "").strip()
-            )
-            try:
-                credential = Credential.from_default()
-            except Exception as exc:  # noqa: BLE001 — classified below
-                if explicitly_configured:
-                    raise CredentialNotFound(
-                        "watchlight_strands: the configured credential could "
-                        f"not be loaded ({type(exc).__name__})"
-                    ) from None
-                if not isinstance(exc, CredentialNotFound):
-                    logger.warning(
-                        "watchlight_strands: the configured credential could not "
-                        "be loaded (%s); continuing unauthenticated, the server "
-                        "decides whether that is allowed.",
-                        type(exc).__name__,
-                    )
-                credential = None
+        # ``apdp_api_key`` wins; else the default credential
+        # (``load_default_credential``); else no credential, and a server that
+        # requires one refuses the run. A credential that is present but
+        # cannot be loaded (for example ``WATCHLIGHT_PLUGIN_TOKEN`` without
+        # ``WATCHLIGHT_TENANT_ID``, or a malformed token) raises
+        # ``CredentialNotFound`` naming what is wrong. With ``governance=``
+        # no networked client is built, so no credential is loaded.
+        credential = (
+            load_default_credential("watchlight_strands")
+            if apdp_api_key is None and governance is None
+            else None
+        )
 
         if governance is not None:
             # Developer Edition / in-process seam: the supplied backend (e.g.

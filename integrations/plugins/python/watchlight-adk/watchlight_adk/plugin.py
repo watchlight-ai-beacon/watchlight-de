@@ -52,6 +52,7 @@ from watchlight_core import (
     require_manifest,
     wire_intent,
     trust_from_resolved,
+    load_default_credential,
 )
 from watchlight_core.backend import RunRef, SessionInfo, egress_binding_for
 
@@ -857,35 +858,17 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         self.subagent_slugs = normalize_subagent_slugs(
             subagent_slugs, agent_slug=self.agent_slug
         )
-        # Authentication precedence for the ApdpClient (mirrors the
-        # other Watchlight framework plugins):
-        #   1. An explicit ``apdp_api_key=`` kwarg (legacy / tests) wins.
-        #   2. Otherwise, if a unified credential is present in the
-        #      environment (``WATCHLIGHT_PLUGIN_TOKEN`` + the kind-specific
-        #      claims), load it via ``Credential.from_env()`` so the client
-        #      emits ``Authorization: Bearer`` and ``X-Wl-Credential-Kind``
-        #      (no tenant header) — the headers a server that requires
-        #      credentials reads.
-        #   3. Otherwise fall back to the unauthenticated client (local /
-        #      dev stacks where the server requires no credential).
-        #
-        # Fail-soft on (2): a missing/malformed env credential must not
-        # crash construction — we degrade to the unauthenticated path so
-        # such local stacks still run. The server is the authority;
-        # if it requires a credential it will 401.
-        credential = None
-        if apdp_api_key is None:
-            try:
-                from watchlight_core import Credential, CredentialNotFound
-
-                try:
-                    credential = Credential.from_default()
-                except CredentialNotFound:
-                    credential = None
-                except Exception:  # noqa: BLE001 — malformed env → unauth
-                    credential = None
-            except ImportError:
-                credential = None
+        # Authentication (as the other Watchlight plugins): an explicit
+        # ``apdp_api_key=`` wins; else the default credential
+        # (``load_default_credential``); else no credential, and a server that
+        # requires one refuses the run. A credential that is present but
+        # cannot be loaded (for example ``WATCHLIGHT_PLUGIN_TOKEN`` without
+        # ``WATCHLIGHT_TENANT_ID``, or a malformed token) raises
+        # ``CredentialNotFound`` naming what is wrong, instead of becoming an
+        # unauthenticated client whose 401 hides the cause.
+        credential = (
+            load_default_credential("watchlight_adk") if apdp_api_key is None else None
+        )
 
         if credential is not None:
             self.apdp = ApdpClient(apdp_url, credential=credential)
