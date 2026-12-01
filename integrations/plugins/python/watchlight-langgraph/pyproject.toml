@@ -27,11 +27,14 @@ classifiers = [
 # the watchlight-agent-sdk floor is on PyPI.
 # langchain-core 1.3.3: earlier releases carry known advisories (the last
 # one fixed is PYSEC-2026-2564).
+# watchlight-agent-sdk 0.10.2: the tool gate, the model-call check and the
+# run attribution this plugin imports are not in 0.10.1, so the plugin does
+# not import against it.
 dependencies = [
     "httpx>=0.27",
     "langchain-core>=1.3.3,<2",
     "langgraph>=1.0.10",
-    "watchlight-agent-sdk>=0.10.1,<0.11",
+    "watchlight-agent-sdk>=0.10.2,<0.11",
 ]
 
 [project.optional-dependencies]
