@@ -146,7 +146,7 @@ def test_fallback_session_is_completed_after_the_invocation():
     plugin.apdp.complete_session.assert_awaited_once()
     # The run that closes is the one this session's credential belongs to.
     assert plugin.apdp.complete_session.await_args.args == (
-        register_test_run(plugin.apdp, "sst_f"),
+        register_test_run(plugin.apdp, f"{_wire.RUN_CREDENTIAL_PREFIX}f"),
     )
 
 
