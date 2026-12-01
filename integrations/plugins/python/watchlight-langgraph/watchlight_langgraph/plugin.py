@@ -71,6 +71,7 @@ from .callbacks import (
     fresh_execution_id,
     reset_active_handler,
     set_active_handler,
+    take_translated_events,
 )
 from . import tool_gate
 from .tool_gate import publish_tool_gate_refusals
@@ -1060,12 +1061,13 @@ class RunHandle(BaseRunHandle):
         caller finishes the close and raises it afterwards.
 
         A run ended mid-run by a Terminate, Revoke or SeverSubtree decision
-        already delivered what it held when the decision arrived
-        (:meth:`_deliver_held_events`). Events held at this later close
-        were recorded after the decision (the refused call's error, the
-        graph unwinding) and are not sent: the run has ended, and its
-        terminal event is the decision's. They are dropped and logged at
-        INFO with their count.
+        already sent what it held when the decision arrived
+        (:meth:`_take_held_events`). Events held at this later close were
+        recorded after the decision (the refused call's error, the graph
+        unwinding) and are not sent: the run has ended, and its terminal
+        event is the decision's. They are dropped and logged at INFO with
+        their count. On a run whose session was closed otherwise, events
+        still held are dropped and logged at WARNING.
         """
         handlers = list(self._callback_handlers or ())
         if not handlers:
@@ -1074,11 +1076,20 @@ class RunHandle(BaseRunHandle):
             late = 0
             for h in handlers:
                 late += len(h._buffer.drain())  # noqa: SLF001 - this run's own handlers
-            if late:
+            if not late:
+                return None
+            if self._run_end_decision is not None or self._sever_decision is not None:
                 logger.info(
                     "%d callback event(s) recorded after a decision ended the "
                     "run were not sent; the run's lineage ends with that "
                     "decision",
+                    late,
+                )
+            else:
+                logger.warning(
+                    "callback events not delivered: the run's session was "
+                    "already closed while %d callback event(s) were still "
+                    "held; they are missing from the run's lineage",
                     late,
                 )
             return None
@@ -1092,19 +1103,15 @@ class RunHandle(BaseRunHandle):
             return exc
         return None
 
-    async def _deliver_held_events(self) -> None:
-        """Deliver what this run's callback handlers hold when a decision
-        ends the run (Terminate, Revoke, SeverSubtree): the model and tool
-        calls that led to it. Called by the SDK before the run's terminal
-        event and the close of its session.
-
-        Bounded by :func:`watchlight_langgraph.callbacks.close_flush_timeout_seconds`;
-        events not delivered are logged at WARNING with their count.
-        Raises only :class:`asyncio.CancelledError`.
-        """
-        handlers = list(self._callback_handlers or ())
-        if handlers:
-            await deliver_buffered_events(handlers)
+    def _take_held_events(self) -> List[Dict[str, Any]]:
+        """Take what this run's callback handlers hold when a decision ends
+        the run (Terminate, Revoke, SeverSubtree): the model and tool calls
+        that led to it. The SDK sends them on the decision path, ahead of
+        the run's terminal event and the close of its session."""
+        events: List[Dict[str, Any]] = []
+        for handler in list(self._callback_handlers or ()):
+            events.extend(take_translated_events(handler))
+        return events
 
     def _attach_callback_handler(self, handler: Any) -> None:
         """Install ``handler`` on the current context for the rest of

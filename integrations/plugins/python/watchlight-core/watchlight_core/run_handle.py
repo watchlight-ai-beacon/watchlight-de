@@ -77,6 +77,19 @@ from .scope import (
 
 logger = get_logger("watchlight_core.run_handle")
 
+#: Bound on sending a run's held events when a decision ends the run, for
+#: a backend without lanes (a backend with lanes never waits on the
+#: decision path). Well under the time a server keeps accepting the events
+#: of an ended run.
+HELD_EVENTS_DECISION_PATH_TIMEOUT_SECONDS = 5.0
+
+_TERMINAL_LIFECYCLE_EVENTS = frozenset(
+    {"execution_completed", "execution_failed", "execution_quarantined"}
+)
+
+# Background ends of severed descendants, referenced until they finish.
+_BACKGROUND_RUN_ENDS: "Set[asyncio.Task[None]]" = set()
+
 
 # Tag used in the ``metadata.source`` field of the
 # ``execution_quarantined`` event emitted by ``BaseRunHandle`` when it
@@ -2010,10 +2023,11 @@ class BaseRunHandle:
             self._fire_kill_signal(
                 reason=LLM_CALL_INTERRUPTED_REASON_POLICY_TERMINATE
             )
-            # The run is already ended and its calls refused; now deliver
-            # what the plugin recorded before the decision, so the calls
-            # that led to it reach lineage before the terminal event.
-            cancelled = await self._deliver_events_held_at_run_end()
+            # The run is already ended and its calls refused; now send
+            # what the plugin recorded before the decision (taken without
+            # awaiting), so the calls that led to it reach lineage ahead of
+            # the terminal event. Never waits on lineage.
+            cancelled = await self._send_held_events(self._take_held_events_safely())
             if (
                 "execution_failed" not in self._execution_lifecycle_emitted
                 and "execution_completed"
@@ -2073,11 +2087,10 @@ class BaseRunHandle:
             # Terminate branch's contract.
             self._apply_sever_to_self(typed)
             # As for Terminate: the events recorded before the decision go
-            # first (unless they already carry the run's end), then the
-            # terminal event, then the close.
-            cancelled = await self._deliver_events_held_at_run_end()
-            if root_needs_lifecycle and not self._terminal_event_marked():
-                self._execution_lifecycle_emitted.add("execution_failed")
+            # first, then the terminal event, then the close. (The
+            # descendants' held events were taken in the walk above.)
+            cancelled = await self._send_held_events(self._take_held_events_safely())
+            if root_needs_lifecycle:
                 event = self._build_execution_failed_event(
                     f"sever_subtree: {typed.reason}"
                 )
@@ -2120,7 +2133,7 @@ class BaseRunHandle:
             self._fire_kill_signal(reason=LLM_CALL_INTERRUPTED_REASON_REVOKE)
             # As for Terminate: the events recorded before the decision go
             # first, then the terminal event, then the close.
-            cancelled = await self._deliver_events_held_at_run_end()
+            cancelled = await self._send_held_events(self._take_held_events_safely())
             if (
                 "execution_failed" not in self._execution_lifecycle_emitted
                 and "execution_completed" not in self._execution_lifecycle_emitted
@@ -2827,18 +2840,17 @@ class BaseRunHandle:
         Used both for the root that received the ``SeverSubtree``
         decision and for every descendant the depth-first walk collapses.
         Idempotent — a handle already ``SEVERED`` is left untouched.
-        The terminal event is not marked here; see the body.
 
         ``schedule_lifecycle`` controls how the terminal
         ``execution_failed`` event is emitted:
 
         - ``False`` (the root): the caller (the ``authorize_action``
-          dispatch) awaits the emit itself, so we only stamp the
-          lifecycle-emitted tracker here.
+          dispatch) sends the run's held events and awaits the emit
+          itself, so we only stamp the lifecycle-emitted tracker here.
         - ``True`` (a descendant, severed from inside the synchronous
-          DFS): schedule the emit as a background task (mirrors the
-          quarantine parent-walk's fire-and-forget emit) so the walk
-          stays synchronous.
+          DFS): take the descendant's held events now and schedule their
+          send, the emit and the session close as one background task, so
+          the walk stays synchronous.
         """
         if self._state == RunHandleState.SEVERED:
             return
@@ -2863,20 +2875,22 @@ class BaseRunHandle:
             )
         # Terminal lifecycle record — stamp the lifecycle tracker so a later
         # complete()/terminate() does not double-emit.
-        # The terminal event is marked emitted only where it is emitted
-        # (by the caller for the root, by the background end for a
-        # descendant), after the run's held events are delivered: a
-        # delivered terminal event then ends the run once, not twice.
-        # ``_completed`` already makes a later complete()/terminate() a
-        # no-op.
-        needs_lifecycle = not self._terminal_event_marked()
+        needs_lifecycle = (
+            "execution_failed" not in self._execution_lifecycle_emitted
+            and "execution_completed" not in self._execution_lifecycle_emitted
+        )
+        if needs_lifecycle:
+            self._execution_lifecycle_emitted.add("execution_failed")
         if schedule_lifecycle:
-            # A severed descendant delivers the events it still holds, emits
-            # its terminal event and closes its server session, in that
-            # order, in one background task (the synchronous walk stays
-            # synchronous).
+            # A severed descendant sends the events it held, its terminal
+            # event and the close of its session, in that order, in one
+            # background task (the walk stays synchronous). Its held events
+            # are taken HERE, in the walk, before anything awaits: the
+            # descendant's own close (woken by the kill signal) could
+            # otherwise run first and drop them as late.
+            held = self._take_held_events_safely()
             self._spawn_background_sever_end(
-                self, decision, emit_lifecycle=needs_lifecycle
+                self, decision, held=held, emit_lifecycle=needs_lifecycle
             )
 
     @staticmethod
@@ -2884,13 +2898,14 @@ class BaseRunHandle:
         handle: "BaseRunHandle",
         decision: SeverSubtreeDecision,
         *,
+        held: List[Dict[str, Any]],
         emit_lifecycle: bool,
     ) -> None:
         """Schedule the end of a severed descendant on the running loop
         without awaiting it, so the synchronous DFS walk stays synchronous:
-        deliver the events it still holds, emit its terminal
-        ``execution_failed`` (when ``emit_lifecycle`` and the delivered
-        events did not already end it), then close its server session.
+        send the events ``held`` (taken in the walk), emit its terminal
+        ``execution_failed`` when ``emit_lifecycle``, then close its server
+        session. The task is kept referenced until it finishes.
 
         A static method (mirrors :meth:`_spawn_background_quarantine_emit`)
         so tests can monkey-patch it. With no running loop nothing is
@@ -2903,75 +2918,101 @@ class BaseRunHandle:
             return
 
         async def _end() -> None:
-            cancelled = await handle._deliver_events_held_at_run_end()
-            if emit_lifecycle and not handle._terminal_event_marked():
-                handle._execution_lifecycle_emitted.add("execution_failed")
+            cancelled = await handle._send_held_events(held)
+            if emit_lifecycle:
                 event = handle._build_execution_failed_event(
                     f"sever_subtree: {decision.reason}"
                 )
-                await handle._emit_lifecycle_event(event)
+                await handle._emit_lifecycle_event(event, decision_path=True)
             await handle._close_session_after_run_end()
             if cancelled is not None:
                 raise cancelled
 
-        loop.create_task(_end())
+        task = loop.create_task(_end())
+        _BACKGROUND_RUN_ENDS.add(task)
+        task.add_done_callback(_BACKGROUND_RUN_ENDS.discard)
 
-    async def _deliver_held_events(self) -> None:
-        """Deliver the lineage events this run's plugin still holds for it.
+    def _take_held_events(self) -> List[Dict[str, Any]]:
+        """Take the lineage events this run's plugin still holds for it.
 
         The override point for a plugin that buffers events (for example
-        callback handlers) and sends them when the run closes. A decision
-        that ends the run (Terminate, Revoke, SeverSubtree) calls it right
-        after the run is ended locally, before the run's terminal event
-        and the close of its session, so the calls that led to the
-        decision reach lineage. The server has already ended the run when
-        it answered with the decision; it still accepts events recorded
-        before that end for a bounded grace period, and this delivery runs
-        within it.
+        callback handlers) and sends them when the run closes. Return them
+        as canonical event dicts, removed from the plugin's buffers so
+        nothing sends them twice. Synchronous on purpose: a decision that
+        ends the run (Terminate, Revoke, SeverSubtree) takes them before it
+        awaits anything, then sends them on the decision path ahead of the
+        run's terminal event. The server has already ended the run when it
+        answered with the decision; it still accepts events recorded
+        before that end for a bounded grace period.
 
-        An override must be bounded and must not raise, except
-        :class:`asyncio.CancelledError`. The decision does not depend on it:
-        the run is already ended and its calls refused. The default holds
-        nothing.
+        Must not raise. The default holds nothing.
         """
-        return None
+        return []
 
-    async def _deliver_events_held_at_run_end(
-        self,
-    ) -> Optional[asyncio.CancelledError]:
-        """Run :meth:`_deliver_held_events` for a run-ending decision.
-
-        Never raises: a failure is logged at WARNING (the decision's typed
-        error is what the caller must see), and a cancel is returned so
-        the caller finishes the end of the run (terminal event, session
-        close) before it raises the cancel.
-        """
+    def _take_held_events_safely(self) -> List[Dict[str, Any]]:
+        """:meth:`_take_held_events`, logging (not raising) a failure."""
         try:
-            await self._deliver_held_events()
+            return list(self._take_held_events() or ())
+        except Exception as exc:  # noqa: BLE001 — the decision raise wins
+            logger.warning(
+                "taking the run's held events at a run-ending decision failed "
+                "(session=%s): %s; they are missing from the run's lineage",
+                self.session_id,
+                type(exc).__name__,
+            )
+            return []
+
+    async def _send_held_events(
+        self, events: List[Dict[str, Any]]
+    ) -> Optional[asyncio.CancelledError]:
+        """Send ``events`` (taken by :meth:`_take_held_events`) for a
+        run-ending decision, ahead of the run's terminal event.
+
+        On the decision path: one attempt when the run's lane is free,
+        otherwise queued for background delivery in order, so the
+        decision is not held up by lineage. A backend without lanes is
+        bounded by :data:`HELD_EVENTS_DECISION_PATH_TIMEOUT_SECONDS`.
+        Terminal lifecycle events among them are not sent: the run's
+        terminal event is the decision's.
+
+        Never raises: a failure is logged at WARNING with the count lost,
+        and a cancel is returned so the caller finishes the end of the run
+        (terminal event, session close) before it raises the cancel.
+        """
+        events = [
+            e for e in events if e.get("event_type") not in _TERMINAL_LIFECYCLE_EVENTS
+        ]
+        if not events:
+            return None
+        try:
+            with lineage_decision_path():
+                ok = await asyncio.wait_for(
+                    self._plugin.apdp.publish_events(self.run, events),
+                    timeout=HELD_EVENTS_DECISION_PATH_TIMEOUT_SECONDS,
+                )
         except asyncio.CancelledError as exc:
             logger.warning(
-                "a run-ending decision was cancelled while it delivered the "
-                "run's held events (session=%s); the run's end goes on and the "
+                "a run-ending decision was cancelled while it sent the run's "
+                "%d held event(s) (session=%s); the run's end goes on and the "
                 "cancel is raised after it",
+                len(events),
                 self.session_id,
             )
             return exc
         except Exception as exc:  # noqa: BLE001 — the decision raise wins
+            ok = False
+            detail = type(exc).__name__
+        else:
+            detail = "not accepted"
+        if not ok:
             logger.warning(
-                "delivering the run's held events at a run-ending decision "
-                "failed (session=%s): %s",
+                "%d event(s) the run held when a decision ended it were not "
+                "sent (session=%s): %s; they are missing from the run's lineage",
+                len(events),
                 self.session_id,
-                type(exc).__name__,
+                detail,
             )
         return None
-
-    def _terminal_event_marked(self) -> bool:
-        """Whether this run's terminal lifecycle event (completed or
-        failed) is already marked emitted."""
-        return bool(
-            self._execution_lifecycle_emitted
-            & {"execution_completed", "execution_failed"}
-        )
 
     async def _close_session_after_run_end(self) -> None:
         """Close the server session of a run ended by a policy decision

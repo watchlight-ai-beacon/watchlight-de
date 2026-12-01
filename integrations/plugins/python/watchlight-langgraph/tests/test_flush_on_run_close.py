@@ -358,26 +358,26 @@ async def test_a_cancel_during_the_close_flush_still_closes_the_run(
 
 
 @pytest.mark.asyncio
-async def test_events_recorded_after_the_run_ended_are_dropped_and_logged(
+async def test_events_held_when_the_session_is_already_closed_are_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Events recorded after the run ended (for a decision-ended run: the
-    # refused call's error, the graph unwinding) are not sent, and a later
-    # flush() cannot send them either.
+    # A run closed normally, then an event captured late: it is not sent
+    # (nor by a later flush()) and is logged at WARNING. (A run that a
+    # decision ended logs these at INFO; see
+    # test_events_at_run_ending_decision.py.)
     backend = _Backend()
     async with await _plugin(backend).start_run(agent_slug="research-analyst") as handle:
         handler = handle.callback_handler(async_handler=True)
     published = len(backend.published_events)
     handler._buffer.append({"event": "on_chain_start"})  # noqa: SLF001
 
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.WARNING):
         await handle.complete()
 
     assert len(backend.published_events) == published, "nothing is sent after the close"
     assert handler.buffered_count() == 0
     assert any(
-        "1 callback event(s) recorded after a decision ended the run were not sent"
-        in r.getMessage()
-        and r.levelno == logging.INFO
+        "while 1 callback event(s) were still held" in r.getMessage()
+        and r.levelno == logging.WARNING
         for r in caplog.records
     ), [r.getMessage() for r in caplog.records]

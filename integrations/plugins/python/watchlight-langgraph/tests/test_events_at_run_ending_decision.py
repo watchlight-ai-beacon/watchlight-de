@@ -20,8 +20,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from watchlight_core_testing import MockApdpClient
 
+from watchlight_core import run_handle as run_handle_mod
+
 from watchlight_langgraph import WatchlightLangGraphPlugin
-from watchlight_langgraph import callbacks as wl_callbacks
 
 from .scripted_anthropic import ScriptedChat
 
@@ -170,7 +171,7 @@ async def test_events_after_the_decision_are_not_sent(
     after = [e for (what, e) in backend.log[closed_at:] if what == "event"]
     assert after == [], "nothing is sent for the run after its session is closed"
     assert not any(
-        r.levelno >= logging.WARNING and "not delivered" in r.getMessage()
+        r.levelno >= logging.WARNING and "missing from the run's lineage" in r.getMessage()
         for r in caplog.records
     ), [r.getMessage() for r in caplog.records]
 
@@ -179,11 +180,11 @@ async def test_events_after_the_decision_are_not_sent(
 async def test_a_backend_that_never_answers_does_not_hold_the_decision(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # The delivery is bounded: the decision still ends the run, sends its
-    # terminal event and closes the session, and the lost events are
-    # logged with their count.
-    monkeypatch.setenv("WATCHLIGHT_LINEAGE_RETRY_MAX_WAIT_SECONDS", "0")
-    monkeypatch.setattr(wl_callbacks, "CLOSE_FLUSH_MARGIN_SECONDS", 0.5, raising=False)
+    # The send is on the decision path: a real client never waits on it,
+    # and a backend without lanes (this one) is bounded. The decision still
+    # ends the run, sends its terminal event and closes the session, and
+    # the lost events are logged with their count.
+    monkeypatch.setattr(run_handle_mod, "HELD_EVENTS_DECISION_PATH_TIMEOUT_SECONDS", 0.2)
     backend = _Recording("Terminate")
     backend.silent = True
 
@@ -194,4 +195,7 @@ async def test_a_backend_that_never_answers_does_not_hold_the_decision(
     order = [e.get("event_type") if what == "event" else "close" for (what, e) in backend.log]
     assert order.count("execution_failed") == 1, order
     assert order[-1] == "close", order
-    assert any("not delivered" in r.getMessage() for r in caplog.records)
+    assert any(
+        "were not sent" in r.getMessage() and "missing from the run's lineage" in r.getMessage()
+        for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
