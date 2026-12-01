@@ -73,7 +73,8 @@ class RunHandle(BaseRunHandle):
     # depend on a value the caller supplies per invocation (a list
     # on a config object, a `hooks=` kwarg, a registry the host
     # rebuilds): the host can replace that value, and a hook that
-    # was replaced is not called.
+    # was replaced is not called. The tool then runs with no
+    # authorization check, and nothing raises or logs.
     #
     # Prefer, in order:
     #   1. an append-only registry the caller cannot rebuild (e.g.
