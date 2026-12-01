@@ -49,13 +49,16 @@ def test_an_unloadable_aws_secret_raises(monkeypatch):
         WatchlightPydanticAIPlugin(apdp_url="http://localhost", auto_instrument=False)
 
 
-def test_a_malformed_env_credential_is_logged_not_silent(monkeypatch, caplog):
+def test_a_malformed_env_credential_raises_without_its_value(monkeypatch):
+    # It used to be logged and the plugin went on unauthenticated, so every
+    # run failed with a 401 that hid the cause. Now construction stops.
+    from watchlight_core import CredentialNotFound
+
     monkeypatch.setenv("WATCHLIGHT_PLUGIN_TOKEN", "not-a-real-token")
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(CredentialNotFound) as err:
         WatchlightPydanticAIPlugin(apdp_url="http://localhost", auto_instrument=False)
-    messages = " ".join(r.getMessage() for r in caplog.records)
-    assert "could not be loaded" in messages
-    assert "not-a-real-token" not in messages
+    assert "not-a-real-token" not in str(err.value)
+    assert err.value.__cause__ is None
 
 
 def test_no_configured_credential_stays_quiet(caplog):

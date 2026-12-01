@@ -18,7 +18,6 @@ See :mod:`watchlight_pydantic_ai.instrumentation` for the design.
 from __future__ import annotations
 
 import functools
-import os
 import uuid
 import warnings
 from datetime import datetime, timezone
@@ -38,6 +37,7 @@ from watchlight_core import (
     WatchlightError,
     get_logger,
     require_manifest,
+    load_default_credential,
 )
 from watchlight_core.backend import EgressBinding, RunRef, egress_binding_for
 from watchlight_core.errors import DECLARED_ROOT_UNSUPPORTED
@@ -1017,51 +1017,20 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
                 "nested_agent_time_budget_seconds must be a positive integer or None"
             )
         self.nested_agent_time_budget_seconds = nested_agent_time_budget_seconds
-        # Authentication precedence for the ApdpClient (mirrors the
-        # other Watchlight framework plugins):
-        #   1. An explicit ``apdp_api_key=`` kwarg (legacy / tests) wins.
-        #   2. Otherwise, if a unified credential is configured (AWS
-        #      Secrets Manager, the environment, or a credential file),
-        #      load it via ``Credential.from_default()`` so the client
-        #      sends the credential and its kind with every request.
-        #   3. Otherwise no credential is found, so the client sends
-        #      none, and the server refuses.
-        #
-        # A credential that IS
-        # explicitly configured (an AWS secret id or a credential file) but
-        # cannot be loaded raises: it must never degrade silently. Any other
-        # load failure is logged (loader error class only, never a value)
-        # and is case 3.
-        credential = None
-        if apdp_api_key is None:
-            try:
-                from watchlight_core import Credential, CredentialNotFound
-
-                explicitly_configured = bool(
-                    os.environ.get("WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID", "").strip()
-                    or os.environ.get("WATCHLIGHT_CREDENTIAL_FILE", "").strip()
-                )
-                try:
-                    credential = Credential.from_default()
-                except Exception as exc:  # noqa: BLE001 — classified below
-                    if explicitly_configured:
-                        # The loader's message can quote file content or a
-                        # token prefix; surface the error class only.
-                        raise CredentialNotFound(
-                            "watchlight_pydantic_ai: the configured credential "
-                            f"could not be loaded ({type(exc).__name__})"
-                        ) from None
-                    if not isinstance(exc, CredentialNotFound):
-                        logger.warning(
-                            "watchlight_pydantic_ai: the configured credential "
-                            "could not be loaded (%s); continuing "
-                            "unauthenticated, the server decides whether that "
-                            "is allowed.",
-                            type(exc).__name__,
-                        )
-                    credential = None
-            except ImportError:
-                credential = None
+        # Authentication (as the other Watchlight plugins): an explicit
+        # ``apdp_api_key=`` wins; else the default credential
+        # (``load_default_credential``: AWS Secrets Manager, the environment
+        # or a credential file); else no credential, and a server that
+        # requires one refuses the run. A credential that is present but
+        # cannot be loaded (for example ``WATCHLIGHT_PLUGIN_TOKEN`` without
+        # ``WATCHLIGHT_TENANT_ID``, or a malformed token) raises
+        # ``CredentialNotFound`` naming what is wrong. With ``governance=``
+        # no networked client is built, so no credential is loaded.
+        credential = (
+            load_default_credential("watchlight_pydantic_ai")
+            if apdp_api_key is None and governance is None
+            else None
+        )
 
         if governance is not None:
             # Developer-Edition / in-process seam: use the caller-supplied

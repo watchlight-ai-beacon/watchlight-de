@@ -1,7 +1,7 @@
 """The plugin loads the default Watchlight credential the same way the other
 plugins do (watchlight_core.load_default_credential): a credential that is
 present but incomplete stops construction and names what is missing, instead
-of degrading to an unauthenticated client whose 401 hides the cause (#3673)."""
+of degrading to an unauthenticated client whose 401 hides the cause."""
 
 from __future__ import annotations
 
