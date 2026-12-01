@@ -40,11 +40,11 @@ decided an action only when your code asked (`authorize_action`,
   objective)`. A call without it raises `TypeError`.
 
 With no governed run open, nothing is refused. Every item moves only in the
-closed direction. The package requires `watchlight-agent-sdk` 0.10.2,
-`langgraph` 1.0.10 and `langchain-core` 1.3.3 or later. Upgrade
-`watchlight-agent-sdk` and `watchlight-langgraph` together: with
-`watchlight-agent-sdk` 0.10.2, the `spawn_subagent` of `watchlight-langgraph`
-0.5.1 raises `TypeError` on every call.
+closed direction. The package requires `watchlight-agent-sdk` 0.11,
+`langgraph` 1.0.10 or later and `langchain-core` 1.3.3 or later.
+`watchlight-langgraph` 0.5.1 does not accept `watchlight-agent-sdk` 0.11, and
+0.5.2 does not accept 0.10, so `pip` moves the two together. An environment
+that holds the SDK below 0.11 (the extras of `watchlight` do) keeps 0.5.1.
 
 **`watchlight-pydantic-ai`: one instrumenting plugin per process.** The plugin
 that instruments `pydantic_ai.Agent` opens every governed `Agent` run in the
@@ -60,8 +60,28 @@ different plugin opened; decorate tools with `guarded_tool()` instead. To run
 agents under different policies, tenants or applications at the same time, use
 separate processes. This only moves in the closed direction.
 
+**`watchlight-agent-sdk` 0.11.0: `spawn_subagent` requires `child_intent=`.**
+`BaseRunHandle.spawn_subagent(...)` takes a required keyword, `child_intent=`:
+a `watchlight_core.ChildIntent(category, objective)` or its dict form. It is
+the child's own intent, derived from the parent run's: `category` is one
+intent category within the parent's intent bounds, and `objective` says what
+the parent asks the child to do. A call without it raises `TypeError` before
+anything is sent, and the child is granted exactly that category. This is why
+the release is 0.11.0 and not a patch: every plugin release built for 0.10
+calls `spawn_subagent` without it. Those releases require
+`watchlight-agent-sdk<0.11`, so they keep resolving 0.10.x and keep working.
+Do not force 0.11 under a plugin built for 0.10; upgrade the plugin and the
+SDK together. Releases older than those (`watchlight-langgraph` 0.4.2 and
+earlier, `watchlight-pydantic-ai` 0.3.3 and earlier, `watchlight-claude-agent`
+0.2.1 and earlier) state no upper bound on the SDK, so a fresh install of one
+resolves 0.11: pin `watchlight-agent-sdk<0.11` next to it, or upgrade the
+plugin. If you call `spawn_subagent` yourself, add `child_intent=`. The
+SDK also requires `pydantic` 2.4 or later, and its `otlp` extra requires the
+`opentelemetry` packages at 1.45.2 or later. This only moves in the closed
+direction.
+
 **The SDK's test doubles move to `watchlight-agent-sdk-testing`.**
-`watchlight-agent-sdk` 0.10.2 no longer ships `watchlight_core.testing`
+`watchlight-agent-sdk` 0.11.0 no longer ships `watchlight_core.testing`
 (`MockApdpClient` and the other doubles) or `watchlight_core.conformance`,
 and no longer installs the `watchlight-conformance` command. An old import
 raises `ModuleNotFoundError`. Add `watchlight-agent-sdk-testing` to your test
