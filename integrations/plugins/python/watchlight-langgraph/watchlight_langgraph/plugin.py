@@ -1625,6 +1625,10 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
                 "grant (ApdpClient(url, credential=grant.credential())), never a "
                 "plugin or service token"
             )
+        # As in start_run: the tool gate is in place, and this plugin's runs
+        # are listed for the one-plugin-per-process rule, before the run
+        # opens (an adopted run may be the first this process opens).
+        tool_gate.install()
         # One LangChain-governing plugin per process, as in start_run: an
         # adopted run is refused while another plugin has a run live or
         # opening, and the claim holds until the run is registered.

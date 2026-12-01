@@ -111,3 +111,38 @@ def test_a_source_that_fails_refuses_and_says_so(monkeypatch, caplog):
         backstop.refuse_other_owner(tool_gate.OWNER)
     assert "could not tell" in str(err.value)
     assert any("RuntimeError" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_an_adopted_run_is_seen_by_the_other_plugin_before_it_is_entered(monkeypatch):
+    # A fresh process whose first langgraph call is adopt_run: the adopted
+    # run is listed for the rule at once, not only when it is entered.
+    monkeypatch.setattr(backstop, "_owner_sources", {})
+    monkeypatch.setattr(backstop, "_owner_pending", {})
+    grant = _grant()
+    plugin = WatchlightLangGraphPlugin(governance=_manifest_client(grant.credential()), log_decisions=False)
+    handle = await plugin.adopt_run(grant)
+    try:
+        with pytest.raises(OtherPluginGoverns) as err:
+            backstop.refuse_other_owner(OTHER)
+        assert err.value.governing == tool_gate.OWNER
+    finally:
+        await handle.complete()
+    backstop.refuse_other_owner(OTHER)
+
+
+def _manifest_client(credential: Any) -> ApdpClient:
+    client = ApdpClient("https://apdp.test", credential=credential)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/constraints/manifest":
+            return httpx.Response(200, json={"manifest": {"agent_id": AGENT}})
+        return httpx.Response(200, json={})
+
+    client._probed = True
+    client._client = httpx.AsyncClient(
+        base_url="https://apdp.test",
+        headers=client._build_auth_headers(),
+        transport=httpx.MockTransport(handler),
+    )
+    return client
