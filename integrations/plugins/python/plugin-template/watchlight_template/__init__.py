@@ -3,7 +3,7 @@
 Public surface:
 
   * :class:`WatchlightTemplatePlugin` — instantiate in customer code:
-    ``plugin = WatchlightTemplatePlugin(apdp_url="https://apdp.your-org")``.
+    ``plugin = WatchlightTemplatePlugin(apdp_url="https://watchlight.example.com")``.
   * :class:`RunHandle` — returned by ``plugin.start_run()``; the
     customer threads this through their framework-specific lifecycle.
   * :func:`translate_template_event(s)` — pure functions that map
@@ -13,8 +13,8 @@ Public surface:
     Beacon dashboard's governance card.
 
 When you fork: rename ``template`` → your framework's name and update
-:data:`SOURCE_TAG` to the canonical T-RD9 tag the conformance suite
-will assert on.
+:data:`SOURCE_TAG` and :data:`URI_SCHEME` to the framework tag the
+conformance run checks.
 """
 
 from .plugin import RunHandle, WatchlightTemplatePlugin

@@ -27,7 +27,7 @@ def state_from_template_plugin(
     Usage in customer code (Streamlit / FastAPI / whatever)::
 
         state = state_from_template_plugin(plugin)
-        render_governance_card(state)
+        render_governance_card(state)  # your own rendering code
     """
     return state_from_attrs(
         plugin,
