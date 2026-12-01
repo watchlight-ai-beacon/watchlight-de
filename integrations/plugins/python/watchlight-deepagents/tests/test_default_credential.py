@@ -15,6 +15,7 @@ TOKEN = f"{_wire.PLUGIN_CREDENTIAL_PREFIX}aHR0cHM6Ly9hLmIvY3JlZGJ5dGVzMzJiaXRzcm
 
 _CRED_ENV = (
     "WATCHLIGHT_PLUGIN_TOKEN",
+    "WATCHLIGHT_SERVICE_TOKEN",
     "WATCHLIGHT_APDP_TOKEN",
     "WL_APDP_BEARER",
     "WL_STAGING_APDP_TOKEN",
@@ -25,9 +26,15 @@ _CRED_ENV = (
 
 
 @pytest.fixture(autouse=True)
-def _clean_credential_env(monkeypatch):
+def _clean_credential_env(monkeypatch, tmp_path):
     for name in _CRED_ENV:
         monkeypatch.delenv(name, raising=False)
+    # A credential file at the host's default path must not leak in.
+    import watchlight_core.credentials as credentials_module
+
+    monkeypatch.setattr(
+        credentials_module, "_default_file_paths", lambda: [str(tmp_path / "absent-default.cred")]
+    )
 
 
 def _plugin(**kwargs) -> WatchlightDeepAgentsPlugin:
