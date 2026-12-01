@@ -1,8 +1,8 @@
-"""Execution lineage event emission for the Watchlight execution graph.
+"""Execution lineage event emission.
 
-Events are batched during an agent execution and flushed to APDP in a
-single HTTP call at execution end. APDP publishes them to NATS, keeping
-the message bus infrastructure hidden from application code.
+Events are batched during an agent execution and flushed to the server
+through the governance client at execution end, one request per run in
+the buffer.
 
 # Why the emitter delegates to the translator
 
@@ -26,9 +26,9 @@ which gives three properties for free:
 
 # Failure modes
 
-``flush()`` is best-effort: a publish failure is logged at debug
-and the batch is cleared so it doesn't accumulate unboundedly on
-sustained APDP unavailability. Errors do NOT propagate to the
+``flush()`` is best-effort: a publish failure is logged at WARNING
+and the batch is cleared so it doesn't accumulate unboundedly while
+the server stays unavailable. Errors do NOT propagate to the
 caller — lineage is observability, not control plane. A failure in
 a governance-observability mechanism must degrade gracefully.
 """
@@ -64,14 +64,13 @@ def _execution_id() -> str:
 
 class LineageEmitter:
     """Batches ADK callback captures and flushes them as canonical
-    :class:`ExecutionEvent` dicts to APDP.
+    :class:`ExecutionEvent` dicts to the server.
 
     Captures accumulate in memory during an agent execution; the
     plugin calls :meth:`flush` (or :meth:`close`) at execution end
-    to publish them via APDP's ``POST /v1/events`` endpoint. APDP
-    forwards to NATS for the execution-graph service.
+    to publish them through the governance client's events endpoint.
 
-    No direct NATS dependency in the plugin.
+    The plugin has no messaging dependency of its own.
 
     Emitter methods enqueue **captures** (dicts
     keyed by ``hook``), and :meth:`flush` translates them to
@@ -96,7 +95,7 @@ class LineageEmitter:
         self._tree_clients: "OrderedDict[str, Any]" = OrderedDict()
         # Optional `WatchlightOtlpExporter`; when present, flush() also
         # routes the translated events through OTLP for customer-facing
-        # observability. APDP emission remains the source of truth for
+        # observability. Publishing to the server remains the source of truth for
         # Watchlight lineage; OTLP is opt-in customer observability.
         self._otlp = otlp_exporter
         # We store raw capture dicts; translation happens at flush
@@ -104,7 +103,7 @@ class LineageEmitter:
         # without going through translation, and lets us decide
         # to drop a capture late if needed.
         self._captures: List[dict] = []
-        # Events that never reached wl-apdp: a refused or failed publish,
+        # Events that never reached the server: a refused or failed publish,
         # or a capture with no execution/agent id. Lineage publish is
         # non-blocking: a failed publish is logged at WARNING and counted
         # here, and never stops a run; a lost terminal event leaves a run open in
@@ -113,8 +112,8 @@ class LineageEmitter:
 
     async def connect(self) -> None:
         """No-op — retained for backward compatibility with code
-        that called ``await emitter.connect()`` before this
-        module published directly to NATS."""
+        that called ``await emitter.connect()`` when an earlier
+        version of this module opened a connection of its own."""
         pass
 
     def _client_replaced(self, old: Any, new: Any) -> None:
@@ -157,7 +156,7 @@ class LineageEmitter:
 
         ``run`` is the run reference the events are published under at
         flush time; the backend authenticates them with that run's own
-        ``sst_`` credential (execution-lineage identity binding). It is
+        run credential (execution-lineage identity binding). It is
         bound per-capture so the buffer can serve nested runs that each
         opened their own session.
         """
@@ -327,9 +326,9 @@ class LineageEmitter:
         )
 
     # NOTE: there is deliberately no ``emit_policy_decision`` here.
-    # ``policy_decision_made`` is SERVER-attested only — wl-apdp is
-    # the sole decision authority and the class is BLOCKED at ``/v1/events``
-    # ingest. A plugin MUST NOT emit policy decisions.
+    # ``policy_decision_made`` is SERVER-attested only — the server is
+    # the sole decision authority and refuses the class from a plugin.
+    # A plugin MUST NOT emit policy decisions.
 
     # ── Publish API (called at execution end) ───────────────────
 
@@ -344,12 +343,12 @@ class LineageEmitter:
 
     async def flush(self) -> int:
         """Translate all buffered captures into canonical
-        :class:`ExecutionEvent` dicts and publish them to APDP.
+        :class:`ExecutionEvent` dicts and publish them to the server.
         Returns the count of events emitted.
 
         Execution-lineage identity binding.
-        wl-apdp's ``/v1/events`` gate binds every event to the run its
-        per-run ``sst_`` credential opened. The buffer can hold captures
+        The server binds every event to the run its per-run
+        credential opened. The buffer can hold captures
         from MULTIPLE runs (a root agent plus nested sub-agents, each of
         which opened its OWN session with its OWN token), so events are
         GROUPED by their bound ``run`` and each group is published under
@@ -360,8 +359,8 @@ class LineageEmitter:
         Best-effort: a refused or failed publish is logged at WARNING
         with the event types it lost, and counted on
         :attr:`lost_event_count`. The buffer is always cleared, even on
-        failure, so it doesn't accumulate unboundedly on sustained APDP
-        unavailability.
+        failure, so it doesn't accumulate unboundedly while the server
+        stays unavailable.
         """
         if not self._captures:
             return 0
@@ -423,7 +422,7 @@ class LineageEmitter:
         published = 0
         for (client_id, run), group in grouped.items():
             try:
-                # Each run's events ride that run's own `sst_` credential.
+                # Each run's events ride that run's own run credential.
                 # ``publish_events`` returns False (it does not raise) on a
                 # missing credential, a transport failure or a non-2xx.
                 ok = await clients[client_id].publish_events(run, group)
@@ -441,7 +440,7 @@ class LineageEmitter:
                 continue
             published += len(group)
             logger.debug(
-                "Flushed %d lineage events to APDP (run-bound=%s)",
+                "Flushed %d lineage events to the server (run-bound=%s)",
                 len(group),
                 run is not None,
             )
@@ -450,7 +449,7 @@ class LineageEmitter:
             return 0
 
         # Optional OTLP export. Runs only when an exporter is wired.
-        # OTLP failure does not affect the APDP outcome we report back
+        # OTLP failure does not affect the publish outcome we report back
         # — OTLP is opt-in customer obs, lineage is the always-on
         # source of truth.
         if self._otlp is not None:

@@ -5,10 +5,10 @@ session per sub-agent — so children were neither correlated to the
 parent's execution tree NOR attenuated against the parent's granted
 scope. These tests lock in the fix: every nested
 ``before_agent_callback`` routes the child's creation through the
-governed ``spawn_subagent`` chokepoint (``POST /v1/spawn_subagent``), so
-wl-apdp server-attests the spawn + enforces strict-subset scope
+governed ``spawn_subagent`` call, so
+the server attests the spawn + enforces strict-subset scope
 attenuation, and the child's tool calls authorize under the child's OWN
-server-minted ``run_handle_id`` + per-child ``sst_``.
+server-minted ``run_handle_id`` + per-child run credential.
 
 Coverage:
   * a nested ``before_agent_callback`` fires a real ``spawn_subagent``
@@ -20,7 +20,7 @@ Coverage:
     call, no exception into ADK's orchestration)
   * ``after_agent_callback`` pops to the parent (registry ``on_stop``)
   * the child's lineage events carry the server-minted child
-    ``execution_id`` and ride the per-child ``sst_``
+    ``execution_id`` and ride the per-child run credential
   * a ``max_depth == 0`` parent cannot spawn a grandchild (denied)
 """
 
@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from google.adk.tools.base_tool import BaseTool
 
+from watchlight_core import _wire
 from watchlight_core import ScopeAttenuationDenied
 from watchlight_adk.plugin import WatchlightPlugin
 from .conftest import run_for, stand_in_session, stand_in_spawn, token_of
@@ -49,9 +50,9 @@ class _SpawnApdp:
     """Mock ApdpClient exercising the governed ``spawn_subagent`` path.
 
     ``spawn_subagent`` server-mints a distinct child ``execution_id`` +
-    per-child ``sst_`` and records the granted ``allowed_tools`` /
+    per-child run credential and records the granted ``allowed_tools`` /
     ``max_depth`` per child ``run_handle_id``. ``authorize`` then simulates
-    wl-apdp's ``check_subagent_scope``: a request carrying a child
+    the server's sub-agent scope check: a request carrying a child
     ``run_handle_id`` is Allowed only when the action verb is in that
     child's granted tool set.
     """
@@ -75,7 +76,7 @@ class _SpawnApdp:
         self._unregistered = set(unregistered_slugs or set())
         self._untrusted = set(untrusted_uuids or set())
         self.resolved = {
-            # Registered slugs, as wl-registry mints them. The plugin
+            # Registered slugs, as the agent registry mints them. The plugin
             # asks for the CONFIGURED slug, never one built from
             # ``agent.name``.
             "agent-root-agent": ROOT_UUID,
@@ -96,7 +97,7 @@ class _SpawnApdp:
 
         async def _create_session(**_kwargs):
             return stand_in_session(
-                "sess_root", "sst_root", execution_id="exec_server_root"
+                "sess_root", f"{_wire.RUN_CREDENTIAL_PREFIX}root", execution_id="exec_server_root"
             )
 
         async def _get_manifest(_aid, **_kw):
@@ -133,7 +134,7 @@ class _SpawnApdp:
             resource_name = resource.split('"')[1] if '"' in resource else resource
             rh = ctx.get("run_handle_id")
             if rh is not None and rh in self._granted_tools:
-                # wl-apdp's membership check accepts either the bare
+                # The server's membership check accepts either the bare
                 # action or the bare resource name against the granted
                 # allowed_tools (a tool-name list).
                 granted = self._granted_tools[rh]
@@ -185,7 +186,7 @@ class _SpawnApdp:
                 "child_execution_id": f"exec_server_child_{n}",
                 "root_execution_id": "exec_server_root",
                 "child_session_id": f"ses_{child_rh}",
-                "child_session_token": f"sst_child_{n}",
+                "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_{n}",
             })
 
         self.resolve_agent = AsyncMock(side_effect=_resolve_agent)
@@ -269,7 +270,7 @@ async def test_nested_before_agent_fires_spawn_with_derived_scope():
     assert body["child_agent_id"] == SUB_A_UUID
     assert body["parent_agent_id"] == ROOT_UUID
     # Scope was auto-derived from the child's DECLARED tool list as TOOL
-    # NAMES — the identifier wl-apdp's strict-subset check compares against
+    # NAMES — the identifier the server's strict-subset check compares against
     # the parent's effective allowed_tools (never the action verbs).
     assert set(body["requested_scope"]["allowed_tools"]) == {"get_report", "search_web"}
 
@@ -409,11 +410,11 @@ async def test_refused_subagent_model_turn_never_reaches_authorize():
 @pytest.mark.asyncio
 async def test_subagent_never_acts_on_the_parents_credential():
     """A granted child whose live credential is not its own (the parent's
-    ``sst_``) is refused locally on both the model and the tool path."""
+    run credential) is refused locally on both the model and the tool path."""
     apdp = _SpawnApdp()
     plugin = _make_plugin(apdp)
     await _enter_root_then_sub(plugin, apdp, sub_tools=["get_report"])
-    plugin._current_run = run_for("sst_root")
+    plugin._current_run = run_for(f"{_wire.RUN_CREDENTIAL_PREFIX}root")
     apdp.authorize.reset_mock()
 
     response = await plugin.before_model_callback(
@@ -477,7 +478,7 @@ async def test_after_agent_pops_subagent_to_parent():
     apdp.complete_session.assert_any_await(child_handle.run)
 
 
-# ─── 5. child events carry the server-minted execution_id + sst_ ─────────
+# ─── 5. child events carry the server-minted execution_id + credential ───
 
 
 @pytest.mark.asyncio
@@ -488,10 +489,10 @@ async def test_child_events_carry_server_execution_id_and_child_token():
 
     child_handle = plugin._subagent_stack[-1][1]
     # The plugin adopted the SERVER-minted child execution_id + per-child
-    # sst_ so the sub-agent's lineage binds to the child session.
+    # credential so the sub-agent's lineage binds to the child session.
     assert plugin._current_execution_id == "exec_server_child_1"
     assert child_handle.execution_id == "exec_server_child_1"
-    assert token_of(plugin._current_run) == "sst_child_1"
+    assert token_of(plugin._current_run) == f"{_wire.RUN_CREDENTIAL_PREFIX}child_1"
 
     await plugin.lineage.flush()
 
@@ -507,7 +508,7 @@ async def test_child_events_carry_server_execution_id_and_child_token():
     ]
     assert child_batches, "expected a child execution_started batch"
     for b in child_batches:
-        assert b["token"] == "sst_child_1"
+        assert b["token"] == f"{_wire.RUN_CREDENTIAL_PREFIX}child_1"
     # And the child event carries the parent/root stitch.
     started = next(
         e

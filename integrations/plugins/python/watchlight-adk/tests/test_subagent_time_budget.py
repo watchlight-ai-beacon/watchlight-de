@@ -2,12 +2,12 @@
 time budget — pinned on the REAL ADK turn sequence.
 
 ``before_agent_callback`` routes every native ADK sub-agent transfer
-through wl-apdp's ``spawn_subagent`` chokepoint. It auto-derives ONE
+through the server's ``spawn_subagent`` call. It auto-derives ONE
 dimension of the requested scope — ``allowed_tools``, from the child's
 declared tool list — and takes every other dimension from the operator
 default scope (``WATCHLIGHT_DEFAULT_SUBAGENT_SCOPE``). That default is
 empty. It names no ``time_budget_seconds``, so the field is left off the
-spawn and wl-apdp gives the child its parent's REMAINING time, never more.
+spawn and the server gives the child its parent's REMAINING time, never more.
 (The SDK used to send an explicit ``0`` there, which minted a handle that
 was already expired, so the child was denied its first model turn.) The
 deadline dimension (attenuation invariant #5) is checked for EVERY call a
@@ -18,8 +18,8 @@ That failure is invisible to a callback-level test: the spawn succeeds,
 ``before_agent_callback`` returns ``None`` and the sub-agent starts. It
 only shows up in the TURN SEQUENCE — which agent actually got a model
 turn — so that is what these tests assert, driving ADK's own ``Runner``
-over a real two-agent tree with the real plugin registered and an APDP
-stand-in that models wl-apdp's deadline arithmetic.
+over a real two-agent tree with the real plugin registered and a server
+stand-in that models the server's deadline arithmetic.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from google.adk.runners import InMemoryRunner
 from google.genai import types
 from pydantic import PrivateAttr
 
+from watchlight_core import _wire
 from watchlight_adk.plugin import WatchlightPlugin
 
 from .conftest import stand_in_session, stand_in_spawn
@@ -113,10 +114,10 @@ def _final(text: str) -> LlmResponse:
     )
 
 
-# ── An APDP stand-in that models wl-apdp's granted deadline ───────────
+# ── A server stand-in that models the server's granted deadline ───────
 
 
-#: wl-apdp's default root threshold: what an unbudgeted first-level
+#: The server's default root threshold: what an unbudgeted first-level
 #: sub-agent inherits.
 ROOT_BUDGET_SECONDS = 3600
 
@@ -125,7 +126,7 @@ class _DeadlineAwareApdp:
     """``spawn_subagent`` resolves ``time_budget_seconds`` and stamps the
     child's deadline; ``authorize`` denies every call a run handle makes
     past it — model turns included — exactly as
-    wl-apdp's sub-agent attenuation validator does.
+    the server's sub-agent attenuation check does.
 
     The clock is injected (``now``) so a test can pin an expiry without
     sleeping.
@@ -148,7 +149,7 @@ class _DeadlineAwareApdp:
         async def _create_session(**_kwargs: Any) -> Any:
             return stand_in_session(
                 "ses_root",
-                "sst_root",
+                f"{_wire.RUN_CREDENTIAL_PREFIX}root",
                 execution_id="exec_root",
                 root_run_handle_id=ROOT_RUN_HANDLE,
             )
@@ -182,7 +183,7 @@ class _DeadlineAwareApdp:
             self._seq += 1
             n = self._seq
             child_rh = f"00000000-0000-4000-8000-0000000000{n:02d}"
-            # wl-apdp's arithmetic: an absent budget inherits the parent's
+            # The server's arithmetic: an absent budget inherits the parent's
             # remaining time (the root's default threshold here, 3600 s).
             raw_budget = requested.get("time_budget_seconds")
             budget = float(ROOT_BUDGET_SECONDS if raw_budget is None else raw_budget)
@@ -200,7 +201,7 @@ class _DeadlineAwareApdp:
                 "child_execution_id": f"exec_child_{n}",
                 "root_execution_id": "exec_root",
                 "child_session_id": f"ses_child_{n}",
-                "child_session_token": f"sst_child_{n}",
+                "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_{n}",
             })
 
         self.resolve_agent = AsyncMock(side_effect=_resolve_agent)
@@ -381,7 +382,7 @@ async def test_an_explicit_zero_time_budget_costs_the_sub_agent_every_turn(
 ) -> None:
     """An operator who sets ``time_budget_seconds: 0`` gets a handle that
     is already expired: the child's FIRST model turn is denied and it never
-    calls a tool. (wl-apdp now refuses such a spawn outright as
+    calls a tool. (The server now refuses such a spawn outright as
     unsatisfiable; this stand-in models only the deadline arithmetic.)"""
     monkeypatch.setenv("WATCHLIGHT_DEFAULT_SUBAGENT_SCOPE", '{"time_budget_seconds": 0}')
     apdp = _DeadlineAwareApdp()

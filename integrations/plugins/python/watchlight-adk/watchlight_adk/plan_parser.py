@@ -10,8 +10,8 @@ asking the model to follow the `/*PLANNING*/` block with a JSON
 code block in a fixed schema.
 
 This module parses that JSON block back into a list of
-`ProposedStep` dicts (matching the wl-apdp Rust struct of the same
-name). Tolerant of:
+`ProposedStep` dicts (the plan-step shape the server accepts).
+Tolerant of:
 
   * Missing planning markers (returns None — caller may degrade).
   * Code-fence variants (```json, ```JSON, plain ```).

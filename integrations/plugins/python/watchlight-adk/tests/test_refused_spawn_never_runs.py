@@ -1,7 +1,7 @@
 """A sub-agent whose governed spawn is refused never runs.
 
 Driven through ADK's real ``InMemoryRunner``: the orchestrator transfers
-to a researcher whose spawn wl-apdp refuses (``scope_attenuation``). The
+to a researcher whose spawn the server refuses (``scope_attenuation``). The
 researcher must get no model turn, dispatch no tool call and run no tool
 body, and no authorize may be sent for it — not under the parent's run
 credential and not with none (on the live stack that request was the
@@ -53,7 +53,7 @@ def transfer_funds(account: str, amount: float) -> dict:
 
 
 class _RefusingApdp(_DeadlineAwareApdp):
-    """wl-apdp refuses the child's spawn at the strict-subset check."""
+    """The server refuses the child's spawn at the strict-subset check."""
 
     def __init__(self) -> None:
         super().__init__()

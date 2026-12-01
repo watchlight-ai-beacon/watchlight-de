@@ -1,4 +1,4 @@
-"""Async client for WL-Registry tool inventory reports."""
+"""Async client for tool inventory reports to the agent registry."""
 
 from typing import Optional
 
@@ -10,12 +10,12 @@ logger = get_logger("watchlight_adk")
 
 
 class RegistryClient:
-    """Lightweight async client that reports an agent's tools to WL-Registry.
+    """Lightweight async client that reports an agent's tools to the agent registry.
 
     The report is INVENTORY ONLY: it tells operators which tools the agent
     runs, and catalogues them so an AI application can declare them. It
-    never grants the agent anything. WL-Registry stores the rows as
-    ``reported_by = plugin`` and wl-apdp does not read them into the
+    never grants the agent anything. The registry records the rows as
+    reported by a plugin and they are not read into the
     agent's capabilities; an operator grants capabilities and sets the
     agent's ``allowed_tools``.
 
@@ -52,7 +52,7 @@ class RegistryClient:
         tools: list[dict],
         framework: str = "",
     ) -> bool:
-        """Report the tools an agent runs (``POST /api/v1/agents/{id}/tools``).
+        """Report the tools an agent runs to the registry's tool inventory.
 
         Inventory only: the registry lists and catalogues the tools but
         grants none of them (see the class docstring).

@@ -3,15 +3,15 @@
 
 The defect these tests pin: ``before_agent_callback`` used to compute the
 Watchlight slug from ``agent.name`` — first as ``agent.name.replace("_",
-"-")``, then as that plus wl-registry's ``agent-`` prefixed spelling, as a
-zero-configuration fallback.
+"-")``, then as that plus the agent registry's ``agent-`` prefixed
+spelling, as a zero-configuration fallback.
 
 A derived slug that 404s is a nuisance. A derived slug that RESOLVES is a
 security defect: the run takes the resolved agent's UUID, passes its trust
 check, opens a session as it, gets its tool allowlist, authorizes under
 its Cedar policies and attributes its lineage — under an identity nobody
-configured. Since wl-registry mints ``agent-<name>`` from an agent's name,
-an unregistered ADK object named ``finance_bot`` derived
+configured. Since the agent registry mints ``agent-<name>`` from an
+agent's name, an unregistered ADK object named ``finance_bot`` derived
 ``agent-finance-bot`` and landed on whoever registered "finance bot"
 first. Whoever writes ``LlmAgent(name=...)`` chose the governed identity.
 
@@ -35,6 +35,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import watchlight_adk
+from watchlight_core import _wire
 from watchlight_adk import WatchlightPlugin
 from watchlight_adk.agent_slugs import configured_slug, normalize_subagent_slugs
 from watchlight_adk.plugin import _NO_RUN_REFUSAL
@@ -72,7 +73,7 @@ def _plugin(**kwargs) -> WatchlightPlugin:
     assert on the SLUG the plugin asks for, not on I/O."""
     kwargs.setdefault("agent_slug", ROOT_SLUG)
     kwargs.setdefault("root_agent_name", ROOT_NAME)
-    p = WatchlightPlugin(apdp_url="https://apdp.test", log_decisions=False, **kwargs)
+    p = WatchlightPlugin(apdp_url="https://watchlight.test", log_decisions=False, **kwargs)
     p.apdp.resolve_agent = AsyncMock(return_value=None)
     p.apdp.check_agent_trust = AsyncMock(return_value={"trusted": True, "reason": ""})
     p.apdp.create_session = AsyncMock(
@@ -94,7 +95,7 @@ def _plugin(**kwargs) -> WatchlightPlugin:
             "child_execution_id": "exec_child_test",
             "root_execution_id": "exec_root_test",
             "child_session_id": "ses_child_test",
-            "child_session_token": "sst_child_test",
+            "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_test",
         })
     )
     p.lineage.connect = AsyncMock()
@@ -151,7 +152,7 @@ async def test_display_name_is_never_the_slug():
     await p.before_agent_callback(agent=_Agent(ROOT_NAME), callback_context=_Ctx())
 
     # ``agent.name.replace("_", "-")`` is "adk-orchestrator" — the slug the
-    # old code asked for and wl-apdp 404s. It must never be on the wire.
+    # old code asked for and the server does not know. It must never be on the wire.
     assert _slugs_asked(p) == [ROOT_SLUG]
     assert "adk-orchestrator" not in _slugs_asked(p)
 
@@ -164,7 +165,7 @@ def test_unconfigured_plugin_raises_at_construction():
 
     Before, a plugin given no identity derived candidates from
     ``agent.name``. An unregistered ADK object named ``finance_bot``
-    derived ``agent-finance-bot``, which is exactly the slug wl-registry
+    derived ``agent-finance-bot``, which is exactly the slug the agent registry
     mints for a *registered* agent named "finance bot" — so the run
     executed under that agent's UUID, trust state, tool allowlist,
     policies and lineage attribution. It must be impossible to build such
@@ -172,7 +173,7 @@ def test_unconfigured_plugin_raises_at_construction():
     first run.
     """
     with pytest.raises(ValueError) as excinfo:
-        WatchlightPlugin(apdp_url="https://apdp.test")
+        WatchlightPlugin(apdp_url="https://watchlight.test")
 
     message = str(excinfo.value)
     assert "agent_slug" in message
@@ -184,7 +185,7 @@ def test_subagent_slugs_alone_is_not_an_identity_for_the_root():
     """Mapping the children does not give the ROOT an identity."""
     with pytest.raises(ValueError):
         WatchlightPlugin(
-            apdp_url="https://apdp.test", subagent_slugs={CHILD_NAME: CHILD_SLUG}
+            apdp_url="https://watchlight.test", subagent_slugs={CHILD_NAME: CHILD_SLUG}
         )
 
 
@@ -192,7 +193,7 @@ def test_agent_slug_without_root_agent_name_raises():
     """A slug bound to no ADK name is bound to lifecycle POSITION —
     whichever agent opens an invocation would authorize as the root."""
     with pytest.raises(ValueError) as excinfo:
-        WatchlightPlugin(apdp_url="https://apdp.test", agent_slug=ROOT_SLUG)
+        WatchlightPlugin(apdp_url="https://watchlight.test", agent_slug=ROOT_SLUG)
 
     assert "root_agent_name" in str(excinfo.value)
 
@@ -214,7 +215,7 @@ async def test_no_resolve_is_ever_attempted_for_a_derived_name():
 
     # One ask, for the configured root slug. Nothing derived from either
     # display name — not "adk-orchestrator", not "finance-bot", and
-    # above all not wl-registry's own "agent-finance-bot" spelling.
+    # above all not the agent registry's own "agent-finance-bot" spelling.
     assert _slugs_asked(p) == [ROOT_SLUG]
     for asked in _slugs_asked(p):
         assert asked not in ("adk-orchestrator", "finance-bot", "agent-finance-bot")
@@ -331,8 +332,8 @@ def _plugin_state(plugin: WatchlightPlugin) -> dict:
 
 @pytest.mark.asyncio
 async def test_configured_slug_that_is_not_registered_says_not_registered():
-    """The other half of the pair: a CONFIGURED slug that wl-apdp does
-    not know is a registration gap, and reads as one."""
+    """The other half of the pair: a CONFIGURED slug that the server does
+    not know is an agent that is not registered, and reads as one."""
     p = _plugin()
     p.apdp.resolve_agent.return_value = None
 
@@ -438,7 +439,7 @@ def test_normalize_subagent_slugs_rejects_a_child_mapped_to_the_root():
 
 def test_constructor_normalizes_configuration():
     p = WatchlightPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         agent_slug=f"  {ROOT_SLUG}  ",
         root_agent_name=f" {ROOT_NAME} ",
         subagent_slugs={f" {CHILD_NAME} ": f" {CHILD_SLUG} "},
@@ -451,7 +452,7 @@ def test_constructor_normalizes_configuration():
 def test_constructor_rejects_a_child_mapped_to_the_root_slug():
     with pytest.raises(ValueError):
         WatchlightPlugin(
-            apdp_url="https://apdp.test",
+            apdp_url="https://watchlight.test",
             agent_slug=ROOT_SLUG,
             root_agent_name=ROOT_NAME,
             subagent_slugs={CHILD_NAME: ROOT_SLUG},

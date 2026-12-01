@@ -99,6 +99,17 @@ SCENARIOS: List[dict] = [
         "denied": ["write", "execute"],
     },
     {
+        "file": "watchlight-adk/README.md",
+        "policy": (
+            'permit(principal is Agent, action == Action::"chat", resource) '
+            'when { principal.name == "agent-research-agent" };'
+        ),
+        "agent": "agent-research-agent",
+        "action": "chat",
+        "resource": "gemini-chat",
+        "denied": ["read", "delete"],
+    },
+    {
         "file": "watchlight-bedrock/README.md",
         "policy": READ_RESEARCH,
         "agent": "research-agent",

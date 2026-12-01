@@ -1,8 +1,8 @@
 """WatchlightPlugin — governance plugin for Google Agent Development Kit.
 
 Registers on an ADK Runner and intercepts every agent invocation,
-tool call, and LLM request to enforce Cedar policies via WL-APDP
-and track execution lineage.
+tool call, and LLM request to enforce Cedar policies through the
+governance backend and track execution lineage.
 
 Usage:
     from watchlight_adk import WatchlightPlugin
@@ -76,9 +76,8 @@ CODE_EXECUTOR_TOOL = "code_executor"
 #: ``optimize_data_file=True``) is authorized under when the agent starts.
 DATA_FILE_PREPROCESSING_TOOL = "optimize_data_file"
 
-#: wl-registry's cap on ``tools[].description`` (``POST
-#: /api/v1/agents/{id}/tools``, the inventory report, validates it
-#: server-side). A longer
+#: The agent registry's cap on a tool description in the inventory
+#: report (validated server-side). A longer
 #: docstring is truncated here rather than rejecting the whole batch.
 _TOOL_DESCRIPTION_MAX_CHARS = 2000
 
@@ -372,8 +371,8 @@ class _Frame:
         self._plan_decision: Optional[str] = None
         # Declared intent (the synthetic ``watchlight.declare_intent`` tool).
         self._intent_objective: Optional[str] = None
-        # The declared category, in wl-apdp's wire form (a listed name or
-        # ``{"custom": name}``); wl-apdp requires it on every intent.
+        # The declared category, in its wire form (a listed name or
+        # ``{"custom": name}``); the server requires it on every intent.
         self._intent_category: Optional[Any] = None
         # The declared justification (optional), carried with the intent.
         self._intent_justification: Optional[str] = None
@@ -562,10 +561,10 @@ def _deny_answer(reason: str) -> Dict[str, Any]:
 def _checked_answer(answer: Any) -> Dict[str, Any]:
     """The backend's authorize answer, or a Deny when it is not one.
 
-    The plugin calls ``apdp.authorize`` itself (ADK has no run handle), so
+    The plugin calls the backend's ``authorize`` itself (ADK has no run handle), so
     it reads the answer here, failing closed: anything but an object whose
     ``decision`` is a string, whose ``details`` (when present) is an object
-    and which carries no ``error`` is a Deny. wl-apdp never sends ``error``
+    and which carries no ``error`` is a Deny. The server never sends ``error``
     alongside a decision, so an Allow that carries one contradicts itself.
     """
     if not isinstance(answer, dict):
@@ -590,8 +589,8 @@ def _checked_answer(answer: Any) -> Dict[str, Any]:
 _HOSTED_TOOL_HOOK = "hosted_tool_observed"
 
 #: The lineage ``decision`` of a hosted tool a model response shows ran
-#: although the turn did not authorize it. Never ``Allow``: the dashboard
-#: and exec-graph treat any decision other than ``Allow`` as not allowed.
+#: although the turn did not authorize it. Never ``Allow``: lineage
+#: consumers treat any decision other than ``Allow`` as not allowed.
 HOSTED_TOOL_NOT_AUTHORIZED = "NotAuthorized"
 
 #: Gemini search tools report the same grounding evidence.
@@ -700,9 +699,10 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
     Beacon's intent validation, delegation scoping, and Cedar policies.
 
     Args:
-        apdp_url: WL-APDP endpoint (e.g., "http://localhost:8081").
-            All communication flows through APDP — policy evaluation,
-            event publishing, and trust checks. No direct NATS needed.
+        apdp_url: The Watchlight server endpoint (e.g.,
+            "https://watchlight.your-company.example"). Policy
+            evaluation, event publishing and trust checks all go
+            through it.
         agent_slug: REQUIRED. The registered Watchlight slug of the ROOT
             agent this plugin governs. Explicit configuration — a
             governed identity is never derived from an ADK agent's
@@ -718,7 +718,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             always STRICT: an ADK agent with no mapping is refused as a
             deployment configuration error (see
             :mod:`watchlight_adk.agent_slugs`).
-        (There is no fail-open option. An unreachable wl-apdp is always
+        (There is no fail-open option. An unreachable server is always
         a Deny: the tool call or model turn is refused.)
         log_decisions: Log Allow/Deny decisions to stdout
         tenant_id: Multi-tenant scope identifier
@@ -726,13 +726,13 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             function names, values are Cedar action verbs (e.g.,
             {"get_market_data": "read", "execute_trade": "execute"}).
             Takes precedence over convention-based resolution.
-        apdp_api_key: Optional API key for APDP authentication. When set,
-            all requests to APDP include an Authorization: Bearer header.
-            Required when APDP has AUTH_REQUIRE_AUTH=true.
-        registry_url: Optional WL-Registry URL. When set, the plugin reports
+        apdp_api_key: Optional API key for the server. When set,
+            all requests to the server include an Authorization: Bearer header.
+            Required when the server requires authentication.
+        registry_url: Optional agent registry URL. When set, the plugin reports
             the agent's tools to the registry inventory on agent start. The
             report is inventory only and grants the agent nothing.
-        registry_api_key: API key for WL-Registry authentication.
+        registry_api_key: API key for the agent registry.
         intent_enforcement_mode: Operator opt-in for greenfield
             intent enforcement. When ``"greenfield"`` (or env
             ``WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield``), the
@@ -740,7 +740,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             ``watchlight.declare_intent`` tool into the agent's tool
             list and routes calls to it via the
             ``handle_declare_intent_call`` helper without
-            round-tripping to APDP. Brownfield (the default) leaves
+            an authorize round-trip. Brownfield (the default) leaves
             the agent's tools untouched. Operators opt into greenfield
             deliberately; the default is brownfield.
         registered_mcp_servers: Remote MCP servers a model call may
@@ -819,7 +819,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # The intent category declared for a native ADK sub-agent spawn
         # (``None``: the parent's own derived category, else
         # ``DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY``). The objective is the
-        # sub-agent's ADK ``description``. wl-apdp refuses a category
+        # sub-agent's ADK ``description``. The server refuses a category
         # outside the parent run's intent bounds.
         self.child_intent_category: Optional[str] = child_intent_category
         # GOVERNED IDENTITY IS CONFIGURATION. The Watchlight slug the
@@ -864,15 +864,14 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         #      environment (``WATCHLIGHT_PLUGIN_TOKEN`` + the kind-specific
         #      claims), load it via ``Credential.from_env()`` so the client
         #      emits ``Authorization: Bearer`` and ``X-Wl-Credential-Kind``
-        #      (no tenant header) — the headers wl-apdp's pepper-gated
-        #      ``routed_auth_middleware`` requires once a credential pepper
-        #      is loaded.
+        #      (no tenant header) — the headers a server that requires
+        #      credentials reads.
         #   3. Otherwise fall back to the unauthenticated client (local /
-        #      dev stacks where wl-apdp runs without a pepper).
+        #      dev stacks where the server requires no credential).
         #
         # Fail-soft on (2): a missing/malformed env credential must not
         # crash construction — we degrade to the unauthenticated path so
-        # pepper-less local stacks still run. The server is the authority;
+        # such local stacks still run. The server is the authority;
         # if it requires a credential it will 401.
         credential = None
         if apdp_api_key is None:
@@ -892,7 +891,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             self.apdp = ApdpClient(apdp_url, credential=credential)
         else:
             self.apdp = ApdpClient(apdp_url, api_key=apdp_api_key)
-        # wl-proxy CONNECT mode. ADK uses its own HTTP client(s) under the
+        # Watchlight proxy CONNECT mode. ADK uses its own HTTP client(s) under the
         # hood; the local sidecar's HTTPS_PROXY route works as long
         # as the underlying library honors the env var (requests,
         # urllib3, httpx all do). Zero customer agent-code touches.
@@ -903,19 +902,19 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         )
         # AI application attribution. The application every
         # root run opened by this plugin belongs to; forwarded on
-        # session create so wl-apdp binds it to the run credential.
+        # session create so the server binds it to the run credential.
         # ADK opens the run from ``before_agent_callback`` (no
         # ``start_run``), so this constructor kwarg is the entry point.
         # Explicit configuration only — never inferred from prompts or
         # agent names. Env fallback: ``WATCHLIGHT_APPLICATION_ID``.
         # ``None`` / empty / whitespace ⇒ unset, the field is not sent.
         # A non-UUID raises ``ValueError`` here (client-side format
-        # check only — wl-apdp stays the authority on membership).
+        # check only — the server stays the authority on membership).
         self.application_id = (
             resolve_application_id(application_id) or application_id_from_env()
         )
         # Optional OTLP exporter — opt-in customer observability.
-        # Lineage emission to APDP is always-on; OTLP is the deliberate
+        # Lineage emission to the server is always-on; OTLP is the deliberate
         # subset/transformation customers wire to their OTel collector.
         # The same `WatchlightOtlpExporter` instance can be shared across
         # multiple plugins to keep the OTel SDK initialization cost
@@ -951,9 +950,9 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # state above with extra context the host needs:
         #   last_governance_mode  — "strong" (plan submitted) | "degraded"
         #                            (no plan, action-time PEP only)
-        #   last_session_id       — the APDP session this run used
+        #   last_session_id       — the governance session this run used
         #   last_manifest         — the constraint manifest fetched at run start
-        #   last_plan_validation  — full APDP submit_plan response or None
+        #   last_plan_validation  — full submit_plan response or None
         #   last_proposed_plan    — the plan parsed from the LLM (pre-validation)
         #   last_actions_allowed  — count of allowed tool calls this run
         #   last_actions_denied   — count of denied tool calls this run
@@ -1049,7 +1048,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         """The open frame a callback acts under, or ``None`` (fail
         closed): no frame in this context, a closed one, or a callback
         naming an ADK invocation that is not its frame's. The caller then
-        refuses locally: nothing is sent to wl-apdp, nothing published."""
+        refuses locally: nothing is sent to the server, nothing published."""
         frame = self._frame_var.get()
         if frame is None or frame.closed:
             return None
@@ -1309,11 +1308,11 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         inject_declare_intent_tool(agent, self)
 
     async def _report_tool_inventory(self, agent):
-        """Report the agent's tools to WL-Registry as INVENTORY.
+        """Report the agent's tools to the agent registry as INVENTORY.
 
         The report lets operators see which tools the agent runs and lets an
-        AI application declare them. It grants nothing: the registry stores
-        it as ``reported_by = plugin`` and wl-apdp never reads it into the
+        AI application declare them. It grants nothing: the registry records
+        it as reported by a plugin and it is never read into the
         agent's capabilities. What the agent may call comes only from
         operator data (``allowed_tools``, grants, application ceilings).
         """
@@ -1501,7 +1500,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
     ):
         """Called before every agent invocation.
 
-        - Checks agent trust state via WL-APDP
+        - Checks agent trust state with the governance backend
         - Starts execution tracking
         - Emits ExecutionStarted event
 
@@ -1518,8 +1517,8 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # display name the host chose for its own orchestration; the
         # Watchlight slug is the registry key policy is written against.
         # The old code turned the former into the latter
-        # (``agent.name.replace("_", "-")``), which asked
-        # ``/agents/resolve`` for a slug wl-registry never mints — it
+        # (``agent.name.replace("_", "-")``), which asked the server to
+        # resolve a slug the agent registry never mints — it
         # prefixes every slug it derives with ``agent-`` — so a correctly
         # registered agent was refused as unregistered.
         #
@@ -1662,11 +1661,10 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                     "[DENY] Agent '%s' not trusted: %s", agent_uuid, trust["reason"]
                 )
             # The trust CHECK stays (it fail-closes the run), but the
-            # local ``policy_decision_made`` EMIT is removed. wl-apdp is the
-            # sole decision authority: it server-attests policy decisions,
-            # and the ``policy_decision_made`` class is BLOCKED at
-            # ``/v1/events`` ingest (a plugin-emitted one is refused). Emitting
-            # it here would be a rejected, forgeable duplicate.
+            # local ``policy_decision_made`` EMIT is removed. The server is the
+            # sole decision authority: it attests policy decisions itself,
+            # and refuses a ``policy_decision_made`` event a plugin sends.
+            # Emitting it here would be a rejected duplicate.
             # Return Content to short-circuit the agent
             return genai_types.Content(
                 role="model",
@@ -1677,11 +1675,11 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             )
 
         # ─── GOVERNED SPAWN — before any lifecycle-state mutation ────────
-        # A native ADK sub-agent transfer is routed through wl-apdp's
-        # governed ``spawn_subagent`` chokepoint (server attestation +
+        # A native ADK sub-agent transfer is routed through the server's
+        # governed ``spawn_subagent`` call (server attestation +
         # strict-subset scope attenuation). A refused spawn means the
-        # child holds no server-minted run handle and no ``sst_`` of its
-        # own, so it must not run at all: no model turn, no tool
+        # child holds no server-minted run handle and no run credential of
+        # its own, so it must not run at all: no model turn, no tool
         # call, no body. It is short-circuited HERE, before the commit
         # below, so it owns no lifecycle frame (ADK skips
         # ``after_agent_callback`` for a short-circuited agent) and the
@@ -1716,7 +1714,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # model turns, tool calls and nested runners read it, and nothing
         # it does touches its parent's or a sibling's frame. The child's
         # events carry ``parent_execution_id = parent.execution_id`` and
-        # the run's root, so ``wl-execution-graph`` stitches the tree.
+        # the run's root, so the server can stitch the tree.
         frame = _Frame(
             state=state,
             parent=parent,
@@ -1793,8 +1791,8 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         # NOTE: the ``execution_started`` emit is deferred to AFTER the
         # session opens (see below), so it carries the SERVER-minted
-        # ``execution_id`` + the run's ``sst_`` credential and passes
-        # wl-apdp's `/v1/events` identity-binding gate.
+        # ``execution_id`` + the run's credential, which the server
+        # checks on every event it accepts.
 
         # Inject the synthetic ``watchlight.declare_intent``
         # tool when the effective enforcement mode is greenfield. The
@@ -1806,7 +1804,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # tier and the gate would be inert.
         self._maybe_inject_synthetic_intent_tool(agent)
 
-        # Report the agent's tools to the WL-Registry inventory
+        # Report the agent's tools to the agent registry inventory
         # (best-effort, non-blocking; grants nothing). MUST run AFTER
         # synthetic tool injection so the declare_intent surface is visible
         # in the operator's tool inventory too.
@@ -1818,14 +1816,14 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             # the governed ``spawn_subagent`` chokepoint instead of opening
             # a fresh, uncorrelated, unattenuated root session. Adopt the
             # child handle's server-minted ``execution_id`` + per-child
-            # ``sst_`` so this sub-agent's lineage stitches under the parent
+            # run credential so this sub-agent's lineage stitches under the parent
             # and its authorizations present the child's ``run_handle_id``.
             self._adopt_spawned_subagent(agent, spawn_handle, spawn_registry)
         else:
             # ROOT run. Open the ExecutionSession + fetch the manifest,
             # then build the governed root handle + the spawn registry that
             # any nested sub-agent transfer will route through.
-            #   1. Open ExecutionSession on APDP (correlates plan + actions)
+            #   1. Open ExecutionSession on the server (correlates plan + actions)
             #   2. Fetch ConstraintManifest (drives ManifestDrivenToolset)
             # FAIL CLOSED: when governance is unavailable (no session, or a
             # configured CONNECT route that cannot be put in place) the
@@ -1846,16 +1844,15 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         # Emit execution started — AFTER the session opened so it carries
         # the SERVER-minted ``execution_id`` (adopted in
-        # ``_open_session_and_manifest``) and rides the run's ``sst_``
-        # credential, passing wl-apdp's `/v1/events` identity-binding gate.
+        # ``_open_session_and_manifest``) and rides the run's
+        # credential, which the server checks on every event it accepts.
         #
         # FRAMEWORK-SOURCED spawn-tree depth — never a literal. ADK fires
         # ``before_agent_callback`` for BOTH the root run and every nested
         # sub-agent; each frame links to its parent's, so the number of
         # ancestors IS the depth: the root ⇒ 0, a first sub-agent ⇒ 1,
-        # and so on. The translator stores this
-        # verbatim (wl-execution-graph reads ``payload.depth`` directly),
-        # so it MUST be the real depth — the
+        # and so on. The translator passes this through, so it MUST
+        # be the real depth — the
         # old hardcoded ``depth=0`` rendered every sub-agent as
         # SUB-AGENT · DEPTH 0 on the dashboard.
         await self.lineage.emit_execution_started(
@@ -1954,9 +1951,8 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         - Plan-time preflight (when a session is open) — catches
           policy/capability issues before /authorize is consulted
-        - Evaluates Cedar policy via WL-APDP /authorize
+        - Evaluates Cedar policy through the backend's authorize call
         - Returns error dict to block denied tool calls
-        - Emits PolicyDecisionMade event
         """
         await self._ensure_initialized()
 
@@ -1966,7 +1962,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # ─── No open run frame: refuse, never authorize with blanks ──────
         # Every governed call runs inside a frame ``before_agent_callback``
         # opened (an identity, an execution id, a run credential). Without
-        # one the call would reach wl-apdp as ``Agent::""`` with no
+        # one the call would reach the server as ``Agent::""`` with no
         # execution and no credential: an ungoverned request. Refuse it
         # locally instead (fail closed).
         if not self._frame_is_open():
@@ -2014,7 +2010,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         # ─── Synthetic ``watchlight.declare_intent`` short-circuit ──
         # Declare-intent carve-out: the synthetic tool MUST NOT round-trip
-        # to APDP ``/authorize``. The greenfield Cedar gate forbids
+        # to the authorize call. The greenfield Cedar gate forbids
         # Custodial actions in greenfield mode until ``provenance == "declared"``;
         # the agent's first ``declare_intent`` call would otherwise be
         # denied before it could declare. We process the call inline:
@@ -2050,9 +2046,9 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                 )
             # Increment allowed counter — the synthetic call IS a
             # successful tool invocation from the agent's PoV, just
-            # not one that round-trips to APDP. Symmetric to how a
+            # not one that round-trips to the server. Symmetric to how a
             # plan-validated tool call is counted: it succeeded
-            # without an APDP authorize hop.
+            # without an authorize hop.
             if response.get("status") == DECLARE_INTENT_RESPONSE_STATUS:
                 self._action_count += 1
                 _record_tool_decision("Allow")
@@ -2088,17 +2084,17 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                 }
 
         # Auto-inject the declared-intent objective into the
-        # APDP ``/authorize`` request body when the agent has called
+        # authorize request body when the agent has called
         # the synthetic ``watchlight.declare_intent`` tool. Mirrors the
         # auto-inject path on :class:`watchlight_core.BaseRunHandle`:
-        # APDP's Cedar context projection reads
-        # ``request.intent.objective`` and stamps
-        # ``provenance: "declared"`` on the evaluation context — which
+        # the server reads
+        # ``request.intent.objective`` and evaluates the call with
+        # ``provenance: "declared"`` — which
         # clears the greenfield-Custodial gate. Absent declaration →
-        # no field is sent and the projection treats the call as
+        # no field is sent and the server treats the call as
         # ``provenance: "absent"`` (gate forbids in greenfield).
-        # wl-apdp's intent is typed (objective AND category); an
-        # objective-only intent is answered 422, so it is never sent.
+        # An intent is typed (objective AND category): the server requires
+        # both, so an objective-only intent is never sent.
         intent_payload: Optional[dict] = wire_intent(
             None, self._intent_objective, self._intent_category, self._intent_justification
         )
@@ -2107,8 +2103,8 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # ``_current_agent_id`` / ``_current_execution_id`` already carry
         # the child's identity when a sub-agent is executing (its own
         # frame, adopted in ``_adopt_spawned_subagent``). Present the child's
-        # server-minted ``run_handle_id`` in the Cedar context so wl-apdp's
-        # ``check_subagent_scope`` enforces the child's attenuated,
+        # server-minted ``run_handle_id`` in the Cedar context so the
+        # server enforces the child's attenuated,
         # server-attested scope (an out-of-scope tool → Deny under the
         # child ``run_handle_id``). A sub-agent that presents no
         # handle is DENIED rather than falling through to the root's full
@@ -2124,7 +2120,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         if active_handle is not None:
             authz_context["run_handle_id"] = active_handle.run_handle_id
 
-        # Call APDP for authorization (measure round-trip time)
+        # Ask the backend for authorization (measure round-trip time)
         authz_start = time.monotonic()
         result = await self._authorize_checked(
             principal=f'Agent::"{agent_id}"',
@@ -2133,7 +2129,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             context=authz_context,
             execution_id=self._current_execution_id,
             intent=intent_payload,
-            # The run: the backend attaches its sst_, and wl-apdp binds the
+            # The run: the backend attaches its credential, and the server binds the
             # decision to the run, and its RunHandle, only from that
             # verified credential.
             run=self._current_run,
@@ -2143,7 +2139,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         decision = result.get("decision", "Deny")
         reason = result.get("reason", "")
 
-        # Extract determining policy name from APDP response
+        # Extract determining policy name from the authorize response
         details = result.get("details", {})
         determining_policy = None
         policy_results = details.get("policy_results", [])
@@ -2154,11 +2150,11 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                 determining_policy = pr.get("policy_name") or pr.get("policy_id")
                 break
 
-        # An unreachable wl-apdp is a Deny like any other: there is no
+        # An unreachable server is a Deny like any other: there is no
         # fail-open mode.
 
-        # Note: APDP emits PolicyDecisionMade events to NATS when it evaluates
-        # /authorize — the plugin does NOT emit duplicate policy decision events.
+        # Note: the server records the policy decision when it evaluates an
+        # authorize — the plugin does NOT emit duplicate policy decision events.
 
         self._action_count += 1
 
@@ -2166,7 +2162,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # ADK doesn't use BaseRunHandle (it uses lifecycle callbacks),
         # so the SDK's automatic Quarantine → kill-signal wiring
         # doesn't apply here. We invoke the kill signal explicitly
-        # when wl-apdp returns Quarantine.
+        # when the server returns Quarantine.
         #
         # Note: ADK's ``before_tool_callback`` contract is to RETURN a
         # blocking result dict, not to raise. Raising would break ADK's
@@ -2174,7 +2170,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # worded block (so the agent can't proceed) AND fire the kill
         # signal so any in-flight LLM call from the agent's framework
         # is aborted within the interceptor's graceful window. The
-        # Quarantine state lives in wl-apdp's anomaly cache — every
+        # Quarantine state is held by the server — every
         # subsequent before_tool_callback round-trips and gets the
         # same Quarantine response until the operator lifts via the
         # Watchlight dashboard. This is the correct behaviour for ADK
@@ -2225,7 +2221,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         return None  # Allow tool execution
 
     async def _authorize_checked(self, **kwargs: Any) -> Dict[str, Any]:
-        """``apdp.authorize``, failing closed: an exception from the
+        """The backend's ``authorize``, failing closed: an exception from the
         backend, or an answer that is not a clean decision object, is a
         Deny (never an exception into ADK, never an Allow)."""
         try:
@@ -2258,7 +2254,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         ADK uses lifecycle callbacks rather than
         :class:`watchlight_core.BaseRunHandle`, so the SDK's automatic
         Quarantine → kill-signal wiring doesn't apply. The callback
-        invokes this method explicitly when wl-apdp returns Quarantine.
+        invokes this method explicitly when the server returns Quarantine.
 
         Best-effort + non-blocking: the cancel coroutine is scheduled
         on the running event loop and we return immediately. Plugins
@@ -2319,7 +2315,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         Nothing happens for a callback outside this context's run.
 
         When the response includes a parseable plan (typically from
-        `PlanReActPlanner` plus our prompt addendum), submit it to APDP
+        `PlanReActPlanner` plus our prompt addendum), submit it to the server
         for validation and act on the decision.
 
         Behaviour by `governance.plan_modify_ux` config (env override
@@ -2398,7 +2394,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         self._plan = plan
 
         # Surface to the host UI. last_proposed_plan is the parsed plan
-        # *before* validation; last_plan_validation is the full APDP
+        # *before* validation; last_plan_validation is the full
         # response (decision + modifications + violations + plan_hash).
         self.last_proposed_plan = plan
         self.last_plan_validation = validation
@@ -2508,7 +2504,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         # GOVERNED SPAWN — a sub-agent with no server-minted handle or no
         # run credential of its own never gets a model turn. The
-        # model is not called and nothing is sent to wl-apdp: authorizing
+        # model is not called and nothing is sent to the server: authorizing
         # it with no credential (or the parent's) is exactly the
         # ungoverned request the server refuses.
         refused_child = self._refused_subagent_name()
@@ -2545,10 +2541,10 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         decision = result.get("decision", "Deny")
         reason = result.get("reason", "")
 
-        # An unreachable wl-apdp is a Deny: there is no fail-open mode.
+        # An unreachable server is a Deny: there is no fail-open mode.
 
-        # Note: APDP emits PolicyDecisionMade events to NATS when it evaluates
-        # /authorize — the plugin does NOT emit duplicate policy decision events.
+        # Note: the server records the policy decision when it evaluates an
+        # authorize — the plugin does NOT emit duplicate policy decision events.
 
         self._action_count += 1
 
@@ -2910,7 +2906,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         self.last_actions_allowed = max(0, frame._action_count - frame._denied_count)
         self.last_actions_denied = frame._denied_count
 
-        # The close carries the closed run's own credential (wl-apdp
+        # The close carries the closed run's own credential (the server
         # refuses one without it): the frame's for its session, the root
         # handle's for the root's.
         session_to_close = frame._session_id
@@ -3044,7 +3040,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         the child agent actually declares. The entries are TOOL NAMES
         (``_tool_name``: the name ADK dispatches the tool under and the
         ``Tool::"<name>"`` resource it authorizes as), not action verbs:
-        wl-apdp's spawn-time strict-subset check compares each requested
+        the server's spawn-time strict-subset check compares each requested
         entry literally against the parent's effective ``allowed_tools``,
         which an operator sets (tool names; never the plugin's inventory
         report), and its authorize-time membership check accepts the
@@ -3093,8 +3089,8 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         state: _RunState,
         parent: _Frame,
     ) -> Tuple[Optional[Any], Optional[Any], Optional[str]]:
-        """Ask wl-apdp to spawn this native ADK sub-agent through the
-        governed ``spawn_subagent`` chokepoint, under its DIRECT parent.
+        """Ask the server to spawn this native ADK sub-agent through the
+        governed ``spawn_subagent`` call, under its DIRECT parent.
 
         Returns ``(handle, registry, None)`` with the child's server-minted
         handle and the single-child SubagentRegistry it was spawned
@@ -3180,7 +3176,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
     def _adopt_spawned_subagent(self, agent: Any, handle: Any, registry: Any) -> None:
         """Commit a GRANTED spawn onto this agent's frame: the child's
-        server-minted execution, its own ``sst_`` and its run handle, so
+        server-minted execution, its own run credential and its run handle, so
         every event it emits carries the child's identity and every
         authorization presents the child's ``run_handle_id``. Only ever
         called with a real handle (a refused spawn never gets here)."""
@@ -3203,7 +3199,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         self._session_id = None
 
     #: Refusal class → (why, what to do). Coarse classes only: the text
-    #: never repeats wl-apdp's decision detail (opaque deny), it names the
+    #: never repeats the server's decision detail (opaque deny), it names the
     #: rule that applies and the remedies.
     _SPAWN_REFUSAL_REASONS: Dict[str, Tuple[str, str]] = {
         "scope_attenuation": (
@@ -3389,7 +3385,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
     async def _open_session_and_manifest(self, callback_context: CallbackContext) -> None:
         """Open the root ExecutionSession and fetch the constraint manifest.
 
-        Fail closed: when the session cannot be opened, or a wl-proxy
+        Fail closed: when the session cannot be opened, or a Watchlight proxy
         CONNECT URL is configured and the CONNECT route cannot be put in
         place (no proxy token issued, or the install failed), any opened
         session is closed and :class:`GovernanceUnavailable` is raised.
@@ -3434,7 +3430,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         try:
             # Execution-lineage identity binding.
-            # `/v1/events` binds each event to the run its per-run `sst_`
+            # The server binds each event to the run its per-run
             # credential opened, and rejects events whose `execution_id`
             # doesn't match the run the token authenticates. So we (a)
             # keep the run reference (the backend holds its token) and
@@ -3465,7 +3461,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                 self._manifest, agent_id=str(self._current_agent_id)
             )
 
-            # wl-proxy CONNECT route. A configured proxy URL is a hard
+            # Watchlight proxy CONNECT route. A configured proxy URL is a hard
             # requirement: with no proxy token issued, or a failed
             # install, the agent would egress directly, so the run is
             # refused instead. The token is never logged.
@@ -3473,7 +3469,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                 egress = egress_binding_for(self.apdp, self._current_run)
                 if egress is None:
                     raise GovernanceUnavailable(
-                        "a wl-proxy CONNECT URL is configured but wl-apdp "
+                        "a Watchlight proxy CONNECT URL is configured but the server "
                         "issued no proxy token for this run"
                     )
                 from watchlight_core import SidecarRunActive, install_connect_proxy
@@ -3488,7 +3484,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
                     raise
                 except Exception as ee:  # noqa: BLE001
                     raise GovernanceUnavailable(
-                        "the wl-proxy CONNECT route could not be installed "
+                        "the Watchlight proxy CONNECT route could not be installed "
                         f"({type(ee).__name__})"
                     ) from None
 

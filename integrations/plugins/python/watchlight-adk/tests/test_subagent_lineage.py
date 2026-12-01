@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from watchlight_core import _wire
 from watchlight_adk.plugin import WatchlightPlugin
 from .conftest import stand_in_session, stand_in_spawn, token_of
 from ._contexts import non_live_context
@@ -45,9 +46,9 @@ class _StubApdp:
 
     Supports the governed ``spawn_subagent`` chokepoint:
     every nested ADK sub-agent transfer now routes its spawn through
-    ``POST /v1/spawn_subagent`` rather than opening an independent root
+    the governed spawn call rather than opening an independent root
     session, so the mock server-mints a distinct child ``execution_id`` +
-    per-child ``sst_`` and grants the requested scope.
+    per-child run credential and grants the requested scope.
     """
 
     def __init__(self):
@@ -55,7 +56,7 @@ class _StubApdp:
         self.spawn_requests: List[Dict[str, Any]] = []
         self._spawn_seq = 0
         self.resolved: Dict[str, str] = {
-            # Registered slugs, as wl-registry mints them. The plugin
+            # Registered slugs, as the agent registry mints them. The plugin
             # asks for the CONFIGURED slug, never one built from
             # ``agent.name``.
             "agent-root-agent": "00000000-0000-0000-0000-000000000001",
@@ -74,7 +75,7 @@ class _StubApdp:
             # Root session carries a per-run token + a server-minted
             # execution id, matching the lineage identity-binding wire shape.
             return stand_in_session(
-                "sess_root", "sst_root", execution_id="exec_server_root"
+                "sess_root", f"{_wire.RUN_CREDENTIAL_PREFIX}root", execution_id="exec_server_root"
             )
 
         async def _get_manifest(_aid, **_kw):
@@ -105,7 +106,7 @@ class _StubApdp:
                 "child_execution_id": f"exec_server_child_{n}",
                 "root_execution_id": "exec_server_root",
                 "child_session_id": f"ses_{child_rh}",
-                "child_session_token": f"sst_child_{n}",
+                "child_session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}child_{n}",
             })
 
         self.resolve_agent = AsyncMock(side_effect=_resolve_agent)
@@ -267,8 +268,7 @@ async def test_emitted_events_carry_root_and_parent_at_depth_two():
     assert len(grandchild_events) >= 1, "expected execution_started for grandchild"
     for e in grandchild_events:
         # CRITICAL: root_execution_id stays pinned at the original
-        # root — NOT at A. wl-execution-graph's recursive tree query
-        # walks the full tree from this root row.
+        # root — NOT at A. The tree is read from this root.
         assert (
             e.get("root_execution_id") == root_exec_id
         ), f"grandchild event {e.get('event_type')} root mismatch: {e.get('root_execution_id')}"
@@ -286,8 +286,7 @@ async def test_execution_started_depth_reflects_spawn_tree_nesting():
     sub-agent transfer. The emitted ``execution_started`` payload MUST
     carry the real spawn-tree depth (root 0, child 1, grandchild 2) —
     ``len(_lineage_stack)`` at emit time — never the old hardcoded 0.
-    wl-execution-graph stores ``payload.depth`` verbatim, so a wrong
-    literal here renders every sub-agent as DEPTH 0 on ``/lineage``.
+    A wrong literal here shows every sub-agent at depth 0.
     """
     plugin, apdp = _make_plugin()
 
@@ -330,9 +329,7 @@ async def test_execution_started_depth_reflects_spawn_tree_nesting():
 async def test_top_level_event_has_root_eq_self_and_no_parent():
     """Outermost run's events should carry
     `root_execution_id == execution_id` and no
-    `parent_execution_id`. The normalizer in `wl-execution-graph`
-    already back-fills the root field, but the plugin emits it
-    explicitly so the contract is honest at the source.
+    `parent_execution_id`. The plugin emits the root field explicitly.
     """
     plugin, apdp = _make_plugin()
 
