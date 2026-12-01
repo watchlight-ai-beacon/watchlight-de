@@ -783,3 +783,22 @@ def test_load_default_credential_raises_for_a_corrupt_file_at_the_default_path(m
         load_default_credential("test_plugin")
     assert "sk-live-SECRET" not in str(err.value)
     assert err.value.__cause__ is None
+
+
+def test_load_default_credential_names_what_an_incomplete_credential_lacks(monkeypatch):
+    """A plugin token without its tenant raises with the reason, so the user
+    is not left with a server 401 that hides the cause (#3673). The reason
+    names the setting, never the token."""
+    from watchlight_core import _wire, load_default_credential
+
+    token = f"{_wire.PLUGIN_CREDENTIAL_PREFIX}c2stbGl2ZS1TRUNSRVQ"
+    _clear_token_env(monkeypatch)
+    monkeypatch.delenv("WATCHLIGHT_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID", raising=False)
+    monkeypatch.delenv("WATCHLIGHT_TENANT_ID", raising=False)
+    monkeypatch.setenv("WATCHLIGHT_PLUGIN_TOKEN", token)
+    with pytest.raises(CredentialNotFound, match="test_plugin") as err:
+        load_default_credential("test_plugin")
+    assert "WATCHLIGHT_TENANT_ID" in str(err.value)
+    assert token not in str(err.value)
+    assert err.value.__cause__ is None

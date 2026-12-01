@@ -97,7 +97,8 @@ the plugin reads. Where both exist, the argument wins.
 |---|---|---|
 | `governance` | | The backend that decides: `InProcessClient(...)` for the Developer Edition. When it is given, `apdp_url` is not used. |
 | `apdp_url` | | Enterprise: the server's URL. The default is `http://localhost:8081`. |
-| | `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential, loaded with `Credential.from_default()`. If no credential is found, the client sends none and the server refuses. |
+| | `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential, loaded with `Credential.from_default()`. If no credential is found, the client sends none and the server refuses. A credential that is present but incomplete, such as a token without `WATCHLIGHT_TENANT_ID`, stops construction with `CredentialNotFound` and names what is missing. |
+| | `WATCHLIGHT_TENANT_ID` | Enterprise: the tenant the plugin credential belongs to. Required with `WATCHLIGHT_PLUGIN_TOKEN`. |
 | `connect_proxy_url` | `WATCHLIGHT_PROXY_URL` | Enterprise: the Watchlight proxy for governed egress. When it is set, a run starts only if governed egress is set up. |
 | | `WATCHLIGHT_PROXY_CA_CERT` | A PEM CA bundle used to verify an `https://` Watchlight proxy. |
 | `application_id` | `WATCHLIGHT_APPLICATION_ID` | Enterprise: the AI application every run belongs to. `start_run(application_id=...)` sets it for one run. See [Attributing runs to an AI application](#attributing-runs-to-an-ai-application). |

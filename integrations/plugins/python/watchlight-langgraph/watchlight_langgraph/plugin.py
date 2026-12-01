@@ -55,6 +55,7 @@ from watchlight_core import (
     PreflightResult,
     WatchlightError,
     governance_mode,
+    load_default_credential,
     require_manifest,
 )
 from watchlight_core import attribution
@@ -1361,23 +1362,18 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
         #   3. Otherwise no credential is found, so the client sends
         #      none, and the server refuses.
         #
-        # A missing or malformed environment credential does not fail
-        # construction: it is case 3. The server is the authority; it
-        # refuses the client's requests, which the plugin already
-        # surfaces as GovernanceUnavailable.
-        credential = None
-        if apdp_api_key is None:
-            try:
-                from watchlight_core import Credential, CredentialNotFound
-
-                try:
-                    credential = Credential.from_default()
-                except CredentialNotFound:
-                    credential = None
-                except Exception:  # noqa: BLE001 — malformed env → unauth
-                    credential = None
-            except ImportError:
-                credential = None
+        # A credential that is present but cannot be loaded (a token
+        # without WATCHLIGHT_TENANT_ID, a malformed token, an unreadable
+        # configured file or secret) raises CredentialNotFound here with
+        # the reason, the same as the other plugins. It never degrades to
+        # an unauthenticated client whose 401 hides the real cause.
+        # With a caller-supplied backend (Developer Edition) no networked
+        # client is built, so no credential is loaded.
+        credential = (
+            load_default_credential("watchlight_langgraph")
+            if apdp_api_key is None and governance is None
+            else None
+        )
 
         if governance is not None:
             # Developer-Edition / in-process seam: use the caller-supplied
