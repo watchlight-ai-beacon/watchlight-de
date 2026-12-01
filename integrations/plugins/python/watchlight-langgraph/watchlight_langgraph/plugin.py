@@ -65,6 +65,7 @@ from watchlight_core.scope import ResourceMatcher
 from .callbacks import (
     WatchlightAsyncCallbackHandler,
     WatchlightCallbackHandler,
+    deliver_buffered_events,
     fresh_execution_id,
     reset_active_handler,
     set_active_handler,
@@ -243,6 +244,11 @@ class RunHandle(BaseRunHandle):
     # via :meth:`callback_handler`. Reset on ``complete`` / ``terminate``
     # so the attachment lives exactly as long as the run does.
     _callback_attach_token: Optional[Any] = None
+    # Every callback handler made for this run (``callback_handler()``, or a
+    # handler built with ``run_handle=``). ``complete`` / ``terminate``
+    # flush them, so their buffered events reach lineage without an
+    # explicit ``flush()``.
+    _callback_handlers: Optional[List[Any]] = None
     # The root's attribution binding made by ``__aenter__``.
     _root_bind_token: Optional[Any] = None
     # The run's mark for the provider SDK gate and the LangChain model-call
@@ -674,7 +680,13 @@ class RunHandle(BaseRunHandle):
         from ``started`` to ``completed``. Without it a finished
         sub-agent would keep reading as started, which operators read
         as in flight.
+
+        First delivers what this run's callback handlers still hold
+        (bounded; see :meth:`_deliver_callback_events`). A cancel that
+        arrives during that delivery does not skip the close: the rest
+        of it runs, then the cancel is raised.
         """
+        cancelled = await self._deliver_callback_events()
         if not self._completed and self.spawned_execution_id is not None:
             # Declare the lifecycle emission BEFORE the manual
             # publish so :meth:`BaseRunHandle.complete` (via
@@ -709,11 +721,19 @@ class RunHandle(BaseRunHandle):
         finally:
             self._release_hosted_gate()
             tool_gate.unregister(self)
+        if cancelled is not None:
+            raise cancelled
 
     async def terminate(self, reason: str = "manual") -> None:
         """Abnormal close. Emit ``execution_failed`` for spawned
         handles so the lineage view reflects the bad path.
+
+        First delivers what this run's callback handlers still hold
+        (bounded; see :meth:`_deliver_callback_events`). As in
+        :meth:`complete`, a cancel during that delivery is raised only
+        after the rest of the close has run.
         """
+        cancelled = await self._deliver_callback_events()
         if not self._completed and self.spawned_execution_id is not None:
             # See complete() for rationale.
             self.mark_execution_failed_emitted()
@@ -738,6 +758,8 @@ class RunHandle(BaseRunHandle):
         finally:
             self._release_hosted_gate()
             tool_gate.unregister(self)
+        if cancelled is not None:
+            raise cancelled
 
     def _spawn_duration_ms(self) -> int:
         """Wall-clock ms since ``spawn_subagent`` minted this handle.
@@ -908,7 +930,13 @@ class RunHandle(BaseRunHandle):
             async with await wl.start_run("research-analyst") as handle:
                 handler = handle.callback_handler(async_handler=True)
                 result = await graph.ainvoke({"input": "..."})
-                await handler.flush()
+            # Leaving the block flushed the handler.
+
+        The run flushes every handler it made when it closes: on
+        ``async with`` exit, whether the body returned, raised or was
+        cancelled, and on ``complete()`` / ``terminate()``. Call
+        ``await handler.flush()`` to deliver events earlier; what it
+        delivered is not sent again.
 
         Passing it explicitly still works and is still supported for a
         handler scoped to one graph or one invocation; the ambient one
@@ -1004,6 +1032,58 @@ class RunHandle(BaseRunHandle):
         if attach:
             self._attach_callback_handler(handler)
         return handler
+
+    def _track_callback_handler(self, handler: Any) -> None:
+        """Remember ``handler`` so this run flushes it when it closes.
+        Called by the handler's constructor."""
+        handlers = self._callback_handlers
+        if handlers is None:
+            handlers = self._callback_handlers = []
+        if not any(h is handler for h in handlers):
+            handlers.append(handler)
+
+    async def _deliver_callback_events(self) -> Optional[asyncio.CancelledError]:
+        """Flush every callback handler made for this run that still holds
+        events, before the run's close is sent. Runs on ``async with``
+        exit (body returned, raised or was cancelled) and on an explicit
+        ``complete()`` / ``terminate()``.
+
+        Bounded by :func:`watchlight_langgraph.callbacks.close_flush_timeout_seconds`;
+        events not delivered are logged at WARNING with their count, and
+        the close goes on (a failed lineage report never stops the run).
+        Events an earlier ``flush()`` delivered are not sent again: each
+        flush drains the buffer it publishes.
+
+        A cancel during the delivery is caught and returned, so the
+        caller finishes the close and raises it afterwards. On a run whose
+        session is already closed (a terminate, revoke or sever decision
+        closes it mid-run) nothing is published, because the server would
+        refuse it; the events still held are logged at WARNING with their
+        count.
+        """
+        handlers = list(self._callback_handlers or ())
+        if not handlers:
+            return None
+        if self._completed:
+            late = sum(h.buffered_count() for h in handlers)
+            if late:
+                logger.warning(
+                    "callback events not delivered: the run's session was "
+                    "already closed (for example by a terminate or revoke "
+                    "decision) while %d callback event(s) were still held; "
+                    "they are missing from the run's lineage",
+                    late,
+                )
+            return None
+        try:
+            await deliver_buffered_events(handlers)
+        except asyncio.CancelledError as exc:
+            logger.warning(
+                "the run's close was cancelled while it delivered callback "
+                "events; the close goes on and the cancel is raised after it"
+            )
+            return exc
+        return None
 
     def _attach_callback_handler(self, handler: Any) -> None:
         """Install ``handler`` on the current context for the rest of

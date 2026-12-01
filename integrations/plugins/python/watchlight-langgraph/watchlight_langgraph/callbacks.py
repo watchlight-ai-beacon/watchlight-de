@@ -9,8 +9,14 @@ defined points in execution. The customer attaches an instance of
 :class:`WatchlightCallbackHandler` to their graph compile or
 runnable invocation; the handler captures each hook event,
 buffers them internally, and publishes the translated batch on
-``flush()`` (called explicitly by the customer or implicitly by
-the RunHandle's context manager exit).
+``flush()``. The customer may call ``flush()`` at any time; a
+handler made by ``RunHandle.callback_handler()`` (or built with
+``run_handle=``) is also flushed by its run when the run closes:
+on ``async with`` exit, whether the body returned, raised or was
+cancelled, and on an explicit ``complete()`` or ``terminate()``.
+That close-time flush is bounded (see
+:func:`deliver_buffered_events`), and events an earlier ``flush()``
+delivered are not sent again.
 
 We deliberately buffer + flush rather than POST per-callback for
 two reasons:
@@ -45,18 +51,21 @@ in others; either way, an exception thrown from our handler
 would interrupt customer code. Every hook catches and logs
 broadly.
 
-``flush()`` is best-effort: a publish failure returns the count
-of events attempted (so the customer can observe), but does not
-raise.
+``flush()`` never raises (except :class:`asyncio.CancelledError`).
+A publish that fails returns ``0`` and logs a warning with the
+number of events that were not delivered; it never falls back to
+another route. A failed lineage report never stops the run.
 """
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Dict, Iterator, List, Optional, cast
+from typing import Any, Dict, Iterable, Iterator, List, Optional, cast
 
 # `langchain_core.callbacks.BaseCallbackHandler` is the public
 # interface; LangGraph transits this dependency. If a customer's
@@ -87,32 +96,36 @@ logger = get_logger("watchlight_langgraph.callbacks")
 # and async handlers. Keeping the buffering logic out of the
 # callback methods keeps both handler classes thin.
 class _EventBuffer:
-    """Thread-safe-enough buffer for callback events.
+    """Thread-safe buffer for callback events.
 
-    LangChain callback methods can fire from multiple threads in
-    async-paired-with-sync setups. We use a list + lock pattern
-    rather than a queue because the consumer (``flush``) wants the
-    whole batch at once, and we never drain incrementally.
+    LangChain callback methods fire from worker threads (a sync graph
+    runs tools in a thread pool) while the run's close drains the buffer
+    on the event loop. ``append`` and ``drain`` hold one lock: without
+    it an ``append`` could read the old list, lose the race with the
+    swap in ``drain``, and add its event to a list that has already been
+    translated, so the event would be lost with no warning. A list is
+    used rather than a queue because ``flush`` takes the whole batch.
     """
 
     def __init__(self) -> None:
         self._events: List[Dict[str, Any]] = []
-        # No explicit Lock: CPython's GIL serializes list appends,
-        # which is enough for our use (we never iterate while
-        # appending; ``flush`` swaps the whole list atomically).
+        self._lock = threading.Lock()
 
     def append(self, event: Dict[str, Any]) -> None:
-        self._events.append(event)
+        with self._lock:
+            self._events.append(event)
 
     def drain(self) -> List[Dict[str, Any]]:
-        """Atomically swap the buffer for an empty list, returning
-        the prior contents."""
-        prior = self._events
-        self._events = []
+        """Swap the buffer for an empty list, returning the prior
+        contents."""
+        with self._lock:
+            prior = self._events
+            self._events = []
         return prior
 
     def __len__(self) -> int:
-        return len(self._events)
+        with self._lock:
+            return len(self._events)
 
 
 def _capture_chain_start(
@@ -397,6 +410,143 @@ def _summarize(value: Any) -> Optional[str]:
     return rendered or None
 
 
+async def _flush_handler(handler: Any, flavour: str) -> int:
+    """The body of both handlers' ``flush()``: drain, translate, publish.
+
+    Returns the number of events delivered. A publish that fails (the
+    backend answers ``False`` or raises) is logged at WARNING with the
+    number of events lost, and returns ``0``. A cancelled publish logs
+    the same way and re-raises.
+    """
+    raw = handler._buffer.drain()  # noqa: SLF001 - the handler's own buffer
+    if not raw:
+        return 0
+    events = translate_langgraph_events(
+        events=raw,
+        execution_id=handler._execution_id,  # noqa: SLF001
+        agent_id=handler._agent_id,  # noqa: SLF001
+        session_id=handler._session_id,  # noqa: SLF001
+        tenant_id=handler._tenant_id,  # noqa: SLF001
+        parent_execution_id=handler._parent_execution_id,  # noqa: SLF001
+    )
+    if not events:
+        return 0
+    # Execution-lineage integrity. Name the owning run, so the backend
+    # attaches that run's credential and the server binds these
+    # translated events to the run's session (it refuses events for
+    # another run). ``None`` when no handle is wired.
+    run = getattr(handler._run_handle, "run", None)  # noqa: SLF001
+    try:
+        ok = await handler._apdp.publish_events(run, events)  # noqa: SLF001
+    except asyncio.CancelledError:
+        logger.warning(
+            "flush()%s cancelled: %d callback event(s) not delivered; the "
+            "run's lineage is missing them",
+            flavour,
+            len(events),
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001 - a lineage report never stops the run
+        logger.warning(
+            "flush()%s publish failed (%s): %d callback event(s) not "
+            "delivered; the run's lineage is missing them",
+            flavour,
+            type(exc).__name__,
+            len(events),
+        )
+        return 0
+    if not ok:
+        logger.warning(
+            "flush()%s publish was not accepted: %d callback event(s) not "
+            "delivered; the run's lineage is missing them",
+            flavour,
+            len(events),
+        )
+        return 0
+    # Tell the owning handle which terminal lifecycle events landed, only
+    # now that the publish was accepted, so its close skips its own
+    # execution_completed / execution_failed. A publish that failed,
+    # raised or was cancelled marks nothing, and the close sends its own
+    # terminal event: the run never stays "started". (The run's close
+    # flushes before it completes, in sequence. Only a caller's own
+    # flush() racing the close could now send a terminal event twice; a
+    # duplicate is visible, a missing one is not.)
+    handler._mark_lifecycle_on_handle(events)  # noqa: SLF001
+    # Optional OTLP export — runs only if customer wired an exporter.
+    # OTLP failure does not affect the publish outcome we report back.
+    otlp = handler._otlp  # noqa: SLF001
+    if otlp is not None:
+        try:
+            otlp.export_events(events)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("flush()%s OTLP export failed: %s", flavour, exc)
+    return len(events)
+
+
+#: Time a run's close allows for its callback events, beyond the lineage
+#: retry budget of the client (``WATCHLIGHT_LINEAGE_RETRY_MAX_WAIT_SECONDS``,
+#: default 30 seconds), which bounds a publish to a server that answers.
+#: The margin bounds a publish that never returns.
+CLOSE_FLUSH_MARGIN_SECONDS = 10.0
+
+
+def close_flush_timeout_seconds() -> float:
+    """How long a run's close waits for its callback events in total."""
+    try:
+        from watchlight_core._lineage_retry import LineageRetryPolicy
+
+        budget = float(LineageRetryPolicy.from_env().max_wait_seconds)
+    except Exception:  # noqa: BLE001 - fall back to the client's default
+        budget = 30.0
+    return budget + CLOSE_FLUSH_MARGIN_SECONDS
+
+
+async def deliver_buffered_events(
+    handlers: Iterable[Any], *, timeout_s: Optional[float] = None
+) -> None:
+    """Flush every handler in ``handlers`` that still holds events.
+
+    Called by the owning run when it closes. Bounded: once ``timeout_s``
+    (default :func:`close_flush_timeout_seconds`) has passed, the flush in
+    progress is cancelled and the close goes on. Events not delivered are
+    logged at WARNING with their count; this never raises, except
+    :class:`asyncio.CancelledError` when the caller itself is cancelled.
+    A handler that an explicit ``flush()`` already emptied sends nothing.
+    """
+    pending = [h for h in handlers if h.buffered_count()]
+    if not pending:
+        return
+    budget = close_flush_timeout_seconds() if timeout_s is None else timeout_s
+    # Captured (untranslated) event counts, taken before any flush starts:
+    # a flush drains its buffer first, so a batch whose publish is cut off
+    # is still counted here.
+    not_done: List[List[Any]] = [[h, h.buffered_count()] for h in pending]
+
+    async def _flush_all() -> None:
+        while not_done:
+            await not_done[0][0].flush()
+            not_done.pop(0)
+
+    try:
+        await asyncio.wait_for(_flush_all(), timeout=budget)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "callback events not delivered: the flush at the run's close did "
+            "not finish within %.1fs and was stopped; %d captured callback "
+            "event(s) are missing from the run's lineage",
+            budget,
+            sum(count for _, count in not_done),
+        )
+    except Exception as exc:  # noqa: BLE001 - a lineage report never stops the run
+        logger.warning(
+            "callback events not delivered: the flush at the run's close "
+            "failed (%s); %d captured callback event(s) are missing from the "
+            "run's lineage",
+            type(exc).__name__,
+            sum(count for _, count in not_done),
+        )
+
+
 # ─── Undisplaceable attachment ────────────────────────────────────────
 #
 # The documented way to attach a handler used to be a callbacks LIST:
@@ -564,15 +714,17 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
     """Synchronous LangChain callback handler.
 
     Captures execution events and publishes them via the provided
-    governance client when :meth:`flush` is called.
+    governance client when :meth:`flush` is called, or when the owning
+    run closes.
 
     Typical wiring via ``RunHandle.callback_handler()``::
 
         async with await wl.start_run("research-analyst") as handle:
             handler = handle.callback_handler()
             result = graph.invoke({"input": "..."}, config={"callbacks": [handler]})
-            # Flush happens automatically on context-manager exit, but
-            # the customer can call handler.flush() earlier if needed.
+            # The run flushes the handler when the ``async with`` block
+            # exits (returned, raised or cancelled). Call
+            # ``await handler.flush()`` to deliver events earlier.
 
     The handler is **stateful** per-run. Do not share a handler
     across concurrent runs — create a fresh one per execution via
@@ -634,6 +786,14 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         # and falls back to defensive SDK emission only.
         self._run_handle = run_handle
         self._buffer = _EventBuffer()
+        # The owning run flushes this handler when it closes, so buffered
+        # events reach lineage without an explicit ``flush()``.
+        # Looked up on the class, so only a class that defines the hook
+        # (the run handle) tracks handlers; an object that merely answers
+        # any attribute name does not.
+        _track = getattr(type(run_handle), "_track_callback_handler", None)
+        if callable(_track):
+            _track(run_handle, self)
 
     # ── Hook implementations — all delegate to free functions
     #    so the sync and async handlers share identical capture
@@ -733,15 +893,12 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         self, events: List[Dict[str, Any]]
     ) -> None:
         """Scan the translated events and tell the owning
-        :class:`BaseRunHandle` which lifecycle event types are about to
-        land via this flush so the SDK's defensive lifecycle emit
-        suppresses itself.
+        :class:`BaseRunHandle` which lifecycle event types landed via
+        this flush so the SDK's defensive lifecycle emit suppresses
+        itself.
 
-        Called BEFORE the events are published so the suppression
-        decision is in place by the time the framework's close path
-        invokes :meth:`BaseRunHandle.complete` /
-        :meth:`BaseRunHandle.terminate` — even if the close runs
-        concurrently with this flush.
+        Called only AFTER the publish was accepted, so a failed
+        publish leaves the SDK's own terminal emit in place.
 
         No-op when no :attr:`_run_handle` is wired (e.g. callers that
         constructed the handler by hand without this plumbing).
@@ -765,51 +922,20 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         """Translate the captured events into canonical
         :class:`ExecutionEvent` dicts and publish them to the server.
 
-        Returns the count of events emitted (``>= 0``). Zero
+        Returns the count of events delivered (``>= 0``). Zero
         indicates either nothing was captured or the publish
-        failed. Best-effort: failures are logged at debug; never
-        raises.
+        failed; a failed publish is logged at WARNING with the
+        number of events not delivered. Never raises, except
+        :class:`asyncio.CancelledError`.
 
-        After flush, the internal buffer is empty. The handler
-        can continue capturing more events from subsequent runs
-        — but customers should create a fresh handler per
-        execution via ``RunHandle.callback_handler()``.
+        After flush, the internal buffer is empty, so a later flush
+        (including the one the owning run makes when it closes)
+        never sends these events again. The handler can continue
+        capturing more events from subsequent runs — but customers
+        should create a fresh handler per execution via
+        ``RunHandle.callback_handler()``.
         """
-        raw = self._buffer.drain()
-        if not raw:
-            return 0
-        events = translate_langgraph_events(
-            events=raw,
-            execution_id=self._execution_id,
-            agent_id=self._agent_id,
-            session_id=self._session_id,
-            tenant_id=self._tenant_id,
-            parent_execution_id=self._parent_execution_id,
-        )
-        if not events:
-            return 0
-        # Declare lifecycle emissions on the owning handle BEFORE the
-        # network publish so a concurrent close path's defensive SDK
-        # emit is suppressed without a race.
-        self._mark_lifecycle_on_handle(events)
-        # Execution-lineage integrity. Name the owning run, so the backend
-        # attaches that run's credential and the server binds these
-        # translated events to the run's session (it refuses events for
-        # another run). ``None`` when no handle is wired.
-        _run = getattr(self._run_handle, "run", None)
-        try:
-            ok = await self._apdp.publish_events(_run, events)
-        except Exception as exc:  # noqa: BLE001 — best-effort lineage
-            logger.debug("flush() publish failed: %s", exc)
-            return 0
-        # Optional OTLP export — runs only if customer wired an exporter.
-        # OTLP failure does not affect the publish outcome we report back.
-        if self._otlp is not None:
-            try:
-                self._otlp.export_events(events)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("flush() OTLP export failed: %s", exc)
-        return len(events) if ok else 0
+        return await _flush_handler(self, "")
 
 
 class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler):
@@ -853,6 +979,14 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
         # this reference enables.
         self._run_handle = run_handle
         self._buffer = _EventBuffer()
+        # The owning run flushes this handler when it closes, so buffered
+        # events reach lineage without an explicit ``flush()``.
+        # Looked up on the class, so only a class that defines the hook
+        # (the run handle) tracks handlers; an object that merely answers
+        # any attribute name does not.
+        _track = getattr(type(run_handle), "_track_callback_handler", None)
+        if callable(_track):
+            _track(run_handle, self)
 
     async def on_chain_start(self, serialized, inputs, **kwargs) -> None:  # noqa: ANN001
         try:
@@ -957,37 +1091,8 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
                 )
 
     async def flush(self) -> int:
-        raw = self._buffer.drain()
-        if not raw:
-            return 0
-        events = translate_langgraph_events(
-            events=raw,
-            execution_id=self._execution_id,
-            agent_id=self._agent_id,
-            session_id=self._session_id,
-            tenant_id=self._tenant_id,
-            parent_execution_id=self._parent_execution_id,
-        )
-        if not events:
-            return 0
-        # See sync handler for rationale.
-        self._mark_lifecycle_on_handle(events)
-        # Execution-lineage integrity. Name the owning run, so the backend
-        # attaches that run's credential and the server binds these
-        # translated events to the run's session (it refuses events for
-        # another run). ``None`` when no handle is wired.
-        _run = getattr(self._run_handle, "run", None)
-        try:
-            ok = await self._apdp.publish_events(_run, events)
-        except Exception as exc:  # noqa: BLE001 - best-effort lineage
-            logger.debug("flush() (async) publish failed: %s", exc)
-            return 0
-        if self._otlp is not None:
-            try:
-                self._otlp.export_events(events)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("flush() (async) OTLP export failed: %s", exc)
-        return len(events) if ok else 0
+        """Mirrors the sync handler. See its docstring."""
+        return await _flush_handler(self, " (async)")
 
 
 def fresh_execution_id() -> str:
