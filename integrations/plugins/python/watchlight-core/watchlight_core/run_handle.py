@@ -2010,6 +2010,10 @@ class BaseRunHandle:
             self._fire_kill_signal(
                 reason=LLM_CALL_INTERRUPTED_REASON_POLICY_TERMINATE
             )
+            # The run is already ended and its calls refused; now deliver
+            # what the plugin recorded before the decision, so the calls
+            # that led to it reach lineage before the terminal event.
+            cancelled = await self._deliver_events_held_at_run_end()
             if (
                 "execution_failed" not in self._execution_lifecycle_emitted
                 and "execution_completed"
@@ -2023,6 +2027,8 @@ class BaseRunHandle:
             # The run is over: close the server session too (``_completed``
             # makes the later complete()/terminate() a no-op).
             await self._close_session_after_run_end()
+            if cancelled is not None:
+                raise cancelled
             raise ExecutionTerminatedError.from_decision(typed)
 
         if typed.kind == "sever_subtree":
@@ -2066,12 +2072,19 @@ class BaseRunHandle:
             # it lands deterministically before we raise, matching the
             # Terminate branch's contract.
             self._apply_sever_to_self(typed)
-            if root_needs_lifecycle:
+            # As for Terminate: the events recorded before the decision go
+            # first (unless they already carry the run's end), then the
+            # terminal event, then the close.
+            cancelled = await self._deliver_events_held_at_run_end()
+            if root_needs_lifecycle and not self._terminal_event_marked():
+                self._execution_lifecycle_emitted.add("execution_failed")
                 event = self._build_execution_failed_event(
                     f"sever_subtree: {typed.reason}"
                 )
                 await self._emit_lifecycle_event(event, decision_path=True)
             await self._close_session_after_run_end()
+            if cancelled is not None:
+                raise cancelled
             raise SubtreeSeveredError.from_decision(
                 typed,
                 descendants_severed=severed_count,
@@ -2105,6 +2118,9 @@ class BaseRunHandle:
             self._state = RunHandleState.COMPLETED
             self._completed = True
             self._fire_kill_signal(reason=LLM_CALL_INTERRUPTED_REASON_REVOKE)
+            # As for Terminate: the events recorded before the decision go
+            # first, then the terminal event, then the close.
+            cancelled = await self._deliver_events_held_at_run_end()
             if (
                 "execution_failed" not in self._execution_lifecycle_emitted
                 and "execution_completed" not in self._execution_lifecycle_emitted
@@ -2115,6 +2131,8 @@ class BaseRunHandle:
                 )
                 await self._emit_lifecycle_event(event, decision_path=True)
             await self._close_session_after_run_end()
+            if cancelled is not None:
+                raise cancelled
             raise AgentRevokedError.from_decision(typed)
 
         result = AuthorizeResult.from_apdp(raw)
@@ -2809,6 +2827,7 @@ class BaseRunHandle:
         Used both for the root that received the ``SeverSubtree``
         decision and for every descendant the depth-first walk collapses.
         Idempotent — a handle already ``SEVERED`` is left untouched.
+        The terminal event is not marked here; see the body.
 
         ``schedule_lifecycle`` controls how the terminal
         ``execution_failed`` event is emitted:
@@ -2844,55 +2863,115 @@ class BaseRunHandle:
             )
         # Terminal lifecycle record — stamp the lifecycle tracker so a later
         # complete()/terminate() does not double-emit.
-        if (
-            "execution_failed" not in self._execution_lifecycle_emitted
-            and "execution_completed" not in self._execution_lifecycle_emitted
-        ):
-            self._execution_lifecycle_emitted.add("execution_failed")
-            if schedule_lifecycle:
-                self._spawn_background_sever_lifecycle_emit(self, decision)
+        # The terminal event is marked emitted only where it is emitted
+        # (by the caller for the root, by the background end for a
+        # descendant), after the run's held events are delivered: a
+        # delivered terminal event then ends the run once, not twice.
+        # ``_completed`` already makes a later complete()/terminate() a
+        # no-op.
+        needs_lifecycle = not self._terminal_event_marked()
         if schedule_lifecycle:
-            # A severed descendant's server session is closed too (in the
-            # background, so the synchronous walk stays synchronous).
-            self._spawn_background_session_close(self)
+            # A severed descendant delivers the events it still holds, emits
+            # its terminal event and closes its server session, in that
+            # order, in one background task (the synchronous walk stays
+            # synchronous).
+            self._spawn_background_sever_end(
+                self, decision, emit_lifecycle=needs_lifecycle
+            )
 
     @staticmethod
-    def _spawn_background_sever_lifecycle_emit(
+    def _spawn_background_sever_end(
         handle: "BaseRunHandle",
         decision: SeverSubtreeDecision,
+        *,
+        emit_lifecycle: bool,
     ) -> None:
-        """Schedule a descendant's terminal ``execution_failed`` emit on
-        the running loop without awaiting it, so the synchronous DFS
-        walk stays synchronous.
+        """Schedule the end of a severed descendant on the running loop
+        without awaiting it, so the synchronous DFS walk stays synchronous:
+        deliver the events it still holds, emit its terminal
+        ``execution_failed`` (when ``emit_lifecycle`` and the delivered
+        events did not already end it), then close its server session.
 
-        Extracted as a static method (mirrors
-        :meth:`_spawn_background_quarantine_emit`) so tests can
-        monkey-patch it deterministically. If no loop is running the
-        emit is skipped — a synchronous test path then asserts on the
-        state transition + kill counts rather than the emitted event.
+        A static method (mirrors :meth:`_spawn_background_quarantine_emit`)
+        so tests can monkey-patch it. With no running loop nothing is
+        scheduled; a synchronous test then asserts on the state transition
+        and kill counts.
         """
-        import asyncio
-
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        event = handle._build_execution_failed_event(
-            f"sever_subtree: {decision.reason}"
+
+        async def _end() -> None:
+            cancelled = await handle._deliver_events_held_at_run_end()
+            if emit_lifecycle and not handle._terminal_event_marked():
+                handle._execution_lifecycle_emitted.add("execution_failed")
+                event = handle._build_execution_failed_event(
+                    f"sever_subtree: {decision.reason}"
+                )
+                await handle._emit_lifecycle_event(event)
+            await handle._close_session_after_run_end()
+            if cancelled is not None:
+                raise cancelled
+
+        loop.create_task(_end())
+
+    async def _deliver_held_events(self) -> None:
+        """Deliver the lineage events this run's plugin still holds for it.
+
+        The override point for a plugin that buffers events (for example
+        callback handlers) and sends them when the run closes. A decision
+        that ends the run (Terminate, Revoke, SeverSubtree) calls it right
+        after the run is ended locally, before the run's terminal event
+        and the close of its session, so the calls that led to the
+        decision reach lineage. The server has already ended the run when
+        it answered with the decision; it still accepts events recorded
+        before that end for a bounded grace period, and this delivery runs
+        within it.
+
+        An override must be bounded and must not raise, except
+        :class:`asyncio.CancelledError`. The decision does not depend on it:
+        the run is already ended and its calls refused. The default holds
+        nothing.
+        """
+        return None
+
+    async def _deliver_events_held_at_run_end(
+        self,
+    ) -> Optional[asyncio.CancelledError]:
+        """Run :meth:`_deliver_held_events` for a run-ending decision.
+
+        Never raises: a failure is logged at WARNING (the decision's typed
+        error is what the caller must see), and a cancel is returned so
+        the caller finishes the end of the run (terminal event, session
+        close) before it raises the cancel.
+        """
+        try:
+            await self._deliver_held_events()
+        except asyncio.CancelledError as exc:
+            logger.warning(
+                "a run-ending decision was cancelled while it delivered the "
+                "run's held events (session=%s); the run's end goes on and the "
+                "cancel is raised after it",
+                self.session_id,
+            )
+            return exc
+        except Exception as exc:  # noqa: BLE001 — the decision raise wins
+            logger.warning(
+                "delivering the run's held events at a run-ending decision "
+                "failed (session=%s): %s",
+                self.session_id,
+                type(exc).__name__,
+            )
+        return None
+
+    def _terminal_event_marked(self) -> bool:
+        """Whether this run's terminal lifecycle event (completed or
+        failed) is already marked emitted."""
+        return bool(
+            self._execution_lifecycle_emitted
+            & {"execution_completed", "execution_failed"}
         )
-        loop.create_task(handle._emit_lifecycle_event(event))
-
-    @staticmethod
-    def _spawn_background_session_close(handle: "BaseRunHandle") -> None:
-        """Schedule :meth:`_close_session_after_run_end` on the running
-        loop without awaiting it (no loop: skipped)."""
-        import asyncio
-
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        loop.create_task(handle._close_session_after_run_end())
 
     async def _close_session_after_run_end(self) -> None:
         """Close the server session of a run ended by a policy decision
