@@ -89,4 +89,4 @@ __all__ = [
     "translate_langgraph_event",
     "translate_langgraph_events",
 ]
-__version__ = "0.5.1"
+__version__ = "0.5.2"
