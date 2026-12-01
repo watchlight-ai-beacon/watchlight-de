@@ -51,6 +51,7 @@ from watchlight_langgraph.plugin import (
     governance_mode,
 )
 from watchlight_langgraph.state_adapter import state_from_langgraph_plugin
+from watchlight_core.langchain_tool_backstop import OtherPluginGoverns
 from watchlight_langgraph.tool_gate import SiblingSubagentLive
 from watchlight_langgraph.synthetic_tools import (
     build_synthetic_langchain_tools,
@@ -70,6 +71,7 @@ __all__ = [
     "PreflightResult",
     "RunHandle",
     "SiblingSubagentLive",
+    "OtherPluginGoverns",
     "WatchlightAsyncCallbackHandler",
     "WatchlightCallbackHandler",
     "WatchlightError",

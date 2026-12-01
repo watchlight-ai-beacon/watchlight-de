@@ -317,6 +317,10 @@ def _resolve_agent_middleware_base() -> type:
 _NO_HTTP_REQUEST: Dict[str, str] = {"method": "", "path": ""}
 
 
+#: This plugin's name for the one-LangChain-governing-plugin-per-process rule.
+OWNER = "watchlight-deepagents"
+
+
 def _live_handles() -> list:
     """The governed runs live in this process (for the backstop)."""
     return [entry.handle for entry in list(_HANDLE_REGISTRY.values())]
@@ -396,7 +400,7 @@ def build_governance_middleware(
         base_cls = _resolve_agent_middleware_base()
     # Once per process: refuse tool and model starts no governed agent
     # authorized while a governed run is live.
-    backstop.install(_live_handles)
+    backstop.install(_live_handles, owner=OWNER)
     cls = _make_middleware_class(base_cls)
     return cls(
         plugin=plugin,
@@ -514,20 +518,28 @@ def _make_middleware_class(base_cls: type) -> type:
             # Admitted first: while a governed run is live in the
             # process, a root outside it is refused here (the agent graph
             # never reaches its model), unless declared with root_run().
-            declared = root_admission.declared_root_requested()
-            live_roots = root_admission.reserve_root(
-                self._agent_slug, declared=declared, hint=_ESCAPE_HINT
-            )
-            handle: Optional[RunHandle] = None
-            try:
-                handle = await self._plugin.start_run(
-                    self._agent_slug,
-                    **({"declared_root": live_roots} if declared else {}),
+            #
+            # One LangChain-governing plugin per process while a run is
+            # live: while another plugin (watchlight-langgraph, say) has a
+            # run live or opening, the root is refused with
+            # OtherPluginGoverns before it opens, so no tool call is
+            # decided twice in two root runs. The claim holds until the
+            # root is registered.
+            with backstop.owner_claim(OWNER):
+                declared = root_admission.declared_root_requested()
+                live_roots = root_admission.reserve_root(
+                    self._agent_slug, declared=declared, hint=_ESCAPE_HINT
                 )
-            finally:
-                root_admission.release_root(handle)
-            await handle.__aenter__()
-            return self._register(handle, is_root=True)
+                handle: Optional[RunHandle] = None
+                try:
+                    handle = await self._plugin.start_run(
+                        self._agent_slug,
+                        **({"declared_root": live_roots} if declared else {}),
+                    )
+                finally:
+                    root_admission.release_root(handle)
+                await handle.__aenter__()
+                return self._register(handle, is_root=True)
 
         async def _child_before_agent(self, state: Any, runtime: Any) -> Dict[str, Any]:
             # The child governance middleware authorizes against the

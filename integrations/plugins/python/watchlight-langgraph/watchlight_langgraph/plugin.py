@@ -60,6 +60,7 @@ from watchlight_core import (
 )
 from watchlight_core import attribution
 from watchlight_core import langchain_backstop
+from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core.backend import RunRef, egress_binding_for
 from watchlight_core.scope import ResourceMatcher
 
@@ -1487,7 +1488,32 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
         # run is live. If that cannot be put in place, the run is
         # refused: the plugin never falls back to only observing.
         tool_gate.install()
+        # One LangChain-governing plugin per process while a run is live:
+        # while another plugin (watchlight-deepagents, say) has a run live
+        # or opening, this run is refused with OtherPluginGoverns, so no
+        # tool call is decided twice in two root runs. The claim holds
+        # until the run is registered as live below.
+        with backstop.owner_claim(tool_gate.OWNER):
+            return await self._open_run(
+                agent_slug,
+                goal_id=goal_id,
+                max_actions=max_actions,
+                ttl_seconds=ttl_seconds,
+                subject_token=subject_token,
+                application_id=application_id,
+            )
 
+    async def _open_run(
+        self,
+        agent_slug: str,
+        *,
+        goal_id: Optional[str],
+        max_actions: Optional[int],
+        ttl_seconds: int,
+        subject_token: Optional[str],
+        application_id: Optional[str],
+    ) -> "RunHandle":
+        """The body of :meth:`start_run`, run under the owner claim."""
         # Reset per-run telemetry. Stale state from a prior run must
         # never bleed into the current run's governance card.
         self._reset_telemetry()

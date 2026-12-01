@@ -78,6 +78,8 @@ Not enforced:
 - **Reporting is best-effort.** A model-turn or tool-call event that the plugin cannot publish does not stop the run.
 - **The check on agents built inside a tool has limits.** They are listed with it, above.
 
+- **One LangChain-governing plugin per process.** `watchlight-langgraph` and `watchlight-deepagents` govern the same LangChain surfaces. While one of them has a governed run live, or opening, in the process, the other refuses to open one with `OtherPluginGoverns` (a `GovernanceUnavailable`) that names both plugins, and it works again once that run has ended. This covers a deepagents-governed agent invoked inside a `watchlight-langgraph` run, the reverse, and a run in another task. Two plugins on one agent would decide each tool call twice, under two resource names, in two root runs. Use one of them per process; runs of the same plugin are not affected.
+
 ## Settings
 
 `create_governed_deep_agent(...)` takes the arguments of `create_deep_agent` and these:
@@ -119,6 +121,7 @@ The errors below are raised to your code. Branch on the error class, not on the 
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
 | `NestedRunEscapedError` | A governed agent tried to open a root of its own while a governed run was live. `SpawnRefusedRootRunError` is the kind raised for an agent whose `task` spawn was refused. |
 | `DeclaredRootRefused` | A root declared with `root_run()` was not opened. A kind of `GovernanceUnavailable`. |
+| `OtherPluginGoverns` | Another LangChain-governing Watchlight plugin (`watchlight-langgraph`) has a run live in this process, so the root run was refused before it opened. A kind of `GovernanceUnavailable`. |
 | `UngovernedModelCall`, `UngovernedToolCall` | A model or tool call that no governed agent authorized was refused. Both are kinds of `GovernanceUnavailable`. |
 | `AgentQuarantinedError` | The backend quarantined the run, and the agent loop stops. |
 
