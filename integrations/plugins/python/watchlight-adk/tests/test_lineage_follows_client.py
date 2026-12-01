@@ -11,8 +11,12 @@ and read the audit file the client writes:
 * a client assigned while a run is open does not receive that run's
   lineage: the run keeps publishing through the client that opened it.
 
-Without the engine these tests skip; with ``WATCHLIGHT_REQUIRE_ENGINE`` set
-(CI) a missing engine fails here.
+The last tests need no engine: removing the client and assigning it again
+(what ``mock.patch.object`` does on exit), an emitter that was given a client
+of its own, and the bound on how many open run trees keep a client.
+
+Without the engine the tests that run a policy skip; with
+``WATCHLIGHT_REQUIRE_ENGINE`` set (CI) a missing engine fails here.
 """
 
 from __future__ import annotations
@@ -22,13 +26,20 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Dict, List
+from unittest import mock
 
 import pytest
 
-if os.environ.get("WATCHLIGHT_REQUIRE_ENGINE", "").strip() not in ("", "0"):
-    import watchlight_engine  # noqa: F401 - required: a missing engine fails
+try:
+    import watchlight_engine  # noqa: F401
+except ImportError:
+    if os.environ.get("WATCHLIGHT_REQUIRE_ENGINE", "").strip() not in ("", "0"):
+        raise  # required: a missing engine fails
+    _ENGINE = False
 else:
-    pytest.importorskip("watchlight_engine")
+    _ENGINE = True
+
+needs_engine = pytest.mark.skipif(not _ENGINE, reason="the Developer Edition engine is not installed")
 
 from google.adk.agents import LlmAgent
 from google.adk.models import LlmRequest, LlmResponse
@@ -38,6 +49,7 @@ from pydantic import PrivateAttr
 
 from watchlight_core import InProcessClient
 from watchlight_adk import WatchlightPlugin
+from watchlight_adk import lineage as lineage_module
 
 from .test_subagent_time_budget import _call, _final, _RecordingScriptedLlm
 
@@ -45,6 +57,8 @@ ROOT_NAME = "research_agent"
 ROOT_SLUG = "agent-research-agent"
 APP_NAME = "research"
 USER_ID = "user-1"
+# The plugin attribute that holds the client.
+CLIENT_ATTR = "apdp"
 
 # The quickstart's policies: model turns and reads, nothing else.
 POLICIES = [
@@ -149,6 +163,7 @@ def _clean() -> None:
     RAN.clear()
 
 
+@needs_engine
 @pytest.mark.asyncio
 async def test_a_client_assigned_after_construction_receives_the_lineage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -189,6 +204,7 @@ async def test_a_client_assigned_after_construction_receives_the_lineage(
     assert _lost_warnings(caplog) == []
 
 
+@needs_engine
 @pytest.mark.asyncio
 async def test_a_client_assigned_between_runs_receives_the_next_run(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -226,6 +242,7 @@ async def test_a_client_assigned_between_runs_receives_the_next_run(
     assert _lost_warnings(caplog) == []
 
 
+@needs_engine
 @pytest.mark.asyncio
 async def test_a_client_assigned_during_a_run_does_not_receive_that_run(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -277,3 +294,61 @@ async def test_a_client_assigned_during_a_run_does_not_receive_that_run(
     assert _types(_events(second_file))[0] == "execution_started"
     assert _types(_events(second_file))[-1] == "execution_completed"
     assert _events(first_file) == first
+
+
+def test_removing_the_client_and_assigning_it_again_restores_plugin_and_emitter():
+    """``mock.patch.object`` removes a patched attribute on exit and assigns
+    the original again. After it, the plugin and its emitter are both back
+    on the original client."""
+    plugin = _plugin()
+    original = getattr(plugin, CLIENT_ATTR)
+    assert plugin.lineage._apdp is original
+    stand_in = object()
+
+    with mock.patch.object(plugin, CLIENT_ATTR, stand_in):
+        assert getattr(plugin, CLIENT_ATTR) is stand_in
+        assert plugin.lineage._apdp is stand_in
+
+    assert getattr(plugin, CLIENT_ATTR) is original
+    assert plugin.lineage._apdp is original
+
+
+def test_a_removed_client_reads_as_a_missing_attribute():
+    plugin = _plugin()
+    original = getattr(plugin, CLIENT_ATTR)
+
+    delattr(plugin, CLIENT_ATTR)
+
+    assert not hasattr(plugin, CLIENT_ATTR)
+    with pytest.raises(AttributeError, match=CLIENT_ATTR):
+        getattr(plugin, CLIENT_ATTR)
+    _use(plugin, original)
+    assert getattr(plugin, CLIENT_ATTR) is original
+    assert plugin.lineage._apdp is original
+
+
+def test_an_emitter_with_a_client_of_its_own_keeps_it():
+    plugin = _plugin()
+    own = object()
+    plugin.lineage = lineage_module.LineageEmitter(own)
+
+    _use(plugin, object())
+
+    assert plugin.lineage._apdp is own
+
+
+def test_the_number_of_run_trees_that_keep_a_client_is_bounded():
+    first, second = object(), object()
+    emitter = lineage_module.LineageEmitter(first)
+    bound = lineage_module._MAX_PINNED_TREES
+
+    for index in range(bound + 50):
+        assert emitter._client_for(f"exec_{index}") is first
+    assert len(emitter._tree_clients) == bound
+
+    emitter._client_replaced(first, second)
+    # A tree still in the table keeps its client; the oldest was forgotten
+    # and publishes through the current one.
+    assert emitter._client_for(f"exec_{bound + 49}") is first
+    assert emitter._client_for("exec_0") is second
+    assert len(emitter._tree_clients) == bound

@@ -768,7 +768,12 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         ``InProcessClient``) replaces it for every run opened afterwards,
         lineage included. A run that is already open keeps publishing its
         lineage through the client that opened it."""
-        return self._governance_client
+        try:
+            return self._governance_client
+        except AttributeError:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute 'apdp'"
+            ) from None
 
     @apdp.setter
     def apdp(self, client: Any) -> None:
@@ -777,6 +782,13 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         replaced = getattr(getattr(self, "lineage", None), "_client_replaced", None)
         if replaced is not None:
             replaced(old, client)
+
+    @apdp.deleter
+    def apdp(self) -> None:
+        old = self.__dict__.pop("_governance_client", None)
+        replaced = getattr(getattr(self, "lineage", None), "_client_replaced", None)
+        if replaced is not None:
+            replaced(old, None)
 
     def __init__(
         self,
