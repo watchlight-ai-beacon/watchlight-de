@@ -74,8 +74,10 @@ Do not force 0.11 under a plugin built for 0.10; upgrade the plugin and the
 SDK together. Releases older than those (`watchlight-langgraph` 0.4.2 and
 earlier, `watchlight-pydantic-ai` 0.3.3 and earlier, `watchlight-claude-agent`
 0.2.1 and earlier) state no upper bound on the SDK, so a fresh install of one
-resolves 0.11: pin `watchlight-agent-sdk<0.11` next to it, or upgrade the
-plugin. If you call `spawn_subagent` yourself, add `child_intent=`. The
+resolves 0.11. They were not built for it, and pinning the SDK lower is not a
+fix: with the Developer Edition engine, `watchlight-langgraph` 0.4.2 and
+`watchlight-pydantic-ai` 0.3.3 already fail to start a run on
+`watchlight-agent-sdk` 0.10.1. Upgrade the plugin. If you call `spawn_subagent` yourself, add `child_intent=`. The
 SDK also requires `pydantic` 2.4 or later, and its `otlp` extra requires the
 `opentelemetry` packages at 1.45.2 or later. This only moves in the closed
 direction.
