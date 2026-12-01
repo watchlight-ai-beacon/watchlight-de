@@ -12,7 +12,7 @@ pip install watchlight-strands
 
 `watchlight-strands` puts a Watchlight authorization decision in front of every tool call a Strands agent makes, so each call is allowed or denied *before* it runs. You add one plugin, to the root agent or the root Swarm or Graph. The plugin then attaches itself to every agent and orchestrator the root reaches and governs them too: agents used as tools, agents a tool function calls, and Swarm and Graph nodes, including nested ones. Each child runs as a governed sub-agent under its parent's run, with a narrower scope.
 
-The plugin uses only Strands' public hook API. It registers its callbacks on each agent's public hook registry (`agent.hooks.add_callback`). It does not patch, wrap or replace any Strands function, and your tools, prompts and agent code stay as they are. The policy decisions run on Watchlight's engine, in-process for local development or on the governed control plane in production.
+Tool calls are governed through Strands' public hook API: the plugin registers its callbacks on each agent's public hook registry (`agent.hooks.add_callback`). The plugin also wraps `stream` and `structured_output` on Strands model classes (see the backstop below); it changes no other Strands function, and your tools, prompts and agent code stay as they are. The policy decisions run on Watchlight's engine, in-process for local development or on the governed control plane in production.
 
 ## Setup: one line, at the root
 
@@ -36,7 +36,7 @@ The same plugin attaches as a hook provider (`Agent(hooks=[...])`) and to orches
 Who an agent runs as comes from Watchlight and from configuration, never from your code.
 
 - **The root** runs as the registered agent named by `agent_slug=` or the `WATCHLIGHT_AGENT_SLUG` environment variable, or by an `agent_map` entry for its name. When watchlight-core gains credential-bound roots, the root will run as the agent bound to the process's verified credential (for example the AWS role mapping on Amazon Bedrock AgentCore), and `agent_slug` becomes an optional override.
-- **A child** never needs a registered agent of its own. It runs as a governed sub-agent of its parent, with a scope Watchlight narrows to a strict subset of the parent's: by default it asks for its own tool names. Until watchlight-core supports labelled sub-agents, an unmapped child runs under its parent's registered agent.
+- **A child** never needs a registered agent of its own. It runs as a governed sub-agent of its parent, with a scope Watchlight narrows to a strict subset of the parent's: by default it asks for its own tool names. An unmapped child is spawned under a label, its Strands name, and its decisions and events are recorded under its parent's registered agent.
 - **`agent_map`** (or a JSON file named by `WATCHLIGHT_AGENT_MAP`) maps an agent's `name` (an orchestrator's `id`) to a registered agent. A mapped child runs as that agent, with its own policies, and is still spawned and narrowed under its parent. `subagent_scopes` maps a child's name to the scope it asks for.
 - **An agent that cannot be identified is refused.** A root with no slug and no map entry does not run. A child invoked on its own, outside any governed run, does not run unless `agent_map` names it.
 
