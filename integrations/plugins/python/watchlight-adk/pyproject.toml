@@ -43,8 +43,9 @@ dependencies = [
     # governance). CI tests the plugin at this floor too
     # (ci/min-versions.txt).
     "google-adk>=2.5.0,<3",
-    # Floor 0.11.0: the shared hosted-tool gate.
-    "watchlight-agent-sdk>=0.11.0,<0.12",
+    # Floor 0.12.0: the SDK every package in this directory requires (the
+    # hosted-tool gate came in 0.11.0).
+    "watchlight-agent-sdk>=0.12.0,<0.13",
 ]
 
 [project.optional-dependencies]

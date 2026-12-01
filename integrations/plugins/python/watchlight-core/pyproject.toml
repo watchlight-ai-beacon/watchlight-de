@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 # every existing plugin's import path. The distribution name is what
 # customers `pip install` and what surfaces on the PyPI listing.
 name = "watchlight-agent-sdk"
-version = "0.11.0"
+version = "0.12.0"
 description = "Watchlight Agent SDK — build governed AI-agent plugins for any framework"
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).

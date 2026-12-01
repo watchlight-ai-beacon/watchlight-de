@@ -19,7 +19,7 @@ pip install watchlight-langgraph "watchlight-engine>=0.2.5,<0.3"
 `watchlight-engine` is the compiled Developer Edition engine that
 `InProcessClient` uses. The plugin needs Python 3.10 or later, `langgraph`
 1.0.10 or later and `langchain-core` 1.3.3 or later (earlier releases of both
-carry known advisories), and `watchlight-agent-sdk` 0.11, which
+carry known advisories), and `watchlight-agent-sdk` 0.12, which
 `pip` installs with it. CI tests it on Python 3.12 and 3.13.
 
 ## Quickstart
