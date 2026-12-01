@@ -668,7 +668,6 @@ HOSTED_TOOL_PLUGINS_PENDING: Tuple[str, ...] = (
     # PR removes only its own line, and git merges deletions that an
     # unchanged line separates (adjacent deletions conflict).
     # -
-    "watchlight-deepagents",
     # -
 )
 

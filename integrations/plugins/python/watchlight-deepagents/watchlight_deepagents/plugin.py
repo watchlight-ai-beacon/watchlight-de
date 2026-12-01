@@ -23,6 +23,7 @@ round-trip — is inherited from :mod:`watchlight_core`.
 
 from __future__ import annotations
 
+import contextvars
 import os
 import time
 import uuid
@@ -45,6 +46,7 @@ from watchlight_core import (
     require_manifest,
     resolve_intent_enforcement_mode,
 )
+from watchlight_core import langchain_backstop, provider_sdk_gate
 from watchlight_core.backend import RunRef, egress_binding_for
 from watchlight_core.errors import DECLARED_ROOT_UNSUPPORTED
 from watchlight_core.scope import ResourceMatcher
@@ -85,6 +87,59 @@ class RunHandle(BaseRunHandle):
     #: a root run); the spawn's ``execution_completed`` reports the real
     #: elapsed time from it.
     spawn_started_at: Optional[float] = None
+    #: The root run's live count for the provider SDK gate (see
+    #: :meth:`_count_live_for_hosted_gate`). ``None`` on a sub-agent's
+    #: handle (the root's count covers it) and once released.
+    _hosted_gate_live: Optional[Any] = None
+
+    def _count_live_for_hosted_gate(self) -> None:
+        """Count this root run as a live governed run for the provider SDK
+        gate until it closes. While it counts, a provider request made
+        outside a governed model call (a tool body, a thread, a task no run
+        marked) is refused when it binds any tool, and a LangChain chat
+        model call there of a class that is not known is refused when it
+        binds tools. Raises
+        :class:`~watchlight_core.errors.GovernanceUnavailable` when a wrap
+        was replaced.
+
+        Only the count is wanted here, not the run marker. Each governed
+        model call is marked on its own (``awrap_model_call``): a marker set
+        in ``before_agent`` does not reach the model node (LangGraph runs
+        each node in a copied context), and a marker that leaked into the
+        caller's context would let requests made there be decided as the
+        run's instead of refused. So the attachment is made in a throwaway
+        copy of the context: the marker it sets is visible to no code, and
+        :func:`~watchlight_core.provider_sdk_gate.detach_run` resets nothing
+        in the context it is later called from (the token belongs to the
+        throwaway context and the marker is never the current one there),
+        so the release is safe from any context.
+        """
+        if self._hosted_gate_live is not None:
+            return
+        langchain_backstop.install()
+        if not langchain_backstop.intact():
+            raise GovernanceUnavailable(
+                "the Watchlight LangChain model-call wrap was replaced; refusing the run"
+            )
+        self._hosted_gate_live = contextvars.copy_context().run(
+            provider_sdk_gate.attach_run,
+            self,
+            registered_mcp_servers=getattr(self._plugin, "registered_mcp_servers", None),
+        )
+
+    def _release_hosted_gate(self) -> None:
+        """Stop counting this run as live. Idempotent, synchronous and safe
+        from any context, so a close that is cancelled still releases it."""
+        attachment, self._hosted_gate_live = self._hosted_gate_live, None
+        if attachment is not None:
+            provider_sdk_gate.detach_run(attachment)
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        try:
+            return await super().__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            # Even when the close fails or is cancelled: the run is over.
+            self._release_hosted_gate()
 
     async def spawn_subagent(  # type: ignore[override]
         self,
@@ -221,6 +276,12 @@ class RunHandle(BaseRunHandle):
 
     async def complete(self) -> None:
         """Close the session; emit ``execution_completed`` for spawns."""
+        try:
+            await self._complete_run()
+        finally:
+            self._release_hosted_gate()
+
+    async def _complete_run(self) -> None:
         if not self._completed and self.spawned_execution_id is not None:
             self.mark_execution_completed_emitted()
             await _emit_spawn_lifecycle(
@@ -246,6 +307,12 @@ class RunHandle(BaseRunHandle):
 
     async def terminate(self, reason: str = "manual") -> None:
         """Abnormal close; emit ``execution_failed`` for spawns."""
+        try:
+            await self._terminate_run(reason)
+        finally:
+            self._release_hosted_gate()
+
+    async def _terminate_run(self, reason: str) -> None:
         if not self._completed and self.spawned_execution_id is not None:
             self.mark_execution_failed_emitted()
             await _emit_spawn_lifecycle(
@@ -356,7 +423,35 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
     path). Bind governance to an agent via :meth:`middleware` (returns a
     ready-to-insert ``AgentMiddleware``) or via the
     :func:`watchlight_deepagents.create_governed_deep_agent` factory.
+
+    Provider-hosted tools (web search, code execution, file search, a
+    remote MCP server) placed on a model call are decided before the
+    request is sent, by the provider SDK gate
+    (``watchlight_core.provider_sdk_gate``) on the body the SDK actually
+    sends: the governance middleware marks each governed model call with
+    the run handle that call resolves (the root's, or a sub-agent's own
+    child handle). ``registered_mcp_servers`` maps a remote MCP server URL
+    to the name policy sees (``Resource::"mcp://<name>/"``); a server not
+    listed is refused before any decision. ``allowed_model_classes``
+    (``"module:ClassName"``) names chat model classes a governed run may use
+    beyond the known provider classes; an allowed class is plain chat only
+    and may not bind tools.
     """
+
+    #: Invariant 19: every provider-hosted tool a model call in a governed
+    #: run sends is authorized before the request is sent. The conformance
+    #: hook sends the probe through the ``anthropic`` SDK (a dependency of
+    #: ``deepagents``), which the gate reads as ``anthropic``.
+    supports_hosted_tools = True
+    hosted_tool_provider: Optional[str] = "anthropic"
+
+    async def conformance_hosted_tool_call(self, probe: Any) -> None:
+        """Invariant 19: one governed model call of ``probe.request``,
+        through this plugin's own model-call wrap (the governance
+        middleware's ``awrap_model_call``)."""
+        from ._hosted_tool_probe import hosted_tool_call
+
+        await hosted_tool_call(self, probe)
 
     def __init__(
         self,
@@ -369,8 +464,23 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
         application_id: Optional[str] = None,
         child_intent_category: Optional[str] = None,
         governance: Optional[GovernanceBackend] = None,
+        registered_mcp_servers: Optional[Dict[str, str]] = None,
+        allowed_model_classes: Optional[List[str]] = None,
     ) -> None:
         super().__init__()
+        # Remote MCP servers a model call may enable: server URL -> the name
+        # policy sees as ``Resource::"mcp://<name>/"``. A server not listed
+        # refuses the model call before any decision.
+        self.registered_mcp_servers: Optional[Dict[str, str]] = (
+            dict(registered_mcp_servers) if registered_mcp_servers is not None else None
+        )
+        # Chat model classes ("module:ClassName") a governed run may use
+        # beyond the known ones, whose requests go through a provider SDK
+        # the gate wraps. A malformed entry raises ValueError here. Every
+        # governed model call logs each allowed class at WARNING.
+        self.allowed_model_classes = sorted(
+            langchain_backstop.model_class_names(allowed_model_classes)
+        )
         # The intent category declared for a ``task`` sub-agent whose
         # configured scope names no single intent (``None``: the parent's
         # own derived category, else ``DEFAULT_PLUGIN_CHILD_INTENT_CATEGORY``).

@@ -61,7 +61,11 @@ def _agent(middleware: list) -> Any:
 
 
 def _deepagents_middleware() -> Any:
-    plugin = WatchlightDeepAgentsPlugin(governance=InProcessClient(POLICIES))
+    # A governed deep agent model call must use a known provider chat model
+    # class or an allowed one; the scripted _Chat is allowed as plain chat.
+    plugin = WatchlightDeepAgentsPlugin(
+        governance=InProcessClient(POLICIES), allowed_model_classes=[f"{__name__}:_Chat"]
+    )
     return plugin.middleware("research-agent")
 
 

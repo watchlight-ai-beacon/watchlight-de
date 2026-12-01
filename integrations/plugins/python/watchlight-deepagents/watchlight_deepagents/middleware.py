@@ -15,12 +15,15 @@ Hook                         Governance concern
                              never starts.
 ``before_model``             Quarantine check — halt if the handle was
                              quarantined mid-run.
-``wrap_model_call``          ``api_request_observed`` naming the model.
-                             No HTTP request is visible at this hook,
-                             so the event records no method or path
-                             (the real egress governance of the
-                             LLM HTTP call is done out-of-process at
-                             the Watchlight proxy).
+``wrap_model_call``          ``api_request_observed`` naming the model,
+                             and the call marked for the provider SDK
+                             gate under the handle it resolves (root or
+                             sub-agent child): every provider-hosted
+                             tool the request enables is decided before
+                             it is sent, and an unknown chat model class
+                             is refused. No HTTP request is visible at
+                             this hook, so the event records no method
+                             or path.
 ``wrap_tool_call``           ``authorize_action`` — the authoritative
                              Cedar gate. Deny ⇒ a ``ToolMessage`` error
                              instead of running the tool. Special-cases
@@ -49,6 +52,7 @@ package README.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import uuid
 from dataclasses import dataclass
@@ -56,6 +60,7 @@ from typing import Any, Dict, Optional
 
 from watchlight_core import GovernanceUnavailable, get_logger, summarize_arg_keys
 
+from watchlight_core import langchain_backstop
 from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core import root_admission
 from .plugin import RunHandle, WatchlightDeepAgentsPlugin
@@ -212,6 +217,9 @@ async def _close_run_on_escape(state: Any, exc: BaseException) -> None:
     entry = _HANDLE_REGISTRY.pop(token, None) if token else None
     if entry is None:
         return
+    # Before any await: a close that is itself cancelled still stops the
+    # run counting as live for the provider SDK gate.
+    _release_hosted_gate(entry.handle)
     try:
         _ACTIVE_HANDLE.reset(entry.cvtoken)
     except (ValueError, LookupError):  # different context — best-effort
@@ -229,6 +237,14 @@ async def _close_run_on_escape(state: Any, exc: BaseException) -> None:
             await handle.terminate(reason=f"run_failed: {type(exc).__name__}")
     except Exception:  # noqa: BLE001 — teardown must not mask the error
         logger.debug("close on escaped exception failed", exc_info=True)
+
+
+def _release_hosted_gate(handle: Any) -> None:
+    """Stop counting a root run as live for the provider SDK gate (a no-op
+    for a sub-agent's handle, and when already released)."""
+    release = getattr(handle, "_release_hosted_gate", None)
+    if callable(release):
+        release()
 
 
 def _resolve_handle(state: Any) -> Optional[RunHandle]:
@@ -539,6 +555,20 @@ def _make_middleware_class(base_cls: type) -> type:
                 finally:
                     root_admission.release_root(handle)
                 await handle.__aenter__()
+                try:
+                    # The run counts as live for the provider SDK gate from
+                    # here until it closes (after_agent, an escaping error
+                    # or a cancel): a provider request outside a governed
+                    # model call that binds a tool is refused meanwhile.
+                    # A replaced wrap refuses the run before its first model
+                    # call.
+                    handle._count_live_for_hosted_gate()
+                except BaseException as exc:
+                    try:
+                        await handle.__aexit__(type(exc), exc, exc.__traceback__)
+                    except Exception:  # noqa: BLE001 — the refusal stands
+                        logger.debug("closing a refused root failed", exc_info=True)
+                    raise
                 return self._register(handle, is_root=True)
 
         async def _child_before_agent(self, state: Any, runtime: Any) -> Dict[str, Any]:
@@ -586,6 +616,8 @@ def _make_middleware_class(base_cls: type) -> type:
             entry = _HANDLE_REGISTRY.pop(token, None) if token else None
             if entry is None:
                 return None
+            # Before any await (see _close_run_on_escape).
+            _release_hosted_gate(entry.handle)
             try:
                 _ACTIVE_HANDLE.reset(entry.cvtoken)
             except (ValueError, LookupError):  # different context — best-effort
@@ -620,9 +652,7 @@ def _make_middleware_class(base_cls: type) -> type:
             return None
 
         async def awrap_model_call(self, request: Any, handler: Any) -> Any:
-            # Observe the model turn. The authoritative egress governance
-            # of the actual LLM HTTP call is done out-of-process by the
-            # Watchlight proxy; this hook is the in-process observe point.
+            # Observe the model turn, and mark it for the provider SDK gate.
             state = getattr(request, "state", None)
             handle = _resolve_handle(state)
             if handle is None:
@@ -633,10 +663,35 @@ def _make_middleware_class(base_cls: type) -> type:
                 )
             await self._emit_api_request_observed(handle, request)
             try:
-                with backstop.governed_model_call():
-                    return await handler(request)
-            except Exception as exc:
-                # A model call that raises ends the run.
+                # Mark THIS call's context with the handle it resolved (the
+                # root's, or a sub-agent's own child handle). A marker set
+                # in before_agent would not reach here: LangGraph runs each
+                # node in a copied context. Under the marker the provider
+                # SDK gate decides every provider-hosted tool on the request
+                # body the SDK actually sends, before it is sent, and the
+                # LangChain wrap refuses a chat model class that is neither
+                # known nor allowed. A replaced wrap raises
+                # GovernanceUnavailable here: the model is never called and
+                # the run ends.
+                gate = langchain_backstop.enter_run(
+                    handle,
+                    run_loop=asyncio.get_running_loop(),
+                    registered_mcp_servers=getattr(
+                        self._plugin, "registered_mcp_servers", None
+                    ),
+                    allowed_model_classes=getattr(
+                        self._plugin, "allowed_model_classes", None
+                    ),
+                )
+                try:
+                    with backstop.governed_model_call():
+                        return await handler(request)
+                finally:
+                    langchain_backstop.leave_run(gate)
+            except (Exception, asyncio.CancelledError) as exc:
+                # A model call that raises (a refused hosted tool or model
+                # class included) ends the run, as does a cancel: LangGraph
+                # never runs after_agent for either.
                 await _close_run_on_escape(state, exc)
                 raise
 
@@ -710,10 +765,10 @@ def _make_middleware_class(base_cls: type) -> type:
             handle = _resolve_handle(getattr(request, "state", None))
             try:
                 return await self._awrap_tool_call(request, handler)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 # An exception escaping the tool gate (the tool body, a
                 # sub-agent run under ``task``, or a quarantine raised by
-                # authorize) ends the run.
+                # authorize) ends the run, as does a cancel.
                 if handle is not None:
                     await _publish_backstop_refusals(handle)
                 await _close_run_on_escape(getattr(request, "state", None), exc)

@@ -14,6 +14,7 @@ import ast
 import json
 import pathlib
 import re
+from typing import Any
 
 import pytest
 
@@ -27,6 +28,9 @@ from langchain_core.language_models.fake_chat_models import (  # noqa: E402
 from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
 from langchain_core.tools import tool  # noqa: E402
 
+import watchlight_deepagents  # noqa: E402
+from conftest import allowed_models  # noqa: E402
+
 README = pathlib.Path(__file__).resolve().parents[1] / "README.md"
 PYTHON_BLOCK = re.compile(r"^```python\n(.*?)^```[ \t]*$", re.S | re.M)
 
@@ -35,6 +39,13 @@ PYTHON_BLOCK = re.compile(r"^```python\n(.*?)^```[ \t]*$", re.S | re.M)
 class _ScriptedModel(GenericFakeChatModel):
     def bind_tools(self, tools, **kwargs):
         return self
+
+
+class _QuickstartPlugin(watchlight_deepagents.WatchlightDeepAgentsPlugin):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(
+            *args, allowed_model_classes=allowed_models([_ScriptedModel]), **kwargs
+        )
 
 
 def _quickstart() -> str:
@@ -85,6 +96,10 @@ async def test_the_readme_quickstart_decides_as_the_readme_says(tmp_path, monkey
         )
     )
     monkeypatch.chdir(tmp_path)  # the quickstart writes .watchlight/audit.jsonl
+    # The README's `model` is the reader's provider chat model, a known
+    # class. The scripted stand-in is not, so the plugin the quickstart
+    # builds allows it (as plain chat), as the README says to.
+    monkeypatch.setattr(watchlight_deepagents, "WatchlightDeepAgentsPlugin", _QuickstartPlugin)
     namespace = {"model": model, "search_web": search_web, "send_email": send_email}
     # The block awaits at the top level, as a notebook or an async REPL does.
     code = compile(_quickstart(), str(README), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)

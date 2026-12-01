@@ -21,6 +21,8 @@ from watchlight_core import langchain_tool_backstop as backstop  # noqa: E402
 from watchlight_deepagents import OtherPluginGoverns, WatchlightDeepAgentsPlugin  # noqa: E402
 from watchlight_deepagents import middleware as da_middleware  # noqa: E402
 
+from conftest import allowed_models  # noqa: E402
+
 OTHER = "other-langchain-plugin"
 POLICIES = [
     {"name": "tools", "code": 'permit(principal is Agent, action == Action::"execute", resource);'},
@@ -50,7 +52,9 @@ def _agent() -> Any:
             ]
         )
     )
-    plugin = WatchlightDeepAgentsPlugin(governance=InProcessClient(POLICIES))
+    plugin = WatchlightDeepAgentsPlugin(
+        governance=InProcessClient(POLICIES), allowed_model_classes=allowed_models([_Chat])
+    )
     return agents.create_agent(model, [lookup], middleware=[plugin.middleware("research-agent")])
 
 

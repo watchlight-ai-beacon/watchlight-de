@@ -37,6 +37,8 @@ from watchlight_core.langchain_tool_backstop import (  # noqa: E402
     UngovernedToolCall,
     direct_model_use,
 )
+from watchlight_core.langchain_backstop import UnknownModelClassRefused  # noqa: E402
+from watchlight_core.provider_sdk_gate import UnmarkedToolBindingRefused  # noqa: E402
 from watchlight_deepagents.middleware import _HANDLE_REGISTRY  # noqa: E402
 
 from conftest import (  # noqa: E402
@@ -58,6 +60,10 @@ class _ScriptedModel(GenericFakeChatModel):
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
         return self.bind(tools=HOSTED) if self.hosted else self
+
+
+#: The scripted model's class, allowed by the ``plugin`` fixture.
+SCRIPTED_MODEL_CLASSES = (_ScriptedModel,)
 
 
 def _turns(*calls: Dict[str, Any]) -> Any:
@@ -104,7 +110,7 @@ def _run_inner(**kwargs: Any) -> None:
         _inner_agent(hosted=kwargs.pop("hosted", False)).invoke(
             {"messages": [{"role": "user", "content": "go"}]}, **kwargs
         )
-    except GovernanceUnavailable as exc:
+    except (GovernanceUnavailable, UnmarkedToolBindingRefused) as exc:
         SEEN.append(exc)
 
 
@@ -199,7 +205,10 @@ async def test_a_raw_agent_binding_hosted_tools_is_refused_at_its_model_start(pl
 
     await _governed(outer, plugin, mock_apdp)
     assert RAN == []
-    assert [type(e) for e in SEEN] == [UngovernedModelCall]
+    # Outside any governed model call while the run is live, a model start
+    # that binds tools is refused by the provider SDK gate's LangChain
+    # check, which runs before the tool backstop's handler.
+    assert [type(e) for e in SEEN] == [UnmarkedToolBindingRefused]
 
 
 async def test_the_outer_call_id_reused_by_an_inner_tool_is_refused(plugin, mock_apdp):
@@ -358,7 +367,12 @@ async def test_a_task_spawn_body_is_not_a_tool_body(plugin, mock_apdp):
     assert RAN == ["summary"]
 
 
-async def test_a_governed_turn_binding_hosted_tools_runs(plugin, mock_apdp):
+async def test_a_governed_turn_binding_hosted_tools_is_not_backstopped(plugin, mock_apdp):
+    """A governed turn is not the tool backstop's to refuse. Its hosted
+    tools are decided by the provider SDK gate on the request a known
+    provider class sends (``test_hosted_tool_gate.py``); a scripted class is
+    allowed as plain chat only, so binding a hosted tool refuses the turn."""
+
     @tool
     def lookup(query: str) -> str:
         """Look something up."""
@@ -372,8 +386,10 @@ async def test_a_governed_turn_binding_hosted_tools_runs(plugin, mock_apdp):
         agent_slug=ROOT_SLUG,
         plugin=plugin,
     )
-    await agent.ainvoke({"messages": [{"role": "user", "content": "go"}]})
-    assert RAN == ["lookup"]
+    with pytest.raises(UnknownModelClassRefused) as refused:
+        await agent.ainvoke({"messages": [{"role": "user", "content": "go"}]})
+    assert refused.value.binds_tools
+    assert RAN == []
     assert _backstop_events(mock_apdp) == []
 
 
@@ -406,13 +422,15 @@ async def test_direct_model_use_allows_a_tool_less_model_call(plugin, mock_apdp)
             RAN.append(model.invoke([HumanMessage(content="x")]).content)
             try:
                 model.bind(tools=HOSTED).invoke([HumanMessage(content="x")])
-            except UngovernedModelCall as exc:
+            except (UngovernedModelCall, UnmarkedToolBindingRefused) as exc:
                 SEEN.append(exc)
         return "outer"
 
     await _governed(outer, plugin, mock_apdp)
     assert RAN == ["a"]
-    assert [type(e) for e in SEEN] == [UngovernedModelCall, UngovernedModelCall]
+    # The call that binds tools is refused before the tool backstop sees it:
+    # outside a governed model call, while the run is live.
+    assert [type(e) for e in SEEN] == [UngovernedModelCall, UnmarkedToolBindingRefused]
 
 
 def test_nothing_is_refused_with_no_governed_run_live(plugin):
