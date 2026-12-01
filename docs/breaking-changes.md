@@ -10,6 +10,40 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-agent-sdk` 0.12.0, `watchlight-langgraph` 0.5.3 and
+`watchlight-deepagents` 0.1.3.**
+
+- *One LangChain-governing plugin per process while a run is live.* While a
+  `watchlight-langgraph` run is live or opening, a `watchlight-deepagents`
+  root run refuses to open with `OtherPluginGoverns` (a
+  `GovernanceUnavailable`), and the reverse; this includes a run in another
+  asyncio task and `adopt_run`. A deepagents-governed agent invoked inside a
+  langgraph run, which used to run with every tool decided twice, now fails
+  at its first step. Use one of the two plugins per process, or run them in
+  separate processes. A run counts until it completes or is severed (a
+  quarantined run still counts), so complete or terminate every run: one that
+  is started and never closed keeps the other plugin refused for the life of
+  the process. Runs of the same plugin are not affected.
+- *A credential that is present but incomplete stops construction.*
+  `WatchlightLangGraphPlugin(...)` and `WatchlightDeepAgentsPlugin(...)`
+  raise `CredentialNotFound` when a credential is configured but cannot be
+  loaded: `WATCHLIGHT_PLUGIN_TOKEN` without `WATCHLIGHT_TENANT_ID`, a
+  malformed token, or a configured credential file or AWS secret that cannot
+  be read. Before, the plugin built a client that sent no credential and every
+  run failed with the server's 401. Set the missing value, or remove a stray
+  token from the environment. With no credential configured, or with
+  `governance=` (Developer Edition), nothing changes.
+- *Versions move together.* Every package here requires
+  `watchlight-agent-sdk>=0.12.0,<0.13`. `watchlight-langgraph` 0.5.2 and
+  `watchlight-deepagents` 0.1.2 require the SDK below 0.12, so `pip` moves
+  each plugin and the SDK together. The published releases of the other
+  plugins also require the SDK below 0.12: until each is released on 0.12,
+  it cannot be installed in the same environment as these releases. Install
+  it in a separate environment, or stay on `watchlight-langgraph` 0.5.2 /
+  `watchlight-deepagents` 0.1.2 there.
+
+Every item moves only in the closed direction.
+
 **`watchlight-langgraph` 0.5.2 decides the tools a `ToolNode` runs, and refuses
 tool and model calls it cannot attribute to a run.** In 0.5.1 the plugin
 decided an action only when your code asked (`authorize_action`,
