@@ -10,6 +10,42 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-langgraph` 0.5.2 decides the tools a `ToolNode` runs, and refuses
+tool and model calls it cannot attribute to a run.** In 0.5.1 the plugin
+decided an action only when your code asked (`authorize_action`,
+`governed_tool_call`). In 0.5.2, while a governed run is open:
+
+- Every tool a `ToolNode` runs is decided first, as the action `execute` on
+  the tool's name (with `InProcessClient`, `Action::"execute"` on
+  `Resource::"<tool name>"`). A denied tool raises `ToolDenied` and its body
+  does not run. If your policies permit only the actions you passed to
+  `authorize_action`, add a `permit` for `Action::"execute"` for the tools the
+  agent may run.
+- Enter the run with `async with`. A graph that runs after a bare `start_run`
+  is refused. A run that is never completed or terminated stays open for the
+  life of the process, and every tool start outside it stays refused.
+- A tool called directly (`tool.invoke(...)`), from a raw thread or a fresh
+  context, or inside another tool's body is refused with `UngovernedToolCall`.
+  Run tools through a `ToolNode`, or call the underlying function through
+  `governed_tool_call`.
+- A LangChain chat model call must use `ChatAnthropic`, `ChatOpenAI`,
+  `AzureChatOpenAI`, `ChatXAI` or `ChatGoogleGenerativeAI`. Any other class is
+  refused with `UnknownModelClassRefused`: list it in
+  `WatchlightLangGraphPlugin(allowed_model_classes=["package.module:ClassName"])`.
+  A listed class may not bind tools. This includes the scripted chat models
+  tests use.
+- A provider-hosted tool on a model call is decided before the request is
+  sent, and a remote MCP server must be listed in `registered_mcp_servers=`.
+- `handle.spawn_subagent(...)` requires `child_intent=ChildIntent(category,
+  objective)`. A call without it raises `TypeError`.
+
+With no governed run open, nothing is refused. Every item moves only in the
+closed direction. The package requires `watchlight-agent-sdk` 0.10.2,
+`langgraph` 1.0.10 and `langchain-core` 1.3.3 or later. Upgrade
+`watchlight-agent-sdk` and `watchlight-langgraph` together: with
+`watchlight-agent-sdk` 0.10.2, the `spawn_subagent` of `watchlight-langgraph`
+0.5.1 raises `TypeError` on every call.
+
 **`watchlight-pydantic-ai`: one instrumenting plugin per process.** The plugin
 that instruments `pydantic_ai.Agent` opens every governed `Agent` run in the
 process. Constructing a second `WatchlightPydanticAIPlugin` while one is
