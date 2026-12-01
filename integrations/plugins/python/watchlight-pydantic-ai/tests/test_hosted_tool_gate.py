@@ -284,8 +284,7 @@ def test_iter_sends_an_allowed_hosted_tool_once() -> None:
 
     async def drive() -> None:
         async with agent.iter("find it") as run:
-            async for _ in run:
-                pass
+            [_ async for _ in run]
 
     asyncio.run(drive())
 

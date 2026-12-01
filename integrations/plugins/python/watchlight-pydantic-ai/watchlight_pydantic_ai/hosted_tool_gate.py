@@ -116,9 +116,10 @@ def _client_wrapped(model: Any, sdk: str) -> bool:
     """Does ``model``'s client send through the SDK method the gate wraps?"""
     try:
         if sdk in ("openai", "anthropic"):
-            import importlib
-
-            base = importlib.import_module(f"{sdk}._base_client")
+            if sdk == "openai":
+                from openai import _base_client as base
+            else:
+                from anthropic import _base_client as base
             client = model.client
             if isinstance(client, base.AsyncAPIClient):
                 return type(client).request is base.AsyncAPIClient.request
