@@ -509,8 +509,8 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that "
-                "APDP is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that "
+                "the server is reachable and the data plane is configured."
             )
         session_id = session.session_id
         # Server-minted ROOT run-handle id (present when wl-apdp has a
@@ -580,7 +580,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         if self.connect_proxy_url:
             if egress is None:
                 raise GovernanceUnavailable(
-                    "A wl-proxy URL is configured but WL-APDP issued no proxy "
+                    "A Watchlight proxy URL is configured but the server issued no proxy "
                     "token for this session; refusing to run with direct egress."
                 )
             from watchlight_core import SidecarRunActive, install_connect_proxy
@@ -595,7 +595,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
                 raise
             except Exception as e:  # noqa: BLE001 — any failure refuses
                 raise GovernanceUnavailable(
-                    "The wl-proxy CONNECT sidecar could not be installed "
+                    "The CONNECT sidecar for the Watchlight proxy could not be installed "
                     f"({type(e).__name__}); refusing to run with direct egress."
                 ) from None
 

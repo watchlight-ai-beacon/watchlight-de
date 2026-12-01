@@ -441,7 +441,7 @@ async def spawn_collaborator_subagent(
     raise CollaboratorGovernanceUnavailable(
         "Governed cross-process spawn for Bedrock collaborators is not yet "
         "available: it requires a single-use, spawn-only, short-TTL "
-        "spawn-authorization token. The parent run credential (sst_) is "
+        "spawn-authorization token. The parent run credential is "
         "deliberately NEVER crossed through Bedrock session attributes, so "
         "until that token mechanism is available the collaborator is governed "
         "at the action layer only (per-invocation trust + tool policy "
