@@ -10,6 +10,47 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-agent-sdk` 0.12.0, `watchlight-langgraph` 0.5.3 and
+`watchlight-deepagents` 0.1.3.**
+
+- *One LangChain-governing plugin per process while a run is live.* While a
+  `watchlight-langgraph` run is live or opening, a `watchlight-deepagents`
+  root run refuses to open with `OtherPluginGoverns` (a
+  `GovernanceUnavailable`), and the reverse; this includes a run in another
+  asyncio task and `adopt_run`. A deepagents-governed agent invoked inside a
+  langgraph run, which used to run with every tool decided twice, now fails
+  at its first step. Use one of the two plugins per process, or run them in
+  separate processes. A run counts until it completes or is severed (a
+  quarantined run still counts), so complete or terminate every run: one that
+  is started and never closed keeps the other plugin refused for the life of
+  the process. Runs of the same plugin are not affected.
+- *A credential that is present but incomplete stops construction.*
+  `WatchlightLangGraphPlugin(...)` and `WatchlightDeepAgentsPlugin(...)`
+  raise `CredentialNotFound` when a credential is configured but cannot be
+  loaded: `WATCHLIGHT_PLUGIN_TOKEN` without `WATCHLIGHT_TENANT_ID`, a
+  malformed token, or a configured credential file or AWS secret that cannot
+  be read. Before, the plugin built a client that sent no credential and every
+  run failed with the server's 401. Set the missing value, or remove a stray
+  token from the environment. With no credential configured, or with
+  `governance=` (Developer Edition), nothing changes.
+- *Versions move together.* Every package here requires
+  `watchlight-agent-sdk>=0.12.0,<0.13`. `watchlight-langgraph` 0.5.2 and
+  `watchlight-deepagents` 0.1.2 require the SDK below 0.12, so `pip` moves
+  each plugin and the SDK together, and neither installs next to the new
+  releases. Use `watchlight-agent-sdk-testing` 0.1.1 for the test doubles
+  (0.1.0 requires the SDK below 0.12). The latest releases of
+  `watchlight-pydantic-ai`, `watchlight-claude-agent` and `watchlight-strands`
+  also require the SDK below 0.12. Installed next to these releases,
+  `watchlight-strands` fails to resolve; for the others `pip` does not fail
+  but falls back to an older release that states no upper bound on the SDK
+  (`watchlight-pydantic-ai` 0.3.3, `watchlight-claude-agent` 0.2.1, and
+  likewise `watchlight-langgraph` 0.4.2 if you hold langgraph below 0.5.3),
+  which was not built for SDK 0.12 and does not take part in the one-plugin
+  rule. Pin the plugin versions you mean to run, and until a
+  plugin is released on 0.12, install it in a separate environment.
+
+Every item moves only in the closed direction.
+
 **`watchlight-langgraph` 0.5.2 decides the tools a `ToolNode` runs, and refuses
 tool and model calls it cannot attribute to a run.** In 0.5.1 the plugin
 decided an action only when your code asked (`authorize_action`,

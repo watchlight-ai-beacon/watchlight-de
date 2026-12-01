@@ -104,4 +104,4 @@ __all__ = [
     "redacted_arg_metadata",
     "redacted_input_summary",
 ]
-__version__ = "0.1.2"
+__version__ = "0.1.3"

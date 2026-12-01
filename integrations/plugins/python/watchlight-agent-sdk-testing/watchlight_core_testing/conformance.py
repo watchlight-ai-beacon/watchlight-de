@@ -675,7 +675,12 @@ HOSTED_TOOL_PLUGINS_PENDING: Tuple[str, ...] = (
 )
 
 #: The last core version that may ship with a non-empty pending set.
-HOSTED_TOOL_PENDING_CORE_VERSION = "0.11.0"
+#: Moved from 0.11.0 to 0.12.0 by an explicit, one-time owner decision
+#: (2026-12-01): 0.12.0 ships fail-closed fixes for watchlight-langgraph and
+#: watchlight-deepagents, and watchlight-deepagents 0.1.3 lacks the hosted-tool
+#: gate exactly as the published 0.1.2 does. Both plugins above must be wired
+#: before the next core release after 0.12.0; this constant is not moved again.
+HOSTED_TOOL_PENDING_CORE_VERSION = "0.12.0"
 
 
 def _distribution_name(module_name: Optional[str]) -> Optional[str]:
