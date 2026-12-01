@@ -43,6 +43,12 @@ While at least one governed run is live in the process:
 
 With no governed run live, the handler does nothing.
 
+One LangChain-governing plugin per process: each plugin installs with an
+``owner`` name and opens its runs under :func:`owner_claim`. While one
+owner has a run live or opening, another owner's run is refused with
+:class:`OtherPluginGoverns`, so two plugins never decide the same tool
+call in two root runs. Runs of the same owner are not affected.
+
 The handler is synchronous with ``raise_error=True`` and
 ``run_inline=True``: LangChain swallows an exception an async handler
 raises, and runs a sync handler's raise straight into the tool or model
@@ -72,14 +78,17 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.tracers.context import register_configure_hook
 
 from .errors import GovernanceUnavailable
+
+logger = logging.getLogger(__name__)
 
 
 class UngovernedToolCall(GovernanceUnavailable):
@@ -88,6 +97,34 @@ class UngovernedToolCall(GovernanceUnavailable):
 
 class UngovernedModelCall(GovernanceUnavailable):
     """A model was called inside a governed tool body."""
+
+
+class OtherPluginGoverns(GovernanceUnavailable):
+    """Another LangChain-governing plugin has a run live in this process.
+
+    ``owner`` is the plugin that was refused; ``governing`` is the plugin
+    whose run is live. Only one of them may govern at a time: two would
+    decide the same tool call twice, under two resource names, in two
+    root runs.
+    """
+
+    def __init__(self, owner: str, governing: str, *, unknown: bool = False) -> None:
+        self.owner = owner
+        self.governing = governing
+        if unknown:
+            reason = (
+                f"Watchlight could not tell whether {governing} has a governed run "
+                f"live in this process, so {owner} cannot open one (fail closed)."
+            )
+        else:
+            reason = (
+                f"Watchlight refused the run: {governing} has a governed run live or "
+                f"opening in this process, so {owner} cannot open one until that run "
+                "ends. Complete or terminate that run first."
+            )
+        super().__init__(
+            reason + " Use one LangChain-governing Watchlight plugin per process."
+        )
 
 
 @dataclass
@@ -141,6 +178,15 @@ _live_run_sources: List[Callable[[], List[Any]]] = []
 #: context (core's attribution resolver), or ``None``.
 _acting_sources: List[Callable[[], Optional[Any]]] = []
 _installed = False
+
+#: The live-run sources of each owning plugin (its distribution name),
+#: for the one-plugin-per-process rule.
+_owner_sources: Dict[str, List[Callable[[], List[Any]]]] = {}
+#: Runs an owner is opening and has not registered yet (see owner_claim).
+_owner_pending: Dict[str, int] = {}
+#: Guards the check and the pending count together. Taken before any
+#: source's own lock, never inside one.
+_owner_lock = threading.Lock()
 
 
 def _live_handles() -> List[Any]:
@@ -329,12 +375,19 @@ def install(
     live_handles: Callable[[], List[Any]],
     *,
     acting_run: Optional[Callable[[], Optional[Any]]] = None,
+    owner: Optional[str] = None,
 ) -> None:
     """Register the backstop once per process, and once per callable:
     ``live_handles`` (one plugin's governed runs live now) and, for a
     plugin that resolves its acting run through core's attribution,
-    ``acting_run`` (that run in this context, or ``None``)."""
+    ``acting_run`` (that run in this context, or ``None``). ``owner`` names
+    the plugin (its distribution name) for :func:`owner_claim`."""
     global _installed, _HANDLER_VAR
+    if owner is not None:
+        with _owner_lock:
+            sources = _owner_sources.setdefault(owner, [])
+            if live_handles not in sources:
+                sources.append(live_handles)
     with _lock:
         if live_handles not in _live_run_sources:
             _live_run_sources.append(live_handles)
@@ -381,6 +434,77 @@ def grant_tool_start(
         _GOVERNED_MODEL_CALL.reset(mark_token)
         _TOOL_BODY.reset(body_token)
         _TOOL_GRANT.reset(grant_token)
+
+
+#: Handle states that have ended: such a handle no longer governs, even if
+#: its plugin has not dropped it from its live list yet. Any other state,
+#: QUARANTINED included, and a handle with no readable state count as live.
+_ENDED_STATES = frozenset({"completed", "severed"})
+
+
+def _still_governs(handle: Any) -> bool:
+    state = getattr(handle, "state", None)
+    return getattr(state, "value", state) not in _ENDED_STATES
+
+
+def _governing_owner(owner: str) -> Optional[Tuple[str, bool]]:
+    """Another owner with a live or opening run, as ``(owner, unknown)``,
+    or ``None``. ``unknown`` is True when that owner's runs could not be
+    listed (counted as live: fail closed). Call with ``_owner_lock`` held."""
+    for other, sources in _owner_sources.items():
+        if other == owner:
+            continue
+        if _owner_pending.get(other, 0):
+            return other, False
+        for source in sources:
+            try:
+                live = source()
+            except Exception as exc:  # noqa: BLE001 - unknown state counts as live (fail closed)
+                logger.warning(
+                    "could not list %s's governed runs (%s); counting them as live",
+                    other,
+                    type(exc).__name__,
+                )
+                return other, True
+            if any(_still_governs(handle) for handle in live):
+                return other, False
+    return None
+
+
+def refuse_other_owner(owner: str) -> None:
+    """Raise :class:`OtherPluginGoverns` when a plugin other than ``owner``
+    has a governed run live, or opening, in this process."""
+    with _owner_lock:
+        governing = _governing_owner(owner)
+    if governing is not None:
+        raise OtherPluginGoverns(owner, governing[0], unknown=governing[1])
+
+
+@contextlib.contextmanager
+def owner_claim(owner: str) -> Iterator[None]:
+    """Hold ``owner``'s claim while it opens a run.
+
+    Refuses with :class:`OtherPluginGoverns` when another plugin has a run
+    live or opening; otherwise counts this run as opening for ``owner``
+    until the block exits, so another plugin's run that starts meanwhile is
+    refused too. The check and the claim are taken under one lock. Leave
+    the block only once the run is registered as live (or has failed).
+    Several runs of the same owner may open at once.
+    """
+    with _owner_lock:
+        governing = _governing_owner(owner)
+        if governing is not None:
+            raise OtherPluginGoverns(owner, governing[0], unknown=governing[1])
+        _owner_pending[owner] = _owner_pending.get(owner, 0) + 1
+    try:
+        yield
+    finally:
+        with _owner_lock:
+            remaining = _owner_pending.get(owner, 0) - 1
+            if remaining > 0:
+                _owner_pending[owner] = remaining
+            else:
+                _owner_pending.pop(owner, None)
 
 
 @contextlib.contextmanager

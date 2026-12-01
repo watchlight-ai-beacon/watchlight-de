@@ -47,6 +47,7 @@ set — egress-enforced at the Watchlight proxy.
 """
 
 from watchlight_core.langchain_tool_backstop import (
+    OtherPluginGoverns,
     UngovernedModelCall,
     UngovernedToolCall,
     direct_model_use,
@@ -84,6 +85,7 @@ __all__ = [
     "direct_model_use",
     "UngovernedModelCall",
     "UngovernedToolCall",
+    "OtherPluginGoverns",
     "build_governance_middleware",
     "current_active_handle",
     "root_run",

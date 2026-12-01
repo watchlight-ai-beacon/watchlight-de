@@ -60,6 +60,7 @@ from watchlight_core import (
 )
 from watchlight_core import attribution
 from watchlight_core import langchain_backstop
+from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core.backend import RunRef, egress_binding_for
 from watchlight_core.scope import ResourceMatcher
 
@@ -1487,7 +1488,32 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
         # run is live. If that cannot be put in place, the run is
         # refused: the plugin never falls back to only observing.
         tool_gate.install()
+        # One LangChain-governing plugin per process while a run is live:
+        # while another plugin (watchlight-deepagents, say) has a run live
+        # or opening, this run is refused with OtherPluginGoverns, so no
+        # tool call is decided twice in two root runs. The claim holds
+        # until the run is registered as live below.
+        with backstop.owner_claim(tool_gate.OWNER):
+            return await self._open_run(
+                agent_slug,
+                goal_id=goal_id,
+                max_actions=max_actions,
+                ttl_seconds=ttl_seconds,
+                subject_token=subject_token,
+                application_id=application_id,
+            )
 
+    async def _open_run(
+        self,
+        agent_slug: str,
+        *,
+        goal_id: Optional[str],
+        max_actions: Optional[int],
+        ttl_seconds: int,
+        subject_token: Optional[str],
+        application_id: Optional[str],
+    ) -> "RunHandle":
+        """The body of :meth:`start_run`, run under the owner claim."""
         # Reset per-run telemetry. Stale state from a prior run must
         # never bleed into the current run's governance card.
         self._reset_telemetry()
@@ -1599,17 +1625,25 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
                 "grant (ApdpClient(url, credential=grant.credential())), never a "
                 "plugin or service token"
             )
-        # The grant's credentials move into the client's run table; the
-        # handle names the run only.
-        info = self.apdp.adopt_run_grant(grant)
-        return await self._open_run_handle(
-            agent_uuid=info.agent_id,
-            session_id=info.session_id,
-            goal_id=None,
-            run=info.run,
-            root_run_handle_id=info.root_run_handle_id,
-            execution_id=info.execution_id,
-        )
+        # As in start_run: the tool gate is in place, and this plugin's runs
+        # are listed for the one-plugin-per-process rule, before the run
+        # opens (an adopted run may be the first this process opens).
+        tool_gate.install()
+        # One LangChain-governing plugin per process, as in start_run: an
+        # adopted run is refused while another plugin has a run live or
+        # opening, and the claim holds until the run is registered.
+        with backstop.owner_claim(tool_gate.OWNER):
+            # The grant's credentials move into the client's run table; the
+            # handle names the run only.
+            info = self.apdp.adopt_run_grant(grant)
+            return await self._open_run_handle(
+                agent_uuid=info.agent_id,
+                session_id=info.session_id,
+                goal_id=None,
+                run=info.run,
+                root_run_handle_id=info.root_run_handle_id,
+                execution_id=info.execution_id,
+            )
 
     async def _open_run_handle(
         self,

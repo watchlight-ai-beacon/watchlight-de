@@ -82,6 +82,10 @@ class _Run:
         self.loop = loop
 
 
+#: This plugin's name for the one-LangChain-governing-plugin-per-process rule.
+OWNER = "watchlight-langgraph"
+
+
 def _live_handles() -> List[Any]:
     with _lock:
         return [run.handle for run in _live]
@@ -177,7 +181,7 @@ def install() -> None:
                 if not getattr(original, _MARK, False):
                     setattr(tool_node, name, _wrap(original, is_async))
             _installed = True
-    backstop.install(_live_handles, acting_run=_acting_handle)
+    backstop.install(_live_handles, acting_run=_acting_handle, owner=OWNER)
     verify()
 
 
