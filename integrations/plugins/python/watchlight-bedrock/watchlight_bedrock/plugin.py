@@ -933,7 +933,9 @@ def watchlight_bedrock_action(
 
     The decorator caches the :class:`WatchlightBedrockPlugin` across
     Lambda warm starts via a module-level dict, so its HTTP client is
-    reused.
+    reused. Two decorated handlers in one process share a plugin only
+    when their ``apdp_url``, ``tenant_id`` and ``apdp_api_key`` are all
+    the same.
     """
     base_url = apdp_url or os.environ.get("APDP_URL", "http://localhost:8081")
     fallback_scope: Optional[frozenset] = None
