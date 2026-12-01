@@ -28,7 +28,7 @@ Each model call:
    declared) raises :class:`BedrockToolUseRefused` and the response is
    withheld. A run-ending decision raises its typed error.
 3. Each decision is published as a value-free ``tool_call_observed``
-   event on the run (best effort; wl-apdp's decision log is the record).
+   event on the run (best effort; Watchlight's decision log is the record).
 
 Wrapping the client also registers a boto3 ``before-parameter-build`` hook on it:
 any model-invoking operation made on that client *outside* the wrapper is

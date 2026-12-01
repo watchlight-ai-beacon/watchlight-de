@@ -21,30 +21,26 @@ Bedrock collaborator. The honest, consistent model is:
 
 # KNOWN LIMITATION — governed spawn is deferred
 
-A *governed* cross-process spawn (server-attested ``agent_spawn_observed``
-+ strict-subset scope attenuation of the collaborator) requires the
-parent run to AUTHENTICATE ``POST /v1/spawn_subagent``. Today that
-endpoint authenticates with the parent run's per-run ``sst_`` credential
-(the shared tenant bearer is refused on that path). The only way to make
-that authentication happen from the collaborator's Lambda would be to
-carry the ``sst_`` credential across the Bedrock boundary via
-``sessionState.sessionAttributes`` — which routes a run credential
-through the AWS control plane (CloudTrail-visible). That is **below our
-security bar**, so we DO NOT do it.
+A *governed* cross-process spawn (a spawn the server attests, with the
+collaborator's scope a strict subset of its parent's) requires the
+parent run to AUTHENTICATE the spawn request, and it does that with its
+own run credential. The only way to make that authentication happen
+from the collaborator's Lambda would be to carry the run credential
+across the Bedrock boundary via ``sessionState.sessionAttributes``,
+which pass through the AWS control plane. The plugin does not do that.
 
 Until a **single-use, spawn-only, short-TTL spawn-authorization token**
-(minted by a forthcoming wl-apdp endpoint) exists, there is **no
-credential we are willing to cross**, and therefore **no governed
-cross-process spawn**. This module ships the *pattern* and the
+exists, there is **no credential we are willing to cross**, and
+therefore **no governed cross-process spawn**. This module ships the *pattern* and the
 NON-SENSITIVE reference plumbing (run-handle id + agent id, which already
 cross today) so the wiring is in place; :func:`spawn_collaborator_subagent`
 is the fail-closed integration point where the future token will plug in.
 
-Until then, Bedrock collaborators are governed at the **ACTION layer
-only** — per-invocation trust + tool policy-enforcement via
-:func:`watchlight_bedrock.watchlight_bedrock_action` — NOT
-spawn-scope-attenuated, and the orchestrator does **not** fabricate a
-spawn. This is a documented limitation, not a gap being papered over.
+Until then the orchestrator does **not** fabricate a spawn, and
+:func:`watchlight_bedrock.watchlight_bedrock_action` refuses an
+invocation that carries a Watchlight parent reference. A collaborator
+invoked with no Watchlight attributes is decided per action under the
+decorator's fallback root when one is configured, and refused otherwise.
 
 # What crosses the boundary (all NON-sensitive)
 
@@ -60,7 +56,7 @@ The orchestrator threads the parent reference through Bedrock
   anything on its own).
 
 **No credential ever crosses.** There is deliberately no session-attribute
-key for the ``sst_`` token.
+key for a run credential.
 """
 
 from __future__ import annotations
@@ -82,7 +78,7 @@ logger = get_logger("watchlight_bedrock")
 # these keys are the ones :meth:`RunHandle.bedrock_agent_runtime` adds
 # on every ``invoke_agent``; the ``parent_run_handle_id`` key is added by
 # ``invoke_agent(collaborator=True)``. NONE of them
-# is a credential — there is intentionally NO key for the ``sst_`` token.
+# is a credential — there is intentionally NO key for a run credential.
 
 #: Parent agent UUID. Reused verbatim from the Watchlight
 #: session attributes ``bedrock_agent_runtime()`` adds.
@@ -134,7 +130,7 @@ class RequestedCollaboratorScope:
 
     Mirrors the five canonical ``spawn_subagent`` dimensions. Every
     field is fail-closed by default: an empty scope means the child may
-    do nothing until wl-apdp grants (a subset of the parent's) scope.
+    do nothing until the server grants (a subset of the parent's) scope.
     The collaborator derives this from what IT knows in its own Lambda —
     its own action-group tool names (:func:`scope_from_action_group_tools`)
     or the :data:`ENV_DEFAULT_SUBAGENT_SCOPE` env knob
@@ -183,13 +179,11 @@ def scope_from_action_group_tools(
 
     A collaborator's Lambda knows exactly which action-group tools it
     exposes. Pass each one by its full action URI,
-    ``bedrock://agent/<agentId>/action/<actionGroup><apiPath>``: wl-apdp
-    grants a Bedrock action only by that URI, never by the bare
+    ``bedrock://agent/<agentId>/action/<actionGroup><apiPath>``: a grant
+    names a Bedrock action only by that URI, never by the bare
     ``{actionGroup}/{apiPath}`` slug. Passing that list here
     yields a least-privilege request whose ``allowed_tools`` is exactly
-    the collaborator's surface — never wider than what the parent grants,
-    because wl-apdp's strict-subset validator still intersects it against
-    the parent's effective scope (once the governed-spawn path lands).
+    the collaborator's surface.
     """
     return RequestedCollaboratorScope(
         allowed_tools=list(dict.fromkeys(str(t) for t in tool_names if t)),
@@ -379,11 +373,11 @@ async def spawn_collaborator_subagent(
     authorization token endpoint ships.
 
     **Today it always fails closed.** A governed cross-process spawn
-    requires the parent run to authenticate ``POST /v1/spawn_subagent``,
-    and the only credential that could do so from the collaborator's
-    Lambda is the parent run's ``sst_`` — which we refuse to cross the
-    Bedrock boundary (AWS control plane / CloudTrail exposure, below our
-    security bar). No non-sensitive reference can authenticate a spawn.
+    requires the parent run to authenticate the spawn request, and the
+    only credential that could do so from the collaborator's Lambda is
+    the parent run's own — which the plugin does not carry across the
+    Bedrock boundary (session attributes pass through the AWS control
+    plane). No non-sensitive reference can authenticate a spawn.
     So this raises :class:`CollaboratorGovernanceUnavailable` rather than
     fabricating a spawn or crossing a credential.
 
@@ -437,7 +431,7 @@ async def spawn_collaborator_subagent(
     # A complete NON-sensitive reference is present, but a governed spawn
     # is still not possible: it needs the single-use spawn-authorization
     # token, which is deferred. We DELIBERATELY do not cross the
-    # parent ``sst_`` credential to authenticate a spawn. Fail closed.
+    # parent run credential to authenticate a spawn. Fail closed.
     raise CollaboratorGovernanceUnavailable(
         "Governed cross-process spawn for Bedrock collaborators is not yet "
         "available: it requires a single-use, spawn-only, short-TTL "
