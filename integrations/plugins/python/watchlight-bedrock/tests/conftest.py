@@ -17,9 +17,10 @@ def _no_ambient_application_id(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def as_session(apdp, payload):
     """A ``SessionInfo`` for a stubbed ``create_session``, built from the
-    wire-shaped ``POST /sessions`` body a test describes. Any run
-    credential in it goes into ``apdp``'s run table (as ``ApdpClient``
+    wire-shaped session-create body a test describes. Any run
+    credential in it goes into the client's run table (as ``ApdpClient``
     does), so the plugin only ever sees the run reference."""
+    from watchlight_core import _wire
     from watchlight_core.backend import SessionInfo
     from watchlight_core_testing import register_test_run
 
@@ -28,7 +29,7 @@ def as_session(apdp, payload):
     sid = payload["session"]["id"]
     run = register_test_run(
         apdp,
-        payload.get("session_token") or f"sst_{sid}",
+        payload.get("session_token") or f"{_wire.RUN_CREDENTIAL_PREFIX}{sid}",
         sid,
         proxy_token=payload.get("proxy_token") or None,
     )

@@ -70,7 +70,7 @@ def apdp() -> MockApdpClient:
 
 @pytest.fixture
 def handle(apdp: MockApdpClient) -> RunHandle:
-    plugin = WatchlightBedrockPlugin(apdp_url="https://apdp.test")
+    plugin = WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     plugin.apdp = apdp
     agent = "1d2bdf18-1a89-4bd1-81ad-33269b484266"
     sid = f"ses_{uuid.uuid4()}"

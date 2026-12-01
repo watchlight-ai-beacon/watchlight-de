@@ -1,9 +1,9 @@
 """Tests for the cross-process collaborator pattern.
 
 Governed cross-process spawn itself is DEFERRED to a future single-use
-spawn-authorization token because we refuse to cross the parent run's
-``sst_`` credential through Bedrock session attributes (AWS control
-plane / CloudTrail exposure). So these tests cover:
+spawn-authorization token because the plugin does not carry the parent
+run's credential through Bedrock session attributes (which pass through
+the AWS control plane). So these tests cover:
 
 - the NON-sensitive reference plumbing (``CollaboratorSpawnRef`` +
   ``extract_collaborator_spawn_ref``) — run-handle id / agent id only,
@@ -13,10 +13,10 @@ plane / CloudTrail exposure). So these tests cover:
 - the fail-closed posture of ``spawn_collaborator_subagent`` (no ref, and
   ref-present-but-governed-spawn-not-available);
 - that the orchestrator crosses ONLY non-sensitive references and NEVER
-  the ``sst_`` token.
+  the run credential.
 
 All tests are order-independent: every test builds its own plugin + mock
-APDP client, and no module-level mutable state is shared.
+client, and no module-level mutable state is shared.
 """
 
 from unittest.mock import AsyncMock
@@ -39,13 +39,15 @@ from watchlight_bedrock.collaborator import (
     SESSION_ATTR_PARENT_SESSION_ID,
 )
 
+from watchlight_core import _wire
+
 from .conftest import as_session
 
 PARENT_AGENT_ID = "1d2bdf18-1a89-4bd1-81ad-33269b484266"
 PARENT_RUN_HANDLE_ID = "8f14e45f-ceea-467a-9e0f-3b5a3c9f0001"
-# A stand-in for the parent sst_ credential — used ONLY to assert it never
+# A stand-in for the parent run credential — used ONLY to assert it never
 # lands in session attributes. It is never crossed.
-PARENT_SPAWN_TOKEN = "sst_parent_secret_must_never_cross"
+PARENT_SPAWN_TOKEN = f"{_wire.RUN_CREDENTIAL_PREFIX}parent_secret_must_never_cross"
 
 
 def _full_attrs():
@@ -59,7 +61,7 @@ def _full_attrs():
 
 @pytest.fixture
 def plugin():
-    p = WatchlightBedrockPlugin(apdp_url="https://apdp.test", tenant_id="acme")
+    p = WatchlightBedrockPlugin(apdp_url="https://watchlight.test", tenant_id="acme")
     # spawn_subagent must NEVER be reached (governed spawn is deferred).
     p.apdp.spawn_subagent = AsyncMock(
         side_effect=AssertionError("spawn_subagent must not be called")
@@ -192,7 +194,7 @@ async def test_spawn_collaborator_complete_ref_still_fails_closed_deferred(
     plugin,
 ):
     # A COMPLETE non-sensitive reference is present, but governed spawn is
-    # deferred: the sst_ is never crossed, so no spawn is possible.
+    # deferred: the run credential is never crossed, so no spawn is possible.
     ref = extract_collaborator_spawn_ref({"sessionAttributes": _full_attrs()})
     assert ref is not None and ref.has_parent_reference is True
 
@@ -214,7 +216,7 @@ async def test_spawn_collaborator_complete_ref_still_fails_closed_deferred(
 @pytest.mark.asyncio
 async def test_spawn_collaborator_never_touches_credential(plugin):
     # The ref type has no credential field and the fail-closed path never
-    # reads one; the parent sst_ stand-in never appears in the error.
+    # reads one; the parent credential stand-in never appears in the error.
     ref = extract_collaborator_spawn_ref({"sessionAttributes": _full_attrs()})
     with pytest.raises(CollaboratorGovernanceUnavailable) as exc:
         await spawn_collaborator_subagent(plugin, ref, "research-collaborator")
@@ -234,7 +236,7 @@ async def _start_orchestrator(plugin):
             {
                 "session": {"id": "ses_orch"},
                 "root_run_handle_id": PARENT_RUN_HANDLE_ID,
-                # The run DOES have an sst_ credential (held by the backend)...
+                # The run DOES have a run credential (held by the backend)...
                 "session_token": PARENT_SPAWN_TOKEN,
                 "execution_id": "exec_orch",
             },
@@ -248,7 +250,7 @@ async def _start_orchestrator(plugin):
 @pytest.mark.asyncio
 async def test_orchestrator_threads_only_nonsensitive_reference(plugin):
     handle = await _start_orchestrator(plugin)
-    # The run really does have an sst_ credential in-process (in the
+    # The run really does have a run credential in-process (in the
     # backend's run table, never on the handle)...
     assert handle.run is not None
     assert PARENT_SPAWN_TOKEN not in repr(vars(handle))
@@ -258,7 +260,7 @@ async def test_orchestrator_threads_only_nonsensitive_reference(plugin):
     # ...but ONLY the non-sensitive reference crosses the boundary.
     assert attrs[SESSION_ATTR_PARENT_AGENT_ID] == PARENT_AGENT_ID
     assert attrs[SESSION_ATTR_PARENT_RUN_HANDLE_ID] == PARENT_RUN_HANDLE_ID
-    # The sst_ credential value appears in NO attribute.
+    # The run credential value appears in NO attribute.
     assert PARENT_SPAWN_TOKEN not in attrs.values()
 
 
