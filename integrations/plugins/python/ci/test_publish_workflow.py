@@ -16,7 +16,13 @@ import check_dist as cd
 WORKFLOW = cd.ROOT / ".github" / "workflows" / "publish-plugins.yml"
 
 #: The packages whose release has been reviewed. Adding one is a reviewed change.
-REVIEWED = ["watchlight-agent-sdk", "watchlight-agent-sdk-testing", "watchlight-claude-agent"]
+REVIEWED = [
+    "watchlight-agent-sdk",
+    "watchlight-agent-sdk-testing",
+    "watchlight-claude-agent",
+    "watchlight-langgraph",
+    "watchlight-deepagents",
+]
 
 
 def _text() -> str:
