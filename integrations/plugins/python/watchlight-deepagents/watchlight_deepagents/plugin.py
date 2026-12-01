@@ -41,6 +41,7 @@ from watchlight_core import (
     GovernanceTelemetry,
     GovernanceUnavailable,
     get_logger,
+    load_default_credential,
     require_manifest,
     resolve_intent_enforcement_mode,
 )
@@ -380,21 +381,16 @@ class WatchlightDeepAgentsPlugin(GovernanceTelemetry):
         #   2. else a unified ``Credential.from_env()`` if present;
         #   3. else no credential is found, so the client sends none, and
         #      the server refuses.
-        # A missing or malformed environment credential counts as none
-        # found.
-        credential = None
-        if apdp_api_key is None:
-            try:
-                from watchlight_core import Credential, CredentialNotFound
-
-                try:
-                    credential = Credential.from_default()
-                except CredentialNotFound:
-                    credential = None
-                except Exception:  # noqa: BLE001 — malformed env → unauth
-                    credential = None
-            except ImportError:
-                credential = None
+        # A credential that is present but cannot be loaded (for example a
+        # token without WATCHLIGHT_TENANT_ID) raises CredentialNotFound with
+        # the reason; it never degrades to an unauthenticated client.
+        # With a caller-supplied backend (Developer Edition) no networked
+        # client is built, so no credential is loaded.
+        credential = (
+            load_default_credential("watchlight_deepagents")
+            if apdp_api_key is None and governance is None
+            else None
+        )
 
         if governance is not None:
             # Developer-Edition / in-process seam, as in the LangGraph

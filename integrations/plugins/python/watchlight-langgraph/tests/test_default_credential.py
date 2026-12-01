@@ -1,0 +1,91 @@
+"""The plugin loads the default Watchlight credential the same way the other
+plugins do (watchlight_core.load_default_credential): a credential that is
+present but incomplete stops construction and names what is missing, instead
+of degrading to an unauthenticated client whose 401 hides the cause (#3673)."""
+
+from __future__ import annotations
+
+import pytest
+
+from watchlight_core import CredentialNotFound
+from watchlight_core import _wire
+from watchlight_langgraph.plugin import WatchlightLangGraphPlugin
+
+TOKEN = f"{_wire.PLUGIN_CREDENTIAL_PREFIX}aHR0cHM6Ly9hLmIvY3JlZGJ5dGVzMzJiaXRzcmFuZG9tCg"
+
+_CRED_ENV = (
+    "WATCHLIGHT_PLUGIN_TOKEN",
+    "WATCHLIGHT_APDP_TOKEN",
+    "WL_APDP_BEARER",
+    "WL_STAGING_APDP_TOKEN",
+    "WATCHLIGHT_TENANT_ID",
+    "WATCHLIGHT_CREDENTIAL_FILE",
+    "WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_credential_env(monkeypatch):
+    for name in _CRED_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _plugin(**kwargs) -> WatchlightLangGraphPlugin:
+    return WatchlightLangGraphPlugin(apdp_url="http://localhost:8081", **kwargs)
+
+
+def test_a_token_without_a_tenant_raises_and_names_the_tenant(monkeypatch):
+    monkeypatch.setenv("WATCHLIGHT_PLUGIN_TOKEN", TOKEN)
+    with pytest.raises(CredentialNotFound) as err:
+        _plugin()
+    assert "WATCHLIGHT_TENANT_ID" in str(err.value)
+    assert "watchlight_langgraph" in str(err.value)
+    assert TOKEN not in str(err.value)
+    assert err.value.__cause__ is None
+
+
+def test_a_complete_environment_credential_sends_its_bearer(monkeypatch):
+    monkeypatch.setenv("WATCHLIGHT_PLUGIN_TOKEN", TOKEN)
+    monkeypatch.setenv("WATCHLIGHT_TENANT_ID", "acme")
+    headers = _plugin().apdp.client.headers
+    assert headers["Authorization"] == f"Bearer {TOKEN}"
+    assert headers["X-Wl-Credential-Kind"] == "plugin"
+
+
+def test_a_malformed_token_in_the_environment_raises(monkeypatch):
+    monkeypatch.setenv("WATCHLIGHT_PLUGIN_TOKEN", "not-a-token-SECRETVALUE")
+    monkeypatch.setenv("WATCHLIGHT_TENANT_ID", "acme")
+    with pytest.raises(CredentialNotFound) as err:
+        _plugin()
+    assert "SECRETVALUE" not in str(err.value)
+    assert err.value.__cause__ is None
+
+
+def test_a_missing_configured_credential_file_raises(monkeypatch, tmp_path):
+    monkeypatch.setenv("WATCHLIGHT_CREDENTIAL_FILE", str(tmp_path / "absent.cred"))
+    with pytest.raises(CredentialNotFound):
+        _plugin()
+
+
+def test_an_explicit_key_still_wins(monkeypatch):
+    # The incomplete environment credential is not read at all.
+    monkeypatch.setenv("WATCHLIGHT_PLUGIN_TOKEN", TOKEN)
+    plugin = _plugin(apdp_api_key="explicit-key")
+    assert plugin.apdp.client.headers["Authorization"] == "Bearer explicit-key"
+
+
+def test_nothing_configured_sends_no_credential():
+    # Unchanged: no credential, so the server refuses the run (fail closed).
+    assert "Authorization" not in _plugin().apdp.client.headers
+
+
+def test_a_caller_supplied_backend_does_not_read_the_credential(monkeypatch):
+    # Developer Edition: no networked client is built, so an incomplete
+    # credential left in the environment is not an error.
+    monkeypatch.setenv("WATCHLIGHT_PLUGIN_TOKEN", TOKEN)
+
+    class _Backend:
+        pass
+
+    plugin = _plugin(governance=_Backend())
+    assert isinstance(plugin.apdp, _Backend)

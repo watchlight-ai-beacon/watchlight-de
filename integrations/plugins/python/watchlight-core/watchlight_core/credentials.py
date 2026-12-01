@@ -581,9 +581,13 @@ def load_default_credential(owner: str, prefix: str = "WATCHLIGHT_") -> Optional
     cannot be loaded (a malformed token, a corrupt file at the default
     path, an unreadable configured file or secret) raises
     :class:`CredentialNotFound` before any request goes out; it never
-    degrades to an unauthenticated client. The message names the
-    error class only. ``owner`` names the plugin in the messages. Mirrors
-    ``resolveClientAuth`` in the TypeScript SDK.
+    degrades to an unauthenticated client. For an
+    :class:`InvalidCredential` the message carries its reason (for example
+    ``plugin credential requires WATCHLIGHT_TENANT_ID``); those reasons
+    name settings and token prefixes only, never a token. For any other
+    error the message names the error class only. ``owner`` names the
+    plugin in the messages. Mirrors ``resolveClientAuth`` in the
+    TypeScript SDK.
     """
     explicitly_configured = bool(
         os.environ.get(f"{prefix}CREDENTIAL_AWS_SECRET_ID", "").strip()
@@ -598,6 +602,10 @@ def load_default_credential(owner: str, prefix: str = "WATCHLIGHT_") -> Optional
                 "(CredentialNotFound)"
             ) from None
         return None
+    except InvalidCredential as exc:
+        raise CredentialNotFound(
+            f"{owner}: the configured credential is incomplete or malformed: {exc}"
+        ) from None
     except Exception as exc:  # noqa: BLE001 — any other failure: a credential is present
         raise CredentialNotFound(
             f"{owner}: the configured credential could not be loaded "
