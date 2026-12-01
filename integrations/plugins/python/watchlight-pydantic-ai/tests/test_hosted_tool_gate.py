@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import types
 from typing import Any, Iterator, List, Optional
 
 import httpx
@@ -24,7 +25,15 @@ import openai
 import pytest
 from pydantic_ai import Agent, MCPServerTool, WebSearchTool
 from pydantic_ai.capabilities import NativeTool
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
@@ -40,7 +49,12 @@ from watchlight_core_testing.conformance import (
 )
 
 from watchlight_pydantic_ai import WatchlightPydanticAIPlugin, current_handle
-from watchlight_pydantic_ai.hosted_tool_gate import NativeToolModelRefused, sdk_gated
+from watchlight_pydantic_ai import hosted_tool_gate
+from watchlight_pydantic_ai.hosted_tool_gate import (
+    NativeToolModelRefused,
+    UnknownModelClassRefused,
+    sdk_gated,
+)
 
 ROOT_UUID = "11111111-1111-4111-8111-aaaaaaaaaaaa"
 CHILD_UUID = "11111111-1111-4111-8111-bbbbbbbbbbbb"
@@ -102,6 +116,31 @@ class _Provider:
 
 class _ResponsesSubclass(OpenAIResponsesModel):
     """A subclass of a known class: it could send its requests another way."""
+
+
+class _RawModel(Model):
+    """A model of a class the gate does not know: it posts the request body
+    itself (as a model on another provider SDK would), with whatever its
+    settings' ``extra_body`` carries."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: List[dict] = []
+
+    @property
+    def model_name(self) -> str:
+        return "raw"
+
+    @property
+    def system(self) -> str:
+        return "raw"
+
+    async def request(self, messages: Any, model_settings: Any, params: Any) -> ModelResponse:
+        self.sent.append({"messages": len(messages), **dict((model_settings or {}).get("extra_body", {}))})
+        return ModelResponse(parts=[TextPart("raw ok")])
+
+
+RAW = f"{__name__}:_RawModel"
 
 
 @pytest.fixture(autouse=True)
@@ -378,7 +417,7 @@ def test_a_subclass_of_a_known_model_with_a_native_tool_is_refused() -> None:
     provider = _Provider()
     agent = _web_search_agent(provider, cls=_ResponsesSubclass)
 
-    with pytest.raises(NativeToolModelRefused):
+    with pytest.raises(UnknownModelClassRefused):
         asyncio.run(agent.run("find it"))
 
     assert provider.sent == []
@@ -526,3 +565,336 @@ def test_invariant_19_passes_through_the_plugins_wiring() -> None:
 def test_the_plugin_is_required_and_no_longer_pending() -> None:
     assert "watchlight-pydantic-ai" not in HOSTED_TOOL_PLUGINS_PENDING
     assert asyncio.run(check_required_hosted_tool_plugin("watchlight_pydantic_ai")) == "ok"
+
+
+# ─── Requests that do not come from an Agent's own graph ─────────────
+
+
+def _calls_direct(model: Any, params: ModelRequestParameters, out: List[Any]) -> Agent:
+    """A root agent whose tool makes one ``pydantic_ai.direct`` model
+    request (as MCP sampling does) inside the governed run."""
+    step = {"n": 0}
+
+    def outer(messages: List[Any], info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(parts=[ToolCallPart("call_direct", {})])
+        return ModelResponse(parts=[TextPart("done")])
+
+    agent = Agent(FunctionModel(outer), name="root-agent")
+
+    @agent.tool_plain
+    async def call_direct() -> str:
+        from pydantic_ai.direct import model_request
+
+        try:
+            await model_request(
+                model, [ModelRequest(parts=[UserPromptPart("q")])], model_request_parameters=params
+            )
+        except BaseException as exc:  # noqa: BLE001 - recorded for the assertion
+            out.append(exc)
+            raise
+        return "ok"
+
+    return agent
+
+
+def test_a_direct_request_with_a_native_tool_to_an_allowed_model_is_refused() -> None:
+    _plugin()
+    reached: List[Any] = []
+    refused: List[Any] = []
+
+    def inner(messages: List[Any], info: AgentInfo) -> ModelResponse:
+        reached.append(info)
+        return ModelResponse(parts=[TextPart("inner")])
+
+    agent = _calls_direct(
+        FunctionModel(inner), ModelRequestParameters(native_tools=[WebSearchTool()]), refused
+    )
+
+    with pytest.raises(NativeToolModelRefused):
+        asyncio.run(agent.run("go"))
+
+    assert reached == [] and isinstance(refused[0], NativeToolModelRefused)
+
+
+def test_a_direct_request_to_an_unknown_model_class_is_refused() -> None:
+    _plugin()
+    raw = _RawModel()
+    refused: List[Any] = []
+    agent = _calls_direct(raw, ModelRequestParameters(), refused)
+
+    with pytest.raises(UnknownModelClassRefused):
+        asyncio.run(agent.run("go"))
+
+    assert raw.sent == []
+
+
+def test_a_direct_request_to_a_gated_model_is_decided_by_the_sdk_gate() -> None:
+    _plugin(deny="web_search")
+    provider = _Provider()
+    refused: List[Any] = []
+    agent = _calls_direct(
+        provider.model(), ModelRequestParameters(native_tools=[WebSearchTool()]), refused
+    )
+
+    with pytest.raises(HostedToolRefused):
+        asyncio.run(agent.run("go"))
+
+    assert provider.sent == []
+
+
+def test_a_direct_request_outside_any_run_is_unchanged() -> None:
+    _plugin()
+    from pydantic_ai.direct import model_request
+
+    def inner(messages: List[Any], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart("inner")])
+
+    response = asyncio.run(
+        model_request(
+            FunctionModel(inner),
+            [ModelRequest(parts=[UserPromptPart("q")])],
+            model_request_parameters=ModelRequestParameters(native_tools=[WebSearchTool()]),
+        )
+    )
+    assert response.parts[0].content == "inner"
+
+
+# ─── Model classes the gate does not see ─────────────────────────────
+
+
+def test_an_unknown_model_class_is_refused_even_for_plain_chat() -> None:
+    _plugin()
+    raw = _RawModel()
+
+    with pytest.raises(UnknownModelClassRefused):
+        asyncio.run(Agent(raw, name="root-agent").run("hello"))
+
+    assert raw.sent == []
+
+
+def test_an_allowed_model_class_runs_plain_chat() -> None:
+    _plugin(allowed_model_classes=[RAW])
+    raw = _RawModel()
+
+    result = asyncio.run(
+        Agent(raw, name="root-agent").run("hello", model_settings={"temperature": 0.2})
+    )
+
+    assert result.output == "raw ok" and len(raw.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"extra_body": {"tools": [{"type": "browser_search"}]}},
+        {"extra_headers": {"anthropic-beta": "mcp-client-2025-04-04"}},
+        {"bedrock_additional_model_requests_fields": {"tools": []}},
+        {"tool_choice": "auto"},
+    ],
+    ids=["extra_body", "extra_headers", "provider_field", "tool_choice"],
+)
+def test_an_allowed_model_class_may_not_receive_a_passthrough_setting(settings: dict) -> None:
+    _plugin(allowed_model_classes=[RAW])
+    raw = _RawModel()
+
+    with pytest.raises(NativeToolModelRefused):
+        asyncio.run(Agent(raw, name="root-agent").run("hello", model_settings=settings))
+
+    assert raw.sent == []
+
+
+def test_an_allowed_model_class_may_not_carry_a_passthrough_setting_of_its_own() -> None:
+    _plugin(allowed_model_classes=[RAW])
+    raw = _RawModel()
+    raw._settings = {"extra_body": {"tools": [{"type": "browser_search"}]}}  # type: ignore[attr-defined]
+
+    with pytest.raises(NativeToolModelRefused):
+        asyncio.run(Agent(raw, name="root-agent").run("hello"))
+
+    assert raw.sent == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["pydantic_ai.models.test:TestModel", ["no-colon"], [5], ["a:b<locals>"]],
+    ids=["a_string", "no_colon", "not_a_string", "local_class"],
+)
+def test_allowed_model_classes_must_be_class_names(value: Any) -> None:
+    with pytest.raises(ValueError):
+        WatchlightPydanticAIPlugin(apdp_url="http://localhost", allowed_model_classes=value)
+
+
+def test_allowed_model_classes_accepts_classes() -> None:
+    plugin = WatchlightPydanticAIPlugin(
+        apdp_url="http://localhost", allowed_model_classes=[_RawModel]
+    )
+    assert plugin.allowed_model_classes == [RAW]
+
+
+# ─── Clients and models replaced on the instance ─────────────────────
+
+
+def test_a_client_whose_request_is_replaced_on_the_instance_is_refused() -> None:
+    from openai import _base_client
+
+    _, apdp = _plugin(deny="web_search")
+    provider = _Provider()
+    model = provider.model()
+    client = model.client
+    client.request = types.MethodType(_base_client.AsyncAPIClient.request.__wrapped__, client)
+    agent = Agent(model, name="root-agent", capabilities=[NativeTool(WebSearchTool())])
+
+    assert not sdk_gated(model)
+    with pytest.raises(UnknownModelClassRefused):
+        asyncio.run(agent.run("find it"))
+
+    assert provider.sent == [] and _hosted_decisions(apdp) == []
+
+
+def test_a_client_whose_post_is_replaced_on_the_instance_is_not_gated() -> None:
+    provider = _Provider()
+    model = provider.model()
+    model.client.post = lambda *a, **kw: None  # type: ignore[method-assign]
+    assert not sdk_gated(model)
+
+
+def test_a_google_client_whose_api_client_is_replaced_on_the_instance_is_not_gated() -> None:
+    from google import genai
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    def model() -> Any:
+        return GoogleModel("gemini-2.5-flash", provider=GoogleProvider(client=genai.Client(api_key="test")))
+
+    assert sdk_gated(model())
+    replaced = model()
+    api = replaced.client._api_client
+    api.async_request = types.MethodType(type(api).async_request.__wrapped__, api)
+    assert not sdk_gated(replaced)
+
+
+def test_a_model_whose_request_is_replaced_on_the_instance_is_refused() -> None:
+    _plugin()
+    provider = _Provider()
+    model = provider.model()
+    calls: List[Any] = []
+
+    async def request(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        raise AssertionError("must not be called")
+
+    model.request = request  # type: ignore[method-assign]
+    agent = Agent(model, name="root-agent", capabilities=[NativeTool(WebSearchTool())])
+
+    with pytest.raises(UnknownModelClassRefused):
+        asyncio.run(agent.run("find it"))
+
+    assert calls == [] and provider.sent == []
+
+
+def test_a_replaced_model_class_request_refuses_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    _plugin()
+    provider = _Provider()
+    agent = _web_search_agent(provider)
+    original = OpenAIResponsesModel.request
+
+    async def replaced(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return await original.__wrapped__(self, *args, **kwargs)
+
+    monkeypatch.setattr(OpenAIResponsesModel, "request", replaced)
+
+    with pytest.raises(GovernanceUnavailable):
+        asyncio.run(agent.run("find it"))
+
+    assert provider.sent == []
+
+
+def test_a_model_class_defined_later_is_checked() -> None:
+    _plugin()
+
+    class _Later(_RawModel):
+        pass
+
+    later = _Later()
+    with pytest.raises(UnknownModelClassRefused):
+        asyncio.run(Agent(later, name="root-agent").run("hello"))
+    assert later.sent == []
+
+
+def test_install_refuses_a_pydantic_ai_without_the_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic_ai import _agent_graph
+
+    monkeypatch.setattr(hosted_tool_gate, "_installed", False)
+    monkeypatch.delattr(_agent_graph, "model_request")
+
+    with pytest.raises(GovernanceUnavailable, match="model_request not found"):
+        hosted_tool_gate.install()
+    assert hosted_tool_gate._installed is False
+
+
+# ─── More entry points ───────────────────────────────────────────────
+
+
+def test_iter_decides_its_requests() -> None:
+    _plugin(deny="web_search")
+    provider = _Provider()
+    agent = _web_search_agent(provider)
+
+    async def drive() -> None:
+        async with agent.iter("find it") as run:
+            [_ async for _ in run]
+
+    with pytest.raises(HostedToolRefused):
+        asyncio.run(drive())
+
+    assert provider.sent == []
+
+
+def test_run_stream_events_decides_its_requests() -> None:
+    _plugin(deny="web_search")
+    provider = _Provider()
+    agent = _web_search_agent(provider)
+
+    async def drive() -> None:
+        async with agent.run_stream_events("find it") as events:
+            [_ async for _ in events]
+
+    with pytest.raises(HostedToolRefused):
+        asyncio.run(drive())
+
+    assert provider.sent == []
+
+
+def test_gathered_nested_agents_are_each_decided_under_their_own_handle() -> None:
+    _, apdp = _plugin()
+    apdp.known_agents["child-b"] = "11111111-1111-4111-8111-cccccccccccc"
+    provider = _Provider()
+    child_a = _web_search_agent(provider, name="child-agent")
+    child_b = _web_search_agent(provider, name="child-b")
+    step = {"n": 0}
+
+    def parent_model(messages: List[Any], info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(parts=[ToolCallPart("consult", {})])
+        return ModelResponse(parts=[TextPart("done")])
+
+    parent = Agent(FunctionModel(parent_model), name="root-agent")
+
+    @parent.tool_plain
+    async def consult() -> str:
+        a, b = await asyncio.gather(child_a.run("a"), child_b.run("b"))
+        return f"{a.output} {b.output}"
+
+    asyncio.run(parent.run("go"))
+
+    assert len(provider.sent) == 2
+    assert all(run is handle for run, handle in zip(provider.runs, provider.handles))
+    assert {str(h.agent_uuid) for h in provider.runs} == {
+        CHILD_UUID,
+        "11111111-1111-4111-8111-cccccccccccc",
+    }
+    executions = {d["execution_id"] for d in _hosted_decisions(apdp)}
+    assert executions == {h.execution_id for h in provider.runs}

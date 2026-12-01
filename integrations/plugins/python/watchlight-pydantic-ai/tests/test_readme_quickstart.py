@@ -53,6 +53,7 @@ def test_the_quickstart_is_short():
     assert 5 <= len(lines) <= 10, lines
 
 
+@pytest.mark.no_test_model_allowance
 def test_the_quickstart_prints_what_the_readme_says(tmp_path, monkeypatch):
     code, shown = _quickstart_blocks()
     monkeypatch.chdir(tmp_path)  # the quickstart writes .watchlight/audit.jsonl
@@ -61,6 +62,7 @@ def test_the_quickstart_prints_what_the_readme_says(tmp_path, monkeypatch):
     assert (tmp_path / ".watchlight" / "audit.jsonl").read_text(encoding="utf-8").strip()
 
 
+@pytest.mark.no_test_model_allowance
 def test_the_quickstart_tool_is_refused_without_its_policy(tmp_path, monkeypatch):
     """The README says: with a policy that does not permit ``web_search``,
     the run raises ``PermissionError`` and the tool body does not run. The

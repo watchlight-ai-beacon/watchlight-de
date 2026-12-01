@@ -28,7 +28,7 @@ from pydantic_ai import Agent
 from watchlight_core import InProcessClient
 from watchlight_pydantic_ai import WatchlightPydanticAIPlugin, guarded_tool
 
-plugin = WatchlightPydanticAIPlugin(governance=InProcessClient([{"name": "search", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"web_search") when { principal.name == "research-agent" };'}]))  # decisions are made in-process
+plugin = WatchlightPydanticAIPlugin(governance=InProcessClient([{"name": "search", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"web_search") when { principal.name == "research-agent" };'}]), allowed_model_classes=["pydantic_ai.models.test:TestModel"])  # decisions are made in-process; the offline test model is allowed as plain chat
 agent = Agent("test", name="research-agent")  # "test" is Pydantic AI's offline test model; use your own model here
 
 @agent.tool_plain
@@ -62,13 +62,14 @@ Enforced:
 - **Run start.** `Agent.run`, `run_sync`, `run_stream`, `iter` and `run_stream_sync` are instrumented directly, and `run_stream_events` is governed through `run`, which pydantic-ai drives it with. Each call opens a governed run first: a root session for a top-level call, a sub-agent spawn for a call made inside another agent's tool. If that fails, the call raises before the model is called, and the agent's tools do not run. See [Runs that cannot be governed do not run](#runs-that-cannot-be-governed-do-not-run).
 - **Sub-agents.** A refused sub-agent does not run on its parent's run. A nested run that loses its run's context is refused; it is not opened as a root. See [Nested runs and declared roots](#nested-runs-and-declared-roots).
 - **Egress.** When a Watchlight proxy URL is configured, a run starts only if governed egress is set up. See [Governed egress](#governed-egress).
-- **Provider-hosted tools.** Every hosted tool a model request of a governed run enables (web search, code execution, file search, a remote MCP server, ...) is decided before the request is sent, on the body the provider SDK actually sends. A request that carries native tools to a model the gate cannot see is refused. See [Provider-hosted tools](#provider-hosted-tools).
+- **Provider-hosted tools.** Every hosted tool a model request of a governed run enables (web search, code execution, file search, a remote MCP server, ...) is decided before the request is sent, on the body the provider SDK actually sends. A model class whose requests the gate cannot see is refused unless you allow it, and then only as plain chat. See [Provider-hosted tools](#provider-hosted-tools).
 
 Not enforced:
 
 - A tool you do not decorate runs without a Watchlight decision.
 - Model turns are not authorized; only the provider-hosted tools a model request enables are decided.
 - A failed lineage report does not stop the run.
+- A model whose `request` method is replaced on the model instance is refused on an `Agent` run, but not when your code passes it to `pydantic_ai.direct` itself.
 - `auto_instrument=False` does not install the `Agent` instrumentation. If no other plugin in the process installed it, `Agent.run` opens no governed run, and a guarded tool called with no live governed run is refused with `GovernanceUnavailable`. If another plugin installed it, that plugin governs every `Agent` run and the guarded tools called in them; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process).
 
 ## Settings
@@ -89,6 +90,7 @@ the plugin reads. Where both exist, the argument wins.
 | `application_id` | `WATCHLIGHT_APPLICATION_ID` | Enterprise: the AI application every run belongs to. `start_run(application_id=...)` sets it for one run. See [Attributing runs to an AI application](#attributing-runs-to-an-ai-application). |
 | `nested_agent_time_budget_seconds` | | A time budget, in seconds, for the nested agents the plugin spawns. Unset: a nested agent inherits its parent's remaining time. See [Nested runs and declared roots](#nested-runs-and-declared-roots). |
 | `child_intent_category` | | The intent category declared for the nested agents the plugin spawns. |
+| `allowed_model_classes` | | Model classes, beyond `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel` and `GoogleModel`, that a governed run may call, as plain chat only: `module:qualname` names or classes. Any other class is refused in a governed run. See [Provider-hosted tools](#provider-hosted-tools). |
 | `registered_mcp_servers` | | The remote MCP servers a provider-hosted MCP tool may name: a mapping of server URL to the name policy sees. A hosted MCP server that is not listed is refused before the model request is sent. Unset: every hosted MCP server is refused. See [Provider-hosted tools](#provider-hosted-tools). |
 | `auto_instrument` | | `True` (the default) instruments the `Agent` entry points when the plugin is constructed. Only one plugin per process can do so; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process). |
 | `tenant_id` | | A tenant id stamped on the events the plugin reports. |
@@ -143,16 +145,17 @@ Branch on the error class, not on the message text.
 | `AgentQuarantinedError` | The run was quarantined; it cannot act or spawn. |
 | `CredentialNotFound` | A credential that is explicitly configured could not be loaded. |
 | `HostedToolRefused` | A provider-hosted tool on a model request was denied, needs an approval, is a remote MCP server not in `registered_mcp_servers`, or could not be decided. The request was not sent. |
-| `NativeToolModelRefused` | A model request carried Pydantic AI native tools to a model whose requests do not go through a provider SDK Watchlight wraps. The request was not sent. |
+| `NativeToolModelRefused` | A model request to a class in `allowed_model_classes` (or, outside any run while one is live, to a class the gate cannot see) carried Pydantic AI native tools or a setting that is not plain chat. The request was not sent. |
+| `UnknownModelClassRefused` | A governed run called a model class whose requests the gate cannot see and that is not in `allowed_model_classes`. The request was not sent. |
 | `ProviderApiRefused` | A provider API whose tools live server-side (stored assistants, a Responses call that continues a stored response, realtime sessions) or an API the gate does not know was called in a governed run. The request was not sent. |
 | `UnmarkedToolBindingRefused` | While a governed run is live, a provider request that binds tools was made outside any governed run's context (for example from a fresh `contextvars.Context` or a raw thread). The request was not sent. |
-| `ValueError` | An `application_id` that is not a UUID, a `nested_agent_time_budget_seconds` that is not a positive integer, a `registered_mcp_servers` that is not a mapping of URL to name, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
+| `ValueError` | An `application_id` that is not a UUID, a `nested_agent_time_budget_seconds` that is not a positive integer, a `registered_mcp_servers` that is not a mapping of URL to name, an `allowed_model_classes` entry that is not a `module:qualname` name or a class, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
 
 All of these except `PermissionError`, `AgentQuarantinedError`,
 `CredentialNotFound` and `ValueError` are `WatchlightError`s from
 `watchlight_core` (`ProviderApiRefused` and `UnmarkedToolBindingRefused` from
-`watchlight_core.provider_sdk_gate`), except `NativeToolModelRefused`, which
-is a `WatchlightError` from this package.
+`watchlight_core.provider_sdk_gate`), except `NativeToolModelRefused` and
+`UnknownModelClassRefused`, which are `WatchlightError`s from this package.
 
 ## Moving to Watchlight Beacon (Enterprise)
 
@@ -212,23 +215,50 @@ wl = WatchlightPydanticAIPlugin(
 )
 ```
 
-The model rule: native tools are allowed only on a model whose requests go
-through one of those SDKs: `OpenAIChatModel`, `OpenAIResponsesModel`,
-`AnthropicModel` or `GoogleModel`, with the SDK's own client (a client
-subclass that replaces its request method does not count), or a
-`FallbackModel`, `InstrumentedModel`, `ConcurrencyLimitedModel` or
-`WrapperModel` over such models only. A class is known only as itself: a
-subclass of one of these, a `FunctionModel` or `TestModel`, a custom model, a
-model on another provider SDK, or a durable-execution wrapper can send hosted
-tools the gate never sees, so a request of it that carries native tools is
-refused with `NativeToolModelRefused` before it is made. A request with no
-native tools is not affected by this rule, whatever the model.
+The model rule. Every model request passes through its model class's
+`request` or `request_stream` method, whoever makes it: an `Agent` run, the
+`pydantic_ai.direct` functions, MCP sampling, or a fallback or wrapper model.
+In a governed run each request is checked there, before the model is called:
+
+- `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel` and
+  `GoogleModel` pass, and the SDK gate decides what they send. Each must use
+  a client class the SDK itself exports (`AsyncOpenAI`, `AsyncAnthropic`,
+  `genai.Client`, ...) with no method replaced on the client instance (or,
+  for `google-genai`, on its API client); a model whose `request` or
+  `request_stream` is replaced on the instance does not pass either.
+- `FallbackModel`, `InstrumentedModel`, `ConcurrencyLimitedModel` and
+  `WrapperModel` pass, and each model they call is checked in turn.
+- A class listed in `allowed_model_classes` is plain chat only: a request
+  that carries native tools, or any model setting other than `max_tokens`,
+  `temperature`, `top_p`, `top_k`, `seed`, `presence_penalty`,
+  `frequency_penalty`, `logit_bias`, `stop_sequences`, `timeout`,
+  `request_timeout`, `max_retries`, `parallel_tool_calls`, `thinking`,
+  `service_tier` and `cache` (for example `extra_body`, `extra_headers`,
+  `tool_choice` or a provider-specific field), is refused with
+  `NativeToolModelRefused`. Listing a class is your statement that it has
+  no hosted capability of its own, such as a model that searches on its own.
+- Any other class is refused with `UnknownModelClassRefused`, even for
+  plain chat: a subclass of one of the classes above, `FunctionModel`,
+  `TestModel`, a custom model, a model on another provider SDK (Groq,
+  Mistral, Bedrock, Hugging Face, ...) or a durable-execution wrapper.
+
+A class is known only as itself, by its `module:qualname`:
+
+```python
+from pydantic_ai.models.groq import GroqModel
+
+wl = WatchlightPydanticAIPlugin(allowed_model_classes=[GroqModel])  # or "pydantic_ai.models.groq:GroqModel"
+```
 
 While a governed run is live in the process, a provider request that binds
 tools outside any governed run's context is refused with
-`UnmarkedToolBindingRefused`. If a Watchlight wrap (of an SDK or of Pydantic
-AI's model request) was replaced, the run is refused with
-`GovernanceUnavailable` before the model is called.
+`UnmarkedToolBindingRefused`, and a request to a class the gate cannot see
+that carries native tools or a setting that is not plain chat is refused with
+`NativeToolModelRefused`. If a Watchlight wrap (of an SDK, of a model class's
+request method, or of Pydantic AI's model request) was replaced, the run is
+refused with `GovernanceUnavailable` before the model is called. A Pydantic AI
+version whose model-request functions the plugin cannot find refuses
+construction with `GovernanceUnavailable`.
 
 ## Nested runs and declared roots
 

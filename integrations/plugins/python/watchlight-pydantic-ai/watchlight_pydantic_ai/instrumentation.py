@@ -321,13 +321,15 @@ def install_instrumentation(plugin: "WatchlightPydanticAIPlugin") -> None:
             )
             return
 
-        _instrumentation_owner = plugin
-        # The model-request check for provider-hosted tools, installed now
-        # so a wrap replaced later is found when a run opens (and the run
-        # refused). See :mod:`watchlight_pydantic_ai.hosted_tool_gate`.
+        # The model-request checks for provider-hosted tools, installed
+        # first so a wrap replaced later is found when a run opens (and the
+        # run refused), and so a Pydantic AI they cannot check raises here
+        # and nothing is installed. See
+        # :mod:`watchlight_pydantic_ai.hosted_tool_gate`.
         from . import hosted_tool_gate
 
         hosted_tool_gate.install()
+        _instrumentation_owner = plugin
         _patch_async_entry(Agent, "run", plugin)
         _patch_sync_entry(Agent, "run_sync", plugin)
         _patch_asyncgen_entry(Agent, "run_stream", plugin)

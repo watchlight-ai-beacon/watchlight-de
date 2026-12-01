@@ -87,6 +87,25 @@ closed direction. The package requires `watchlight-agent-sdk` 0.11,
 0.5.2 does not accept 0.10, so `pip` moves the two together. An environment
 that holds the SDK below 0.11 (the extras of `watchlight` do) keeps 0.5.1.
 
+**`watchlight-pydantic-ai`: a governed run calls only models it can see,
+and decides their hosted tools.** In a governed run, a model request goes
+ahead only to `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel` or
+`GoogleModel` (with the SDK's own client), whose provider-hosted tools are
+decided before the request is sent, or to a fallback or wrapper model over
+them. Any other model class, including `FunctionModel`, `TestModel`, a
+subclass of one of those four, and models on other provider SDKs (Groq,
+Mistral, Bedrock, Hugging Face, ...), is refused with
+`UnknownModelClassRefused`, even for plain chat, and so is a request made
+through `pydantic_ai.direct` or MCP sampling inside the run. List each such
+class in the new `allowed_model_classes=` argument (`module:qualname` or the
+class); a listed class is plain chat only, and a request of it that carries
+native tools or a setting such as `extra_body`, `extra_headers`,
+`tool_choice` or a provider-specific field is refused with
+`NativeToolModelRefused`. Tests that run agents on `TestModel` or
+`FunctionModel` must list them too. A remote MCP server a hosted tool names
+must be in the new `registered_mcp_servers=` argument, or the request is
+refused with `HostedToolRefused`. This only moves in the closed direction.
+
 **`watchlight-pydantic-ai`: one instrumenting plugin per process.** The plugin
 that instruments `pydantic_ai.Agent` opens every governed `Agent` run in the
 process. Constructing a second `WatchlightPydanticAIPlugin` while one is
