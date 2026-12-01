@@ -36,11 +36,18 @@ between the version you are on and the one you are moving to.
 - *Versions move together.* Every package here requires
   `watchlight-agent-sdk>=0.12.0,<0.13`. `watchlight-langgraph` 0.5.2 and
   `watchlight-deepagents` 0.1.2 require the SDK below 0.12, so `pip` moves
-  each plugin and the SDK together. The published releases of the other
-  plugins also require the SDK below 0.12: until each is released on 0.12,
-  it cannot be installed in the same environment as these releases. Install
-  it in a separate environment, or stay on `watchlight-langgraph` 0.5.2 /
-  `watchlight-deepagents` 0.1.2 there.
+  each plugin and the SDK together, and neither installs next to the new
+  releases. Use `watchlight-agent-sdk-testing` 0.1.1 for the test doubles
+  (0.1.0 requires the SDK below 0.12). The latest releases of
+  `watchlight-pydantic-ai`, `watchlight-claude-agent` and `watchlight-strands`
+  also require the SDK below 0.12. Installed next to these releases,
+  `watchlight-strands` fails to resolve; for the others `pip` does not fail
+  but falls back to an older release that states no upper bound on the SDK
+  (`watchlight-pydantic-ai` 0.3.3, `watchlight-claude-agent` 0.2.1, and
+  likewise `watchlight-langgraph` 0.4.2 if you hold langgraph below 0.5.3),
+  which was not built for SDK 0.12 and does not take part in the one-plugin
+  rule. Pin the plugin versions you mean to run, and until a
+  plugin is released on 0.12, install it in a separate environment.
 
 Every item moves only in the closed direction.
 
