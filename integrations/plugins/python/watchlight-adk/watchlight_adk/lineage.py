@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import uuid
 from collections import OrderedDict
-from typing import Any, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from watchlight_core import get_logger
 
@@ -47,6 +47,13 @@ if TYPE_CHECKING:
     from .apdp_client import ApdpClient
 
 logger = get_logger("watchlight_adk")
+
+#: Event types that end an execution.
+_TERMINAL_EVENT_TYPES = frozenset({"execution_completed", "execution_failed"})
+
+#: How many open run trees keep a publishing client of their own. Past
+#: this, the oldest is forgotten and publishes through the current client.
+_MAX_PINNED_TREES = 1024
 
 
 def _execution_id() -> str:
@@ -81,6 +88,12 @@ class LineageEmitter:
         otlp_exporter: Optional[Any] = None,
     ):
         self._apdp = apdp_client
+        # The client each open run tree publishes through, keyed by the
+        # tree's root execution id. A tree keeps the client that was
+        # current at its first capture until its root's terminal event is
+        # flushed, so replacing the client while a run is open does not
+        # move that run's events to a client that never opened it.
+        self._tree_clients: "OrderedDict[str, Any]" = OrderedDict()
         # Optional `WatchlightOtlpExporter`; when present, flush() also
         # routes the translated events through OTLP for customer-facing
         # observability. APDP emission remains the source of truth for
@@ -103,6 +116,25 @@ class LineageEmitter:
         that called ``await emitter.connect()`` before this
         module published directly to NATS."""
         pass
+
+    def _client_replaced(self, old: Any, new: Any) -> None:
+        """The plugin's client changed from ``old`` to ``new``. Follow it
+        when this emitter was publishing through ``old``; an emitter that
+        was given a client of its own keeps it. Run trees that are already
+        open keep the client they started with."""
+        if self._apdp is old:
+            self._apdp = new
+
+    def _client_for(self, tree: Optional[str]) -> Any:
+        """The client a capture of run tree ``tree`` publishes through."""
+        if not tree:
+            return self._apdp
+        client = self._tree_clients.get(tree)
+        if client is None:
+            client = self._tree_clients[tree] = self._apdp
+            while len(self._tree_clients) > _MAX_PINNED_TREES:
+                self._tree_clients.popitem(last=False)
+        return client
 
     # ── Capture API (used by the plugin's callbacks) ────────────
 
@@ -138,6 +170,8 @@ class LineageEmitter:
             "_agent_id": agent_id,
             # The run the flush groups + publishes under.
             "_run": run,
+            # The client the flush publishes this capture through.
+            "_client": self._client_for(fields.get("root_execution_id") or execution_id),
             **fields,
         }
         self._captures.append(capture)
@@ -338,7 +372,8 @@ class LineageEmitter:
         # Preserve emission order within each run group, and the order
         # in which runs first appear, for deterministic (order-stable)
         # publishing.
-        grouped: "OrderedDict[Optional[str], List[dict]]" = OrderedDict()
+        grouped: "OrderedDict[Any, List[dict]]" = OrderedDict()
+        clients: Dict[int, Any] = {}
         all_events: List[dict] = []
         for cap in captures:
             # The capture-time helpers stash the per-call execution_id +
@@ -349,6 +384,9 @@ class LineageEmitter:
             exec_id = cap.pop("_execution_id", None)
             agent_id = cap.pop("_agent_id", None)
             run = cap.pop("_run", None)
+            client = cap.pop("_client", None)
+            if client is None:
+                client = self._apdp
             envelope_extras = {
                 "session_id": cap.pop("session_id", None),
                 "tenant_id": cap.pop("tenant_id", None),
@@ -369,19 +407,26 @@ class LineageEmitter:
                 **envelope_extras,
             )
             if translated is not None:
-                grouped.setdefault(run, []).append(translated)
+                clients[id(client)] = client
+                grouped.setdefault((id(client), run), []).append(translated)
                 all_events.append(translated)
+                # A root's terminal event ends its tree: later trees start
+                # on the current client.
+                if translated.get("event_type") in _TERMINAL_EVENT_TYPES and (
+                    envelope_extras["root_execution_id"] or exec_id
+                ) == exec_id:
+                    self._tree_clients.pop(exec_id, None)
 
         if not all_events:
             return 0
 
         published = 0
-        for run, group in grouped.items():
+        for (client_id, run), group in grouped.items():
             try:
                 # Each run's events ride that run's own `sst_` credential.
                 # ``publish_events`` returns False (it does not raise) on a
                 # missing credential, a transport failure or a non-2xx.
-                ok = await self._apdp.publish_events(run, group)
+                ok = await clients[client_id].publish_events(run, group)
             except Exception as exc:  # noqa: BLE001 - best-effort lineage
                 ok = False
                 logger.warning("lineage publish raised: %s", type(exc).__name__)
