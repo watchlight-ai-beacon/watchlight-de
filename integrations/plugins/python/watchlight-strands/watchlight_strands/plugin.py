@@ -753,7 +753,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             if self._declared_intent is None:
                 raise ValueError(
                     "intent_objective and intent_category must be given together: a "
-                    "non-empty objective and a category wl-apdp accepts (see "
+                    "non-empty objective and a category the server accepts (see "
                     "watchlight_core.INTENT_CATEGORIES, or custom:NAME)"
                 )
         if agent_slug is None:
@@ -778,7 +778,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             or normalize_intent_category(child_intent_category) is None
         ):
             raise ValueError(
-                "child_intent_category must be a category wl-apdp accepts (see "
+                "child_intent_category must be a category the server accepts (see "
                 "watchlight_core.INTENT_CATEGORIES, or custom:NAME)"
             )
         # The intent category a spawned child declares; wl-apdp refuses one
@@ -872,7 +872,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         for intent in scope.get("allowed_intents") or ():
             if not isinstance(intent, str) or normalize_intent_category(intent) is None:
                 raise ValueError(
-                    f"allowed_intents entry {intent!r} is not a category wl-apdp accepts "
+                    f"allowed_intents entry {intent!r} is not a category the server accepts "
                     "(see watchlight_core.INTENT_CATEGORIES, or custom:NAME)"
                 )
         return {k: (list(v) if isinstance(v, tuple) else v) for k, v in scope.items()}
@@ -912,7 +912,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that it is "
+                "The server did not accept the session create. Check that it is "
                 "reachable and configured."
             )
         session_id = session.session_id
@@ -924,7 +924,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             if self.connect_proxy_url:
                 if egress is None:
                     raise GovernanceUnavailable(
-                        "A wl-proxy URL is configured but WL-APDP issued no proxy "
+                        "A Watchlight proxy URL is configured but the server issued no proxy "
                         "token for this session; refusing to run with direct egress."
                     )
                 from watchlight_core import SidecarRunActive, install_sidecar
