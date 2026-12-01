@@ -314,8 +314,18 @@ Spawn a sub-agent by its label, the name your framework already gives it (a
 deepagents or Claude `subagent_type`, an ADK `agent.name`, a Strands node id):
 
 ```python
-child = await handle.spawn_subagent(child_label="research-agent", allowed_tools=["search"])
+from watchlight_core import ChildIntent
+
+child = await handle.spawn_subagent(
+    child_label="research-agent",
+    child_intent=ChildIntent("research", "collect the filings"),
+    allowed_tools=["search"],
+)
 ```
+
+`child_intent` is required: the child's own intent category, within the
+parent's intent bounds, and the objective the parent gives it. A call without
+it raises `TypeError`.
 
 The child is always attenuated to a strict subset of its parent's scope, under
 the usual rules: a time budget above what the parent has left is refused, and
@@ -329,8 +339,8 @@ Developer Edition the equivalent is `InProcessClient(subagent_agents={"critic":
 
 Naming the agent is still supported as an optional override:
 `open_root_session(backend, agent_slug="research-agent")`,
-`create_session(agent_id=...)`, and `spawn_subagent(child_agent_id=...)` work as
-before. When the credential is bound to an agent, Watchlight refuses a name
+`create_session(agent_id=...)`, and `spawn_subagent(child_agent_id=...,
+child_intent=...)` still take a name. When the credential is bound to an agent, Watchlight refuses a name
 that does not match it. The connector backend (`SidecarBackend`) still needs the
 agent to be named.
 

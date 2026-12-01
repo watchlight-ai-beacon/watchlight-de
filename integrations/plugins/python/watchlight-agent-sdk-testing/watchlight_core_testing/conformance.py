@@ -675,7 +675,7 @@ HOSTED_TOOL_PLUGINS_PENDING: Tuple[str, ...] = (
 )
 
 #: The last core version that may ship with a non-empty pending set.
-HOSTED_TOOL_PENDING_CORE_VERSION = "0.10.2"
+HOSTED_TOOL_PENDING_CORE_VERSION = "0.11.0"
 
 
 def _distribution_name(module_name: Optional[str]) -> Optional[str]:

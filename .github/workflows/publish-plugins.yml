@@ -9,8 +9,10 @@
 # ─── FAIL-CLOSED CHECKS (in this order, before anything is uploaded) ───
 #   1. ci/check_published_deps.py: every Watchlight package the selected one
 #      requires is already on PyPI at its stated floor. Publish order:
-#      watchlight-agent-sdk, then watchlight-agent-sdk-testing, then
-#      watchlight-claude-agent.
+#      watchlight-agent-sdk first, then the packages that require it, in
+#      this order: watchlight-langgraph, watchlight-agent-sdk-testing,
+#      watchlight-deepagents. watchlight-claude-agent follows when its own
+#      release is reviewed.
 #   2. ci/check_dist.py --build --out dist: the wheel and the sdist are built
 #      offline from the package's tracked files, with the build tools from the
 #      hash-pinned ci/dist.txt, and scanned (allowlisted contents, no internal
@@ -42,6 +44,8 @@ on:
           - watchlight-agent-sdk
           - watchlight-agent-sdk-testing
           - watchlight-claude-agent
+          - watchlight-langgraph
+          - watchlight-deepagents
       dry_run:
         description: "Build + check dists but SKIP the upload"
         type: boolean
@@ -75,6 +79,8 @@ jobs:
             watchlight-agent-sdk) dir=watchlight-core ;;
             watchlight-agent-sdk-testing) dir=watchlight-agent-sdk-testing ;;
             watchlight-claude-agent) dir=watchlight-claude-agent ;;
+            watchlight-langgraph) dir=watchlight-langgraph ;;
+            watchlight-deepagents) dir=watchlight-deepagents ;;
             *) echo "::error::$PACKAGE is not a reviewed package"; exit 1 ;;
           esac
           echo "dir=$dir" >>"$GITHUB_OUTPUT"

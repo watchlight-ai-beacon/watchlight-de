@@ -19,7 +19,8 @@ pip install watchlight-langgraph "watchlight-engine>=0.2.5,<0.3"
 `watchlight-engine` is the compiled Developer Edition engine that
 `InProcessClient` uses. The plugin needs Python 3.10 or later, `langgraph`
 1.0.10 or later and `langchain-core` 1.3.3 or later (earlier releases of both
-carry known advisories). CI tests it on Python 3.12 and 3.13.
+carry known advisories), and `watchlight-agent-sdk` 0.11, which
+`pip` installs with it. CI tests it on Python 3.12 and 3.13.
 
 ## Quickstart
 
@@ -52,7 +53,11 @@ events to `.watchlight/audit.jsonl` in the current directory; the completion
 event carries the counts of actions taken and denied.
 
 Inside the `async with` block, run your graph as usual: every tool its
-`ToolNode` runs is decided for this run.
+`ToolNode` runs is decided for this run. The plugin asks for the action
+`execute` on the tool's name; with `InProcessClient` that is
+`Action::"execute"` on `Resource::"<tool name>"`. The policy above permits
+only `read`, so it denies every tool: add a `permit` for `Action::"execute"`
+for the tools the agent may run.
 
 ## What is and is not enforced
 
@@ -67,7 +72,7 @@ Enforced:
 
 - `handle.authorize_action(...)` and `handle.authorize_action_detailed(...)` ask for a decision before an action. `authorize_action` returns `True` only for an Allow. A Deny returns `False` (or a Deny result). When no decision can be made, the call returns `False` or raises, so the action does not run as long as your code honours the answer and does not catch and ignore the exception.
 - `governed_tool_call(handle, tool_name, ...)` (in `watchlight_langgraph.governance`) wraps a tool implementation: it runs the tool only on Allow, raises `ToolDenied` on Deny, and pauses the graph with LangGraph `interrupt` when a human approval is needed.
-- `handle.submit_plan(...)` and `handle.preflight_step(...)` validate a plan or a step and return Allow, Modify or Deny. Your code must act on the result.
+- `handle.submit_plan(...)` and `handle.preflight_step(...)` validate a plan or a step and return Allow, Modify or Deny. Your code must act on the result. With the Developer Edition engine (`InProcessClient`), `submit_plan` raises `NotImplementedError`: validate each step with `preflight_step`, or authorize each action.
 - `handle.spawn_subagent(..., child_intent=ChildIntent(category, objective))` asks the backend for an attenuated child run. The child intent is required and must derive from the parent run's intent and goal. A refused spawn raises, and the child gets its own credential and scope, granted exactly the declared intent category.
 - `plugin.start_run(...)` refuses to start (raises `AgentNotRegistered` or `GovernanceUnavailable`) when the agent is not registered, the backend does not accept the session, or a Watchlight proxy URL is configured but governed egress cannot be set up. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its sidecar is stopped and `HTTPS_PROXY` stays on the stopped port, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
 - Every tool that LangGraph's `ToolNode` runs while a governed run is open is authorized before it runs, with no change to your graph. This covers `create_agent`, `create_react_agent` and graphs you build yourself with `ToolNode`. A run is open from the moment `start_run` (or `spawn_subagent`) returns it until it completes or is terminated. The call is decided for the run acting where the graph runs: the sub-agent that `spawn_subagent` bound there, its parent again once that sub-agent has completed, or else the run that `start_run` returned. An allowed tool runs, a denied tool raises `ToolDenied` and its body never runs, a tool that needs a human approval pauses the graph through `interrupt`, and a tool whose decision cannot be made is refused. Decisions need the run entered with `async with handle:`. A graph that runs after a bare `start_run` is refused with an error that says so. If the installed LangGraph does not have the `ToolNode` methods the plugin wraps, `start_run` refuses the run.
@@ -155,6 +160,7 @@ Inside `async with await plugin.start_run(...)`, the run's context is marked. Ev
 - **Remote MCP servers.** Pass `registered_mcp_servers={"<server URL>": "<name>"}` to `WatchlightLangGraphPlugin(...)`. A request that enables a server not in that map is refused before any decision.
 - **Synchronous calls.** `model.invoke(...)` from a worker thread, the way LangGraph runs a sync node, is decided on the run's event loop while the thread waits. A synchronous call that enables a hosted tool on the run's own event-loop thread is refused, because waiting there would deadlock. Use `ainvoke` in async code.
 - **Calls outside the run's context.** While a governed run is live in the process, a request that binds any tool but does not carry a run's context is refused with `UnmarkedToolBindingRefused`. Such a call might come from a raw thread that did not copy the context, or from code outside `async with`. A task that outlives its run is refused the same way. The refusal is logged at WARNING with the reason `unmarked_tool_binding`, and it does not end the live run. A call with no tools passes. With no governed run live, nothing changes, so run unrelated LangChain agents in a separate process.
+- **Conformance.** Running the conformance suite against this plugin (`watchlight-conformance watchlight_langgraph`) needs the `openai` package installed: the hosted-tool check sends its probe through that SDK and fails without it.
 - **Not covered.** A hosted capability that an allowed class turns on by itself, without binding a tool, is not seen; that is why the allow-list is your statement that the class has none. Governed egress covers its traffic. A direct call of a model's `_generate`, or of a provider client from a tool, reports no LangChain callback, so the class check does not run for it; the SDK gate still decides its request when it goes through a supported SDK.
 
 The provider SDK gate supports `anthropic` from 0.69, `openai` from 1.109 and `google-genai` from 1.53.
