@@ -204,6 +204,8 @@ def lambda_handler(event, context):
 
 With no `apdp_api_key=`, the plugin loads the default Watchlight credential (`Credential.from_default()`): AWS Secrets Manager when `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` is set, then `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, then the credential file (`WATCHLIGHT_CREDENTIAL_FILE`, else `/etc/watchlight/plugin.cred`). A credential that is present but cannot be loaded (a malformed token, or a corrupt or unreadable credential file, including one at the default path) raises `CredentialNotFound` when the plugin is built, before any request; it never falls back to no credential. Only when no credential source exists at all does the plugin send no credential, and the server refuses the run. Never put a key in source.
 
+Several decorated handlers can run in one process. Handlers given the same `apdp_url`, `tenant_id` and `apdp_api_key` share one plugin and its HTTP client; a handler given a different value for any of the three has its own plugin and sends its own credential. What a plugin reads from the environment (the default credential, `WATCHLIGHT_PROXY_URL`, `WATCHLIGHT_APPLICATION_ID`) is read once, when that plugin is first built.
+
 Orchestrator side (governs the run that calls `invoke_agent`, and lets you publish the agent trace as Watchlight lineage). For local development, the zero-infrastructure **Developer Edition** runs the compiled engine in-process (requires the `watchlight-engine` package, `pip install watchlight-bedrock "watchlight-engine>=0.2.5,<0.3"`):
 
 ```python
