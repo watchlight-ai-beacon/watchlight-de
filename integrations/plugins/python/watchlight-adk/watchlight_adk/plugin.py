@@ -2093,8 +2093,8 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         # clears the greenfield-Custodial gate. Absent declaration →
         # no field is sent and the server treats the call as
         # ``provenance: "absent"`` (gate forbids in greenfield).
-        # The server's intent is typed (objective AND category); an
-        # objective-only intent is answered 422, so it is never sent.
+        # An intent is typed (objective AND category): the server requires
+        # both, so an objective-only intent is never sent.
         intent_payload: Optional[dict] = wire_intent(
             None, self._intent_objective, self._intent_category, self._intent_justification
         )

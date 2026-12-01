@@ -532,9 +532,9 @@ async def test_default_mode_is_brownfield_no_injection(monkeypatch):
 async def test_a_declare_without_a_category_is_rejected_and_no_intent_is_sent(
     greenfield_plugin,
 ):
-    """The server answers a category-less intent with 422, so a declaration
-    without a category is refused and the next authorize carries NO
-    intent (never an objective-only one)."""
+    """The server requires an intent to carry both an objective and a
+    category, so a declaration without a category is refused and the next
+    authorize carries NO intent (never an objective-only one)."""
     agent = _stub_adk_agent()
     ctx = _stub_callback_ctx()
     await greenfield_plugin.before_agent_callback(agent=agent, callback_context=ctx)
