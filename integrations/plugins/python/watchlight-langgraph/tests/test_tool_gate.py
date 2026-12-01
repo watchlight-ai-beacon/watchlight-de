@@ -351,6 +351,57 @@ async def test_an_agent_built_inside_a_tool_is_refused() -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_a_refused_model_call_records_the_refusal_and_no_http_request() -> None:
+    """The refused model was never called, so there is no request to record:
+    the event names the model and carries the refusal (status 403 and the
+    Deny decision). A model call that ran carries no status."""
+    from watchlight_core_testing import assert_canonical_event
+
+    @tool
+    def research(q: str) -> str:
+        """Run an inner agent."""
+        inner = create_react_agent(_model("send_email"), [send_email])
+        inner.invoke({"messages": [HumanMessage(q)]})
+        return "researched"
+
+    decisions = _Apdp()
+    model = ScriptedChat(
+        answers=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "research", "args": {"q": "x"}, "id": "call_r"}],
+            ),
+            AIMessage(content="done"),
+        ]
+    )
+    app = _react(model, [research])
+    async with await _plugin(decisions).start_run(agent_slug="research-analyst"):
+        await _refused_in_the_graph(app, UngovernedModelCall)
+
+    model_events = [
+        e for e in decisions.published_events if e["event_type"] == "api_request_observed"
+    ]
+    refused = [e for e in model_events if (e.get("metadata") or {}).get("backstop")]
+    assert len(refused) == 1
+    for event in model_events:
+        assert event["payload"]["method"] == ""
+        assert event["payload"]["path"] == ""
+        assert_canonical_event(event, expected_uri_prefix="langgraph://")
+        if event not in refused:
+            assert "response_status" not in event["payload"]
+    (event,) = refused
+    assert event["metadata"]["decision"] == "Deny"
+    assert event["metadata"]["backstop"] is True
+    assert event["payload"]["response_status"] == 403
+    identifier = event["payload"]["resource"]["identifier"]
+    assert event["payload"]["resource"] == {
+        "resource_type": "model",
+        "identifier": identifier,
+        "endpoint": f"langgraph://model/{identifier}",
+    }
+
+
 def test_a_model_that_binds_tools_is_refused_off_the_runs_context_and_allowed_without_tools() -> (
     None
 ):

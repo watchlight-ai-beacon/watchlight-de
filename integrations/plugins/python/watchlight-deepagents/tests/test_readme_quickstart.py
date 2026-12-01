@@ -11,6 +11,7 @@ required."""
 from __future__ import annotations
 
 import ast
+import json
 import pathlib
 import re
 
@@ -95,4 +96,20 @@ async def test_the_readme_quickstart_decides_as_the_readme_says(tmp_path, monkey
     }
     assert results["search_web"].status == "success"
     assert results["send_email"].status == "error"
-    assert (tmp_path / ".watchlight" / "audit.jsonl").read_text(encoding="utf-8").strip()
+    audit = (tmp_path / ".watchlight" / "audit.jsonl").read_text(encoding="utf-8")
+    events = [json.loads(line) for line in audit.splitlines() if line.strip()]
+    # One event per model call (the scripted model takes two turns). The
+    # scripted model makes no HTTP request, so none is recorded.
+    model_calls = [e for e in events if e["event_type"] == "api_request_observed"]
+    assert len(model_calls) == 2
+    for event in model_calls:
+        assert event["payload"]["resource"]["resource_type"] == "model"
+        assert event["payload"]["method"] == ""
+        assert event["payload"]["path"] == ""
+        assert "response_status" not in event["payload"]
+    decisions = {
+        e["payload"]["tool"]["identifier"]: e["payload"]["decision"]
+        for e in events
+        if e["event_type"] == "tool_call_observed"
+    }
+    assert decisions == {"search_web": "Allow", "send_email": "Deny"}
