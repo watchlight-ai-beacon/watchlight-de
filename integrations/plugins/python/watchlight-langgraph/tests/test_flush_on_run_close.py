@@ -361,6 +361,10 @@ async def test_a_cancel_during_the_close_flush_still_closes_the_run(
 async def test_events_held_when_the_session_is_already_closed_are_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # A run closed normally, then an event captured late: it is not sent
+    # (nor by a later flush()) and is logged at WARNING. (A run that a
+    # decision ended logs these at INFO; see
+    # test_events_at_run_ending_decision.py.)
     backend = _Backend()
     async with await _plugin(backend).start_run(agent_slug="research-analyst") as handle:
         handler = handle.callback_handler(async_handler=True)
@@ -371,7 +375,9 @@ async def test_events_held_when_the_session_is_already_closed_are_logged(
         await handle.complete()
 
     assert len(backend.published_events) == published, "nothing is sent after the close"
+    assert handler.buffered_count() == 0
     assert any(
         "while 1 callback event(s) were still held" in r.getMessage()
+        and r.levelno == logging.WARNING
         for r in caplog.records
     ), [r.getMessage() for r in caplog.records]

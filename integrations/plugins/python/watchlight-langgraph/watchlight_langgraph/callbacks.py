@@ -410,6 +410,23 @@ def _summarize(value: Any) -> Optional[str]:
     return rendered or None
 
 
+def take_translated_events(handler: Any) -> List[Dict[str, Any]]:
+    """Drain ``handler``'s buffer and return its events translated to
+    canonical event dicts. Synchronous: the SDK calls it (through the run
+    handle) when a decision ends the run, before anything awaits."""
+    raw = handler._buffer.drain()  # noqa: SLF001 - the handler's own buffer
+    if not raw:
+        return []
+    return translate_langgraph_events(
+        events=raw,
+        execution_id=handler._execution_id,  # noqa: SLF001
+        agent_id=handler._agent_id,  # noqa: SLF001
+        session_id=handler._session_id,  # noqa: SLF001
+        tenant_id=handler._tenant_id,  # noqa: SLF001
+        parent_execution_id=handler._parent_execution_id,  # noqa: SLF001
+    )
+
+
 async def _flush_handler(handler: Any, flavour: str) -> int:
     """The body of both handlers' ``flush()``: drain, translate, publish.
 
@@ -418,17 +435,7 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
     number of events lost, and returns ``0``. A cancelled publish logs
     the same way and re-raises.
     """
-    raw = handler._buffer.drain()  # noqa: SLF001 - the handler's own buffer
-    if not raw:
-        return 0
-    events = translate_langgraph_events(
-        events=raw,
-        execution_id=handler._execution_id,  # noqa: SLF001
-        agent_id=handler._agent_id,  # noqa: SLF001
-        session_id=handler._session_id,  # noqa: SLF001
-        tenant_id=handler._tenant_id,  # noqa: SLF001
-        parent_execution_id=handler._parent_execution_id,  # noqa: SLF001
-    )
+    events = take_translated_events(handler)
     if not events:
         return 0
     # Execution-lineage integrity. Name the owning run, so the backend
