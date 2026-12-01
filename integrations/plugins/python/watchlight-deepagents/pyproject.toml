@@ -46,16 +46,16 @@ classifiers = [
 # the hook surface so drift breaks loudly in CI rather than silently
 # disabling governance. ``langchain`` / ``langchain-core`` / ``langgraph``
 # come transitively via ``deepagents``.
-# ``watchlight-agent-sdk`` 0.10.2: the tool-start check, root admission and
-# the declared-root errors this plugin imports are not in 0.10.1, so the
+# ``watchlight-agent-sdk`` 0.11.0: the tool-start check, root admission and
+# the declared-root errors this plugin imports are not in 0.10.x, so the
 # plugin does not import against it.
 dependencies = [
-    "watchlight-agent-sdk>=0.10.2,<0.11",
+    "watchlight-agent-sdk>=0.11.0,<0.12",
     "deepagents>=0.7,<0.8",
 ]
 
 [project.optional-dependencies]
-otlp = ["watchlight-agent-sdk[otlp]>=0.10.2,<0.11"]
+otlp = ["watchlight-agent-sdk[otlp]>=0.11.0,<0.12"]
 dev = ["pytest>=7", "pytest-asyncio>=0.21", "mypy>=1.8"]
 
 [project.urls]
