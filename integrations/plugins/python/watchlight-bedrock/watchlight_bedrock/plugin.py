@@ -38,8 +38,11 @@ response builder.
 
 import asyncio
 import functools
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -1023,7 +1026,28 @@ def watchlight_bedrock_action(
     return decorator
 
 
-_PLUGIN_CACHE: Dict[str, WatchlightBedrockPlugin] = {}
+#: One entry per distinct ``(apdp_url, tenant_id, credential)`` a decorated
+#: handler in this process is configured with.
+_PLUGIN_CACHE: Dict[Tuple[str, Optional[str], str], WatchlightBedrockPlugin] = {}
+
+#: Keys the fingerprint of an explicit ``apdp_api_key``. Random per process,
+#: so a fingerprint means nothing outside it.
+_PLUGIN_CACHE_SALT = secrets.token_bytes(32)
+
+#: The fingerprint of a handler that passes no ``apdp_api_key`` (the plugin
+#: then loads the default Watchlight credential). Never equal to the
+#: fingerprint of an explicit key, which is 64 hex digits.
+_DEFAULT_CREDENTIAL_FINGERPRINT = "default"
+
+
+def _credential_fingerprint(apdp_api_key: Optional[str]) -> str:
+    """What stands for the credential in a cache key: a keyed hash of an
+    explicit key, never the key itself."""
+    if apdp_api_key is None:
+        return _DEFAULT_CREDENTIAL_FINGERPRINT
+    return hmac.new(
+        _PLUGIN_CACHE_SALT, apdp_api_key.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 def _get_cached_plugin(
@@ -1031,11 +1055,12 @@ def _get_cached_plugin(
 ) -> WatchlightBedrockPlugin:
     """Reuse a plugin instance across Lambda warm starts.
 
-    Cache key includes ``apdp_url + tenant_id`` so a misconfigured
-    Lambda flipping between two servers doesn't accidentally
-    serve cached sessions to the wrong one.
+    The cache key is every argument the plugin is built from: the server
+    URL, the tenant id as given, and a fingerprint of the credential.
+    Two handlers share a plugin only when all three are the same, so each
+    handler's requests carry the credential that handler was given.
     """
-    key = f"{apdp_url}|{tenant_id or ''}"
+    key = (apdp_url, tenant_id, _credential_fingerprint(apdp_api_key))
     if key not in _PLUGIN_CACHE:
         _PLUGIN_CACHE[key] = WatchlightBedrockPlugin(
             apdp_url=apdp_url,
