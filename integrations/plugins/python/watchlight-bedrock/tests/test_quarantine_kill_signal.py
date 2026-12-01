@@ -6,13 +6,13 @@ The Bedrock plugin has TWO authorize paths:
    :class:`watchlight_core.BaseRunHandle` subclass, so the
    kill-signal fires automatically via the SDK's
    ``_fire_kill_signal`` hook on quarantine transition. We test
-   it the same way we test LangGraph (mock APDP, mock registry,
+   it the same way we test LangGraph (mock client, mock registry,
    assert cancel call).
 
-2. **Lambda action-group side** — bypasses BaseRunHandle and calls
-   ``plugin.apdp.authorize`` directly. The decorator wires
+2. **Lambda action-group side** — does not go through BaseRunHandle;
+   it authorizes on the plugin's client directly. The decorator wires
    ``_fire_kill_signal_best_effort`` explicitly so the kill signal
-   still fires when the Lambda's wl-apdp call returns Quarantine.
+   still fires when the Lambda's decision is Quarantine.
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ async def test_orchestrator_quarantine_fires_kill_signal() -> None:
 @pytest.mark.asyncio
 async def test_orchestrator_short_circuit_re_fires_kill_signal() -> None:
     """Subsequent authorize calls on a quarantined Bedrock orchestrator
-    handle must re-fire the kill signal AND not round-trip to wl-apdp.
+    handle must re-fire the kill signal AND send no authorization request.
     """
     plugin = WatchlightBedrockPlugin(apdp_url="http://localhost:8081")
     plugin.apdp = MockApdpClient()
@@ -107,13 +107,13 @@ async def test_orchestrator_short_circuit_re_fires_kill_signal() -> None:
 
 
 def test_lambda_decorator_path_fires_kill_signal_best_effort() -> None:
-    """The Lambda action-group decorator calls ``apdp.authorize``
-    directly (no BaseRunHandle in the loop). The wiring in
+    """The Lambda action-group decorator authorizes on the plugin's
+    client directly (no BaseRunHandle in the loop). The wiring in
     ``_fire_kill_signal_best_effort`` must fire the registry when
-    wl-apdp returns Quarantine.
+    the decision is Quarantine.
 
     The helper is sync (Lambda handlers run in a sync entry point and
-    use ``asyncio.run`` to bridge into the async APDP client) so this
+    use ``asyncio.run`` to bridge into the async client) so this
     test is also sync — mirrors the real Lambda code path.
     """
     from watchlight_bedrock.plugin import _fire_kill_signal_best_effort
@@ -122,7 +122,7 @@ def test_lambda_decorator_path_fires_kill_signal_best_effort() -> None:
     registry = _CountingRegistry()
     plugin.kill_signal_registry = registry
 
-    # Direct invocation — what the decorator does when wl-apdp says
+    # Direct invocation — what the decorator does when the decision is
     # Quarantine. The Lambda runs in its own ``asyncio.run`` scope, so
     # the helper's ``_run(registry.cancel(...))`` is safe here.
     _fire_kill_signal_best_effort(plugin)

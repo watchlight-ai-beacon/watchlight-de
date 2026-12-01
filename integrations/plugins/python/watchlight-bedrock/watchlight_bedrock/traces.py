@@ -17,13 +17,11 @@ Bedrock trace sub-type      Canonical Watchlight event
 ``failureTrace``                       → ``ExecutionFailed``
 ==========================  =================================================
 
-Spawn attestation is SERVER-emitted only: wl-apdp's ``spawn_handler``
-mints the authoritative ``agent_spawn_observed`` for spawns routed
-through the governed ``spawn_subagent`` chokepoint, and a
-plugin-emitted ``agent_spawn_observed`` is REJECTED at ``/v1/events``
-ingest. Bedrock collaborator invocations are native to Bedrock's
-multi-agent orchestration and are NOT routed through ``spawn_subagent``,
-so this translator DROPS them rather than emitting a rejected event.
+The record of a spawn is written by the server, for spawns made
+through ``spawn_subagent``; a plugin does not publish one. Bedrock
+collaborator invocations are native to Bedrock's multi-agent
+orchestration and are NOT made through ``spawn_subagent``, so this
+translator emits no event for them.
 
 Bedrock's planning is internal — the agent's plan is opaque to us
 even with full trace coverage. This translator therefore produces
@@ -67,9 +65,7 @@ logger = get_logger(__name__)
 
 # ─── Canonical event schema constants ─────────────────────────────────
 #
-# These string values are the wire format expected by ``wl-apdp``'s
-# ``/v1/events`` endpoint and by every downstream consumer
-# (``wl-execution-graph``, SIEM exporters, drift detection). The
+# These string values are the wire format of the event schema. The
 # discriminator is lowercase snake_case.
 
 _EVENT_TYPE_TOOL_CALL = "tool_call_observed"
@@ -79,14 +75,10 @@ _EVENT_TYPE_EXECUTION_FAILED = "execution_failed"
 # agent has decided to act. Bedrock's rationale-then-invocationInput
 # sequence makes the plan signal incremental (one per action), not
 # upfront — preProcessingTrace's parsedResponse is free-form text and
-# unsafe to parse as a structured plan list. The wl-execution-graph
-# correlator unions plan events per execution to form the allowed-tools
-# set.
+# unsafe to parse as a structured plan list.
 _EVENT_TYPE_PLAN = "plan_observed"
 
-# Resource and action refs — short, grep-friendly. Match the format
-# emitted by ``wl-proxy`` so downstream consumers don't need
-# per-source quirks.
+# Resource and action refs — short, grep-friendly.
 
 _RESOURCE_PREFIX_BEDROCK_TOOL = "bedrock://tool/"
 _RESOURCE_PREFIX_BEDROCK_KB = "bedrock://knowledge-base/"
@@ -136,8 +128,8 @@ def translate_bedrock_trace(
             # A single Bedrock chunk can yield multiple canonical
             # events — an orchestration chunk with both
             # a rationale and an invocationInput produces a
-            # plan_observed followed by a tool_call_observed so the
-            # plan-vs-act correlator sees them in order.
+            # plan_observed followed by a tool_call_observed, in that
+            # order.
             evs = _translate_chunk(
                 chunk=chunk,
                 execution_id=execution_id,
@@ -248,11 +240,7 @@ def _translate_chunk(
         )
 
     # preProcessingTrace, postProcessingTrace, guardrailTrace,
-    # customOrchestrationTrace: not emitted as discrete events in
-    # v1. They land in the audit chain via the per-call trace dump
-    # already captured by wl-apdp; promoting them to explicit
-    # events is a follow-up that requires adding new canonical
-    # event-type variants.
+    # customOrchestrationTrace: not emitted as events.
     return []
 
 
@@ -272,13 +260,11 @@ def _translate_orchestration_trace(
     decided to call something) and ``observation`` (the call
     returned). For v1 we emit on ``invocationInput`` so the event
     timestamps the *decision* to invoke; the return-value
-    observation is captured in the trace audit but not promoted to
-    an explicit event yet.
+    observation is not emitted as an event.
 
     When the chunk's invocation produces a tool/KB call
     (i.e., names a tool), emit a ``plan_observed`` event first so
-    the wl-execution-graph correlator sees the plan signal in
-    order. Collaborator-spawn invocations don't get a plan event —
+    the plan signal comes before the call. Collaborator-spawn invocations don't get a plan event —
     spawning a sub-agent is a different control signal from calling
     a tool.
     """
@@ -348,15 +334,11 @@ def _translate_orchestration_trace(
         )
         return events
 
-    # agentCollaboratorInvocationInput → dropped. Spawn attestation is
-    # SERVER-emitted only: wl-apdp's ``spawn_handler`` mints the
-    # authoritative ``agent_spawn_observed`` for spawns routed through
-    # the governed ``spawn_subagent`` chokepoint. A plugin-emitted
-    # ``agent_spawn_observed`` is REJECTED at ``/v1/events`` ingest
-    # (``lineage_event_class_not_permitted``). Bedrock collaborator
-    # invocations are native to Bedrock's multi-agent orchestration and do
-    # NOT route through ``spawn_subagent``, so this observational signal
-    # is dropped rather than emitted as a rejected event.
+    # agentCollaboratorInvocationInput → no event. The record of a
+    # spawn is written by the server, for spawns made through
+    # ``spawn_subagent``; a plugin does not publish one. Bedrock
+    # collaborator invocations are native to Bedrock's multi-agent
+    # orchestration and do NOT go through ``spawn_subagent``.
     if "agentCollaboratorInvocationInput" in invocation:
         return []
 
@@ -370,8 +352,8 @@ def _translate_orchestration_trace(
 def _extract_rationale(orchestration: Dict[str, Any]) -> Optional[str]:
     """Pull the agent's reasoning text from an orchestration chunk.
 
-    Bedrock places it at ``rationale.text``. Operator-legibility
-    only; the correlator never matches on it.
+    Bedrock places it at ``rationale.text``. It is there for the
+    operator to read.
     """
     rat = orchestration.get("rationale")
     if isinstance(rat, dict):
@@ -470,8 +452,8 @@ def _translate_action_group_invocation(
         # Canonical ``ResourceRef`` — typed ``resource_type`` +
         # ``identifier``, with the framework-namespaced URI on
         # ``endpoint``. A flattened ``{"resource": "<uri>"}`` is not a
-        # ``ResourceRef`` and is rejected at ``POST /v1/events``, which
-        # takes the whole batch down with it.
+        # ``ResourceRef``: it does not match the event schema, and the
+        # server rejects an event that does not match it.
         "tool": {
             "resource_type": "tool",
             "identifier": f"{action_group}{api_path}",
@@ -483,8 +465,7 @@ def _translate_action_group_invocation(
         # side decorator emits the authorization decision
         # separately.
     }
-    # Sorted, comma-joined argument KEYS (never values) — the behavioural
-    # feature wl-drift's arg-shape scorer consumes. Bedrock exposes the
+    # Sorted, comma-joined argument KEYS (never values). Bedrock exposes the
     # call's arguments as a list of {name, type, value} parameter dicts;
     # project the NAMES into a mapping so the shared helper (which is
     # Mapping-only) can bound + sort them. Values are dropped.
@@ -592,8 +573,7 @@ def _translate_failure_trace(
         payload={
             "error": error_excerpt,
             # ``ExecutionFailedPayload`` models the error CATEGORY as
-            # ``error_type``; ``error_code`` is not a field on the server
-            # struct, so serde dropped it silently.
+            # ``error_type``; it has no ``error_code`` field.
             "error_type": failure.get("failureCode"),
         },
         metadata={
@@ -614,12 +594,11 @@ def _build_event(
     payload: Dict[str, Any],
     metadata: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Construct one ExecutionEvent dict matching the canonical
-    flat-envelope JSON shape expected by wl-apdp's ``/v1/events``.
+    """Construct one ExecutionEvent dict in the canonical
+    flat-envelope JSON shape of the event schema.
 
     Critical: this is the wire contract. Field names + nesting MUST
-    match the ``ExecutionEvent`` wire shape expected by
-    ``wl-apdp``'s ``/v1/events`` endpoint exactly. If the schema
+    match the ``ExecutionEvent`` schema exactly. If the schema
     evolves, this function evolves with it.
     """
     envelope = {
@@ -638,11 +617,9 @@ def _build_event(
     # Lineage linkage — when the caller threads the workflow root
     # through ``publish_trace(root_execution_id=...)``,
     # every event emitted from a Bedrock invocation carries the root
-    # of the orchestrator's tree. This is what lets
-    # ``wl-execution-graph`` stitch root → Bedrock-agent →
-    # collaborator-sub-agent into one lineage view. Optional: a
-    # standalone Bedrock invocation IS its own root, and the
-    # normalizer back-fills the field.
+    # of the orchestrator's tree, so root → Bedrock-agent →
+    # collaborator-sub-agent read as one lineage tree. Optional: a
+    # standalone Bedrock invocation IS its own root.
     if root_execution_id is not None:
         envelope["root_execution_id"] = root_execution_id
     # Drop empty / None values from metadata so the JSON stays compact.

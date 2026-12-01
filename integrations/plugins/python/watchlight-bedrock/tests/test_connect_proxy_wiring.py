@@ -4,7 +4,7 @@ Mirror of `watchlight-langgraph` tests for the production-grade
 CONNECT path. Bedrock's interest in this is BOTO3 — boto3 uses
 botocore which uses urllib3 which honors HTTPS_PROXY, so once the
 sidecar is installed the customer's `bedrock_client.invoke_model(...)`
-calls auto-tunnel through wl-proxy.
+calls auto-tunnel through the Watchlight proxy.
 """
 
 from __future__ import annotations
@@ -42,11 +42,11 @@ def _plugin_with_mocked_apdp(
 @pytest.mark.asyncio
 async def test_installs_connect_proxy_when_both_url_and_token_present():
     plugin = _plugin_with_mocked_apdp(
-        "eyJ.test.token", connect_proxy_url="http://wl-proxy:8080"
+        "eyJ.test.token", connect_proxy_url="http://proxy.watchlight.test:8080"
     )
     with patch("watchlight_core.install_connect_proxy") as mock_install:
         handle = await plugin.start_run("agent-x")
-    mock_install.assert_called_once_with("http://wl-proxy:8080", "eyJ.test.token", egress=ANY)
+    mock_install.assert_called_once_with("http://proxy.watchlight.test:8080", "eyJ.test.token", egress=ANY)
     assert handle.egress.proxy_authorization() == "eyJ.test.token"
     assert "eyJ.test.token" not in repr(vars(handle))
 
@@ -60,13 +60,13 @@ async def test_does_not_install_when_connect_proxy_url_unset():
 
 
 @pytest.mark.asyncio
-async def test_refuses_run_when_apdp_omits_proxy_token():
-    """A configured wl-proxy URL with no issued proxy token must refuse
+async def test_refuses_run_when_the_server_issues_no_proxy_token():
+    """A configured Watchlight proxy URL with no issued proxy token must refuse
     the run — never fall back to direct egress silently."""
     from watchlight_core import GovernanceUnavailable
 
     plugin = _plugin_with_mocked_apdp(
-        None, connect_proxy_url="http://wl-proxy:8080"
+        None, connect_proxy_url="http://proxy.watchlight.test:8080"
     )
     with patch("watchlight_core.install_connect_proxy") as mock_install:
         with pytest.raises(GovernanceUnavailable):
@@ -76,12 +76,12 @@ async def test_refuses_run_when_apdp_omits_proxy_token():
 
 @pytest.mark.asyncio
 async def test_reads_connect_proxy_url_from_env_var(monkeypatch):
-    monkeypatch.setenv("WATCHLIGHT_PROXY_URL", "http://wl-proxy.env:8080")
+    monkeypatch.setenv("WATCHLIGHT_PROXY_URL", "http://proxy-env.watchlight.test:8080")
     plugin = _plugin_with_mocked_apdp("eyJ.test.token")
-    assert plugin.connect_proxy_url == "http://wl-proxy.env:8080"
+    assert plugin.connect_proxy_url == "http://proxy-env.watchlight.test:8080"
     with patch("watchlight_core.install_connect_proxy") as mock_install:
         await plugin.start_run("agent-x")
-    mock_install.assert_called_once_with("http://wl-proxy.env:8080", "eyJ.test.token", egress=ANY)
+    mock_install.assert_called_once_with("http://proxy-env.watchlight.test:8080", "eyJ.test.token", egress=ANY)
 
 
 def test_default_is_none_when_neither_set(monkeypatch):

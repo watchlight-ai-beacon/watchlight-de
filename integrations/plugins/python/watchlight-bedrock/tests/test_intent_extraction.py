@@ -3,7 +3,7 @@
 Covers the two surfaces intent extraction wires up:
 
 1. The :func:`watchlight_bedrock_action` Lambda decorator: when the
-   decorator falls back to bootstrapping a fresh APDP session (i.e.
+   decorator falls back to bootstrapping a fresh session (i.e.
    the orchestrator didn't propagate session attributes), it parses
    ``event["inputText"]`` and threads the value into
    :meth:`WatchlightBedrockPlugin.start_run` as the
@@ -43,11 +43,11 @@ from .conftest import as_session
 
 @pytest.fixture
 def plugin() -> WatchlightBedrockPlugin:
-    """Plugin with every APDP method mocked. ``publish_events`` is
+    """Plugin with every client method mocked. ``publish_events`` is
     mocked too — the plugin adds an emission on ``start_run`` when
     intent context is present, so the tests assert on the call shape
-    rather than letting it round-trip to a live APDP."""
-    p = WatchlightBedrockPlugin(apdp_url="https://apdp.test", tenant_id="acme")
+    rather than letting it reach a live server."""
+    p = WatchlightBedrockPlugin(apdp_url="https://watchlight.test", tenant_id="acme")
     p.apdp.resolve_agent = AsyncMock(
         return_value={"id": "agent-uuid-001", "slug": "research-analyst"}
     )
@@ -227,8 +227,7 @@ class TestManualHandlePath:
     ) -> None:
         """Customer-declared intent: the orchestrator passed both the
         objective AND the DECLARED enum. The wire event records
-        ``declared`` — Cedar's greenfield-Custodial template fires
-        on this provenance only."""
+        ``declared``."""
         await plugin.start_run(
             agent_slug="research-analyst",
             intent_objective="audit Q3 invoices",
@@ -296,7 +295,7 @@ class TestLambdaDecoratorPath:
 
         Sync test because Lambda handlers are sync — the
         :func:`watchlight_bedrock_action` decorator uses
-        :func:`asyncio.run` internally to drive the async APDP calls,
+        :func:`asyncio.run` internally to drive the async client calls,
         which would crash from inside a running event loop."""
 
         # Patch the cached-plugin factory so the decorator uses our
@@ -307,7 +306,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
-                apdp_url="https://apdp.test",
+                apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],
             )
@@ -351,7 +350,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
-                apdp_url="https://apdp.test",
+                apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],
             )
@@ -378,7 +377,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
-                apdp_url="https://apdp.test",
+                apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],
             )
@@ -395,8 +394,8 @@ class TestLambdaDecoratorPath:
     def test_decorator_publish_failure_does_not_break_session(
         self, plugin: WatchlightBedrockPlugin
     ) -> None:
-        """Best-effort emission: if APDP rejects the
-        ``execution_started`` publish, the Lambda invocation must
+        """Best-effort emission: if the
+        ``execution_started`` publish fails, the Lambda invocation must
         still succeed. Observability MUST NOT break the control plane."""
 
         plugin.apdp.publish_events.side_effect = RuntimeError("apdp down")
@@ -407,7 +406,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
-                apdp_url="https://apdp.test",
+                apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],
             )

@@ -10,6 +10,7 @@ import pytest
 
 from watchlight_bedrock import RunHandle
 from watchlight_bedrock.traces import translate_bedrock_trace
+from watchlight_core import _wire
 
 
 # ─── Fixtures ──────────────────────────────────────────────────────────
@@ -131,8 +132,7 @@ def test_unrecognized_trace_subtype_yields_no_events():
 def test_action_group_invocation_emits_plan_then_tool_call():
     """Each action-group invocation produces two canonical events —
     a plan_observed (the agent decided to act) followed by a
-    tool_call_observed (the wire trace of the act). The plan-vs-act
-    correlator consumes both."""
+    tool_call_observed (the wire trace of the act)."""
     response = _wrap_trace(_orch_action_group(action_group="bank", api_path="/transfer"))
     events = translate_bedrock_trace(
         response=response,
@@ -209,8 +209,8 @@ def test_kb_lookup_emits_plan_then_tool_call_with_query_summary():
 
     plan_ev, tool_ev = events
     assert plan_ev["event_type"] == "plan_observed"
-    # KB plan name is canonicalized as `kb.<knowledgeBaseId>` so the
-    # correlator can distinguish KB reads from action-group calls.
+    # KB plan name is canonicalized as `kb.<knowledgeBaseId>`, which
+    # tells KB reads from action-group calls.
     assert plan_ev["payload"]["intended_tools"] == ["kb.kb-1"]
 
     assert tool_ev["event_type"] == "tool_call_observed"
@@ -232,8 +232,8 @@ def test_kb_lookup_summary_is_value_free_and_bounded():
     events = translate_bedrock_trace(
         response=response, execution_id="exec", agent_id="agent-1"
     )
-    # 120-char cap per the translator. Prevents an attacker-
-    # controlled query from blowing up per-event size. The
+    # 120-char cap per the translator, whatever the length of the
+    # query. The
     # tool_call_observed event is the second of the two emitted per
     # KB-lookup chunk; pick it explicitly so the test is robust to
     # ordering refactors.
@@ -246,18 +246,16 @@ def test_kb_lookup_summary_is_value_free_and_bounded():
 
 
 def test_collaborator_invocation_is_dropped_server_attested():
-    """Spawn attestation is SERVER-emitted only. wl-apdp's
-    ``spawn_handler`` mints the authoritative ``agent_spawn_observed``
-    for spawns routed through ``spawn_subagent``; a plugin-emitted one is
-    REJECTED at ``/v1/events`` ingest. Bedrock collaborator invocations
-    are native multi-agent (not routed through ``spawn_subagent``), so the
-    translator DROPS them rather than emitting a rejected event."""
+    """The record of a spawn is written by the server, for spawns made
+    through ``spawn_subagent``; a plugin does not publish one. Bedrock
+    collaborator invocations are native multi-agent (not made through
+    ``spawn_subagent``), so the translator emits no event for them."""
     response = _wrap_trace(_orch_collaborator(name="research-analyst"))
     events = translate_bedrock_trace(
         response=response, execution_id="exec", agent_id="agent-1"
     )
     assert events == []
-    assert all(e["event_type"] != "agent_spawn_observed" for e in events)
+    assert all(e["event_type"] != _wire.EVENT_SPAWN_OBSERVED for e in events)
 
 
 # ─── ExecutionFailed from failureTrace ─────────────────────────────────
@@ -278,9 +276,8 @@ def test_failure_trace_emits_execution_failed():
 
 
 def test_failure_trace_truncates_very_long_error_messages():
-    """Bounded per-event size — attacker-controlled (or framework-
-    bug-controlled) failure messages cannot blow up audit log
-    rows. 512-char cap per the translator."""
+    """Bounded per-event size, whatever the length of the failure
+    message. 512-char cap per the translator."""
     huge_reason = "x" * 2000
     response = _wrap_trace(_failure(reason=huge_reason))
     events = translate_bedrock_trace(
@@ -363,9 +360,8 @@ def test_malformed_chunk_does_not_break_subsequent_chunks():
 
 
 def test_serializable_to_json():
-    """Every produced event must be JSON-serializable — that's the
-    wire contract with wl-apdp's /v1/events endpoint. Smoke
-    test against the canonical encoder."""
+    """Every produced event must be JSON-serializable: events are
+    published as JSON. Smoke test against the canonical encoder."""
     response = {
         "completion": [
             {"trace": {"trace": _orch_action_group()}},
@@ -406,7 +402,7 @@ class _StubApdp:
 def _build_run_handle(*, succeed_publish: bool = True) -> RunHandle:
     """Bypass the production constructor by populating fields
     directly. The plugin's only role in publish_trace is to expose
-    `.apdp` and `.tenant_id`; both are set explicitly here.
+    its client and `.tenant_id`; both are set explicitly here.
     """
     stub_plugin = MagicMock()
     stub_plugin.apdp = _StubApdp(succeed=succeed_publish)
@@ -416,9 +412,8 @@ def _build_run_handle(*, succeed_publish: bool = True) -> RunHandle:
     handle._plugin = stub_plugin
     handle.agent_uuid = "agent-1"
     handle.session_id = "sess_42"
-    # Execution-lineage integrity — the run's SERVER-minted
-    # execution_id + its own `sst_` credential, threaded onto every
-    # `/v1/events` emit so wl-apdp's identity-binding gate accepts them.
+    # The execution id the server issued for the run, and the run
+    # itself: every publish carries both.
     handle.execution_id = "exec_server_root"
     handle.run = "run_cred"
     handle._completed = False
@@ -429,7 +424,7 @@ def _build_run_handle(*, succeed_publish: bool = True) -> RunHandle:
 async def test_publish_trace_emits_translated_events():
     """An action-group chunk produces two events
     (plan_observed + tool_call_observed); both flow through
-    publish_trace to APDP."""
+    publish_trace to the client."""
     handle = _build_run_handle()
     response = _wrap_trace(_orch_action_group(action_group="bank"))
 
@@ -453,9 +448,8 @@ async def test_publish_trace_returns_zero_when_no_traces():
     handle = _build_run_handle()
     count = await handle.publish_trace({"completion": []})
     assert count == 0
-    # And the APDP client was NOT called — no events means no
-    # network round-trip. Important: we don't want to spam APDP
-    # with empty-list POSTs.
+    # And the client was NOT called — no events means no
+    # network round-trip, and no empty-list POSTs.
     handle._plugin.apdp.publish_events.assert_not_called()
 
 
@@ -471,9 +465,8 @@ async def test_publish_trace_uses_explicit_execution_id_when_provided():
 @pytest.mark.asyncio
 async def test_publish_trace_defaults_to_server_execution_id_when_omitted():
     """When no explicit execution_id is passed, publish_trace defaults
-    to the run's SERVER-minted execution_id (NOT a self-minted
-    exec_<uuid>) so the emit passes wl-apdp's identity-binding gate, and
-    authenticates the batch with the run's own `sst_` credential."""
+    to the execution id the server issued for the run (NOT a self-minted
+    exec_<uuid>), and publishes the batch under the run."""
     handle = _build_run_handle()
     response = _wrap_trace(_orch_action_group())
     await handle.publish_trace(response)
@@ -496,8 +489,8 @@ async def test_publish_trace_returns_zero_on_publish_failure():
 
 
 @pytest.mark.asyncio
-async def test_publish_trace_never_raises_on_apdp_exception():
-    """If the APDP client itself raises (network error, malformed
+async def test_publish_trace_never_raises_on_client_exception():
+    """If the client itself raises (network error, malformed
     response, etc.), publish_trace catches it and returns 0. This
     is best-effort lineage — failures cannot propagate to the
     caller's request path."""
@@ -559,17 +552,17 @@ def _build_run_handle_with_otlp(otlp_exporter, *, succeed_publish: bool = True) 
 
 
 @pytest.mark.asyncio
-async def test_publish_trace_routes_to_otlp_after_apdp_publish():
+async def test_publish_trace_routes_to_otlp_after_the_publish():
     """When the plugin has an `otlp` exporter wired,
     `publish_trace()` routes the same translated events through
-    OTLP after the APDP publish succeeds."""
+    OTLP after the publish succeeds."""
     otlp = _RecordingOtlp()
     handle = _build_run_handle_with_otlp(otlp)
     response = _wrap_trace(_orch_action_group())
     count = await handle.publish_trace(response)
     assert count >= 1
 
-    # APDP got the events; OTLP got the same batch
+    # The client got the events; OTLP got the same batch
     apdp_events = handle._plugin.apdp.captured_events
     assert len(otlp.batches) == 1
     assert otlp.batches[0] == apdp_events
@@ -589,7 +582,7 @@ async def test_publish_trace_no_otlp_keeps_handle_otlp_free():
 
 
 @pytest.mark.asyncio
-async def test_publish_trace_otlp_failure_does_not_affect_apdp_outcome():
+async def test_publish_trace_otlp_failure_does_not_affect_publish_outcome():
     """OTLP is opt-in customer obs; its failure cannot regress the
     lineage-publish result. Same invariant the langgraph + adk
     tests enforce."""
@@ -601,19 +594,19 @@ async def test_publish_trace_otlp_failure_does_not_affect_apdp_outcome():
     handle = _build_run_handle_with_otlp(_FailingOtlp())
     response = _wrap_trace(_orch_action_group())
     count = await handle.publish_trace(response)
-    # Customer sees a successful publish count from APDP regardless
+    # Customer sees a successful publish count regardless
     # of OTLP outcome.
     assert count >= 1
 
 
 @pytest.mark.asyncio
-async def test_publish_trace_otlp_skipped_when_apdp_raises():
-    """If the APDP publish raises (transport down / network error
+async def test_publish_trace_otlp_skipped_when_the_publish_raises():
+    """If the publish raises (transport down / network error
     — strongest signal that events did NOT reach Watchlight),
     OTLP must NOT run. OTLP is a downstream tap on a successful
     lineage publish, not a parallel destination.
 
-    Note the distinction from `succeed=False` — that's APDP
+    Note the distinction from `succeed=False` — that's the publish
     returning False (soft fail), which still runs OTLP because
     the events might have partially landed. An exception means
     we never even completed the call.

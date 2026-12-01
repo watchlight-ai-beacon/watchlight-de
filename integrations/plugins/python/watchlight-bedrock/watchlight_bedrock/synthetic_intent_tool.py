@@ -28,8 +28,8 @@ everything else is automatic:
 
   1. The customer's existing action-group Lambda (the plugin's
      :func:`watchlight_bedrock_action` decorator detects the call via
-     :func:`is_synthetic_bedrock_event` and short-circuits BEFORE the
-     APDP ``/authorize`` round-trip — the synthetic-tool carve-out).
+     :func:`is_synthetic_bedrock_event` and handles it without an
+     authorization request).
   2. A no-op pass-through Lambda the operator can stand up via the
      :func:`render_synthetic_lambda_handler` factory (returns a
      pre-wrapped Lambda body that just delegates to
@@ -60,26 +60,24 @@ audit log captures (the plugin re-projects from the Bedrock identifier
 on its way to the lineage event) — the cross-plugin contract holds at
 the Cedar level even though the AWS-facing identifier is dot-free.
 
-Synthetic-tool carve-out
-========================
+No authorization request for the synthetic tool
+===============================================
 
-The synthetic tool's invocation MUST NOT round-trip to APDP
-``/authorize`` — in greenfield mode the Cedar policy forbids Custodial
-actions until the session has declared intent
-(``provenance == "declared"``). The plugin's
-:func:`is_synthetic_bedrock_event` predicate fires the short-circuit
-BEFORE the authorize hop.
+A call to the synthetic tool is not sent for an authorization decision:
+the declaration is what later authorization requests in the session
+carry. The plugin's :func:`is_synthetic_bedrock_event` predicate
+recognises the call, and the plugin handles it itself.
 
 Cross-Lambda-invocation state propagation
 =========================================
 
 The Lambda decorator runs in a stateless process — every invocation
 starts a fresh decorator path. After the synthetic tool fires in
-one Lambda, the NEXT Lambda call (for a real Custodial tool) needs
-to know intent was declared so it can inject ``intent`` into the
-APDP ``/authorize`` body. We use a SESSION-keyed in-process cache
+one Lambda, the NEXT Lambda call (for one of the agent's own tools) needs
+to know intent was declared so it can send ``intent`` with its
+authorization request. We use a SESSION-keyed in-process cache
 keyed on ``watchlight_session_id`` — within a warm Lambda container,
-multiple invocations against the same APDP session share the cache.
+multiple invocations against the same Watchlight session share the cache.
 
 **Limitations (honest documentation):**
 
@@ -186,10 +184,9 @@ def build_synthetic_action_group_function_schema() -> Dict[str, Any]:
     identical to the canonical
     :data:`watchlight_core.WATCHLIGHT_DECLARE_INTENT_TOOL` JSON
     Schema. Operators MUST NOT mutate the rendered dict before
-    passing it to AWS; drift between the AWS-advertised shape and the
-    plugin's interception predicate would let an attacker craft a
-    declaration that bypasses
-    :func:`handle_synthetic_bedrock_invocation`.
+    passing it to AWS: :func:`is_synthetic_bedrock_event` recognises
+    the call by the action-group and function names rendered here, and
+    :func:`handle_synthetic_bedrock_invocation` reads these parameters.
     """
     return {
         "functions": [
@@ -206,7 +203,7 @@ def build_synthetic_action_group_function_schema() -> Dict[str, Any]:
                         "type": "string",
                         "required": True,
                     },
-                    # wl-apdp requires a category on every intent.
+                    # The server requires a category on every intent.
                     "category": {
                         "description": WATCHLIGHT_DECLARE_INTENT_TOOL["parameters"][
                             "properties"
@@ -485,7 +482,7 @@ def render_synthetic_bedrock_response(
 # ─── Cross-Lambda-invocation declared-intent cache ────────────────────
 
 
-#: Warm-start cache of declared objectives, keyed on the APDP
+#: Warm-start cache of declared objectives, keyed on the
 #: ``watchlight_session_id``. See module docstring for the load-bearing
 #: limitations.
 _DECLARED_INTENT_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -498,17 +495,16 @@ def record_session_declared_intent(
 
     Called by :func:`handle_synthetic_bedrock_invocation` after the
     synthetic tool fires; read by the Lambda decorator's authorize
-    path so the next non-synthetic tool call auto-injects
-    ``intent={"objective": <stored>}`` into the APDP ``/authorize``
-    request body.
+    path so the next non-synthetic tool call sends the stored intent
+    with its authorization request.
 
     No-op on empty ``session_id`` — the orchestrator side is the
     load-bearing path for cold-start cases.
     """
     if not isinstance(session_id, str) or not session_id:
         return
-    # Only a typed intent (objective AND category) is kept: wl-apdp answers
-    # an objective-only intent with 422, so one is never sent.
+    # Only a typed intent (objective AND category) is kept: the server
+    # requires both, so an objective-only intent is never sent.
     intent = typed_intent(objective, category, justification)
     if intent is None:
         return
@@ -564,9 +560,9 @@ def handle_synthetic_bedrock_invocation(
     log_decisions: bool = True,
 ) -> Dict[str, Any]:
     """Process a synthetic ``watchlight_intent/declare_intent`` Bedrock
-    invocation BEFORE the APDP ``/authorize`` round-trip.
+    invocation, without an authorization request.
 
-    This is the synthetic-tool carve-out body. The function:
+    The function:
 
     1. Extracts the ``objective`` argument from the Bedrock event
        payload (function-style ``parameters`` OR REST-style
@@ -576,10 +572,10 @@ def handle_synthetic_bedrock_invocation(
        :data:`watchlight_core.INTENT_OBJECTIVE_MAX_BYTES` bytes and
        mutates the duck-typed handle shim.
     3. Records the truncated objective on the warm-start session
-       cache (keyed on the APDP ``watchlight_session_id`` from
+       cache (keyed on the ``watchlight_session_id`` from
        ``sessionAttributes``) so subsequent Lambda invocations
-       within the same warm container auto-inject the intent into
-       their ``/authorize`` request body.
+       within the same warm container send the intent with their
+       authorization request.
     4. Wraps the canonical response dict in Bedrock's action-group
        response envelope.
 
@@ -654,8 +650,8 @@ def render_synthetic_lambda_handler(
         lambda_handler = render_synthetic_lambda_handler()
 
     No customer code beyond that one line. The handler is a thin
-    delegate to :func:`handle_synthetic_bedrock_invocation`; no APDP
-    round-trip happens because the synthetic-tool carve-out elides it.
+    delegate to :func:`handle_synthetic_bedrock_invocation`; it makes
+    no authorization request.
 
     Operators who prefer the Bedrock ``customControl: RETURN_CONTROL``
     flow (no Lambda executor at all) can instead call

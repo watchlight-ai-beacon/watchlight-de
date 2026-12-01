@@ -39,7 +39,7 @@ def apdp() -> MockApdpClient:
 
 @pytest.fixture
 def handle(apdp: MockApdpClient) -> RunHandle:
-    plugin = WatchlightBedrockPlugin(apdp_url="https://apdp.test")
+    plugin = WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     plugin.apdp = apdp
     agent = "1d2bdf18-1a89-4bd1-81ad-33269b484266"
     sid = f"ses_{uuid.uuid4()}"
@@ -625,7 +625,7 @@ def _unwrapped(session: "boto3.Session | None" = None):
 @pytest.mark.parametrize("operation,params", _RUNS, ids=[op for op, _ in _RUNS])
 @pytest.mark.parametrize("where", ["new_session", "default_session"])
 def test_an_unwrapped_client_created_after_the_plugin_is_refused(operation, params, where):
-    WatchlightBedrockPlugin(apdp_url="https://apdp.test")
+    WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     client = _unwrapped(boto3.Session() if where == "new_session" else None)
     sent: list = []
 
@@ -641,7 +641,7 @@ def test_an_unwrapped_client_created_after_the_plugin_is_refused(operation, para
 
 
 def test_bookkeeping_on_an_unwrapped_client_is_not_refused():
-    WatchlightBedrockPlugin(apdp_url="https://apdp.test")
+    WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     client = _unwrapped(boto3.Session())
     with Stubber(client) as stub:
         stub.add_response(
@@ -712,7 +712,7 @@ def test_a_client_that_predates_the_plugin_is_refused(operation, params, made):
         client = _unwrapped(earlier)
     else:
         client = _without_event_guard(_unwrapped(boto3.Session()))
-    WatchlightBedrockPlugin(apdp_url="https://apdp.test")
+    WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     sent = _no_send(client)
     with pytest.raises(BedrockRequestRefused) as refused:
         getattr(client, operation)(**params)
@@ -733,7 +733,7 @@ _STORED_OR_DESTRUCTIVE = [
 
 @pytest.mark.parametrize("operation,params", _STORED_OR_DESTRUCTIVE, ids=[op for op, _ in _STORED_OR_DESTRUCTIVE])
 def test_stored_content_reads_deletes_and_flow_control_are_refused(operation, params):
-    WatchlightBedrockPlugin(apdp_url="https://apdp.test")
+    WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     client = _without_event_guard(_unwrapped(boto3.Session()))
     sent = _no_send(client)
     with pytest.raises(BedrockRequestRefused):
@@ -769,5 +769,5 @@ async def test_a_call_on_another_client_made_inside_a_wrapped_call_is_refused(ha
 def test_the_class_level_check_is_in_place():
     from botocore.client import BaseClient
 
-    WatchlightBedrockPlugin(apdp_url="https://apdp.test")
+    WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     assert getattr(BaseClient._make_api_call, "__watchlight_guard__", False) is True

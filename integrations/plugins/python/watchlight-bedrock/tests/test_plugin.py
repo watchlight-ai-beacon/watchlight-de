@@ -119,7 +119,7 @@ def test_preflight_transport_failure_denies():
 
 @pytest.fixture
 def plugin():
-    p = WatchlightBedrockPlugin(apdp_url="https://apdp.test", tenant_id="acme")
+    p = WatchlightBedrockPlugin(apdp_url="https://watchlight.test", tenant_id="acme")
     p.apdp.resolve_agent = AsyncMock()
     p.apdp.create_session = AsyncMock()
     p.apdp.get_manifest = AsyncMock(return_value={"tool_allowlist": ["read"]})
@@ -128,11 +128,10 @@ def plugin():
     p.apdp.submit_plan = AsyncMock()
     p.apdp.preflight_step = AsyncMock()
     p.apdp.authorize = AsyncMock()
-    # The SDK defensively emits ``execution_started`` on the first
-    # authorize/publish call so the lineage contract guard has a parent
-    # row. The helper is fail-loud, so the fixture mocks
-    # ``publish_events`` to succeed; otherwise the real ApdpClient would
-    # attempt a network POST to ``https://apdp.test`` and raise.
+    # The SDK publishes ``execution_started`` on the first
+    # authorize/publish call. That publish raises when it fails, so the
+    # fixture mocks ``publish_events`` to succeed; otherwise the real
+    # ApdpClient would attempt a network POST to the test host and raise.
     p.apdp.publish_events = AsyncMock(return_value=True)
     return p
 
@@ -432,11 +431,11 @@ def _bedrock_event_with_attrs(allow_attrs: bool = True) -> dict:
 
 
 def test_decorator_allow_calls_wrapped_function():
-    """When APDP allows, the wrapped Lambda body executes."""
+    """When the decision is Allow, the wrapped Lambda body executes."""
 
     captured = {}
 
-    @watchlight_bedrock_action(apdp_url="https://apdp.test")
+    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
     def handler(event, context):
         captured["called"] = True
         return {"messageVersion": "1.0", "response": {"ok": True}}
@@ -449,12 +448,12 @@ def test_decorator_allow_calls_wrapped_function():
 
 
 def test_decorator_deny_short_circuits_with_bedrock_response():
-    """When APDP denies, the wrapped Lambda body must NOT execute and
+    """When the decision is Deny, the wrapped Lambda body must NOT execute and
     the decorator returns the Bedrock-formatted deny verbatim."""
 
     captured = {}
 
-    @watchlight_bedrock_action(apdp_url="https://apdp.test")
+    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
     def handler(event, context):
         captured["called"] = True
         return {"unreachable": True}
@@ -484,7 +483,7 @@ def test_decorator_fails_closed_on_enforcement_error():
     """If the enforcement layer itself raises, the decorator must
     fail-closed with a 500 — never silently allow the call."""
 
-    @watchlight_bedrock_action(apdp_url="https://apdp.test")
+    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
     def handler(event, context):
         return {"oops": "should-not-run"}
 
@@ -503,7 +502,7 @@ def test_decorator_missing_session_attrs_without_fallback_denies():
     the call must be refused — we will not silently mint a session
     behind the operator's back."""
 
-    @watchlight_bedrock_action(apdp_url="https://apdp.test")
+    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
     def handler(event, context):
         return {"unreachable": True}
 
@@ -612,12 +611,11 @@ def test_run_handle_does_not_override_spawn_subagent():
     DOES happen goes through the canonical wire shape.
 
     Locks the no-override contract: any future plugin-side override MUST
-    still route through the base ``spawn_subagent`` round-trip (so wl-apdp
-    sees + server-attests the spawn) and MUST NOT emit
-    ``agent_spawn_observed`` itself — that class is SERVER-emitted by
-    wl-apdp's ``spawn_handler`` and is rejected at ``/v1/events``
-    ingest. This plugin passes the spawn-lineage invariant vacuously
-    (zero spawn events emitted from the synthetic lifecycle)."""
+    still go through the base ``spawn_subagent`` (so the server records
+    the spawn) and MUST NOT publish a spawn event itself: the record of a
+    spawn is written by the server. This plugin passes the spawn-lineage
+    invariant vacuously (zero spawn events emitted from the synthetic
+    lifecycle)."""
     from watchlight_bedrock.plugin import RunHandle as BedrockRunHandle
     from watchlight_core.run_handle import BaseRunHandle
 
@@ -626,8 +624,8 @@ def test_run_handle_does_not_override_spawn_subagent():
         is BaseRunHandle.spawn_subagent
     ), (
         "BedrockRunHandle.spawn_subagent has been overridden. Any override "
-        "MUST route through the base spawn_subagent round-trip (so wl-apdp "
-        "server-attests the spawn) and MUST NOT emit `agent_spawn_observed` "
-        "itself — that class is rejected at /v1/events ingest. "
+        "MUST go through the base spawn_subagent (so the server records "
+        "the spawn) and MUST NOT publish a spawn event itself: the record "
+        "of a spawn is written by the server. "
         "Update this assertion only if the override preserves that contract."
     )

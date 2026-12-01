@@ -25,16 +25,15 @@ The five required tests mirror the per-framework invariants:
    :attr:`IntentProvenance.DECLARED` on the handle-shim's mirror
    state AND records the truncated objective on the warm-start
    session cache.
-4. ``test_synthetic_tool_call_bypasses_authorize`` — the synthetic-tool
-   carve-out: the synthetic tool's invocation MUST NOT round-trip to
-   APDP ``/authorize`` (the greenfield Cedar gate would forbid the very
-   first ``declare_intent`` call before the agent could declare).
-5. ``test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate``
-   — the LOAD-BEARING integration test: after the synthetic tool
+4. ``test_synthetic_tool_call_sends_no_authorization_request`` — a
+   call to the synthetic tool is handled by the plugin itself and is
+   not sent for an authorization decision.
+5. ``test_subsequent_authorize_action_after_declare_intent_carries_the_intent``
+   — the integration test: after the synthetic tool
    fires, the NEXT non-synthetic Bedrock-Lambda invocation against
-   the same session auto-injects ``intent={"objective": "..."}`` into
-   the APDP ``/authorize`` request body, which is the wire shape the
-   greenfield Cedar gate treats as ``provenance: "declared"``.
+   the same session sends the declared intent
+   (``intent={"objective": "...", "category": "..."}``) with its
+   authorization request.
 """
 
 from __future__ import annotations
@@ -99,7 +98,7 @@ def _synthetic_event(
     category: Optional[str] = "financial_operation",
 ) -> Dict[str, Any]:
     """A Bedrock action-group event for the synthetic
-    ``watchlight_intent/declare_intent`` tool (function-style). wl-apdp
+    ``watchlight_intent/declare_intent`` tool (function-style). The server
     requires a category on every intent; ``category=None`` leaves it out."""
     return {
         "messageVersion": "1.0",
@@ -135,7 +134,7 @@ def _real_tool_event(
     bedrock_agent_id: str = "AG12345",
 ) -> Dict[str, Any]:
     """A normal (non-synthetic) Bedrock action-group event — the kind
-    that should round-trip to APDP ``/authorize``."""
+    that is sent for an authorization decision."""
     return {
         "messageVersion": "1.0",
         "agent": {
@@ -175,7 +174,7 @@ def test_greenfield_mode_injects_synthetic_tool_at_construction():
     the plugin's interception predicate.
     """
     plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         intent_enforcement_mode="greenfield",
         log_decisions=False,
     )
@@ -206,7 +205,7 @@ def test_greenfield_action_group_schema_byte_identical_across_calls():
     an operator's IaC drift-detection (Terraform plan vs apply) stays
     quiet."""
     plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         intent_enforcement_mode="greenfield",
         log_decisions=False,
     )
@@ -224,14 +223,9 @@ def test_brownfield_mode_does_not_inject_synthetic_tool():
     returns ``None``. The operator's IaC uses the truthy-check to
     skip the action-group creation; brownfield Bedrock Agents are
     byte-identical to deployments without intent enforcement.
-
-    The brownfield Cedar matrix accepts inferred provenance at every
-    tier so the synthetic-tool gate would be inert; surfacing the
-    action group would just confuse operators and add an AWS resource
-    for no enforcement benefit.
     """
     plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         intent_enforcement_mode="brownfield",
         log_decisions=False,
     )
@@ -251,8 +245,7 @@ def test_declare_intent_call_stamps_provenance_to_declared():
     start session cache keyed on
     ``sessionAttributes.watchlight_session_id``. The next
     non-synthetic Lambda invocation against the same session reads
-    this cache and auto-injects ``intent`` into its APDP
-    ``/authorize`` request body.
+    this cache and sends ``intent`` with its authorization request.
     """
     event = _synthetic_event(
         session_id="ses_apdp_T3",
@@ -286,9 +279,7 @@ def test_declare_intent_call_stamps_provenance_to_declared():
 def test_declare_intent_with_empty_objective_does_not_pollute_cache():
     """Defensive: an empty / whitespace-only objective is rejected
     (canonical helper invariant). The warm-start cache is left
-    untouched so the next authorize call sees ``provenance: absent``
-    and the greenfield Cedar gate forbids the action — correct
-    fail-closed posture."""
+    untouched, so the next authorize call carries no intent."""
     event = _synthetic_event(session_id="ses_apdp_empty")
     # Override parameters to an empty objective.
     event["parameters"] = [{"name": "objective", "type": "string", "value": ""}]
@@ -300,7 +291,7 @@ def test_declare_intent_with_empty_objective_does_not_pollute_cache():
         response["response"]["responseBody"]["application/json"]["body"]
     )
     assert body["status"] == "rejected"
-    # The cache MUST remain empty — the gate stays closed.
+    # The cache MUST remain empty.
     assert get_session_declared_intent("ses_apdp_empty") is None
 
 
@@ -348,21 +339,19 @@ def test_declare_intent_extracts_from_rest_style_request_body():
     }
 
 
-# ─── Test 4 — synthetic tool call BYPASSES authorize ──────────────────
+# ─── Test 4 — synthetic tool call sends no authorization request ──────
 
 
-def test_synthetic_tool_call_bypasses_authorize():
+def test_synthetic_tool_call_sends_no_authorization_request():
     """Test 4 — the synthetic-tool carve-out. The synthetic
-    ``watchlight_intent/declare_intent`` invocation MUST NOT round-trip
-    to APDP ``/authorize``. In greenfield mode the Cedar gate FORBIDS
-    Custodial actions until ``provenance == "declared"``; the agent's
-    very first ``declare_intent`` call would be denied before it could
-    declare. The Lambda decorator short-circuits BEFORE the authorize
-    hop.
+    ``watchlight_intent/declare_intent`` invocation is handled by the
+    Lambda decorator itself and is not sent for an authorization
+    decision.
 
-    Asserts ``apdp.authorize`` is never called for the synthetic event.
+    Asserts the decorator's authorize step never runs for the synthetic
+    event.
     """
-    # Patch APDP authorize so we can verify it was NOT invoked.
+    # Patch the authorize step so we can verify it was NOT invoked.
     with patch(
         "watchlight_bedrock.plugin._enforce_authz"
     ) as mock_enforce, patch(
@@ -372,7 +361,7 @@ def test_synthetic_tool_call_bypasses_authorize():
         # Wrap a customer Lambda body to prove it's never reached either.
         called = {"customer": False}
 
-        @watchlight_bedrock_action(apdp_url="https://apdp.test")
+        @watchlight_bedrock_action(apdp_url="https://watchlight.test")
         def my_lambda(event, context=None):
             called["customer"] = True
             return {"shouldnt-see-this": True}
@@ -431,25 +420,20 @@ def test_synthetic_event_detection_predicates():
     assert is_synthetic_bedrock_event(None) is False  # type: ignore[arg-type]
 
 
-# ─── Test 5 — subsequent authorize satisfies Cedar gate ──────────────
+# ─── Test 5 — subsequent authorize carries the declared intent ───────
 
 
-def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate(
+def test_subsequent_authorize_action_after_declare_intent_carries_the_intent(
     monkeypatch,
 ):
-    """Test 5 — LOAD-BEARING INTEGRATION TEST.
+    """Test 5 — INTEGRATION TEST.
 
     After the synthetic tool fires, the NEXT non-synthetic Bedrock
-    Lambda invocation against the same session auto-injects
-    ``intent={"objective": "<stored>"}`` into the APDP ``/authorize``
-    request body. APDP's intent-context projection reads
-    ``request.intent.objective`` and stamps the evaluation context with
-    ``provenance: "declared"`` — which CLEARS the greenfield-Custodial
-    Cedar gate.
+    Lambda invocation against the same session sends the stored intent
+    (objective and category) with its authorization request.
 
-    Proves the per-framework wiring closes the greenfield Cedar gate
-    end-to-end on Bedrock by asserting the exact wire shape APDP
-    receives on the authorize request body for a subsequent tool call.
+    Asserts the exact ``intent`` the authorize call carries for a
+    subsequent tool call.
     """
     # Step 1 — agent calls watchlight_intent/declare_intent in Lambda A.
     synthetic_event = _synthetic_event(
@@ -464,7 +448,7 @@ def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate(
     )
     assert body["status"] == "intent_declared"
 
-    # Step 2 — same warm container, a real Custodial tool call on the
+    # Step 2 — same warm container, a call to one of the agent's own tools on the
     # same session. The decorator refuses an orchestrator hand-off today
     # (no run credential crosses the Bedrock boundary), so this drives the
     # authorize step the decorator uses, on that session, to pin the wire
@@ -479,7 +463,7 @@ def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate(
         return {"decision": "Allow", "reason": "test allow"}
 
     stub_plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         log_decisions=False,
     )
     stub_plugin.apdp.authorize = AsyncMock(side_effect=_stub_authorize)
@@ -500,11 +484,9 @@ def test_subsequent_authorize_action_after_declare_intent_satisfies_cedar_gate(
     )
     assert authorized is True
 
-    # Step 3 — verify the APDP authorize request body carries the
-    # declared intent. This is the wire shape APDP's intent projection
-    # treats as Declared, which clears the greenfield Cedar gate.
+    # Step 3 — verify the authorize call carries the declared intent.
     assert stub_plugin.apdp.authorize.called, (
-        "non-synthetic tool MUST round-trip to APDP authorize"
+        "a non-synthetic tool call MUST be sent for an authorization decision"
     )
     assert captured_kwargs.get("intent") == {
         "objective": "audit Q3 invoices",
@@ -522,7 +504,7 @@ def test_decorator_refuses_orchestrator_handoff_without_run_credential(
     credential crosses the Bedrock boundary, so the call is refused and
     the customer body never runs."""
     stub_plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test", log_decisions=False
+        apdp_url="https://watchlight.test", log_decisions=False
     )
     stub_plugin.apdp.authorize = AsyncMock(return_value={"decision": "Allow"})
     monkeypatch.setattr(
@@ -530,7 +512,7 @@ def test_decorator_refuses_orchestrator_handoff_without_run_credential(
         lambda apdp_url, tenant_id, apdp_api_key: stub_plugin,
     )
 
-    @watchlight_bedrock_action(apdp_url="https://apdp.test")
+    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
     def my_lambda(event, context=None):
         raise AssertionError("must not run")
 
@@ -548,7 +530,7 @@ def test_env_var_alone_enables_greenfield_injection(monkeypatch):
     is the zero-touch configuration path."""
     monkeypatch.setenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, "greenfield")
     plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         log_decisions=False,
     )
     assert plugin.intent_enforcement_mode == "greenfield"
@@ -556,12 +538,11 @@ def test_env_var_alone_enables_greenfield_injection(monkeypatch):
 
 
 def test_default_mode_is_brownfield_no_injection(monkeypatch):
-    """The locked default is brownfield — onboarding tenants see
-    warn-only enforcement until they opt in. Verifies no env var +
+    """The default is brownfield. Verifies no env var +
     no kwarg = no synthetic action group."""
     monkeypatch.delenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, raising=False)
     plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         log_decisions=False,
     )
     assert plugin.intent_enforcement_mode == "brownfield"
@@ -660,12 +641,12 @@ def test_build_synthetic_action_group_schema_respects_explicit_mode():
     assert brownfield is None
 
 
-# ─── Typed intent: wl-apdp requires objective AND category ──────────
+# ─── Typed intent: the server requires objective AND category ───────
 
 
 def test_the_synthetic_function_schema_requires_objective_and_category():
     plugin = WatchlightBedrockPlugin(
-        apdp_url="https://apdp.test",
+        apdp_url="https://watchlight.test",
         intent_enforcement_mode="greenfield",
         log_decisions=False,
     )
@@ -677,8 +658,9 @@ def test_the_synthetic_function_schema_requires_objective_and_category():
 
 
 def test_a_declare_without_a_category_is_rejected_and_no_intent_is_sent():
-    """wl-apdp answers a category-less intent with 422: the declaration is
-    refused, nothing is cached, and the next authorize carries NO intent."""
+    """The server requires a category on every intent: a declaration
+    without one is refused, nothing is cached, and the next authorize
+    carries NO intent."""
     from watchlight_bedrock.plugin import _authorize_on_session, parse_bedrock_event
 
     response = handle_synthetic_bedrock_invocation(
@@ -695,7 +677,7 @@ def test_a_declare_without_a_category_is_rejected_and_no_intent_is_sent():
         captured.update(kwargs)
         return {"decision": "Allow", "reason": "test allow"}
 
-    plugin = WatchlightBedrockPlugin(apdp_url="https://apdp.test", log_decisions=False)
+    plugin = WatchlightBedrockPlugin(apdp_url="https://watchlight.test", log_decisions=False)
     plugin.apdp.authorize = AsyncMock(side_effect=_stub_authorize)
     plugin.last_actions_allowed = 0
     plugin.last_actions_denied = 0

@@ -14,11 +14,11 @@ Bedrock Agents integrate with Watchlight at two surfaces:
 
 2. **Lambda action-group** — Bedrock orchestrates internally and calls
    out to your action-group Lambdas for tool execution. Wrap the
-   Lambda handler with :func:`watchlight_bedrock_action` to enforce
-   APDP ``/authorize`` on every Bedrock-initiated tool call. The
-   decorator parses the Bedrock event envelope, maps it to an APDP
-   authz call, and short-circuits with a properly-shaped Bedrock
-   refusal response when policy denies.
+   Lambda handler with :func:`watchlight_bedrock_action` to get a
+   Watchlight decision on every Bedrock-initiated tool call. The
+   decorator parses the Bedrock event envelope, maps it to an
+   authorization request, and short-circuits with a properly-shaped
+   Bedrock refusal response when policy denies.
 
 Why two surfaces, not one: Bedrock's planning happens server-side and
 is opaque (no plan handed to plugins). The orchestrator side gives us
@@ -182,15 +182,13 @@ async def _emit_execution_started_event(
     """Publish an ``execution_started`` canonical event carrying the
     intent fields.
 
-    Mirrors the wire shape that wl-execution-graph expects — see the
-    Pydantic mirror at
+    The payload follows
     :class:`watchlight_core.events_schema.ExecutionStartedPayload`.
     The plugin only emits this event when intent context is present
-    (provenance != ABSENT OR an objective was set); sessions without
-    intent stay silent so APDP and the dashboard don't see a new
-    event-per-session that they would otherwise have ignored.
+    (provenance != ABSENT OR an objective was set); a session without
+    intent publishes no such event.
 
-    Best-effort: an APDP transport failure is logged at debug and
+    Best-effort: a transport failure is logged at debug and
     never raises. Observability MUST NOT break the customer's
     session-open path.
     """
@@ -223,12 +221,9 @@ async def _emit_execution_started_event(
     # (snake_case per :class:`IntentProvenance`).
     payload["intent_provenance"] = intent_provenance.value
 
-    # Execution-lineage integrity — adopt the SERVER-minted canonical
-    # ``execution_id`` (from ``create_session``) instead of
-    # self-minting, and emit under the run (the backend authenticates
-    # with the run's own ``sst_`` credential). Without both, wl-apdp's ``/v1/events``
-    # identity-binding gate REFUSES the event (the credential's ``eid``
-    # would not match a self-minted id).
+    # Use the execution id the server issued at session create, and
+    # publish under the run, so the event carries the id of the run it
+    # is published under.
     event: Dict[str, Any] = {
         "event_id": f"evt_{uuid.uuid4()}",
         "event_type": "execution_started",
@@ -258,7 +253,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
 
     Usage (orchestrator side)::
 
-        wl = WatchlightBedrockPlugin(apdp_url="https://wl-apdp.example.com")
+        wl = WatchlightBedrockPlugin(apdp_url="https://watchlight.example.com")
 
         async def run_research(question: str) -> dict:
             async with await wl.start_run("research-analyst") as handle:
@@ -280,12 +275,13 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
                 return _consume(response)
 
     Args:
-        apdp_url: WL-APDP endpoint (default ``http://localhost:8081``).
+        apdp_url: Watchlight server URL (default ``http://localhost:8081``).
         tenant_id: Multi-tenant scope identifier.
-        apdp_api_key: Optional API key for APDP authentication.
+        apdp_api_key: Optional API key for the server.
         log_decisions: Log Allow/Deny decisions to stdout.
         otlp_exporter: Optional OTLP exporter for customer observability.
-        connect_proxy_url: wl-proxy CONNECT sidecar URL. ``None`` disables.
+        connect_proxy_url: Watchlight proxy URL for the CONNECT sidecar.
+            ``None`` disables.
         intent_enforcement_mode: Operator opt-in for greenfield
             intent enforcement. When ``"greenfield"`` (or env
             ``WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield``), the
@@ -293,11 +289,10 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
             the operator to add the Watchlight-managed action group to
             the Bedrock Agent at setup time (one-line IaC opt-in —
             Bedrock's tool surface is server-side and cannot be
-            runtime-mutated). The Lambda decorator then auto-intercepts
-            calls to the synthetic action group without round-tripping
-            to APDP (the synthetic-tool carve-out). Brownfield (the
-            default) keeps the Bedrock Agent surface untouched. The
-            locked default is brownfield.
+            runtime-mutated). The Lambda decorator then handles calls
+            to the synthetic action group itself, without an
+            authorization request. Brownfield (the default) keeps the
+            Bedrock Agent surface untouched.
     """
 
     #: The plugin gates provider-hosted tools before every model call
@@ -337,15 +332,15 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         # Optional OTLP exporter — opt-in customer observability.
         # Bedrock-flavoured `RunHandle.publish_trace()` reads this off
         # the plugin and routes translated events through it after the
-        # APDP publish completes.
+        # events are published.
         self.otlp = otlp_exporter
-        # wl-proxy CONNECT mode. When set AND wl-apdp issues a
-        # proxy_token for the session, the plugin auto-installs the
+        # Watchlight proxy CONNECT mode. When set AND the server issues
+        # a proxy token for the session, the plugin auto-installs the
         # local sidecar CONNECT proxy in `start_run`. From that point
         # on, EVERY Python HTTP library that honors `HTTPS_PROXY` —
         # including boto3 (via botocore via urllib3), requests, and
-        # httpx — auto-routes its outbound HTTPS through wl-proxy
-        # with `Proxy-Authorization: Bearer <token>`. **Zero customer
+        # httpx — auto-routes its outbound HTTPS through the Watchlight
+        # proxy with `Proxy-Authorization: Bearer <token>`. **Zero customer
         # agent-code touches.** Env-var fallback: `WATCHLIGHT_PROXY_URL`.
         # `None` (default): CONNECT mode OFF; outbound HTTPS goes
         # direct, same posture as before.
@@ -355,13 +350,13 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         )
         # AI application attribution. The application every run
         # opened by this plugin belongs to; forwarded on session create
-        # so wl-apdp binds it to the run credential. Explicit
+        # so the server binds it to the run credential. Explicit
         # configuration only — never inferred from prompts or names.
         # ``start_run(application_id=...)`` overrides per run. Env
         # fallback: ``WATCHLIGHT_APPLICATION_ID``. ``None`` / empty /
         # whitespace ⇒ unset, the field is not sent. A non-UUID raises
-        # ``ValueError`` here (client-side format check only — wl-apdp
-        # stays the authority on membership).
+        # ``ValueError`` here (client-side format check only — the
+        # server decides membership).
         self.application_id = (
             resolve_application_id(application_id) or application_id_from_env()
         )
@@ -448,13 +443,13 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
     ) -> "RunHandle":
         """Open a governed run for the named agent.
 
-        Resolves the slug to a UUID via ``/agents/resolve``, opens an
-        APDP session, fetches the constraint manifest. Returns a
+        Resolves the slug to the agent's UUID, opens a session and
+        fetches the constraint manifest. Returns a
         :class:`RunHandle` carrying the Bedrock session-attributes
         helper.
 
         ``application_id``: the AI application this run belongs to.
-        wl-apdp checks the agent is a member of it and refuses
+        The server checks the agent is a member of it and refuses
         the session otherwise; an agent in exactly one application needs
         nothing here. Defaults to the plugin-level ``application_id``
         (constructor kwarg, else ``WATCHLIGHT_APPLICATION_ID``). The
@@ -463,7 +458,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
 
         Fail-closed:
           - Unknown slug → raises :class:`AgentNotRegistered`
-          - APDP unreachable → raises :class:`GovernanceUnavailable`
+          - Server unreachable → raises :class:`GovernanceUnavailable`
 
         **intent_objective propagation**: when the caller
         passes a non-empty ``intent_objective``, the plugin emits an
@@ -480,7 +475,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         - ``None`` / empty ``intent_objective`` →
           :attr:`IntentProvenance.ABSENT`.
 
-        Event emission is best-effort: an APDP transport failure on
+        Event emission is best-effort: a transport failure on
         the ``execution_started`` publish is logged at debug and
         swallowed; the session itself remains live.
         """
@@ -509,14 +504,14 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         )
         if session is None:
             raise GovernanceUnavailable(
-                "WL-APDP did not accept the session create. Check that "
-                "APDP is reachable and the data plane is configured."
+                "The server did not accept the session create. Check that "
+                "the server is reachable and the data plane is configured."
             )
         session_id = session.session_id
-        # Server-minted ROOT run-handle id (present when wl-apdp has a
-        # run-handle store). Presented on every authorize so runtime
-        # Attenuate applies to the root run; ``None`` on older wl-apdp →
-        # prior behaviour (client-minted id, never presented).
+        # Server-minted ROOT run-handle id, if the server minted one for
+        # this root run. Presented on every authorize so runtime
+        # Attenuate applies to the root run; ``None`` from an older
+        # server → prior behaviour (client-minted id, never presented).
         root_run_handle_id = session.root_run_handle_id
 
         # Everything after the session create fails closed: if the run
@@ -567,12 +562,13 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         # WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade.
         governance_level = require_manifest(manifest, agent_id=agent_uuid)
 
-        # Auto-install the wl-proxy CONNECT local sidecar. The sidecar
+        # Auto-install the local CONNECT sidecar for the Watchlight
+        # proxy. The sidecar
         # uses standard HTTPS_PROXY so boto3 (botocore's urllib3 client)
         # intercepts cleanly without any boto3-specific code. **Zero
         # customer agent-code touches.**
         #
-        # Fail closed: when a wl-proxy URL is configured, egress MUST go
+        # Fail closed: when a Watchlight proxy URL is configured, egress MUST go
         # through it. A session without an issued proxy token, or a
         # sidecar that fails to come up, refuses the run — it never
         # proceeds with direct egress.
@@ -580,7 +576,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         if self.connect_proxy_url:
             if egress is None:
                 raise GovernanceUnavailable(
-                    "A wl-proxy URL is configured but WL-APDP issued no proxy "
+                    "A Watchlight proxy URL is configured but the server issued no proxy "
                     "token for this session; refusing to run with direct egress."
                 )
             from watchlight_core import SidecarRunActive, install_connect_proxy
@@ -595,7 +591,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
                 raise
             except Exception as e:  # noqa: BLE001 — any failure refuses
                 raise GovernanceUnavailable(
-                    "The wl-proxy CONNECT sidecar could not be installed "
+                    "The CONNECT sidecar for the Watchlight proxy could not be installed "
                     f"({type(e).__name__}); refusing to run with direct egress."
                 ) from None
 
@@ -620,10 +616,10 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
             session_id=session_id,
             run_handle_id=root_run_handle_id,
             server_run_handle=root_run_handle_id is not None,
-            # Execution-lineage integrity — the run (its per-run `sst_`
-            # credential stays in the backend), its egress binding, and
-            # the server-minted canonical `execution_id` so emitted events
-            # match the run the credential authenticates.
+            # The run (its run credential stays in the backend), its
+            # egress binding, and the execution id the server issued, so
+            # emitted events carry the id of the run they are published
+            # under.
             run=session.run,
             egress=egress,
             execution_id=session.execution_id,
@@ -633,7 +629,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         # objective on the UTF-8 byte boundary (256 bytes per the
         # canonical schema), infer the provenance when not given,
         # and emit an ``execution_started`` canonical event carrying
-        # both. Best-effort: an APDP transport failure on this publish
+        # both. Best-effort: a transport failure on this publish
         # is logged at debug and never propagates — the session is
         # already open and the intent payload is observability data,
         # not a control-plane gate.
@@ -645,9 +641,8 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
             plugin=self,
             agent_uuid=agent_uuid,
             session_id=session_id,
-            # Execution-lineage integrity — emit under the run's
-            # SERVER-minted execution_id + its own `sst_` credential so the
-            # event passes wl-apdp's `/v1/events` identity-binding gate.
+            # Publish under the run, with the execution id the server
+            # issued for it.
             execution_id=handle.execution_id,
             run=handle.run,
             intent_objective=normalized_objective,
@@ -694,12 +689,12 @@ class RunHandle(BaseRunHandle):
 
     1. :meth:`bedrock_agent_runtime` — the governed
        ``invoke_agent``: hosted capabilities are authorized before the
-       call, and the APDP session is propagated into the Bedrock
-       orchestrator → Lambda action-group boundary.
+       call, and the Watchlight session and agent ids are passed
+       across the Bedrock orchestrator → Lambda action-group boundary.
     2. :meth:`publish_trace` — translates the ``InvokeAgent``
        response's ``agentTrace`` into canonical
-       :class:`ExecutionEvent` payloads and publishes them via
-       APDP for downstream observability.
+       :class:`ExecutionEvent` payloads and publishes them on the
+       run for downstream observability.
 
     Provenance: ad-hoc observation events emitted via
     :meth:`watchlight_core.BaseRunHandle.publish_observation` carry
@@ -718,8 +713,8 @@ class RunHandle(BaseRunHandle):
         a raw ``invoke_agent`` call is not governed.
 
         Carries the Watchlight session+agent IDs across the AWS
-        boundary so action-group Lambdas can reuse the same APDP
-        session via the :func:`watchlight_bedrock_action` decorator.
+        boundary, where the :func:`watchlight_bedrock_action` decorator
+        reads them.
         """
         return {
             "watchlight_session_id": self.session_id,
@@ -767,19 +762,17 @@ class RunHandle(BaseRunHandle):
         — the parent run-handle id, a non-sensitive identifier that cannot
         authenticate anything on its own.
 
-        Security — NO credential crosses the boundary. wl-apdp authenticates
-        ``POST /v1/spawn_subagent`` with the parent run's ``sst_``
-        credential, but this method deliberately does **not** place that
-        (or any) credential into session attributes: routing a run
-        credential through the AWS control plane (CloudTrail-visible) is
-        below our security bar. Consequently a *governed* cross-process
-        spawn is not possible today — it is deferred to a forthcoming
-        single-use, spawn-only, short-TTL spawn-authorization token
-        (wl-apdp endpoint). Until then Bedrock collaborators are
-        governed at the ACTION layer only (per-invocation
-        trust + tool PEP via :func:`watchlight_bedrock_action`), NOT
-        spawn-scope-attenuated, and the orchestrator does not fabricate a
-        spawn. See the plugin README's "Multi-agent collaborators" section.
+        Security — NO credential crosses the boundary. A governed spawn
+        is authenticated with the parent run's credential, and this
+        method deliberately does **not** place that (or any) credential
+        into session attributes, which pass through the AWS control
+        plane. Consequently a *governed* cross-process spawn is not
+        available today — it is deferred to a planned single-use,
+        spawn-only, short-TTL spawn-authorization token. Until then the
+        orchestrator does not fabricate a spawn, and
+        :func:`watchlight_bedrock_action` refuses an invocation that
+        carries this reference. See "Multi-agent collaborators are
+        refused" in the plugin README.
         """
         # Local import avoids a module-load cycle (collaborator imports
         # nothing from plugin at module load; this method imports the key
@@ -800,7 +793,7 @@ class RunHandle(BaseRunHandle):
     ) -> int:
         """Translate the Bedrock ``InvokeAgent`` response's
         ``agentTrace`` payload into canonical ``ExecutionEvent``
-        dicts and publish them via APDP for downstream observability
+        dicts and publish them on the run for downstream observability
         (drift detection, dashboards, SIEM export).
 
         Args:
@@ -810,20 +803,18 @@ class RunHandle(BaseRunHandle):
                 the ``EventStream`` chunks into ``response["completion"]``
                 before invoking this method.
             execution_id: Watchlight execution id to attribute the
-                events to. Defaults to this handle's SERVER-minted
-                ``execution_id`` (from ``create_session``) so emitted
-                events match the run its ``sst_`` credential
-                authenticates; pass an explicit value only to correlate
-                with a different execution id.
+                events to. Defaults to the execution id the server
+                issued for this run, so emitted events carry the id of
+                the run they are published under; pass an explicit value
+                only to correlate with a different execution id.
             parent_execution_id: For nested runs (agent spawned by
                 a parent agent), the parent's execution id.
             root_execution_id: The workflow root's execution id, used
                 for lineage linkage. When the caller spawned this
                 Bedrock agent under an orchestrator, pass the
                 orchestrator's root execution id here so every event
-                the Bedrock invocation emits stitches into the same
-                lineage tree in ``wl-execution-graph``. Mirrors
-                LangGraph's ``spawn_subagent`` propagation pattern.
+                the Bedrock invocation emits belongs to the same
+                lineage tree.
                 Optional (top-level Bedrock runs are their own root).
 
         Returns:
@@ -831,7 +822,7 @@ class RunHandle(BaseRunHandle):
             indicates either the response carried no trace data
             (likely ``enableTrace`` was not set on the
             ``invoke_agent`` call) or the publish failed
-            (transport error, APDP unreachable — logged at debug).
+            (transport error, server unreachable — logged at debug).
 
         Never raises. This method is best-effort lineage telemetry,
         not a control-plane operation. Failures must not block the
@@ -850,12 +841,8 @@ class RunHandle(BaseRunHandle):
                 # ... consume the streaming response ...
                 await handle.publish_trace(response)
         """
-        # Execution-lineage integrity — default to the run's
-        # SERVER-minted ``execution_id`` (never a self-minted
-        # ``exec_<uuid>`` that the credential's ``eid`` wouldn't match) and
-        # authenticate the emit with the run's own ``sst_`` credential.
-        # Without both, wl-apdp's ``/v1/events`` identity-binding gate
-        # REFUSES the batch.
+        # Default to the execution id the server issued for the run,
+        # and publish under the run.
         exec_id = execution_id or self.execution_id or f"exec_{uuid.uuid4()}"
         tenant_id = getattr(self._plugin, "tenant_id", None)
         events = translate_bedrock_trace(
@@ -875,12 +862,10 @@ class RunHandle(BaseRunHandle):
             logger.debug("publish_trace failed: %s", exc)
             return 0
         # Optional OTLP export — runs only if customer wired an exporter
-        # on the plugin. OTLP failure does not affect the APDP-publish
-        # outcome we report back. Same partitioning rules as langgraph
-        # + adk: tool args / prompts / drift baselines / raw ABR are
-        # already absent from the canonical event shape, so the exporter
-        # sees a sanitized stream and the redactor in watchlight_core.otlp
-        # is the final defense.
+        # on the plugin. OTLP failure does not affect the publish
+        # outcome we report back. Tool arguments and prompts are already
+        # absent from the canonical event shape, and the exporter in
+        # watchlight_core.otlp redacts each event before it exports it.
         otlp = getattr(self._plugin, "otlp", None)
         if otlp is not None:
             try:
@@ -901,8 +886,8 @@ def watchlight_bedrock_action(
     fallback_agent_slug: Optional[str] = None,
     fallback_allowed_actions: Optional[Sequence[str]] = None,
 ):
-    """Decorator that enforces WL-APDP ``/authorize`` on a Bedrock
-    action-group Lambda.
+    """Decorator that puts a Watchlight authorization decision in
+    front of a Bedrock action-group Lambda.
 
     Wrap your Lambda handler::
 
@@ -924,9 +909,9 @@ def watchlight_bedrock_action(
        invocation with NO Watchlight attributes may use the fallback root
        (``fallback_agent_slug``), and only for actions listed in
        ``fallback_allowed_actions``.
-    3. Call APDP ``/authorize`` with action ``{actionGroup}/{apiPath}``,
-       resource ``Resource::"bedrock://..."``, context carrying the
-       Bedrock parameters.
+    3. Ask Watchlight for a decision on action ``{actionGroup}/{apiPath}``,
+       resource ``Resource::"bedrock://..."``, with a context carrying the
+       names, count and types of the Bedrock parameters (never values).
     4. **Allow** → invoke the wrapped function, return its response.
        **Deny** → return a Bedrock-shaped 403 response without
        invoking the wrapped function. **Transport failure** →
@@ -938,13 +923,14 @@ def watchlight_bedrock_action(
     ``fallback_allowed_actions`` scope — the ``"{actionGroup}/{apiPath}"``
     names this Lambda may serve under that root (``apiPath`` without its
     leading slash). An action outside that scope is refused before any
-    session opens; an action inside it is still decided by WL-APDP.
+    session opens; an action inside it is still decided by Watchlight
+    policy.
     Passing ``fallback_agent_slug`` without a non-empty scope raises
     :class:`ValueError` at decoration time.
 
     The decorator caches the :class:`WatchlightBedrockPlugin` across
-    Lambda warm starts via a module-level dict, so APDP connection
-    state (httpx client, manifest cache) is reused.
+    Lambda warm starts via a module-level dict, so its HTTP client is
+    reused.
     """
     base_url = apdp_url or os.environ.get("APDP_URL", "http://localhost:8081")
     fallback_scope: Optional[frozenset] = None
@@ -963,11 +949,8 @@ def watchlight_bedrock_action(
             # ─── synthetic ``watchlight.declare_intent`` short-circuit ──
             # Synthetic-tool carve-out: when the Bedrock invocation
             # targets the synthetic action group, process the call
-            # BEFORE the APDP ``/authorize`` round-trip. In greenfield
-            # mode the Cedar policy forbids Custodial actions until the
-            # session has declared intent (``provenance == "declared"``);
-            # the agent's first ``declare_intent`` call would otherwise
-            # be denied before it could declare.
+            # here, without an authorization request. The declaration
+            # is what later authorization requests in the session carry.
             #
             # The synthetic-tool handler:
             #   1. Extracts the ``objective`` argument from the
@@ -975,9 +958,8 @@ def watchlight_bedrock_action(
             #      REST-style ``requestBody``).
             #   2. Stamps the truncated objective on the warm-start
             #      session cache so the NEXT non-synthetic Lambda
-            #      invocation against the same session auto-injects
-            #      ``intent={"objective": ...}`` into its APDP
-            #      ``/authorize`` request body.
+            #      invocation against the same session sends the
+            #      declared intent with its authorization request.
             #   3. Returns the Bedrock-shaped ``intent_declared``
             #      response which Bedrock surfaces back into the
             #      agent's reasoning trace.
@@ -1050,7 +1032,7 @@ def _get_cached_plugin(
     """Reuse a plugin instance across Lambda warm starts.
 
     Cache key includes ``apdp_url + tenant_id`` so a misconfigured
-    Lambda flipping between two APDP backends doesn't accidentally
+    Lambda flipping between two servers doesn't accidentally
     serve cached sessions to the wrong one.
     """
     key = f"{apdp_url}|{tenant_id or ''}"
@@ -1214,20 +1196,11 @@ def _authorize_on_session(
         f"{parsed['api_path']}"
     )
 
-    # Auto-inject the declared-intent objective into the APDP
-    # ``/authorize`` request body when the agent has called
-    # ``watchlight.declare_intent`` earlier in this session. The
-    # session-keyed warm-start cache lives in
+    # Send the declared intent with the authorization request when the
+    # agent has called ``watchlight.declare_intent`` earlier in this
+    # session. The session-keyed warm-start cache lives in
     # :mod:`watchlight_bedrock.synthetic_intent_tool`; the read is a
-    # plain dict lookup so the authorize hot-path stays sub-millisecond.
-    #
-    # This is the LOAD-BEARING wire path: APDP's intent projection
-    # reads ``request.intent.objective`` and stamps
-    # ``provenance: "declared"`` on the Cedar context, clearing the
-    # greenfield-Custodial gate. Absent declaration → ``None``
-    # → projection treats the call as ``provenance: "absent"`` and
-    # the gate forbids in greenfield (which is the correct
-    # fail-closed behaviour).
+    # plain dict lookup. With no declaration, no intent is sent.
     #
     # Honest limitation: the cache is per-Lambda-container. Cold-start
     # invocations and cross-container fan-outs lose the declaration.
@@ -1235,8 +1208,8 @@ def _authorize_on_session(
     # the reliable end-to-end signal; this cache is the zero-touch
     # convenience optimisation for the warm-container case.
     declared = get_session_declared_intent(session_id) or {}
-    # Typed (objective AND category) or nothing: wl-apdp answers an
-    # objective-only intent with 422.
+    # Typed (objective AND category) or nothing: the server requires
+    # both.
     intent_payload: Optional[Dict[str, Any]] = wire_intent(
         None, declared.get("objective"), declared.get("category"), declared.get("justification")
     )
@@ -1267,8 +1240,8 @@ def _authorize_on_session(
             execution_id=execution_id or f"exec_{_uuid.uuid4()}",
             session_id=session_id,
             intent=intent_payload,
-            # wl-apdp binds the decision to the run only from its verified
-            # credential, which the backend attaches for this run.
+            # The run this decision belongs to; the backend attaches its
+            # credential.
             run=run,
         )
 
@@ -1281,8 +1254,9 @@ def _authorize_on_session(
     # Opaque deny: the agent sees a generic refusal; the server's reason
     # stays in its audit trail.
     reason = "Denied by Watchlight policy."
-    # Bedrock action-group Lambdas bypass BaseRunHandle (they call
-    # apdp.authorize directly because the lifecycle is split across
+    # Bedrock action-group Lambdas do not go through BaseRunHandle
+    # (they authorize on the plugin's client directly because the
+    # lifecycle is split across
     # orchestrator + Lambda boundaries). Fire the kill signal
     # here too so an in-flight LLM call originating from the Lambda's
     # process (uncommon but possible if the customer chains an LLM
@@ -1293,16 +1267,16 @@ def _authorize_on_session(
 
 
 def _clean_decision(payload: Any) -> str:
-    """The lower-cased decision of an ``/authorize`` answer, or ``"deny"``
+    """The lower-cased decision of an authorization answer, or ``"deny"``
     when the answer is not a well-formed decision.
 
     The Lambda path reads the backend's answer itself (it bypasses
     :class:`BaseRunHandle`), so it checks the shape itself and fails
     closed: the answer must be an object whose ``decision`` is a string,
     whose ``reason`` (when present) is a string, whose ``details`` (when
-    present) is an object, and which carries no ``error``. wl-apdp never
-    sends an ``error`` alongside a decision; an answer that does
-    contradicts itself and is treated as a deny.
+    present) is an object, and which carries no ``error``. An answer
+    that carries an ``error`` alongside a decision contradicts itself
+    and is treated as a deny.
     """
     if not isinstance(payload, dict):
         return "deny"
@@ -1325,7 +1299,7 @@ def _fire_kill_signal_best_effort(plugin: Any) -> None:
     :class:`BaseRunHandle` (the orchestrator side uses BaseRunHandle as
     normal; the Lambda side runs in a separate process with its own
     plugin instance). The decorator must therefore invoke the kill
-    signal explicitly when wl-apdp returns Quarantine.
+    signal explicitly when the decision is Quarantine.
 
     Best-effort — a missing registry is a no-op so this works for the
     common case (Lambda without an in-flight LLM call) without forcing
@@ -1410,7 +1384,7 @@ def redacted_parameter_metadata(parameters: Any) -> Dict[str, Any]:
     tokens, API keys or PII, and truncation is not redaction, so this
     surfaces only the argument *shape*: names, count and the declared
     Bedrock type (or the Python type when none is declared). It never
-    returns a value. Safe for the ``/authorize`` context and the audit
+    returns a value. Safe for the authorization context and the audit
     trail.
     """
     names: List[str] = []

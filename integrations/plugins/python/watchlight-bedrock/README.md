@@ -17,13 +17,13 @@ pip install watchlight-bedrock
 Read this section before you deploy. It says exactly what the plugin does and does not enforce.
 
 - **Action-group Lambdas (`@watchlight_bedrock_action`).** Every invocation is either authorized by Watchlight or refused. The decorator fails closed: a denial, an unreachable backend, or any error in the enforcement path returns a Bedrock-shaped refusal, and your Lambda body never runs.
-- **Standalone root per invocation.** The decorator authorizes a call only under a root run it opens itself for that invocation (`fallback_agent_slug`). This root needs an explicit scope, `fallback_allowed_actions`: the list of `"{actionGroup}/{apiPath}"` names this Lambda may serve (the `apiPath` without its leading slash). A call outside that list is refused before any session opens. A call inside it is still decided by Watchlight policy. The run is closed when the invocation ends. `fallback_allowed_actions` is checked locally only. A grant that wl-apdp checks (the agent's registered `allowed_tools`, an application's tools, or a sub-agent's `allowed_tools`) names a Bedrock action by its full URI, `bedrock://agent/<agentId>/action/<actionGroup><apiPath>`, never by the `"{actionGroup}/{apiPath}"` name.
+- **Standalone root per invocation.** The decorator authorizes a call only under a root run it opens itself for that invocation (`fallback_agent_slug`). This root needs an explicit scope, `fallback_allowed_actions`: the list of `"{actionGroup}/{apiPath}"` names this Lambda may serve (the `apiPath` without its leading slash). A call outside that list is refused before any session opens. A call inside it is still decided by Watchlight policy. The run is closed when the invocation ends. `fallback_allowed_actions` is checked locally only. A grant that the server checks (the agent's registered `allowed_tools`, an application's tools, or a sub-agent's `allowed_tools`) names a Bedrock action by its full URI, `bedrock://agent/<agentId>/action/<actionGroup><apiPath>`, never by the `"{actionGroup}/{apiPath}"` name.
 - **Hosted capabilities of Bedrock Agents.** Calls through `RunHandle.bedrock_agent_runtime()` read the agent's definition and authorize every hosted capability it enables before `invoke_agent` is called. See [Bedrock Agents: hosted capabilities](#bedrock-agents-hosted-capabilities).
 - **Orchestrator hand-off is refused today.** `bedrock_agent_runtime()` passes the Watchlight session and agent ids to the Lambda, but no run credential crosses the AWS boundary, by design. Without that credential the Lambda cannot act under the orchestrator's run, so the decorator refuses any invocation that carries Watchlight session attributes. A scoped hand-off token is planned; until it ships, use the standalone root above for Lambdas.
 - **Multi-agent collaborators are refused, not run as roots.** A collaborator invoked with a Watchlight parent reference is refused, because a governed cross-process spawn (with an attenuated child scope) is not available yet. A partial parent reference is refused as well. Neither ever falls back to a fresh root.
 - **Bedrock Agents' own planning and model turns are not gated.** Bedrock plans server-side. For Bedrock Agents, the plugin governs the hosted capabilities the agent may use and the tool calls that reach your Lambdas, not the model's reasoning. Workloads that call the Bedrock runtime themselves are covered in the next section.
 - **Arguments.** The authorization request carries argument names, count and declared types only, never argument values.
-- **Egress.** When a wl-proxy URL is configured (`connect_proxy_url` or `WATCHLIGHT_PROXY_URL`), `start_run` refuses the run with `GovernanceUnavailable` if Watchlight issued no proxy token or the local CONNECT sidecar fails to start. It never falls back to direct egress. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its proxy answers every new CONNECT with 403, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
+- **Egress.** When a Watchlight proxy URL is configured (`connect_proxy_url` or `WATCHLIGHT_PROXY_URL`), `start_run` refuses the run with `GovernanceUnavailable` if Watchlight issued no proxy token or the local CONNECT sidecar fails to start. It never falls back to direct egress. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its proxy answers every new CONNECT with 403, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
 
 ## Bedrock Agents: hosted capabilities
 
@@ -158,9 +158,7 @@ On every model call, `GovernedBedrockRuntime`:
 
 Wrapping a client also locks it. Any model call made on that client directly, outside the wrapper, is refused (`BedrockRequestRefused`, reason `ungoverned_call`). Only operations that invoke no model (`ApplyGuardrail`, `CountTokens`, `GetAsyncInvoke`, `ListAsyncInvokes`) still work directly.
 
-The lock stops mistakes, not deliberate bypass. Code in the same process that creates a second client, unregisters the hook (`client.meta.events.unregister`), or calls botocore's internals (`client._endpoint.make_request`) is using the provider directly, outside this plugin's reach. To make that impossible rather than merely detectable, route the workload's egress through wl-proxy, which governs every outbound request whatever the client code does.
-
-A runnable example, which needs no AWS account in its default self-check mode, is in [`examples/bedrock-authorized-agents/runtime_tool_loop.py`](../../examples/bedrock-authorized-agents/runtime_tool_loop.py).
+The lock covers calls made on the wrapped client through its normal boto3 methods. It is there to catch a call that misses the wrapper by mistake. A model call made any other way in the same process, such as on a second `bedrock-runtime` client you did not wrap, goes to the provider directly and this plugin does not see it. To govern every outbound request whatever the client code does, route the workload's egress through the Watchlight proxy (`connect_proxy_url`).
 
 ### Which Bedrock workloads are covered
 
@@ -204,7 +202,7 @@ def lambda_handler(event, context):
     return _do_real_work(event)
 ```
 
-With no `apdp_api_key=` and no `governance=` backend, the plugin loads the default Watchlight credential (`Credential.from_default()`): AWS Secrets Manager when `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` is set, then `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, then the credential file (`WATCHLIGHT_CREDENTIAL_FILE`, else `/etc/watchlight/plugin.cred`). A credential that is present but cannot be loaded (a malformed token, or a corrupt or unreadable credential file, including one at the default path) raises `CredentialNotFound` when the plugin is built, before any request; it never falls back to no credential. Only when no credential source exists at all does the plugin send no credential, and the server refuses the run. Never put a key in source.
+With no `apdp_api_key=`, the plugin loads the default Watchlight credential (`Credential.from_default()`): AWS Secrets Manager when `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` is set, then `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, then the credential file (`WATCHLIGHT_CREDENTIAL_FILE`, else `/etc/watchlight/plugin.cred`). A credential that is present but cannot be loaded (a malformed token, or a corrupt or unreadable credential file, including one at the default path) raises `CredentialNotFound` when the plugin is built, before any request; it never falls back to no credential. Only when no credential source exists at all does the plugin send no credential, and the server refuses the run. Never put a key in source.
 
 Orchestrator side (governs the run that calls `invoke_agent`, and lets you publish the agent trace as Watchlight lineage). For local development, the zero-infrastructure **Developer Edition** runs the compiled engine in-process (requires the `watchlight-engine` package, `pip install watchlight-bedrock "watchlight-engine>=0.2.5,<0.3"`):
 
@@ -239,9 +237,11 @@ async def run_agent(question: str) -> str:
         return _consume_event_stream(response)
 ```
 
+Under `InProcessClient`, the run's start and its completion (or failure) are written as events to `.watchlight/audit.jsonl` in the current directory. With the policy above, an alias that points at the working draft of an agent with no hosted capabilities is invoked. An alias that points at a numbered version is refused with `BedrockRequestRefused` (`reason="agent_version_not_permitted"`) until the policy grants that version (see [Granting an agent version](#granting-an-agent-version)).
+
 ### Attributing runs to an AI application
 
-Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightBedrockPlugin(...)`, or per run to `start_run(...)`, or set `WATCHLIGHT_APPLICATION_ID` in the environment — an explicit argument wins over the env var. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; wl-apdp refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
+Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightBedrockPlugin(...)`, or per run to `start_run(...)`, or set `WATCHLIGHT_APPLICATION_ID` in the environment — an explicit argument wins over the env var. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; the server refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
 
 ## Two backends, same code
 
@@ -253,12 +253,12 @@ Every governed run can be attributed to the AI application the agent belongs to.
 Moving from local to production means pointing the plugin at the control plane:
 
 ```python
-plugin = WatchlightBedrockPlugin("https://apdp.your-company.example")
+plugin = WatchlightBedrockPlugin("https://watchlight.your-company.example")
 # The credential is loaded from the environment or your credential provider
 # (for example WATCHLIGHT_CREDENTIAL_FILE); never put a key in source.
 ```
 
-A run is refused with `AgentNotRegistered` only when the agent is not registered. When wl-apdp refuses the credential, refuses the request for its licence, or cannot be reached, `start_run` raises `GovernanceUnavailable` instead, so the reason is not mistaken for a missing agent.
+A run is refused with `AgentNotRegistered` only when the agent is not registered. When the server refuses the credential, refuses the request for its licence, or cannot be reached, `start_run` raises `GovernanceUnavailable` instead, so the reason is not mistaken for a missing agent.
 
 ## Links
 

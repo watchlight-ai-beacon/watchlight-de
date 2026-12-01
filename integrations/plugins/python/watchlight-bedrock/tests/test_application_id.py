@@ -1,7 +1,7 @@
 """Run attribution to an AI application.
 
 ``application_id`` names the AI application a governed run belongs to.
-It reaches the ``POST /sessions`` body only when set — per run on
+It reaches the session-create body only when set — per run on
 ``start_run``, on the plugin constructor, or via
 ``WATCHLIGHT_APPLICATION_ID`` — and is absent otherwise. It is explicit
 configuration, never inferred from prompts or names.
@@ -16,20 +16,25 @@ import httpx
 import pytest
 
 from watchlight_bedrock import WatchlightBedrockPlugin
+from watchlight_core import _wire
 
 APP = "0b6f7c2e-5d1a-4c8e-9f3b-2a1d4e5f6a7b"
 OTHER_APP = "7d3e9a10-2b4c-4f6e-8a1b-3c5d7e9f0a2b"
 
 
 def _plugin(sent: list, **kwargs) -> WatchlightBedrockPlugin:
-    """A plugin whose ApdpClient records every ``/sessions`` body."""
+    """A plugin whose ApdpClient records every session-create body."""
     plugin = WatchlightBedrockPlugin(apdp_url="http://localhost:8081", **kwargs)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/sessions":
+        if request.url.path == _wire.ROUTE_SESSIONS:
             sent.append(json.loads(request.content))
             return httpx.Response(
-                200, json={"session": {"id": "ses_test"}, "session_token": "sst_test.c2ln"}
+                200,
+                json={
+                    "session": {"id": "ses_test"},
+                    "session_token": f"{_wire.RUN_CREDENTIAL_PREFIX}test.c2ln",
+                },
             )
         return httpx.Response(200, json={})
 
@@ -94,7 +99,7 @@ async def test_an_empty_env_var_is_treated_as_unset(monkeypatch):
 # Every entry point goes through ``watchlight_core.resolve_application_id``:
 # ``""`` and whitespace mean unset, surrounding whitespace is trimmed,
 # and a non-UUID is refused before any session opens. Format check
-# only — wl-apdp stays the authority on membership.
+# only — the server decides membership.
 
 
 @pytest.mark.asyncio
