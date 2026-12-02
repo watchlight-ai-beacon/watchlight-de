@@ -173,3 +173,35 @@ async def test_a_token_owned_by_another_live_invocation_is_refused(plugin, mock_
     await asyncio.wait_for(first, 10)
     assert sorted(terminals(mock_apdp)) == ["execution_completed", "execution_failed"]
     assert nothing_open()
+
+
+async def test_a_drained_run_is_closed_as_failed(plugin, mock_apdp):
+    """A cooperative drain (shutdown) cuts the run short: it is closed as
+    failed, never as completed, and nothing stays open."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.runtime import RunControl
+
+    control = RunControl()
+
+    @tool
+    def drainer(q: str) -> str:
+        """Requests a drain while the run is mid-way."""
+        control.request_drain("shutdown")
+        return "ok"
+
+    agent = create_governed_agent(
+        scripted(call("drainer"), call("lookup", call_id="c2")),
+        [drainer, lookup],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        checkpointer=InMemorySaver(),
+    )
+    try:
+        await agent.ainvoke(PROMPT, {"configurable": {"thread_id": "drained"}}, control=control)
+    except Exception:  # noqa: BLE001 - how the drain surfaces is LangGraph's
+        pass
+    assert ran == []
+    assert terminals(mock_apdp) == ["execution_failed"]
+    (failed,) = [e for e in mock_apdp.published_events if e["event_type"] == "execution_failed"]
+    assert "RunCutShort" in repr(failed)
+    assert nothing_open() and _no_live_root()

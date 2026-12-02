@@ -215,10 +215,26 @@ def is_interrupt(exc: BaseException) -> bool:
     return isinstance(exc, GraphInterrupt)
 
 
-def is_handoff(exc: BaseException) -> bool:
-    """Control flow that is not an interrupt (a ``Command`` to the parent
-    graph, a handoff): the agent's turn is over, so its run closes."""
+def ends_run(exc: BaseException) -> bool:
+    """Control flow that is not an interrupt (a handoff, a drain): the
+    run does not pause, so it closes at once."""
     return is_graph_control_flow(exc) and not is_interrupt(exc)
+
+
+def is_handoff(exc: BaseException) -> bool:
+    """A ``Command`` to the parent graph: the agent's turn is over and the
+    run closes as completed. Any other control flow that ends the run (a
+    drain) closes it as failed."""
+    try:
+        from langgraph.errors import ParentCommand
+    except ImportError:  # pragma: no cover
+        return False
+    return isinstance(exc, ParentCommand)
+
+
+class RunCutShort(GovernanceUnavailable):
+    """The graph stopped the run before it finished (for example a
+    cooperative drain on shutdown); the run is closed as failed."""
 
 
 def pausing(exc: BaseException) -> bool:
@@ -360,6 +376,9 @@ async def finish(entry: _RunEntry, exc: Optional[BaseException]) -> None:
     handle = entry.handle
     if exc is not None and is_handoff(exc):
         exc = None  # a handoff ends the agent's turn: completed
+    elif exc is not None and ends_run(exc):
+        # Cut short (a drain): failed, with a value-free reason.
+        exc = RunCutShort(f"the graph stopped the run before it finished ({type(exc).__name__})")
     try:
         await publish_backstop_refusals(handle)
         if exc is not None and handle.state is RunHandleState.QUARANTINED:
@@ -625,7 +644,7 @@ async def _close_unless_paused(
     for is never closed. A handoff closes the runs at once, as completed."""
     if is_interrupt(exc):
         return
-    if is_handoff(exc):
+    if ends_run(exc):
         await close_invocation(invocation, exc)
         return
     if invocation.interrupted and isinstance(exc, (GeneratorExit, asyncio.CancelledError)):
