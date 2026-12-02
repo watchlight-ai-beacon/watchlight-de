@@ -497,7 +497,8 @@ plugin whose hook raises while every hosted tool is allowed. The plugins
 whose frameworks can carry hosted tools are listed in
 `HOSTED_TOOL_PLUGINS_REQUIRED`; one of them that does not declare support
 fails, unless it is still in `HOSTED_TOOL_PLUGINS_PENDING`. That set is
-empty from this release, 0.12.1: every listed plugin decides provider-hosted
+empty from `watchlight-agent-sdk-testing` 0.1.2, and the core tests require it
+to be empty from core 0.12.1: every listed plugin decides provider-hosted
 tools before a model call, so one that does not declare support fails.
 `check_required_hosted_tool_plugin(module)`
 runs invariant 19 for one listed plugin on its own (some never call
