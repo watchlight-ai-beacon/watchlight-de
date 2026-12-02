@@ -321,6 +321,14 @@ def install_instrumentation(plugin: "WatchlightPydanticAIPlugin") -> None:
             )
             return
 
+        # The model-request checks for provider-hosted tools, installed
+        # first so a wrap replaced later is found when a run opens (and the
+        # run refused), and so a Pydantic AI they cannot check raises here
+        # and nothing is installed. See
+        # :mod:`watchlight_pydantic_ai.hosted_tool_gate`.
+        from . import hosted_tool_gate
+
+        hosted_tool_gate.install()
         _instrumentation_owner = plugin
         _patch_async_entry(Agent, "run", plugin)
         _patch_sync_entry(Agent, "run_sync", plugin)
@@ -417,18 +425,25 @@ def _patch_async_entry(
             # A refused sub-agent spawn: the agent does not run.
             _governing_agent.reset(active_token)
             raise
+        gate = None
         try:
+            # Every provider request of the run is decided by the provider
+            # SDK gate under this run's handle; a replaced wrap refuses it.
+            gate = _attach_hosted_gate(plugin, handle)
             # ``result`` first, then close: a ``return`` inside the ``try``
             # would skip an ``else`` branch, leaving every successful run
             # ACTIVE (no ``complete_session``, no ``execution_completed``).
             result = await original(self, *args, **kwargs)
         except BaseException as exc:
+            _detach_hosted_gate(gate)
             await _close_handle_on_exception(handle, exc)
             raise
         else:
+            _detach_hosted_gate(gate)
             await _close_handle_on_success(handle)
             return result
         finally:
+            _detach_hosted_gate(gate)
             if handle_token is not None:
                 _current_handle.reset(handle_token)
             _governing_agent.reset(active_token)
@@ -492,7 +507,12 @@ def _patch_sync_entry(
                 # A refused sub-agent spawn: the agent does not run.
                 _governing_agent.reset(active_token)
                 raise
+            gate = None
             try:
+                # Marked here, so the worker thread's copy of this
+                # context carries the run; its requests are decided on
+                # this loop, where the run's backend client lives.
+                gate = _attach_hosted_gate(plugin, handle)
                 # ``run_sync`` internally spawns its own asyncio
                 # loop; we drive ``original`` synchronously via
                 # ``asyncio.to_thread`` so the parent's contextvars
@@ -500,12 +520,15 @@ def _patch_sync_entry(
                 result = await asyncio.to_thread(
                     original, self, *args, **kwargs
                 )
+                _detach_hosted_gate(gate)
                 await _close_handle_on_success(handle)
                 return result
             except BaseException as exc:
+                _detach_hosted_gate(gate)
                 await _close_handle_on_exception(handle, exc)
                 raise
             finally:
+                _detach_hosted_gate(gate)
                 if handle_token is not None:
                     _current_handle.reset(handle_token)
                 _governing_agent.reset(active_token)
@@ -563,15 +586,20 @@ def _patch_asyncgen_entry(
             # A refused sub-agent spawn: the agent does not run.
             _governing_agent.reset(active_token)
             raise
+        gate = None
         try:
+            gate = _attach_hosted_gate(plugin, handle)
             async with original(self, *args, **kwargs) as value:
                 yield value
         except BaseException as exc:
+            _detach_hosted_gate(gate)
             await _close_handle_on_exception(handle, exc)
             raise
         else:
+            _detach_hosted_gate(gate)
             await _close_handle_on_success(handle)
         finally:
+            _detach_hosted_gate(gate)
             if handle_token is not None:
                 _current_handle.reset(handle_token)
             _governing_agent.reset(active_token)
@@ -631,6 +659,8 @@ class _SyncStreamRun:
         self.outcome: Optional[str] = None
         self.closed = False
         self._close_factory: Optional[Callable[[], Any]] = None
+        # The run's mark for the provider SDK gate, ended with the outcome.
+        self.gate: Any = None
 
     @property
     def terminated(self) -> bool:
@@ -719,6 +749,9 @@ class _SyncStreamRun:
             raise errors[0]
 
     def _finish(self, outcome: str, factory: Callable[[], Any]) -> None:
+        # The run stops counting as live with its outcome, whether or not
+        # the close can run now.
+        _detach_hosted_gate(self.gate)
         if self.outcome is None:
             self.outcome = outcome
             self._close_factory = factory
@@ -915,6 +948,9 @@ def _patch_stream_sync_entry(
         ctx.run(_current_handle.set, handle)
         run = _SyncStreamRun(handle, loop, ctx)
         try:
+            # The run's context is ``ctx``: its stream is driven there, on
+            # ``loop``, so the run is marked for the SDK gate there.
+            run.gate = ctx.run(_attach_hosted_gate, plugin, handle, loop)
             result = ctx.run(original, self, *args, **kwargs)
         except BaseException as exc:
             run.fail(exc)
@@ -924,6 +960,35 @@ def _patch_stream_sync_entry(
     setattr(wrapper, _WL_PATCH_MARKER, original)
     setattr(klass, attr_name, wrapper)
     _installed_patches.append((klass, attr_name, original))
+
+
+# ─── Provider-hosted tools ───────────────────────────────────────────
+
+
+def _attach_hosted_gate(
+    plugin: "WatchlightPydanticAIPlugin",
+    handle: Optional["RunHandle"],
+    run_loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> Any:
+    """Mark the current context as ``handle``'s run for the provider SDK
+    gate (see :mod:`watchlight_pydantic_ai.hosted_tool_gate`). Raises
+    :class:`watchlight_core.GovernanceUnavailable` when a wrap is not in
+    place: the run does not go on."""
+    from . import hosted_tool_gate
+
+    if handle is None:
+        raise GovernanceUnavailable(
+            "Watchlight AI Agent Runtime Governance has no run handle to decide "
+            "provider-hosted tools with; the run does not go on."
+        )
+    return hosted_tool_gate.attach(plugin, handle, run_loop=run_loop)
+
+
+def _detach_hosted_gate(gate: Any) -> None:
+    """End a mark made by :func:`_attach_hosted_gate`. Idempotent."""
+    from . import hosted_tool_gate
+
+    hosted_tool_gate.detach(gate)
 
 
 # ─── Shared handle-open / handle-close helpers ───────────────────────

@@ -670,8 +670,6 @@ HOSTED_TOOL_PLUGINS_PENDING: Tuple[str, ...] = (
     # -
     "watchlight-deepagents",
     # -
-    "watchlight-pydantic-ai",
-    # -
 )
 
 #: The last core version that may ship with a non-empty pending set.

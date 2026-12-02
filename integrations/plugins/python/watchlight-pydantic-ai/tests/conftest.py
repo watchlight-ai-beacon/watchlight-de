@@ -4,6 +4,43 @@ from __future__ import annotations
 
 import pytest
 
+#: Pydantic AI's offline models, which these tests run agents on. Their
+#: requests go through no provider SDK, so a governed run may call them
+#: only when the plugin allows them (plain chat only); every test plugin
+#: allows them unless the test passes ``allowed_model_classes`` itself.
+TEST_MODEL_CLASSES = (
+    "pydantic_ai.models.test:TestModel",
+    "pydantic_ai.models.function:FunctionModel",
+    # Recording stand-ins (TestModel subclasses) these tests define.
+    "tests.test_fail_closed_entry_points:_RecordingModel",
+    "tests.test_nested_run_escape:_CountingModel",
+)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "no_test_model_allowance: the plugin's allowed_model_classes are left as the test gives them",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _test_models_allowed(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every plugin a test builds allows ``TEST_MODEL_CLASSES`` unless the
+    test passes ``allowed_model_classes`` or is marked
+    ``no_test_model_allowance``. The gate itself is unchanged."""
+    if request.node.get_closest_marker("no_test_model_allowance"):
+        return
+    from watchlight_pydantic_ai import WatchlightPydanticAIPlugin
+
+    original = WatchlightPydanticAIPlugin.__init__
+
+    def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs.setdefault("allowed_model_classes", TEST_MODEL_CLASSES)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(WatchlightPydanticAIPlugin, "__init__", __init__)
+
 
 @pytest.fixture(autouse=True)
 def _no_ambient_application_id(monkeypatch: pytest.MonkeyPatch) -> None:

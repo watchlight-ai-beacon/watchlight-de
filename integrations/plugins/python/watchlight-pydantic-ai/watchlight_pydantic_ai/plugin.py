@@ -21,7 +21,7 @@ import functools
 import uuid
 import warnings
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Union
 from uuid import UUID
 
 from watchlight_core import (
@@ -975,6 +975,16 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
     remove the patch, then construct the plugin that should govern.
     """
 
+    #: Invariant 19: every provider-hosted tool a model request of a
+    #: governed run sends is authorized before the request is sent, by the
+    #: provider SDK gate (``watchlight_core.provider_sdk_gate``), and a
+    #: request that carries Pydantic AI native tools to a model the gate
+    #: does not see is refused (``hosted_tool_gate``). The conformance hook
+    #: sends the probe through the ``openai`` SDK, which the gate reads as
+    #: ``openai``.
+    supports_hosted_tools = True
+    hosted_tool_provider: Optional[str] = "openai"
+
     def __init__(
         self,
         apdp_url: str = "http://localhost:8081",
@@ -987,8 +997,40 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         application_id: Optional[str] = None,
         nested_agent_time_budget_seconds: Optional[int] = None,
         child_intent_category: Optional[str] = None,
+        registered_mcp_servers: Optional[Mapping[str, str]] = None,
+        allowed_model_classes: Optional[Sequence[Any]] = None,
     ):
         super().__init__()
+        # Model classes, beyond the ones whose requests go through a
+        # provider SDK Watchlight wraps, that a governed run may call, as
+        # plain chat only (``module:qualname`` names or classes). Any other
+        # class is refused in a governed run. Validated here.
+        from .hosted_tool_gate import model_class_names
+
+        self.allowed_model_classes: List[str] = sorted(model_class_names(allowed_model_classes))
+        for name in self.allowed_model_classes:
+            logger.warning(
+                "[ALLOWED-MODEL-CLASS] %s is allowed by the operator as plain chat with no "
+                "hosted capability; a request of it that carries native tools or a "
+                "non-plain-chat setting is refused",
+                name,
+            )
+        # The remote MCP servers a provider-hosted MCP tool may name: server
+        # URL -> the name policy sees. A hosted MCP server not listed here
+        # is refused before the model request is sent.
+        if registered_mcp_servers is not None and (
+            not isinstance(registered_mcp_servers, Mapping)
+            or not all(
+                isinstance(k, str) and isinstance(v, str)
+                for k, v in registered_mcp_servers.items()
+            )
+        ):
+            raise ValueError(
+                "registered_mcp_servers must map server URLs to names (str -> str) or be None"
+            )
+        self.registered_mcp_servers: Optional[Dict[str, str]] = (
+            dict(registered_mcp_servers) if registered_mcp_servers is not None else None
+        )
         if auto_instrument:
             # One instrumenting plugin per process. Refused before any
             # credential is loaded or client built; the install at the end
@@ -1317,6 +1359,14 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
 
         uninstall_instrumentation()
 
+    async def conformance_hosted_tool_call(self, probe: Any) -> None:
+        """Invariant 19: one governed model call of ``probe.request``, made
+        by a real ``pydantic_ai.Agent`` run through the plugin's own wiring:
+        the run's context is marked as the instrumentation marks it, and
+        the request goes through the real ``openai`` SDK, whose transport
+        hands the body actually sent to the probe's recording client."""
+        await _conformance_hosted_tool_call(self, probe)
+
     @staticmethod
     def supports_nested_runtime_instrumentation() -> bool:
         """Capability signal for the conformance harness.
@@ -1335,3 +1385,109 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         check sees nothing).
         """
         return True
+
+
+# ─── Invariant 19 conformance hook ───────────────────────────────────
+
+
+class _ConformanceRun:
+    """The run the instrumentation opens for the hosted-tool conformance
+    probe: there is no server to open one with. The probe (``probe.wrap``)
+    answers its hosted-tool decisions; anything else is refused."""
+
+    def __init__(self) -> None:
+        self._completed = False
+        self.state = None
+        self.execution_id = self.root_execution_id = "conformance-probe"
+
+    async def authorize_action_detailed(self, *_args: Any, **_kw: Any) -> Any:
+        from watchlight_core.results import AuthorizeResult
+
+        return AuthorizeResult("deny", reason="conformance_probe_only")
+
+    async def complete(self) -> None:
+        self._completed = True
+
+    async def terminate(self, reason: str = "manual") -> None:
+        del reason
+        self._completed = True
+
+
+async def _conformance_hosted_tool_call(plugin: Any, probe: Any) -> None:
+    """Invariant 19 through the plugin's own wiring: ``agent.run`` of a real
+    ``pydantic_ai.Agent`` goes through the instrumentation (run open, gate
+    mark, model-request check, close), with ``OpenAIChatModel`` on the real
+    ``openai`` SDK, whose transport hands the body actually sent to the
+    probe's recording client. Only the run's opening is different: in this
+    call's context, ``start_run`` returns the probe's run
+    (``probe.wrap(_ConformanceRun())``) instead of asking a server."""
+    import contextvars
+    import json
+
+    import openai
+    from openai import _base_client
+    from pydantic_ai import Agent
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from . import hosted_tool_gate, instrumentation
+
+    if instrumentation._instrumentation_owner is not plugin:
+        raise GovernanceUnavailable(
+            "the hosted-tool conformance hook drives the plugin's own Agent instrumentation, "
+            "and this plugin does not instrument pydantic_ai.Agent"
+        )
+
+    hx = getattr(_base_client, "httpx2", None) or _base_client.httpx
+
+    async def send(request: Any) -> Any:
+        await probe.model_client.call(json.loads(request.content or b"{}"))
+        return hx.Response(
+            200,
+            json={
+                "id": "conformance-probe",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    client = openai.AsyncOpenAI(
+        api_key="conformance-probe",
+        max_retries=0,
+        http_client=hx.AsyncClient(transport=hx.MockTransport(send)),
+    )
+    agent = Agent(
+        OpenAIChatModel("gpt-4o", provider=OpenAIProvider(openai_client=client)),
+        name="conformance-probe",
+    )
+    probing: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+        "watchlight_pydantic_ai_conformance_probe", default=False
+    )
+    open_run = plugin.start_run
+
+    async def start_run(agent_slug: str, **kwargs: Any) -> Any:
+        if probing.get():
+            return probe.wrap(_ConformanceRun())
+        return await open_run(agent_slug, **kwargs)
+
+    plugin.start_run = start_run
+    token = probing.set(True)
+    servers_token = hosted_tool_gate._PROBE_SERVERS.set(dict(probe.registered_mcp_servers))
+    try:
+        # The probe request rides in ``extra_body``, which the SDK merges
+        # into the body it sends (and the gate reads the same merge).
+        await agent.run("probe", model_settings={"extra_body": probe.request})
+    finally:
+        hosted_tool_gate._PROBE_SERVERS.reset(servers_token)
+        probing.reset(token)
+        if vars(plugin).get("start_run") is start_run:
+            del plugin.start_run
+        await client.close()
