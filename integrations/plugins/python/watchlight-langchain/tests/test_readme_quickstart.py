@@ -86,6 +86,7 @@ def test_the_readme_quickstart_runs_as_written(tmp_path, monkeypatch):
         printed = io.StringIO()
         namespace = {"search_web": search_web, "send_email": send_email}
         with contextlib.redirect_stdout(printed):
+            # nosemgrep: community.python.lang.security.audit.exec-detected runs this repository's own README quickstart, a fixed file under review, in a test only
             exec(compile(_quickstart(), str(README), "exec"), namespace)  # noqa: S102 - this repository's own README
     finally:
         endpoint.close()

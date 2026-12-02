@@ -224,7 +224,7 @@ class WatchlightLifecycleMiddleware(AgentMiddleware):  # type: ignore[misc]
         if entry is None:
             raise _run_not_open("before_model")
         handle = entry.handle
-        if handle.is_quarantined:
+        if handle.state is RunHandleState.QUARANTINED:
             decision = handle.quarantine_decision
             exc: BaseException = (
                 AgentQuarantinedError.from_decision(decision)

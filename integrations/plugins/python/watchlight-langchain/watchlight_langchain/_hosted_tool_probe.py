@@ -23,6 +23,7 @@ class _ConformanceHandle:
     decisions; anything else is refused."""
 
     is_quarantined = False
+    state = None  # never ended
 
     async def authorize_action_detailed(self, *_args: Any, **_kw: Any) -> Any:
         from watchlight_core.results import AuthorizeResult

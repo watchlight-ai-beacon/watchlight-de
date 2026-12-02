@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from watchlight_core import GovernanceUnavailable, get_logger, root_admission
+from watchlight_core import GovernanceUnavailable, RunHandleState, get_logger, root_admission
 from watchlight_core import langchain_tool_backstop as backstop
 
 logger = get_logger("watchlight_langchain.lifecycle")
@@ -67,7 +67,7 @@ class PausedRunExpired(GovernanceUnavailable):
 @dataclass(eq=False)
 class _RunEntry:
     handle: Any
-    is_root: bool
+    root: bool
     ttl_seconds: float
     thread_id: Optional[str]
     #: Set while the run is paused: the clock reading it expires at.
@@ -227,7 +227,7 @@ def register(handle: Any, *, is_root: bool, ttl_seconds: float) -> str:
     install_backstop()
     token = f"wlrun_{uuid.uuid4().hex}"
     _REGISTRY[token] = _RunEntry(
-        handle, is_root=is_root, ttl_seconds=float(ttl_seconds), thread_id=current_thread_id()
+        handle, root=is_root, ttl_seconds=float(ttl_seconds), thread_id=current_thread_id()
     )
     invocation = _INVOCATION.get()
     if invocation is not None:
@@ -334,10 +334,10 @@ async def finish(entry: _RunEntry, exc: Optional[BaseException]) -> None:
     handle = entry.handle
     try:
         await publish_backstop_refusals(handle)
-        if exc is not None and handle.is_quarantined:
+        if exc is not None and handle.state is RunHandleState.QUARANTINED:
             # The quarantined completion is its terminal event.
             await handle.complete()
-        if entry.is_root:
+        if entry.root:
             if exc is None:
                 await handle.__aexit__(None, None, None)
             else:
