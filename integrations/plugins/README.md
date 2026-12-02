@@ -29,6 +29,7 @@ The Python packages:
 |---|---|---|
 | `python/watchlight-core/` | `watchlight-agent-sdk` | `watchlight_core` |
 | `python/watchlight-langgraph/` | `watchlight-langgraph` | `watchlight_langgraph` |
+| `python/watchlight-langchain/` | `watchlight-langchain` | `watchlight_langchain` |
 | `python/watchlight-pydantic-ai/` | `watchlight-pydantic-ai` | `watchlight_pydantic_ai` |
 | `python/watchlight-claude-agent/` | `watchlight-claude-agent` | `watchlight_claude_agent` |
 | `python/watchlight-adk/` | `watchlight-adk` | `watchlight_adk` |
@@ -38,6 +39,10 @@ The Python packages:
 | `python/watchlight-strands/` | `watchlight-strands` | `watchlight_strands` |
 | `python/watchlight-agent-sdk-testing/` | `watchlight-agent-sdk-testing` | `watchlight_core_testing`, the test doubles and the conformance runner |
 | `python/plugin-template/` | not released | `watchlight_template`, a starting point for a new plugin |
+
+Which LangChain-family package: a LangChain v1 `create_agent` agent uses
+`watchlight-langchain`; a LangGraph graph you build yourself uses `watchlight-langgraph`;
+a DeepAgents agent uses `watchlight-deepagents`. Use one of them per process.
 
 Note the first row. The SDK's directory is `watchlight-core` and it imports as
 `watchlight_core`, but it is released under the name `watchlight-agent-sdk`.

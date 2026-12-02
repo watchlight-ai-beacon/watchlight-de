@@ -653,6 +653,7 @@ HOSTED_TOOL_PLUGINS_REQUIRED: Tuple[str, ...] = (
     "watchlight-adk",
     "watchlight-bedrock",
     "watchlight-deepagents",
+    "watchlight-langchain",
     "watchlight-langgraph",
     "watchlight-pydantic-ai",
     "watchlight-strands",

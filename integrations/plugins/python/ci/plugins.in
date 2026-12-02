@@ -10,6 +10,7 @@ maturin>=1.14.1,<2
 -e ../watchlight-agent-sdk-testing[dev]
 -e ../watchlight-adk[dev]
 -e ../watchlight-langgraph[dev]
+-e ../watchlight-langchain[dev]
 -e ../watchlight-bedrock[dev]
 -e ../watchlight-deepagents[dev]
 -e ../watchlight-pydantic-ai[dev]

@@ -88,6 +88,7 @@ PUBLISHED_PLUGINS: dict[str, tuple[str, str]] = {
     "watchlight-agent-sdk-testing": ("watchlight-agent-sdk-testing", "watchlight_core_testing"),
     "watchlight-adk": ("watchlight-adk", "watchlight_adk"),
     "watchlight-langgraph": ("watchlight-langgraph", "watchlight_langgraph"),
+    "watchlight-langchain": ("watchlight-langchain", "watchlight_langchain"),
     "watchlight-bedrock": ("watchlight-bedrock", "watchlight_bedrock"),
     "watchlight-deepagents": ("watchlight-deepagents", "watchlight_deepagents"),
     "watchlight-msaf": ("watchlight-msaf", "watchlight_msaf"),

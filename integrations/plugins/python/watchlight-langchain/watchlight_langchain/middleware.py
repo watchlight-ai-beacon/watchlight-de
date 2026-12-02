@@ -1,0 +1,536 @@
+"""The two Watchlight middleware a governed agent carries.
+
+:func:`watchlight_langchain.create_governed_agent` installs both, at fixed
+positions; v0.1 has no public hand-built middleware list.
+
+* **Lifecycle, placed first** (``watchlight_lifecycle``): ``before_agent``
+  opens the root run (owner rule, root admission, live count for the
+  provider SDK gate) before anything else runs; ``before_model`` refuses a
+  quarantined or unknown run before the model is called; ``after_agent``,
+  which runs last, closes it.
+* **Gate, placed last** (``watchlight_gate``): the innermost
+  ``wrap_tool_call`` and ``wrap_model_call``, so it decides exactly what
+  runs. A middleware placed before it sees the request first and may change
+  it; the gate decides on what that middleware passes on, and nothing can
+  change the call between the decision and the tool. A retry placed before
+  it gets one decision per attempt.
+
+Tool calls are decided as ``Action::"execute"`` on the exact tool name. An
+Allow runs the call under a single-use backstop grant; a Deny, an
+unreachable backend or a timeout gives the model an opaque error
+``ToolMessage`` and the tool never runs; an approval requirement is refused
+(this agent cannot pause for one) and recorded as ``needs_approval``.
+
+Only the async hooks govern. Every sync hook refuses with
+``GovernanceUnavailable`` before any model call.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+from typing import Any, Callable, Dict, Optional, Tuple
+
+from langchain.agents.middleware.types import AgentMiddleware
+
+from watchlight_core import (
+    AgentQuarantinedError,
+    AgentRevokedError,
+    ExecutionTerminatedError,
+    GovernanceUnavailable,
+    RunHandleState,
+    SubtreeSeveredError,
+    WatchlightError,
+    attribution,
+    get_logger,
+    langchain_backstop,
+    root_admission,
+    summarize_arg_keys,
+)
+from watchlight_core import langchain_tool_backstop as backstop
+from watchlight_core.hosted_tools import HostedToolRefused, publish_hosted_tool_observed
+from watchlight_core.langchain_backstop import UnknownModelClassRefused
+from watchlight_core.provider_sdk_gate import UnmarkedToolBindingRefused
+
+from . import _lifecycle as lc
+from ._state_schema import WatchlightRunState
+from .synthetic_tools import build_declare_intent_tool
+from .traces import (
+    URI_SCHEME,
+    model_endpoint,
+    redacted_arg_metadata,
+    redacted_input_summary,
+    tool_decision,
+    tool_endpoint,
+)
+
+logger = get_logger("watchlight_langchain.middleware")
+
+#: Seconds a tool-call decision may take; a slower one refuses the call.
+DECISION_TIMEOUT_S = 30.0
+
+#: The error a denied, unreachable or timed-out tool call returns to the
+#: model. Opaque: the backend's reason stays in its own audit trail.
+REFUSED_MESSAGE = "Watchlight refused this action. The tool did not run."
+
+#: The error a tool call that needs a human approval returns to the model.
+APPROVAL_MESSAGE = (
+    "Watchlight: this action needs human approval, which this agent does not "
+    "support yet. The tool did not run. Do not retry it."
+)
+
+#: How a nested agent stays governed, for the escaped-root refusal.
+_ESCAPE_HINT = (
+    "Wrap an independent run in watchlight_langchain.root_run(), or run the "
+    "agents one after the other."
+)
+
+#: Errors that end the run: a decision that stops it (quarantine, terminate,
+#: sever, revoke) and every Watchlight refusal. One of them escaping a
+#: Watchlight wrap closes the run there, so a middleware placed before the
+#: gate cannot swallow it and carry on. Any other error (a tool or provider
+#: failure) is left to your middleware: a retry or fallback may handle it,
+#: and the governed graph closes the run if it leaves the graph.
+RUN_ENDING_ERRORS = (
+    WatchlightError,
+    AgentQuarantinedError,
+    ExecutionTerminatedError,
+    SubtreeSeveredError,
+    AgentRevokedError,
+)
+
+#: The run whose governed model or tool call is running in this context.
+_CURRENT: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "watchlight_langchain._current", default=None
+)
+
+#: The run a ``declare_intent`` call acts for, set by the gate only around
+#: that call.
+_DECLARING: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "watchlight_langchain._declaring", default=None
+)
+
+
+class root_run(root_admission.RootRun):
+    """Declare an independent governed root run.
+
+    While a governed run is live in the process, a governed agent that would
+    open a root outside it is refused with
+    :class:`watchlight_core.NestedRunEscapedError` before its first model
+    call. Independent roots that run at the same time (a web server serving
+    one request per run) are declared::
+
+        async with root_run():
+            await agent.ainvoke({...})
+
+    The server decides ``Action::"open_declared_root"``. Refused inside a
+    live governed run, a tool body included.
+    """
+
+    def _in_live_run(self) -> bool:
+        return any(
+            root_admission.handle_is_live(h)
+            for h in (_CURRENT.get(), backstop.tool_body_handle())
+        )
+
+
+def _model_name(request: Any) -> str:
+    model = getattr(request, "model", None)
+    name = (
+        getattr(model, "model_name", None)
+        or getattr(model, "model", None)
+        or (model if isinstance(model, str) else None)
+        or "unknown"
+    )
+    return str(name)
+
+
+def _run_not_open(where: str) -> lc.RunNotOpen:
+    return lc.RunNotOpen(
+        f"Watchlight found no open governed run at {where}: the run was closed, "
+        "its pause expired, or it was opened on another thread or in another "
+        "process. Nothing ran; start a new invocation."
+    )
+
+
+def _require_invocation(where: str) -> None:
+    if not lc.invocation_open():
+        raise GovernanceUnavailable(
+            f"Watchlight refused the run at {where}: the agent was not built with "
+            "watchlight_langchain.create_governed_agent(...), or it was invoked on a "
+            "path that bypasses its governed graph."
+        )
+
+
+# ─── Lifecycle middleware (first) ────────────────────────────────────
+
+
+class WatchlightLifecycleMiddleware(AgentMiddleware):  # type: ignore[misc]
+    """Opens, checks and closes the governed run. Placed first."""
+
+    name = "watchlight_lifecycle"
+    state_schema = WatchlightRunState
+
+    def __init__(
+        self,
+        *,
+        plugin: Any,
+        agent_slug: str,
+        goal_id: Optional[str],
+        ttl_seconds: int,
+    ) -> None:
+        super().__init__()
+        self._plugin = plugin
+        self._agent_slug = agent_slug
+        self._goal_id = goal_id
+        self._ttl_seconds = ttl_seconds
+
+    async def abefore_agent(self, state: Any, runtime: Any) -> Optional[Dict[str, Any]]:
+        _require_invocation("before_agent")
+        await lc.sweep_expired()
+        # One LangChain-governing plugin per process while a run is live:
+        # the claim is held from admission until the run is registered.
+        with backstop.owner_claim(lc.OWNER):
+            declared = root_admission.declared_root_requested()
+            live_roots = root_admission.reserve_root(
+                self._agent_slug, declared=declared, hint=_ESCAPE_HINT
+            )
+            handle: Any = None
+            try:
+                handle = await self._plugin._open_run(
+                    self._agent_slug,
+                    goal_id=self._goal_id,
+                    ttl_seconds=self._ttl_seconds,
+                    declared_root=live_roots if declared else None,
+                )
+            finally:
+                root_admission.release_root(handle)
+            try:
+                await handle.__aenter__()
+                # Counts as live for the provider SDK gate until it closes.
+                # A replaced wrap refuses the run here.
+                handle._count_live_for_hosted_gate()
+            except BaseException as exc:
+                try:
+                    await handle.__aexit__(type(exc), exc, exc.__traceback__)
+                except Exception:  # noqa: BLE001 - the refusal stands
+                    logger.debug("closing a refused root failed", exc_info=True)
+                raise
+            token = lc.register(handle, is_root=True, ttl_seconds=self._ttl_seconds)
+            return {lc.STATE_TOKEN_KEY: token}
+
+    async def abefore_model(self, state: Any, runtime: Any) -> Optional[Dict[str, Any]]:
+        entry = lc.resolve(state)
+        if entry is None:
+            raise _run_not_open("before_model")
+        handle = entry.handle
+        if handle.state is RunHandleState.QUARANTINED:
+            decision = handle.quarantine_decision
+            exc: BaseException = (
+                AgentQuarantinedError.from_decision(decision)
+                if decision is not None
+                else GovernanceUnavailable("the governed run is quarantined")
+            )
+            await lc.close_on_escape(state, exc)
+            raise exc
+        if handle.state is not RunHandleState.ACTIVE:
+            # Ended by a decision (terminate, sever) that a middleware
+            # swallowed: nothing more runs under it.
+            exc = GovernanceUnavailable(
+                f"Watchlight refused a model call: the governed run has ended ({handle.state.value})"
+            )
+            await lc.close_on_escape(state, exc)
+            raise exc
+        return None
+
+    async def aafter_agent(self, state: Any, runtime: Any) -> Optional[Dict[str, Any]]:
+        entry = lc.resolve(state)
+        if entry is None:
+            return None
+        lc.detach(lc.state_token(state))
+        await lc.finish(entry, None)
+        return None
+
+    # The synchronous path refuses: it would otherwise run ungoverned.
+
+    def before_agent(self, state: Any, runtime: Any) -> Any:
+        raise lc.sync_refused("before_agent")
+
+    def before_model(self, state: Any, runtime: Any) -> Any:
+        raise lc.sync_refused("before_model")
+
+    def after_agent(self, state: Any, runtime: Any) -> Any:
+        raise lc.sync_refused("after_agent")
+
+
+# ─── Gate middleware (last) ──────────────────────────────────────────
+
+#: Decides how a tool call is named for policy: ``(tool name, arguments)``
+#: to ``(action, resource)``. The default is ``execute`` on the exact name.
+ToolResolver = Callable[[str, Any], Tuple[str, str]]
+
+
+class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
+    """The innermost tool and model wraps. Placed last."""
+
+    name = "watchlight_gate"
+    state_schema = WatchlightRunState
+
+    def __init__(self, *, plugin: Any, resolve_tool: ToolResolver = tool_decision) -> None:
+        super().__init__()
+        self._plugin = plugin
+        self._resolve_tool = resolve_tool
+        self.tools = build_declare_intent_tool(
+            mode=plugin.intent_enforcement_mode, handle_getter=_DECLARING.get
+        )
+        # The carve-out keys on this exact instance, never on a name: a user
+        # tool named like it is decided like any other tool.
+        self._declare_intent_tool = self.tools[0] if self.tools else None
+
+    async def abefore_agent(self, state: Any, runtime: Any) -> Optional[Dict[str, Any]]:
+        _require_invocation("before_agent")
+        return None
+
+    # ── model calls ─────────────────────────────────────────────────
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        state = getattr(request, "state", None)
+        entry = lc.resolve(state)
+        if entry is None:
+            raise _run_not_open("a model call")
+        handle = entry.handle
+        model_name = _model_name(request)
+        # Before the model handler runs. Names the model; no prompt text.
+        await _emit(
+            handle,
+            "api_request_observed",
+            {
+                "resource": {
+                    "resource_type": "model",
+                    "identifier": model_name,
+                    "endpoint": model_endpoint(model_name),
+                },
+                "method": "",
+                "path": "",
+            },
+        )
+        try:
+            # Mark THIS call for the provider SDK gate and LangChain's model
+            # class check (a marker set in before_agent would not reach a
+            # node: each runs in a copied context), and bind the run for
+            # egress attribution. A replaced wrap raises here, before the
+            # model is called.
+            gate = langchain_backstop.enter_run(
+                handle,
+                run_loop=asyncio.get_running_loop(),
+                registered_mcp_servers=getattr(self._plugin, "registered_mcp_servers", None),
+                allowed_model_classes=getattr(self._plugin, "allowed_model_classes", None),
+            )
+            try:
+                bound = attribution.bind_run(handle)
+                current = _CURRENT.set(handle)
+                try:
+                    with backstop.governed_model_call():
+                        return await handler(request)
+                finally:
+                    _CURRENT.reset(current)
+                    attribution.unbind_run(bound)
+            finally:
+                langchain_backstop.leave_run(gate)
+        except (Exception, asyncio.CancelledError) as exc:
+            await _record_model_refusal(handle, model_name, exc)
+            if lc.ends_run(exc) or (isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc)):
+                await lc.close_on_escape(state, exc)
+            raise
+
+    # ── tool calls ──────────────────────────────────────────────────
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        state = getattr(request, "state", None)
+        entry = lc.resolve(state)
+        if entry is None:
+            raise _run_not_open("a tool call")
+        handle = entry.handle
+        try:
+            return await self._decide_and_run(handle, request, handler)
+        except (Exception, asyncio.CancelledError) as exc:
+            await lc.publish_backstop_refusals(handle)
+            if lc.ends_run(exc) or (isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc)):
+                await lc.close_on_escape(state, exc)
+            raise
+        finally:
+            await lc.publish_backstop_refusals(handle)
+
+    async def _decide_and_run(self, handle: Any, request: Any, handler: Any) -> Any:
+        call = getattr(request, "tool_call", None)
+        name = call.get("name") if isinstance(call, dict) else None
+        call_id = call.get("id") if isinstance(call, dict) else None
+        args = (call.get("args") if isinstance(call, dict) else None) or {}
+        if not isinstance(name, str) or not name or not isinstance(call_id, str) or not call_id:
+            # A call that cannot be read cannot be decided: refused.
+            await _emit_tool(handle, name if isinstance(name, str) else None, args, "Deny",
+                             extra={"refused": "unreadable_call"})
+            return _tool_message(call_id, name, REFUSED_MESSAGE)
+
+        if self._declare_intent_tool is not None and getattr(request, "tool", None) is self._declare_intent_tool:
+            await _emit_tool(handle, name, args, None, extra={"declare_intent": True})
+            declaring = _DECLARING.set(handle)
+            try:
+                return await self._run_granted(handle, request, handler, call_id, name)
+            finally:
+                _DECLARING.reset(declaring)
+
+        action, resource = self._resolve_tool(name, args)
+        try:
+            result = await asyncio.wait_for(
+                handle.authorize_action_detailed(
+                    action=action,
+                    resource=resource,
+                    # Value-free metadata only: argument names, count, types.
+                    context={"tool_args": redacted_arg_metadata(args)},
+                ),
+                DECISION_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            await _emit_tool(handle, name, args, "Deny", extra={"refused": "timeout"})
+            return _tool_message(call_id, name, REFUSED_MESSAGE)
+        except RUN_ENDING_ERRORS:
+            # A decision that ends the run (quarantine, terminate, revoke,
+            # sever) or a refusal the SDK raised: the call is refused and
+            # the run stops. The run records it in its own terminal event
+            # (it accepts no other event once ended).
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - no decision: refused
+            await _emit_tool(handle, name, args, "Deny", extra={"refused": "unreachable"})
+            return _tool_message(call_id, name, REFUSED_MESSAGE)
+
+        if result.is_allow():
+            await _emit_tool(handle, name, args, "Allow")
+            return await self._run_granted(handle, request, handler, call_id, name)
+        if result.needs_approval():
+            approval = getattr(result, "approval_request_id", None)
+            await _emit_tool(
+                handle,
+                name,
+                args,
+                "needs_approval",
+                extra={"approval_request_id": approval} if approval else None,
+            )
+            return _tool_message(call_id, name, APPROVAL_MESSAGE)
+        await _emit_tool(handle, name, args, "Deny")
+        return _tool_message(call_id, name, REFUSED_MESSAGE)
+
+    async def _run_granted(
+        self, handle: Any, request: Any, handler: Any, call_id: str, name: str
+    ) -> Any:
+        """Run the call under its one tool start, its body marked, and the
+        run bound for egress attribution."""
+        bound = attribution.bind_run(handle)
+        current = _CURRENT.set(handle)
+        try:
+            with backstop.grant_tool_start(call_id, name, handle, body=True):
+                return await handler(request)
+        finally:
+            _CURRENT.reset(current)
+            attribution.unbind_run(bound)
+
+    # The synchronous path refuses: it would otherwise run ungoverned.
+
+    def before_agent(self, state: Any, runtime: Any) -> Any:
+        raise lc.sync_refused("before_agent")
+
+    def wrap_model_call(self, request: Any, handler: Any) -> Any:
+        raise lc.sync_refused("wrap_model_call")
+
+    def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+        raise lc.sync_refused("wrap_tool_call")
+
+
+def _tool_message(call_id: Any, name: Any, content: str) -> Any:
+    from langchain_core.messages import ToolMessage
+
+    return ToolMessage(
+        content=content,
+        tool_call_id=call_id if isinstance(call_id, str) and call_id else "unknown",
+        name=name if isinstance(name, str) and name else "unknown",
+        status="error",
+    )
+
+
+async def _emit(
+    handle: Any,
+    event_type: str,
+    payload: Dict[str, Any],
+    extra: Optional[Dict[str, Any]] = None,
+) -> None:
+    try:
+        await handle.publish_observation(event_type=event_type, payload=payload, extra_metadata=extra)
+    except Exception:  # noqa: BLE001 - lineage is best-effort
+        logger.debug("%s emit failed", event_type, exc_info=True)
+
+
+async def _emit_tool(
+    handle: Any,
+    name: Optional[str],
+    args: Any,
+    decision: Optional[str],
+    *,
+    extra: Optional[Dict[str, Any]] = None,
+) -> None:
+    payload: Dict[str, Any] = {
+        "tool": {
+            "resource_type": "tool",
+            "identifier": name or "unknown",
+            "endpoint": tool_endpoint(name),
+        },
+        "action": {"action": "execute"},
+        # Argument names and types only, never a value.
+        "input_summary": redacted_input_summary(args),
+    }
+    keys = summarize_arg_keys(args)
+    if keys:
+        payload["arg_key_summary"] = keys
+    if decision is not None:
+        payload["decision"] = decision
+    await _emit(handle, "tool_call_observed", payload, extra)
+
+
+async def _record_model_refusal(handle: Any, model_name: str, exc: BaseException) -> None:
+    """A model call refused before its request was sent reaches lineage."""
+    if isinstance(exc, HostedToolRefused):
+        tool = getattr(getattr(exc, "gate", None), "refused_tool", None)
+        if tool is not None:
+            try:
+                await publish_hosted_tool_observed(handle, tool, framework=URI_SCHEME, decision="Deny")
+            except Exception:  # noqa: BLE001 - lineage is best-effort
+                logger.debug("hosted tool refusal emit failed", exc_info=True)
+        return
+    if isinstance(exc, (UnknownModelClassRefused, UnmarkedToolBindingRefused)):
+        await _emit(
+            handle,
+            "api_request_observed",
+            {
+                "resource": {
+                    "resource_type": "model",
+                    "identifier": model_name,
+                    "endpoint": model_endpoint(model_name),
+                },
+                "method": "",
+                "path": "",
+                # Marks the refusal; not an observed HTTP response.
+                "response_status": 403,
+            },
+            {"decision": "Deny", "refused": type(exc).__name__},
+        )
+
+
+__all__ = [
+    "APPROVAL_MESSAGE",
+    "DECISION_TIMEOUT_S",
+    "REFUSED_MESSAGE",
+    "WatchlightGateMiddleware",
+    "WatchlightLifecycleMiddleware",
+    "root_run",
+]
