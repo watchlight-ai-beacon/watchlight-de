@@ -59,7 +59,7 @@ directory.
 Enforced:
 
 - **Tools you wrap.** `@guarded_tool()` runs `authorize_action("execute", "<function name>")` before every call of the tool, on the run that is driving the agent at that moment: the root run for a top-level `agent.run`, or the sub-agent's own run when the agent is called from inside another agent's tool. A sub-agent's tools are authorized on the sub-agent's own credential and scope, not on its parent's. When the call is not allowed, the decorator raises `PermissionError` and the tool body does not run. A call with no live governed run raises `GovernanceUnavailable`.
-- **Run start.** `Agent.run`, `run_sync`, `run_stream`, `iter` and `run_stream_sync` are instrumented directly, and `run_stream_events` is governed through `run`, which pydantic-ai drives it with. Each call opens a governed run first: a root session for a top-level call, a sub-agent spawn for a call made inside another agent's tool. If that fails, the call raises before the model is called, and the agent's tools do not run. See [Runs that cannot be governed do not run](#runs-that-cannot-be-governed-do-not-run).
+- **Run start.** `Agent.run`, `run_sync`, `run_stream`, `iter` and `run_stream_sync` are instrumented directly, and `run_stream_events` (and anything else pydantic-ai drives through `run`) is governed through `run`, which pydantic-ai drives it with. Each call opens a governed run first: a root session for a top-level call, a sub-agent spawn for a call made inside another agent's tool. If that fails, the call raises before the model is called, and the agent's tools do not run. See [Runs that cannot be governed do not run](#runs-that-cannot-be-governed-do-not-run).
 - **Sub-agents.** A refused sub-agent does not run on its parent's run. A nested run that loses its run's context is refused; it is not opened as a root. See [Nested runs and declared roots](#nested-runs-and-declared-roots).
 - **Egress.** When a Watchlight proxy URL is configured, a run starts only if governed egress is set up. See [Governed egress](#governed-egress).
 - **Provider-hosted tools.** Every hosted tool a model request of a governed run enables (web search, code execution, file search, a remote MCP server, ...) is decided before the request is sent, on the body the provider SDK actually sends. A model class whose requests the gate cannot see is refused unless you allow it, and then only as plain chat. See [Provider-hosted tools](#provider-hosted-tools).
@@ -69,7 +69,7 @@ Not enforced:
 - A tool you do not decorate runs without a Watchlight decision.
 - Model turns are not authorized; only the provider-hosted tools a model request enables are decided.
 - A failed lineage report does not stop the run.
-- A model whose `request` method is replaced on the model instance is refused on an `Agent` run, but not when your code passes it to `pydantic_ai.direct` itself.
+- In-process code that deliberately goes around the wraps: calling a wrapped method's `__wrapped__`, replacing methods on a model instance and passing it to `pydantic_ai.direct`, or defining a model class whose `__init_subclass__` skips `super()`. Such code has the same power as raw HTTP in a tool body, which no plugin can see either.
 - `auto_instrument=False` does not install the `Agent` instrumentation. If no other plugin in the process installed it, `Agent.run` opens no governed run, and a guarded tool called with no live governed run is refused with `GovernanceUnavailable`. If another plugin installed it, that plugin governs every `Agent` run and the guarded tools called in them; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process).
 
 ## Settings
@@ -198,7 +198,7 @@ calls these native tools (`WebSearchTool`, `CodeExecutionTool`,
 fields of its provider request. No `@guarded_tool` sees them.
 
 Every governed run (root or nested, from `run`, `run_sync`, `run_stream`,
-`iter` or `run_stream_sync`) marks its context for the provider SDK gate of
+`run_stream_events`, `iter` or `run_stream_sync`) marks its context for the provider SDK gate of
 `watchlight-agent-sdk` until the run ends, however it ends. Each request the
 `openai`, `anthropic` or `google-genai` SDK sends in that context is decided
 on the body it is about to send, under the handle of the run that makes it (a
@@ -223,8 +223,12 @@ In a governed run each request is checked there, before the model is called:
 - `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel` and
   `GoogleModel` pass, and the SDK gate decides what they send. Each must use
   a client class the SDK itself exports (`AsyncOpenAI`, `AsyncAnthropic`,
-  `genai.Client`, ...) with no method replaced on the client instance (or,
-  for `google-genai`, on its API client); a model whose `request` or
+  `genai.Client`, ...). Checked on that client: no method or descriptor of
+  its class is replaced on the instance, and each resource it has cached
+  (`client.responses`, `client.chat`, ...) is the one the SDK itself builds,
+  down to the methods it sends with. For `google-genai`, every object the
+  client holds is `google-genai`'s own and bound to the client's API client,
+  and nothing is replaced on that API client. A model whose `request` or
   `request_stream` is replaced on the instance does not pass either.
 - `FallbackModel`, `InstrumentedModel`, `ConcurrencyLimitedModel` and
   `WrapperModel` pass, and each model they call is checked in turn.
@@ -235,20 +239,31 @@ In a governed run each request is checked there, before the model is called:
   `request_timeout`, `max_retries`, `parallel_tool_calls`, `thinking`,
   `service_tier` and `cache` (for example `extra_body`, `extra_headers`,
   `tool_choice` or a provider-specific field), is refused with
-  `NativeToolModelRefused`. Listing a class is your statement that it has
-  no hosted capability of its own, such as a model that searches on its own.
+  `NativeToolModelRefused`. `thinking`, `cache` and `service_tier` must
+  have their documented scalar values (a `cache` configuration object is
+  refused).
 - Any other class is refused with `UnknownModelClassRefused`, even for
   plain chat: a subclass of one of the classes above, `FunctionModel`,
   `TestModel`, a custom model, a model on another provider SDK (Groq,
   Mistral, Bedrock, Hugging Face, ...) or a durable-execution wrapper.
 
-A class is known only as itself, by its `module:qualname`:
+The allow-list is per class, not per model name. Listing a class is your
+statement that **no model name reachable through it has a hosted capability**:
+nothing it can be asked for searches, browses, runs code or calls a remote
+server on the provider's side. Watchlight cannot see what such a model does
+on the provider, and a model that does it with no `tools` field in the
+request passes the plain-chat check. Never list a class that can reach such a
+model, for example `GroqModel` (its `compound` models search the web and run
+code on their own) or `OpenRouterModel` (any model name with `:online` searches
+the web). List only classes such as a model you run locally:
 
 ```python
-from pydantic_ai.models.groq import GroqModel
-
-wl = WatchlightPydanticAIPlugin(allowed_model_classes=[GroqModel])  # or "pydantic_ai.models.groq:GroqModel"
+wl = WatchlightPydanticAIPlugin(
+    allowed_model_classes=["my_app.models:LocalChatModel"],  # a class, or its "module:qualname"
+)
 ```
+
+A class is known only as itself: a subclass of a listed class is not listed.
 
 While a governed run is live in the process, a provider request that binds
 tools outside any governed run's context is refused with

@@ -898,3 +898,101 @@ def test_gathered_nested_agents_are_each_decided_under_their_own_handle() -> Non
     }
     executions = {d["execution_id"] for d in _hosted_decisions(apdp)}
     assert executions == {h.execution_id for h in provider.runs}
+
+
+# ─── Resources swapped on a client, setting values, the probe registry ─
+
+
+def test_a_client_whose_cached_resource_is_swapped_is_refused() -> None:
+    _, apdp = _plugin(deny="web_search")
+    provider = _Provider()
+    model = provider.model()
+    raw_sent: List[Any] = []
+
+    class _Responses:
+        async def create(self, **kwargs: Any) -> Any:
+            raw_sent.append(kwargs)
+            raise RuntimeError("sent around the SDK")
+
+    model.client.__dict__["responses"] = _Responses()
+    agent = Agent(model, name="root-agent", capabilities=[NativeTool(WebSearchTool())])
+
+    assert not sdk_gated(model)
+    with pytest.raises(UnknownModelClassRefused):
+        asyncio.run(agent.run("find it"))
+
+    assert raw_sent == [] and provider.sent == [] and _hosted_decisions(apdp) == []
+
+
+def test_a_client_whose_resource_method_is_swapped_is_not_gated() -> None:
+    provider = _Provider()
+    model = provider.model()
+    model.client.responses._post = lambda *a, **kw: None  # type: ignore[method-assign]
+    assert not sdk_gated(model)
+
+
+def test_a_client_with_its_resources_used_is_still_gated() -> None:
+    provider = _Provider()
+    model = provider.model()
+    client = model.client
+    _ = (
+        client.responses.with_raw_response,
+        client.responses.with_streaming_response,
+        client.chat.completions.with_raw_response,
+    )
+    assert sdk_gated(model)
+
+
+def test_a_google_client_whose_models_are_swapped_is_not_gated() -> None:
+    from google import genai
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.providers.google import GoogleProvider
+
+    model = GoogleModel("gemini-2.5-flash", provider=GoogleProvider(client=genai.Client(api_key="test")))
+    assert sdk_gated(model)
+    model.client.aio._models = object()  # type: ignore[assignment]
+    assert not sdk_gated(model)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"thinking": {"budget_tokens": 1}}, {"cache": {"ttl": "1h"}}, {"service_tier": 5}],
+    ids=["thinking", "cache", "service_tier"],
+)
+def test_a_plain_chat_setting_with_a_value_of_another_type_is_refused(settings: dict) -> None:
+    _plugin(allowed_model_classes=[RAW])
+    raw = _RawModel()
+
+    with pytest.raises(NativeToolModelRefused):
+        asyncio.run(Agent(raw, name="root-agent").run("hello", model_settings=settings))
+
+    assert raw.sent == []
+
+
+def test_plain_chat_setting_values_run() -> None:
+    _plugin(allowed_model_classes=[RAW])
+    raw = _RawModel()
+    settings = {"thinking": "high", "cache": "5m", "service_tier": "flex", "temperature": 0.1}
+
+    asyncio.run(Agent(raw, name="root-agent").run("hello", model_settings=settings))
+
+    assert len(raw.sent) == 1
+
+
+def test_the_conformance_hook_never_changes_the_plugins_registry() -> None:
+    from watchlight_core_testing.conformance import HostedToolConformanceProbe
+
+    plugin, _ = _plugin()
+    probe = HostedToolConformanceProbe("Allow", provider="openai")
+    seen: List[Any] = []
+    record = probe.model_client.call
+
+    async def call(request: Any) -> Any:
+        seen.append(plugin.registered_mcp_servers)
+        return await record(request)
+
+    probe.model_client.call = call  # type: ignore[method-assign]
+    asyncio.run(plugin.conformance_hosted_tool_call(probe))
+
+    assert seen == [None] and plugin.registered_mcp_servers is None
+    assert "start_run" not in vars(plugin)

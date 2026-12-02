@@ -1430,7 +1430,7 @@ async def _conformance_hosted_tool_call(plugin: Any, probe: Any) -> None:
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.openai import OpenAIProvider
 
-    from . import instrumentation
+    from . import hosted_tool_gate, instrumentation
 
     if instrumentation._instrumentation_owner is not plugin:
         raise GovernanceUnavailable(
@@ -1478,17 +1478,16 @@ async def _conformance_hosted_tool_call(plugin: Any, probe: Any) -> None:
             return probe.wrap(_ConformanceRun())
         return await open_run(agent_slug, **kwargs)
 
-    saved_servers = plugin.registered_mcp_servers
     plugin.start_run = start_run
-    plugin.registered_mcp_servers = dict(probe.registered_mcp_servers)
     token = probing.set(True)
+    servers_token = hosted_tool_gate._PROBE_SERVERS.set(dict(probe.registered_mcp_servers))
     try:
         # The probe request rides in ``extra_body``, which the SDK merges
         # into the body it sends (and the gate reads the same merge).
         await agent.run("probe", model_settings={"extra_body": probe.request})
     finally:
+        hosted_tool_gate._PROBE_SERVERS.reset(servers_token)
         probing.reset(token)
         if vars(plugin).get("start_run") is start_run:
             del plugin.start_run
-        plugin.registered_mcp_servers = saved_servers
         await client.close()

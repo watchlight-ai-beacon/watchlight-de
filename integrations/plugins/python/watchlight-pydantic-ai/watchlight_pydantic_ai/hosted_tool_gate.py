@@ -145,6 +145,13 @@ _ALLOWED: "ContextVar[Optional[FrozenSet[str]]]" = ContextVar(
     "watchlight_pydantic_ai_allowed_model_classes", default=None
 )
 
+#: The remote MCP server registry of the hosted-tool conformance probe, set
+#: only by the plugin's conformance hook and only in its own context, so a
+#: concurrent real run never sees it.
+_PROBE_SERVERS: "ContextVar[Optional[Mapping[str, str]]]" = ContextVar(
+    "watchlight_pydantic_ai_probe_mcp_servers", default=None
+)
+
 _CLASS_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$")
 
 
@@ -226,6 +233,107 @@ def _no_instance_overrides(obj: Any) -> bool:
     return True
 
 
+_MISSING = object()
+_UNTAMPERED_DEPTH = 8
+
+
+def _shadows(cls: type, name: str) -> Any:
+    """What instance attribute ``name`` shadows on ``cls``: ``_MISSING``
+    when it shadows nothing, else the class attribute."""
+    return inspect.getattr_static(cls, name, _MISSING)
+
+
+def _same(a: Any, b: Any, depth: int = 0, seen: Optional[Set[Tuple[int, int]]] = None) -> bool:
+    """Is ``a`` (found on an SDK client) what the SDK itself would have put
+    there (``b``, built fresh)? Compared by structure: types, bound
+    methods' functions and receivers, functions' code and closures, and
+    every instance attribute, where a cached resource is compared with one
+    the SDK builds fresh and an instance attribute that shadows a callable
+    or descriptor of the class is a replacement."""
+    if a is b:
+        return True
+    if depth > _UNTAMPERED_DEPTH or type(a) is not type(b):
+        return False
+    seen = set() if seen is None else seen
+    key = (id(a), id(b))
+    if key in seen:
+        return True  # already being compared further up
+    seen.add(key)
+    if inspect.ismethod(a):
+        return a.__func__ is b.__func__ and _same(a.__self__, b.__self__, depth + 1, seen)
+    if inspect.isfunction(a):
+        cells_a, cells_b = a.__closure__ or (), b.__closure__ or ()
+        return (
+            a.__code__ is b.__code__
+            and len(cells_a) == len(cells_b)
+            and all(
+                _same(x.cell_contents, y.cell_contents, depth + 1, seen)
+                for x, y in zip(cells_a, cells_b)
+            )
+        )
+    try:
+        own_a, own_b = vars(a), vars(b)
+    except TypeError:
+        try:
+            return bool(a == b)
+        except Exception:  # noqa: BLE001 - not comparable: not the same
+            return False
+    cls = type(a)
+    for name in set(own_a) | set(own_b):
+        static = _shadows(cls, name)
+        if isinstance(static, functools.cached_property):
+            if name not in own_a:
+                continue  # not built yet: built by the SDK when used
+            fresh = own_b[name] if name in own_b else static.func(b)
+            if not _same(own_a[name], fresh, depth + 1, seen):
+                return False
+        elif static is not _MISSING and (callable(static) or hasattr(static, "__get__")):
+            return False  # a method or descriptor replaced on the instance
+        elif name not in own_a or name not in own_b:
+            return False
+        elif not _same(own_a[name], own_b[name], depth + 1, seen):
+            return False
+    return True
+
+
+def _stainless_untampered(client: Any) -> bool:
+    """No method or descriptor of the client's class is replaced on the
+    client, and every resource it has cached is the one the SDK builds."""
+    cls = type(client)
+    for name, value in vars(client).items():
+        static = _shadows(cls, name)
+        if static is _MISSING:
+            continue  # client configuration (key, base URL, HTTP client, ...)
+        if isinstance(static, functools.cached_property):
+            if not _same(value, static.func(client)):
+                return False
+        elif callable(static) or hasattr(static, "__get__"):
+            return False
+    return True
+
+
+def _genai_untampered(obj: Any, api: Any, depth: int = 0) -> bool:
+    """A ``google-genai`` client object: nothing of its class replaced on
+    it, and every object it holds is ``google-genai``'s own, bound to
+    ``api``."""
+    if depth > _UNTAMPERED_DEPTH:
+        return False
+    cls = type(obj)
+    for name, value in vars(obj).items():
+        static = _shadows(cls, name)
+        if static is not _MISSING and (callable(static) or hasattr(static, "__get__")):
+            return False
+        if value is api or value is None or isinstance(value, (str, bytes, int, float, bool)):
+            continue
+        if not type(value).__module__.startswith("google.genai."):
+            return False
+        if getattr(value, "_api_client", api) is not api:
+            return False
+        if not _genai_untampered(value, api, depth + 1):
+            return False
+    return True
+
+
 def _sdk_client_classes(module: Any, base: Any) -> FrozenSet[type]:
     """The client classes an SDK exports at its top level."""
     out = set()
@@ -240,8 +348,10 @@ def _sdk_client_classes(module: Any, base: Any) -> FrozenSet[type]:
 
 def _client_wrapped(model: Any, sdk: str) -> bool:
     """Does ``model``'s client send through the SDK method the gate wraps?
-    The client must be of a class the SDK itself exports, with no method
-    replaced on the instance."""
+    The client must be of a class the SDK itself exports, with no method or
+    descriptor of its class replaced on the instance, and every resource it
+    has cached must be the SDK's own (for ``google-genai``: every object the
+    client holds is ``google-genai``'s, bound to its API client)."""
     try:
         if sdk in ("openai", "anthropic"):
             if sdk == "openai":
@@ -253,7 +363,7 @@ def _client_wrapped(model: Any, sdk: str) -> bool:
             client = model.client
             if type(client) not in _sdk_client_classes(module, base):
                 return False
-            if not _no_instance_overrides(client):
+            if not _stainless_untampered(client):
                 return False
             if isinstance(client, base.AsyncAPIClient):
                 return type(client).request is base.AsyncAPIClient.request
@@ -269,10 +379,7 @@ def _client_wrapped(model: Any, sdk: str) -> bool:
         api = client._api_client
         if type(api) is not _api_client.BaseApiClient:
             return False
-        if not (_no_instance_overrides(client) and _no_instance_overrides(api)):
-            return False
-        aio = client.aio
-        return getattr(aio, "_api_client", api) is api and _no_instance_overrides(aio)
+        return _no_instance_overrides(api) and _genai_untampered(client, api)
     except Exception:  # noqa: BLE001 - unreadable: not known
         return False
 
@@ -329,8 +436,45 @@ def _unsafe_settings(*sources: Any) -> Optional[List[str]]:
             continue
         if not isinstance(settings, Mapping):
             return None
-        out.extend(str(k) for k in settings if k not in PLAIN_CHAT_SETTINGS)
+        out.extend(
+            str(k)
+            for k, v in settings.items()
+            if k not in PLAIN_CHAT_SETTINGS or not _plain_value(k, v)
+        )
     return sorted(set(out))
+
+
+def _literal_values(alias_name: str, fallback: Tuple[str, ...]) -> FrozenSet[Any]:
+    try:
+        from typing import get_args
+
+        from pydantic_ai import settings as pydantic_settings
+
+        values = frozenset(get_args(getattr(pydantic_settings, alias_name)))
+        return values or frozenset(fallback)
+    except Exception:  # noqa: BLE001 - the documented values
+        return frozenset(fallback)
+
+
+def _plain_value(key: str, value: Any) -> bool:
+    """Is ``value`` a plain-chat value for setting ``key``? ``thinking``,
+    ``cache`` and ``service_tier`` take only their documented scalar values
+    (a ``cache`` configuration object is refused)."""
+    if key == "thinking":
+        return isinstance(value, bool) or (
+            isinstance(value, str)
+            and value
+            in _literal_values("ThinkingEffort", ("minimal", "low", "medium", "high", "xhigh", "max"))
+        )
+    if key == "cache":
+        return isinstance(value, bool) or (
+            isinstance(value, str) and value in _literal_values("CacheRetention", ("5m", "30m", "1h"))
+        )
+    if key == "service_tier":
+        return isinstance(value, str) and value in _literal_values(
+            "ServiceTier", ("auto", "default", "flex", "priority")
+        )
+    return True
 
 
 def _tool_label(tool: Any) -> str:
@@ -588,9 +732,12 @@ def attach(
             "a Watchlight Pydantic AI model-request check was replaced; refusing the run"
         )
     allowed = frozenset(getattr(plugin, "allowed_model_classes", None) or ())
+    probe_servers = _PROBE_SERVERS.get()
     servers: Optional[Mapping[str, str]] = (
         registered_mcp_servers
         if registered_mcp_servers is not None
+        else probe_servers
+        if probe_servers is not None
         else getattr(plugin, "registered_mcp_servers", None)
     )
     sdk = provider_sdk_gate.attach_run(handle, run_loop=run_loop, registered_mcp_servers=servers)
