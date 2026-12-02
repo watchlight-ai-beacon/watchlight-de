@@ -119,6 +119,7 @@ jobs:
               "watchlight-claude-agent": "watchlight-claude-agent",
               "watchlight-core": "watchlight-agent-sdk",
               "watchlight-deepagents": "watchlight-deepagents",
+              "watchlight-langchain": "watchlight-langchain",
               "watchlight-langgraph": "watchlight-langgraph",
               "watchlight-msaf": "watchlight-msaf",
               "watchlight-pydantic-ai": "watchlight-pydantic-ai",
