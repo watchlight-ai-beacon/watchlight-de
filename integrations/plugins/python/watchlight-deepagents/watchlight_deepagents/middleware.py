@@ -15,12 +15,15 @@ Hook                         Governance concern
                              never starts.
 ``before_model``             Quarantine check — halt if the handle was
                              quarantined mid-run.
-``wrap_model_call``          ``api_request_observed`` naming the model.
-                             No HTTP request is visible at this hook,
-                             so the event records no method or path
-                             (the real egress governance of the
-                             LLM HTTP call is done out-of-process at
-                             the Watchlight proxy).
+``wrap_model_call``          ``api_request_observed`` naming the model,
+                             and the call marked for the provider SDK
+                             gate under the handle it resolves (root or
+                             sub-agent child): every provider-hosted
+                             tool the request enables is decided before
+                             it is sent, and an unknown chat model class
+                             is refused. No HTTP request is visible at
+                             this hook, so the event records no method
+                             or path.
 ``wrap_tool_call``           ``authorize_action`` — the authoritative
                              Cedar gate. Deny ⇒ a ``ToolMessage`` error
                              instead of running the tool. Special-cases
@@ -49,13 +52,15 @@ package README.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import uuid
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
 from watchlight_core import GovernanceUnavailable, get_logger, summarize_arg_keys
 
+from watchlight_core import langchain_backstop
 from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core import root_admission
 from .plugin import RunHandle, WatchlightDeepAgentsPlugin
@@ -101,6 +106,143 @@ _HANDLE_REGISTRY: Dict[str, _RunEntry] = {}
 _ACTIVE_HANDLE: contextvars.ContextVar[Optional[RunHandle]] = contextvars.ContextVar(
     "watchlight_deepagents._active_handle", default=None
 )
+
+
+@dataclass(eq=False)
+class _Invocation:
+    """The run tokens one invocation of a governed graph acts for (the root
+    and every sub-agent it opened, or the paused run it resumed), so the
+    invocation can close what is still open when the graph exits by an
+    exception that no governance hook saw (see :func:`close_invocation`)."""
+
+    tokens: List[str] = field(default_factory=list)
+    #: False once the invocation has ended.
+    live: bool = True
+    #: True once an interrupt raised in a sub-agent passed through a
+    #: governance wrap of this invocation: the run is pausing.
+    interrupted: bool = False
+
+    def note(self, token: Optional[str]) -> None:
+        """Record a run this invocation acts for (opened, or resumed). A
+        run another live invocation already acts for is never recorded, so
+        one invocation can never close another's run."""
+        if not isinstance(token, str) or token not in _HANDLE_REGISTRY:
+            return
+        owner = _RUN_OWNERS.get(token)
+        if owner is not None and owner is not self and owner.live:
+            return
+        _RUN_OWNERS[token] = self
+        if token not in self.tokens:
+            self.tokens.append(token)
+
+    def end(self) -> None:
+        """The invocation has ended: its runs (a paused one included) may
+        be resumed, and so recorded, by another invocation."""
+        self.live = False
+        for token in self.tokens:
+            if _RUN_OWNERS.get(token) is self:
+                del _RUN_OWNERS[token]
+
+
+#: The live invocation acting for each run token.
+_RUN_OWNERS: Dict[str, _Invocation] = {}
+
+
+def _note_run(state: Any) -> None:
+    """Record the run ``state`` names in the current invocation, so a resumed
+    run is closed by the invocation that resumed it."""
+    invocation = _INVOCATION.get()
+    if invocation is not None:
+        invocation.note(_state_token(state))
+
+
+def note_interrupt() -> None:
+    """Record in the current invocation that an interrupt is pausing the
+    run: LangGraph streamed it, or one a sub-agent raised passed through
+    the parent's ``task`` tool call."""
+    invocation = _INVOCATION.get()
+    if invocation is not None:
+        invocation.interrupted = True
+
+
+def _pausing(exc: BaseException) -> bool:
+    """Whether ``exc`` escaping a governance wrap pauses the run rather than
+    ending it: a graph control-flow exception (an interrupt), or a cancel
+    after an interrupt of this invocation (the caller stopped reading the
+    stream at a sub-agent's interrupt, before it reached the parent)."""
+    if _is_graph_control_flow(exc):
+        try:
+            from langgraph.errors import GraphInterrupt
+        except ImportError:  # pragma: no cover — stub-only environments
+            return True
+        if isinstance(exc, GraphInterrupt):
+            note_interrupt()
+        return True
+    invocation = _INVOCATION.get()
+    return (
+        isinstance(exc, asyncio.CancelledError)
+        and invocation is not None
+        and invocation.interrupted
+    )
+
+
+#: Set by :func:`watchlight_deepagents.create_governed_deep_agent`'s graph
+#: for the life of one invocation. LangGraph copies it into every node it
+#: runs, so ``_register`` records each run the invocation opens.
+_INVOCATION: contextvars.ContextVar[Optional[_Invocation]] = contextvars.ContextVar(
+    "watchlight_deepagents._invocation", default=None
+)
+
+
+def open_invocation() -> "tuple[_Invocation, contextvars.Token]":
+    """Start recording the runs this context's graph invocation opens."""
+    invocation = _Invocation()
+    return invocation, _INVOCATION.set(invocation)
+
+
+def end_invocation(invocation: _Invocation, token: contextvars.Token) -> None:
+    invocation.end()
+    try:
+        _INVOCATION.reset(token)
+    except (ValueError, LookupError):  # ended in another context
+        pass
+
+
+#: Closes running detached from the invocation that started them, kept
+#: referenced until they finish.
+_BACKGROUND_CLOSES: "set[asyncio.Task[None]]" = set()
+
+
+async def close_invocation(invocation: _Invocation, exc: BaseException) -> None:
+    """Close every run ``invocation`` acts for that is still open, after the
+    graph exited with ``exc``: LangGraph never runs ``after_agent`` for a
+    graph that raised (a recursion limit, another middleware's error, a
+    cancel outside the model and tool wraps). Sub-agents close first, then
+    the root, each under its own handle.
+
+    Every run leaves the registry and stops counting as live before any
+    await. The closes (refusal lineage, terminal event) then run in a task
+    of their own: a cancel of the caller does not stop them. A graph
+    control-flow exception (an interrupt) closes nothing: the run is
+    paused, not ended."""
+    if _is_graph_control_flow(exc):
+        return
+    entries = [
+        entry
+        for entry in (_detach_run(t) for t in reversed(invocation.tokens))
+        if entry is not None
+    ]
+    if not entries:
+        return
+
+    async def _finish_all() -> None:
+        for entry in entries:
+            await _finish_run(entry, exc)
+
+    task = asyncio.get_running_loop().create_task(_finish_all())
+    _BACKGROUND_CLOSES.add(task)
+    task.add_done_callback(_BACKGROUND_CLOSES.discard)
+    await asyncio.shield(task)
 
 
 @dataclass
@@ -208,17 +350,32 @@ async def _close_run_on_escape(state: Any, exc: BaseException) -> None:
     """
     if _is_graph_control_flow(exc):
         return
-    token = _state_token(state)
+    entry = _detach_run(_state_token(state))
+    if entry is not None:
+        await _finish_run(entry, exc)
+
+
+def _detach_run(token: Optional[str]) -> Optional[_RunEntry]:
+    """Take the run ``token`` names out of the registry and stop it counting
+    as live for the provider SDK gate. Synchronous, so a close that is
+    itself cancelled has still done both."""
     entry = _HANDLE_REGISTRY.pop(token, None) if token else None
     if entry is None:
-        return
+        return None
+    _release_hosted_gate(entry.handle)
     try:
         _ACTIVE_HANDLE.reset(entry.cvtoken)
     except (ValueError, LookupError):  # different context — best-effort
         pass
+    return entry
+
+
+async def _finish_run(entry: _RunEntry, exc: BaseException) -> None:
+    """Record the refusals and the terminal event of a run that ended with
+    ``exc``, under its own handle. Best-effort."""
     handle = entry.handle
-    await _publish_backstop_refusals(handle)
     try:
+        await _publish_backstop_refusals(handle)
         if handle.is_quarantined:
             # ``terminate`` is a no-op on a quarantined handle; the
             # quarantined completion is its terminal event.
@@ -229,6 +386,14 @@ async def _close_run_on_escape(state: Any, exc: BaseException) -> None:
             await handle.terminate(reason=f"run_failed: {type(exc).__name__}")
     except Exception:  # noqa: BLE001 — teardown must not mask the error
         logger.debug("close on escaped exception failed", exc_info=True)
+
+
+def _release_hosted_gate(handle: Any) -> None:
+    """Stop counting a root run as live for the provider SDK gate (a no-op
+    for a sub-agent's handle, and when already released)."""
+    release = getattr(handle, "_release_hosted_gate", None)
+    if callable(release):
+        release()
 
 
 def _resolve_handle(state: Any) -> Optional[RunHandle]:
@@ -539,6 +704,20 @@ def _make_middleware_class(base_cls: type) -> type:
                 finally:
                     root_admission.release_root(handle)
                 await handle.__aenter__()
+                try:
+                    # The run counts as live for the provider SDK gate from
+                    # here until it closes (after_agent, an escaping error
+                    # or a cancel): a provider request outside a governed
+                    # model call that binds a tool is refused meanwhile.
+                    # A replaced wrap refuses the run before its first model
+                    # call.
+                    handle._count_live_for_hosted_gate()
+                except BaseException as exc:
+                    try:
+                        await handle.__aexit__(type(exc), exc, exc.__traceback__)
+                    except Exception:  # noqa: BLE001 — the refusal stands
+                        logger.debug("closing a refused root failed", exc_info=True)
+                    raise
                 return self._register(handle, is_root=True)
 
         async def _child_before_agent(self, state: Any, runtime: Any) -> Dict[str, Any]:
@@ -577,6 +756,9 @@ def _make_middleware_class(base_cls: type) -> type:
             token = f"wlrun_{uuid.uuid4().hex}"
             cvtoken = _ACTIVE_HANDLE.set(handle)
             _HANDLE_REGISTRY[token] = _RunEntry(handle, cvtoken, is_root)
+            invocation = _INVOCATION.get()
+            if invocation is not None:
+                invocation.note(token)
             return {STATE_TOKEN_KEY: token}
 
         async def aafter_agent(
@@ -586,6 +768,8 @@ def _make_middleware_class(base_cls: type) -> type:
             entry = _HANDLE_REGISTRY.pop(token, None) if token else None
             if entry is None:
                 return None
+            # Before any await (see _close_run_on_escape).
+            _release_hosted_gate(entry.handle)
             try:
                 _ACTIVE_HANDLE.reset(entry.cvtoken)
             except (ValueError, LookupError):  # different context — best-effort
@@ -608,6 +792,7 @@ def _make_middleware_class(base_cls: type) -> type:
             # ``is_quarantined`` predicate is a local read; the actual
             # AgentQuarantinedError is raised by ``authorize_action`` on
             # the short-circuit path, but we surface it early here too.
+            _note_run(state)
             handle = _resolve_handle(state)
             if handle is not None and handle.is_quarantined:
                 from watchlight_core import AgentQuarantinedError
@@ -620,10 +805,9 @@ def _make_middleware_class(base_cls: type) -> type:
             return None
 
         async def awrap_model_call(self, request: Any, handler: Any) -> Any:
-            # Observe the model turn. The authoritative egress governance
-            # of the actual LLM HTTP call is done out-of-process by the
-            # Watchlight proxy; this hook is the in-process observe point.
+            # Observe the model turn, and mark it for the provider SDK gate.
             state = getattr(request, "state", None)
+            _note_run(state)
             handle = _resolve_handle(state)
             if handle is None:
                 # No governed run for this model turn — fail closed.
@@ -633,11 +817,38 @@ def _make_middleware_class(base_cls: type) -> type:
                 )
             await self._emit_api_request_observed(handle, request)
             try:
-                with backstop.governed_model_call():
-                    return await handler(request)
-            except Exception as exc:
-                # A model call that raises ends the run.
-                await _close_run_on_escape(state, exc)
+                # Mark THIS call's context with the handle it resolved (the
+                # root's, or a sub-agent's own child handle). A marker set
+                # in before_agent would not reach here: LangGraph runs each
+                # node in a copied context. Under the marker the provider
+                # SDK gate decides every provider-hosted tool on the request
+                # body the SDK actually sends, before it is sent, and the
+                # LangChain wrap refuses a chat model class that is neither
+                # known nor allowed. A replaced wrap raises
+                # GovernanceUnavailable here: the model is never called and
+                # the run ends.
+                gate = langchain_backstop.enter_run(
+                    handle,
+                    run_loop=asyncio.get_running_loop(),
+                    registered_mcp_servers=getattr(
+                        self._plugin, "registered_mcp_servers", None
+                    ),
+                    allowed_model_classes=getattr(
+                        self._plugin, "allowed_model_classes", None
+                    ),
+                )
+                try:
+                    with backstop.governed_model_call():
+                        return await handler(request)
+                finally:
+                    langchain_backstop.leave_run(gate)
+            except (Exception, asyncio.CancelledError) as exc:
+                # A model call that raises (a refused hosted tool or model
+                # class included) ends the run, as does a cancel: LangGraph
+                # never runs after_agent for either. A cancel while the run
+                # pauses at an interrupt does not end it.
+                if not _pausing(exc):
+                    await _close_run_on_escape(state, exc)
                 raise
 
         async def _emit_api_request_observed(
@@ -707,16 +918,21 @@ def _make_middleware_class(base_cls: type) -> type:
         # ── the authoritative tool gate ──────────────────────────────
 
         async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+            _note_run(getattr(request, "state", None))
             handle = _resolve_handle(getattr(request, "state", None))
             try:
                 return await self._awrap_tool_call(request, handler)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 # An exception escaping the tool gate (the tool body, a
                 # sub-agent run under ``task``, or a quarantine raised by
-                # authorize) ends the run.
+                # authorize) ends the run, as does a cancel. An interrupt
+                # a sub-agent raised pauses it instead, and so does a cancel
+                # once it has (the caller stopped reading at that interrupt).
+                pausing = _pausing(exc)
                 if handle is not None:
                     await _publish_backstop_refusals(handle)
-                await _close_run_on_escape(getattr(request, "state", None), exc)
+                if not pausing:
+                    await _close_run_on_escape(getattr(request, "state", None), exc)
                 raise
             finally:
                 # What the backstop refused inside this call's body.

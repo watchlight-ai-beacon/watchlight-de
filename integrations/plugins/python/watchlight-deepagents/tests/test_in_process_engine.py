@@ -20,6 +20,8 @@ from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
 from langchain_core.tools import tool  # noqa: E402
 from watchlight_core import InProcessClient  # noqa: E402
 
+from conftest import allowed_models  # noqa: E402
+
 from watchlight_deepagents import (  # noqa: E402
     WatchlightDeepAgentsPlugin,
     create_governed_deep_agent,
@@ -52,7 +54,9 @@ def _plugin(tmp_path, code):
     backend = InProcessClient(
         [{"name": "p", "code": code}], audit_path=str(tmp_path / "audit.jsonl")
     )
-    return WatchlightDeepAgentsPlugin(governance=backend)
+    return WatchlightDeepAgentsPlugin(
+        governance=backend, allowed_model_classes=allowed_models([_ScriptedModel])
+    )
 
 
 def _tool_results(out):

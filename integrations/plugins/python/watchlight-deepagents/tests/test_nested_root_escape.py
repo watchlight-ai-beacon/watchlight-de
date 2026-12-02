@@ -65,6 +65,10 @@ class _Counted(_Model):
         return super()._generate(*args, **kwargs)
 
 
+#: The scripted models' classes, allowed by the ``plugin`` fixture.
+SCRIPTED_MODEL_CLASSES = (_Model, _Counted)
+
+
 def _turns(*calls: Dict[str, Any]) -> Any:
     out = [AIMessage(content="", tool_calls=[{**c, "type": "tool_call"}]) for c in calls]
     return iter(out + [AIMessage(content="done")])

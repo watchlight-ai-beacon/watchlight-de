@@ -28,6 +28,9 @@ from conftest import (
 
 MODEL_NAME = "scripted-local-model"
 
+#: The scripted model's class, allowed by the ``plugin`` fixture.
+SCRIPTED_MODEL_CLASSES = ("_scripted_model:ScriptedChatModel",)
+
 
 def _model_events(mock_apdp: Any) -> List[Dict[str, Any]]:
     return [e for e in mock_apdp.published_events if e["event_type"] == "api_request_observed"]
@@ -59,7 +62,6 @@ async def test_a_model_call_records_the_model_and_no_http_request(plugin, mock_a
 
 async def test_a_scripted_model_on_a_real_graph_records_no_http_request(plugin, mock_apdp):
     pytest.importorskip("deepagents", reason="deepagents not installed")
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
     from langchain_core.tools import tool
 
@@ -67,11 +69,7 @@ async def test_a_scripted_model_on_a_real_graph_records_no_http_request(plugin, 
     from watchlight_deepagents.middleware import _HANDLE_REGISTRY
 
     # In-process stand-in for a chat model (tests only): makes no request.
-    class _ScriptedModel(GenericFakeChatModel):
-        model_name: str = MODEL_NAME
-
-        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-            return self
+    from _scripted_model import ScriptedChatModel as _ScriptedModel
 
     @tool
     def search(query: str) -> str:
@@ -88,7 +86,7 @@ async def test_a_scripted_model_on_a_real_graph_records_no_http_request(plugin, 
     _HANDLE_REGISTRY.clear()
     try:
         agent = create_governed_deep_agent(
-            model=_ScriptedModel(messages=iter(turns)),
+            model=_ScriptedModel(messages=iter(turns), model_name=MODEL_NAME),
             tools=[search],
             agent_slug=ROOT_SLUG,
             plugin=plugin,

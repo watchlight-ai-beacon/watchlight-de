@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import pytest
 
@@ -137,9 +137,37 @@ def mock_apdp() -> MockApdpClient:
     return client
 
 
+def allowed_models(classes: Iterable[Any]) -> List[str]:
+    """``allowed_model_classes`` naming the given test chat model classes
+    (a class, or its ``module:ClassName`` name).
+
+    A governed model call must use a known provider chat model class or one
+    the operator allowed (an allowed class is plain chat only: it may not
+    bind tools). The scripted test models are neither, so each test that
+    runs one through a governed agent allows exactly its own classes.
+    """
+    return [
+        cls if isinstance(cls, str) else f"{cls.__module__}:{cls.__qualname__}"
+        for cls in classes
+    ]
+
+
+#: The module-level name a test module sets to the scripted chat model
+#: classes its governed agents use; the ``plugin`` fixture allows them.
+SCRIPTED_MODELS_ATTR = "SCRIPTED_MODEL_CLASSES"
+
+
 @pytest.fixture
-def plugin(mock_apdp: MockApdpClient) -> WatchlightDeepAgentsPlugin:
-    p = WatchlightDeepAgentsPlugin(apdp_url="http://localhost", tenant_id="acme")
+def plugin(
+    mock_apdp: MockApdpClient, request: pytest.FixtureRequest
+) -> WatchlightDeepAgentsPlugin:
+    p = WatchlightDeepAgentsPlugin(
+        apdp_url="http://localhost",
+        tenant_id="acme",
+        allowed_model_classes=allowed_models(
+            getattr(request.module, SCRIPTED_MODELS_ATTR, ())
+        ),
+    )
     p.apdp = mock_apdp
     return p
 
@@ -207,6 +235,15 @@ def _fresh_root_admission():
 
 def _forget_live_runs() -> None:
     from watchlight_core import root_admission
+
+    from watchlight_deepagents.middleware import _HANDLE_REGISTRY
+
+    # A run a test opened and never closed would keep counting as live for
+    # the provider SDK gate in every later test.
+    for entry in list(_HANDLE_REGISTRY.values()):
+        release = getattr(entry.handle, "_release_hosted_gate", None)
+        if callable(release):
+            release()
 
     with root_admission._lock:
         root_admission._runs.clear()

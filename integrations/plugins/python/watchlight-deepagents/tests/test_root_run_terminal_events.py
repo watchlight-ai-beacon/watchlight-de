@@ -35,6 +35,9 @@ from watchlight_deepagents.middleware import _HANDLE_REGISTRY, STATE_TOKEN_KEY
 
 TERMINAL = ("execution_completed", "execution_failed")
 
+#: The scripted model's class, allowed by the ``plugin`` fixture.
+SCRIPTED_MODEL_CLASSES = ("_scripted_model:ScriptedChatModel",)
+
 
 def _handle(state: Dict[str, Any]) -> Any:
     return _HANDLE_REGISTRY[state[STATE_TOKEN_KEY]].handle
@@ -238,17 +241,11 @@ async def test_an_interrupt_does_not_close_the_run(plugin, mock_apdp):
 
 def _real_agent(plugin: Any, tool_name: str) -> Any:
     pytest.importorskip("deepagents", reason="deepagents not installed in this sandbox")
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessage
     from langchain_core.tools import tool
 
+    from _scripted_model import ScriptedChatModel as _ScriptedModel
     from watchlight_deepagents import create_governed_deep_agent
-
-    class _ScriptedModel(GenericFakeChatModel):
-        """In-process stand-in for a chat model (tests only)."""
-
-        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-            return self
 
     @tool
     def web_search(query: str) -> str:
