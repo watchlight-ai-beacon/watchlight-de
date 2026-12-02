@@ -22,6 +22,8 @@ REVIEWED = [
     "watchlight-claude-agent",
     "watchlight-langgraph",
     "watchlight-deepagents",
+    "watchlight-pydantic-ai",
+    "watchlight-strands",
 ]
 
 

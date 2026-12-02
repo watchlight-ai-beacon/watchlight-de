@@ -10,6 +10,40 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-agent-sdk` 0.12.1, `watchlight-langgraph` 0.5.4,
+`watchlight-deepagents` 0.2.0, `watchlight-pydantic-ai` 0.5.0,
+`watchlight-strands` 0.1.2, `watchlight-claude-agent` 0.3.2 and
+`watchlight-agent-sdk-testing` 0.1.2.**
+
+- *Versions move together.* Every package here requires
+  `watchlight-agent-sdk>=0.12.1,<0.13`. Upgrade a plugin and the SDK
+  together.
+- *`watchlight-deepagents` 0.2.0 decides provider-hosted tools, and refuses
+  model classes it cannot see.* A governed model call must use
+  `ChatAnthropic`, `ChatOpenAI`, `AzureChatOpenAI`, `ChatXAI` or
+  `ChatGoogleGenerativeAI`. Any other class, including a subclass of one of
+  these and a scripted or fake chat model in your tests, is refused with
+  `UnknownModelClassRefused` unless you list it in the new
+  `allowed_model_classes=` argument (`"module:ClassName"`). A listed class
+  may not bind tools, and a deep agent binds its built-in tools to every
+  model call, so a listed class works only when it binds none. A remote MCP
+  server must be listed in the new `registered_mcp_servers=` argument, or the
+  call is refused before any decision. A deny, a required approval, an error
+  or a timeout of a hosted-tool decision raises `HostedToolRefused`, nothing
+  is sent and the run ends. While a root run is open, a provider request that
+  binds a tool outside a governed model call (from a tool body, a thread or a
+  fresh context) is refused with `UnmarkedToolBindingRefused`. DeepAgents'
+  summarization calls the model outside the governed model call, so a hosted
+  capability set on the model object (such as
+  `ChatAnthropic(mcp_servers=...)`) is refused when the agent summarizes;
+  bind hosted tools with `tools=[...]` instead.
+- *`watchlight-pydantic-ai` 0.5.0* carries the hosted-tool and model-class
+  change described below under "a governed run calls only models it can
+  see". Tests that run agents on `TestModel` or `FunctionModel` must list
+  them in `allowed_model_classes=`.
+
+Every item moves only in the closed direction.
+
 **`watchlight-agent-sdk` 0.12.0, `watchlight-langgraph` 0.5.3 and
 `watchlight-deepagents` 0.1.3.**
 
@@ -87,7 +121,7 @@ closed direction. The package requires `watchlight-agent-sdk` 0.11,
 0.5.2 does not accept 0.10, so `pip` moves the two together. An environment
 that holds the SDK below 0.11 (the extras of `watchlight` do) keeps 0.5.1.
 
-**`watchlight-pydantic-ai`: a governed run calls only models it can see,
+**`watchlight-pydantic-ai` 0.5.0: a governed run calls only models it can see,
 and decides their hosted tools.** In a governed run, a model request goes
 ahead only to `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel` or
 `GoogleModel` (with a client class the SDK exports, nothing of its class

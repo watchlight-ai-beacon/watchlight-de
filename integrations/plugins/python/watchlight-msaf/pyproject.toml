@@ -37,7 +37,7 @@ classifiers = [
 # without the framework dependency, and lets operators on different
 # MAF release cadences pin compatible versions.
 dependencies = [
-    "watchlight-agent-sdk>=0.12.0,<0.13",
+    "watchlight-agent-sdk>=0.12.1,<0.13",
 ]
 
 [project.optional-dependencies]
