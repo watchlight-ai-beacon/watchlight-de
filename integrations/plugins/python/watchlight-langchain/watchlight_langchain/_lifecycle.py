@@ -85,6 +85,9 @@ _EXPLICIT: List[Any] = []
 #: referenced until they finish.
 _BACKGROUND: "set[asyncio.Task[None]]" = set()
 
+#: Runs that expired when no loop was running to publish their close.
+_UNCLOSED: List["_RunEntry"] = []
+
 
 def _expired(entry: _RunEntry) -> bool:
     return entry.paused_until is not None and _clock() >= entry.paused_until
@@ -92,8 +95,11 @@ def _expired(entry: _RunEntry) -> bool:
 
 def live_handles() -> List[Any]:
     """The governed runs of this plugin live now (the backstop's and the
-    owner rule's source). A paused run past its TTL does not count."""
+    owner rule's source). A paused run past its TTL is expired here, so it
+    stops counting everywhere (registry, live count, root admission) even
+    when the loop that would have fired its timer has ended."""
     _EXPLICIT[:] = [h for h in _EXPLICIT if root_admission.handle_is_live(h)]
+    _expire_due()
     return [e.handle for e in list(_REGISTRY.values()) if not _expired(e)] + list(_EXPLICIT)
 
 
@@ -200,17 +206,30 @@ def is_graph_control_flow(exc: BaseException) -> bool:
     return isinstance(exc, GraphBubbleUp)
 
 
+def is_interrupt(exc: BaseException) -> bool:
+    """An interrupt: the only control flow that pauses a run."""
+    try:
+        from langgraph.errors import GraphInterrupt
+    except ImportError:  # pragma: no cover
+        return False
+    return isinstance(exc, GraphInterrupt)
+
+
+def is_handoff(exc: BaseException) -> bool:
+    """Control flow that is not an interrupt (a ``Command`` to the parent
+    graph, a handoff): the agent's turn is over, so its run closes."""
+    return is_graph_control_flow(exc) and not is_interrupt(exc)
+
+
 def pausing(exc: BaseException) -> bool:
     """Whether ``exc`` escaping a governance wrap pauses the run: an
-    interrupt, or a cancel after an interrupt of this invocation."""
-    if is_graph_control_flow(exc):
-        try:
-            from langgraph.errors import GraphInterrupt
-        except ImportError:  # pragma: no cover
-            return True
-        if isinstance(exc, GraphInterrupt):
-            note_interrupt()
+    interrupt, or a cancel after an interrupt of this invocation. Any other
+    control flow (a handoff) does not pause."""
+    if is_interrupt(exc):
+        note_interrupt()
         return True
+    if is_graph_control_flow(exc):
+        return False
     invocation = _INVOCATION.get()
     return (
         isinstance(exc, asyncio.CancelledError)
@@ -247,6 +266,13 @@ def resolve(state: Any) -> Optional[_RunEntry]:
     if entry is None:
         return None
     if entry.thread_id != current_thread_id():
+        return None
+    owner = _RUN_OWNERS.get(token)
+    if owner is not None and owner.live and owner is not _INVOCATION.get():
+        # Another live invocation acts for this run: a token carried into
+        # this graph's state (a tool's ``Command(update=...)``) names no run
+        # here.
+        logger.warning("a run token owned by another live invocation was refused")
         return None
     if entry.paused_until is not None:
         if _expired(entry):
@@ -332,6 +358,8 @@ async def finish(entry: _RunEntry, exc: Optional[BaseException]) -> None:
     its own handle: completed when ``exc`` is ``None``, else failed.
     Best-effort."""
     handle = entry.handle
+    if exc is not None and is_handoff(exc):
+        exc = None  # a handoff ends the agent's turn: completed
     try:
         await publish_backstop_refusals(handle)
         if exc is not None and handle.state is RunHandleState.QUARANTINED:
@@ -355,8 +383,9 @@ async def finish(entry: _RunEntry, exc: Optional[BaseException]) -> None:
 async def close_on_escape(state: Any, exc: BaseException) -> None:
     """Close the run ``state`` names when ``exc`` escapes a governance hook
     and ends the run (LangGraph never runs ``after_agent`` for a run that
-    raised). Only the run found by the state's own token is closed."""
-    if is_graph_control_flow(exc):
+    raised). Only the run found by the state's own token is closed. An
+    interrupt leaves it open; a handoff closes it as completed."""
+    if is_interrupt(exc):
         return
     token = state_token(state)
     entry = _REGISTRY.get(token) if token else None
@@ -380,8 +409,9 @@ def _spawn_close(entries: List[_RunEntry], exc: BaseException) -> "asyncio.Task[
 async def close_invocation(invocation: _Invocation, exc: BaseException) -> None:
     """Close every run ``invocation`` acts for that is still open, after
     the graph exited with ``exc``. Each leaves the registry before any
-    await; the closes run shielded from a cancel of the caller."""
-    if is_graph_control_flow(exc):
+    await; the closes run shielded from a cancel of the caller. An
+    interrupt leaves them open; a handoff closes them as completed."""
+    if is_interrupt(exc):
         return
     entries = [e for e in (detach(t) for t in reversed(invocation.tokens)) if e is not None]
     if entries:
@@ -397,6 +427,7 @@ def _expire(token: str, entry: _RunEntry) -> None:
     if _REGISTRY.get(token) is not entry:
         return
     detach(token)
+    _forget_root(entry.handle)
     exc = PausedRunExpired(
         f"Watchlight closed a run paused at an interrupt: it was not resumed "
         f"within its TTL ({entry.ttl_seconds:g} seconds)"
@@ -404,8 +435,8 @@ def _expire(token: str, entry: _RunEntry) -> None:
     logger.warning("a paused governed run was not resumed within its TTL; closed as failed")
     try:
         _spawn_close([entry], exc)
-    except RuntimeError:  # no running loop: the run is out of the registry
-        logger.debug("no running loop to publish an expired run's close", exc_info=True)
+    except RuntimeError:  # no running loop: closed by the next sweep
+        _UNCLOSED.append(entry)
 
 
 def _on_timer(token: str, entry: _RunEntry) -> None:
@@ -437,9 +468,30 @@ def start_pause_clocks(invocation: _Invocation) -> None:
             entry.timer = None
 
 
+def _forget_root(handle: Any) -> None:
+    """Stop root admission counting a run that expired: it can no longer
+    govern anything, and its close may have to wait for a loop."""
+    with root_admission._lock:  # noqa: SLF001 - the run can never resume
+        root_admission._runs.discard(handle)  # noqa: SLF001
+
+
+def _expire_due() -> None:
+    """Expire, synchronously, every paused run past its TTL that no live
+    invocation acts for."""
+    for token, entry in list(_REGISTRY.items()):
+        owner = _RUN_OWNERS.get(token)
+        if _expired(entry) and not (owner is not None and owner.live):
+            _expire(token, entry)
+
+
 async def sweep_expired() -> None:
     """Close every paused run past its TTL that no timer closed (its loop
-    has ended), before a new run is admitted."""
+    has ended), before a new run is admitted; and publish the closes of
+    runs that expired with no loop to publish them."""
+    pending, _UNCLOSED[:] = list(_UNCLOSED), []
+    if pending:
+        exc = PausedRunExpired("Watchlight closed a paused run that was not resumed within its TTL")
+        await asyncio.shield(_spawn_close(pending, exc))
     expired = [
         (t, e)
         for t, e in list(_REGISTRY.items())
@@ -448,6 +500,7 @@ async def sweep_expired() -> None:
     entries = []
     for token, entry in expired:
         if detach(token) is entry:
+            _forget_root(entry.handle)
             entries.append(entry)
     if entries:
         exc = PausedRunExpired("Watchlight closed a paused run that was not resumed within its TTL")
@@ -569,8 +622,11 @@ async def _close_unless_paused(
     passed through a wrap, or held in the thread's checkpoint). The runs
     stop counting as live while the checkpoint is read, and count again
     only when it shows the run paused. A run another live invocation acts
-    for is never closed."""
-    if is_graph_control_flow(exc):
+    for is never closed. A handoff closes the runs at once, as completed."""
+    if is_interrupt(exc):
+        return
+    if is_handoff(exc):
+        await close_invocation(invocation, exc)
         return
     if invocation.interrupted and isinstance(exc, (GeneratorExit, asyncio.CancelledError)):
         return

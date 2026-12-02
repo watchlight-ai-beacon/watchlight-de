@@ -339,7 +339,7 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
                 langchain_backstop.leave_run(gate)
         except (Exception, asyncio.CancelledError) as exc:
             await _record_model_refusal(handle, model_name, exc)
-            if isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc):
+            if lc.is_handoff(exc) or (isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc)):
                 await lc.close_on_escape(state, exc)
             raise
 
@@ -355,7 +355,7 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
             return await self._decide_and_run(handle, request, handler)
         except (Exception, asyncio.CancelledError) as exc:
             await lc.publish_backstop_refusals(handle)
-            if isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc):
+            if lc.is_handoff(exc) or (isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc)):
                 await lc.close_on_escape(state, exc)
             raise
         finally:

@@ -42,6 +42,7 @@ def forget_live_runs() -> None:
     for handle in lc._EXPLICIT:
         lc.release_hosted_gate(handle)
     lc._EXPLICIT.clear()
+    lc._UNCLOSED.clear()
     with root_admission._lock:
         root_admission._runs.clear()
         root_admission._refused_spawns.clear()

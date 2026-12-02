@@ -159,3 +159,22 @@ async def test_a_token_carried_to_another_thread_does_not_resolve(plugin, mock_a
             assert (lc.resolve(state) is not None) is resolves
         finally:
             var_child_runnable_config.reset(reset)
+
+
+async def test_a_run_that_expires_with_no_loop_stops_counting_everywhere(plugin, mock_apdp, clock):
+    """Expired from a thread with no running loop (the backstop's live-run
+    check): out of the registry, the live count and root admission at once;
+    its failed close is published by the next sweep."""
+    from watchlight_core import root_admission
+
+    _, agent = _paused_agent(plugin, InMemorySaver())
+    await _pause(agent, "loopless")
+    (entry,) = lc._REGISTRY.values()
+    entry.timer.cancel()
+    clock.now += 61
+    assert await asyncio.to_thread(lc.live_handles) == []
+    assert nothing_open()
+    assert entry.handle not in list(root_admission._runs)
+    assert terminals(mock_apdp) == []
+    await lc.sweep_expired()
+    assert terminals(mock_apdp) == ["execution_failed"]
