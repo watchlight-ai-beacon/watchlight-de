@@ -18,13 +18,12 @@ from langgraph.types import Command
 from typing_extensions import Annotated
 
 from watchlight_core import root_admission
-from watchlight_core_testing import MockApdpClient
 from watchlight_langchain import RunNotOpen, create_governed_agent, root_run
 from watchlight_langchain import _lifecycle as lc
 from watchlight_langchain.middleware import WatchlightGateMiddleware
 
 from _scripted import PROMPT, call, scripted
-from conftest import ROOT_SLUG, ROOT_UUID, nothing_open, terminals
+from conftest import ROOT_SLUG, nothing_open, terminals
 
 ran: List[str] = []
 
@@ -58,18 +57,11 @@ def _no_live_root() -> bool:
 
 
 async def _process_is_free(plugin: Any) -> None:
-    """The next governed agent runs, and another LangChain-governing plugin
-    may open a run: nothing of the handed-off run is still held."""
-    from watchlight_langgraph import WatchlightLangGraphPlugin
-
+    """The next governed agent runs: nothing of the handed-off run is still
+    held. (That another LangChain-governing plugin may then open a run is
+    tested in watchlight-core, whose CI job installs every plugin.)"""
     out = await create_governed_agent(scripted(), [lookup], agent_slug=ROOT_SLUG, plugin=plugin).ainvoke(PROMPT)
     assert out["messages"][-1].content == "done"
-    graph_plugin = WatchlightLangGraphPlugin(apdp_url="https://apdp.test")
-    other = MockApdpClient(default_decision="Allow")
-    other.known_agents[ROOT_SLUG] = ROOT_UUID
-    graph_plugin.apdp = other
-    handle = await graph_plugin.start_run(agent_slug=ROOT_SLUG)
-    await handle.complete()
 
 
 async def test_a_handoff_at_top_level_closes_the_run(plugin, mock_apdp):

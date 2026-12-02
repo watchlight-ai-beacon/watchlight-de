@@ -1,23 +1,115 @@
-"""One LangChain-governing Watchlight plugin per process while a run is
-live. A live langchain run refuses a langgraph or deepagents root, and a
-live langgraph or deepagents run refuses a langchain root, with
-``OtherPluginGoverns`` before anything is opened, registered or run."""
+"""watchlight-langchain beside watchlight-langgraph and watchlight-deepagents.
+
+One LangChain-governing Watchlight plugin per process while a run is live: a
+live langchain run refuses a langgraph or deepagents root, and a live
+langgraph or deepagents run refuses a langchain root, with
+``OtherPluginGoverns`` before anything is opened, registered or run. A
+langchain run closed by a handoff no longer blocks the other plugins.
+
+These tests need all three plugins, which only this package's CI job
+installs, so they live here. They never skip."""
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Awaitable, Callable, List
+from typing import Any, Awaitable, Callable, Iterator, List
 
 import pytest
-from langchain_core.tools import tool
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import InjectedToolCallId, tool
+from langgraph.types import Command
+from typing_extensions import Annotated
 
-from watchlight_core import root_admission
+from watchlight_core import provider_sdk_gate, root_admission
+from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core_testing import MockApdpClient
-from watchlight_langchain import OtherPluginGoverns, create_governed_agent
+from watchlight_langchain import OtherPluginGoverns, WatchlightLangChainPlugin, create_governed_agent
 from watchlight_langchain import _lifecycle as lc
 
-from _scripted import PROMPT, SCRIPTED_CHAT_MODEL, ScriptedChatModel, call, scripted, turns
-from conftest import ROOT_SLUG, ROOT_UUID, nothing_open, terminals
+ROOT_SLUG = "research-agent"
+ROOT_UUID = "11111111-1111-4111-8111-111111111111"
+PROMPT = {"messages": [{"role": "user", "content": "go"}]}
+
+
+class ScriptedChatModel(GenericFakeChatModel):
+    """Replays scripted turns, binds no tools (tests only); counts calls."""
+
+    calls: int = 0
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self
+
+    def _generate(self, *args: Any, **kwargs: Any) -> Any:
+        object.__setattr__(self, "calls", self.calls + 1)
+        return super()._generate(*args, **kwargs)
+
+
+SCRIPTED_CHAT_MODEL = f"{__name__}:ScriptedChatModel"
+
+
+def call(name: str, args: Any = None, call_id: str = "c1") -> Any:
+    return {"name": name, "args": args if args is not None else {"q": "x"}, "id": call_id}
+
+
+def turns(*calls: Any) -> Iterator[AIMessage]:
+    out = [AIMessage(content="", tool_calls=[{**c, "type": "tool_call"}]) for c in calls]
+    return iter(out + [AIMessage(content="done")])
+
+
+def scripted(*calls: Any) -> ScriptedChatModel:
+    return ScriptedChatModel(messages=turns(*calls))
+
+
+def _forget_langchain_runs() -> None:
+    for entry in list(lc._REGISTRY.values()):
+        lc.release_hosted_gate(entry.handle)
+        if entry.timer is not None:
+            entry.timer.cancel()
+    lc._REGISTRY.clear()
+    lc._RUN_OWNERS.clear()
+    for handle in lc._EXPLICIT:
+        lc.release_hosted_gate(handle)
+    lc._EXPLICIT.clear()
+    lc._UNCLOSED.clear()
+    with backstop._lock:
+        backstop._pending.clear()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_langchain_state() -> Iterator[None]:
+    _forget_langchain_runs()
+    yield
+    _forget_langchain_runs()
+
+
+@pytest.fixture
+def mock_apdp() -> MockApdpClient:
+    client = MockApdpClient()
+    client.known_agents[ROOT_SLUG] = ROOT_UUID
+    return client
+
+
+@pytest.fixture
+def plugin(mock_apdp: MockApdpClient) -> WatchlightLangChainPlugin:
+    p = WatchlightLangChainPlugin(
+        apdp_url="http://localhost", tenant_id="acme", log_decisions=False,
+        allowed_model_classes=[SCRIPTED_CHAT_MODEL],
+    )
+    p.apdp = mock_apdp
+    return p
+
+
+def terminals(mock_apdp: MockApdpClient) -> List[str]:
+    return [
+        e["event_type"] for e in mock_apdp.published_events
+        if e.get("event_type") in ("execution_completed", "execution_failed")
+    ]
+
+
+def nothing_open() -> bool:
+    return not lc._REGISTRY and not provider_sdk_gate.live()
+
 
 ran: List[str] = []
 
@@ -76,6 +168,7 @@ def _langchain_agent(plugin: Any, held: Any) -> Any:
     return create_governed_agent(scripted(call("hold")), [held], agent_slug=ROOT_SLUG, plugin=plugin)
 
 
+@pytest.mark.asyncio
 async def test_a_live_langchain_run_refuses_a_langgraph_root(plugin, mock_apdp):
     from watchlight_langgraph import WatchlightLangGraphPlugin
     from watchlight_langgraph import tool_gate
@@ -95,6 +188,7 @@ async def test_a_live_langchain_run_refuses_a_langgraph_root(plugin, mock_apdp):
     assert terminals(mock_apdp) == ["execution_completed"] and nothing_open()
 
 
+@pytest.mark.asyncio
 async def test_a_live_langchain_run_refuses_a_deepagents_root(plugin, mock_apdp):
     from langchain.agents import create_agent
 
@@ -135,6 +229,7 @@ async def _refused_langchain_root(plugin: Any, mock_apdp: Any, governing: str) -
     assert not lc._REGISTRY and root_admission._pending_roots == 0
 
 
+@pytest.mark.asyncio
 async def test_a_live_langgraph_run_refuses_a_langchain_root(plugin, mock_apdp):
     from langchain.agents import create_agent
 
@@ -155,6 +250,7 @@ async def test_a_live_langgraph_run_refuses_a_langchain_root(plugin, mock_apdp):
         tool_gate._live.clear()
 
 
+@pytest.mark.asyncio
 async def test_a_live_deepagents_run_refuses_a_langchain_root(plugin, mock_apdp):
     from langchain.agents import create_agent
 
@@ -175,6 +271,7 @@ async def test_a_live_deepagents_run_refuses_a_langchain_root(plugin, mock_apdp)
     await _while_live(start, lambda: _refused_langchain_root(plugin, mock_apdp, da_middleware.OWNER))
 
 
+@pytest.mark.asyncio
 async def test_an_explicit_langchain_run_is_live_for_the_rule(plugin, mock_apdp):
     from watchlight_langgraph import WatchlightLangGraphPlugin
 
@@ -186,3 +283,54 @@ async def test_an_explicit_langchain_run_is_live_for_the_rule(plugin, mock_apdp)
     # Closed: it no longer blocks.
     handle = await graph_plugin.start_run(agent_slug=ROOT_SLUG)
     await handle.complete()
+
+
+# ── a handoff frees the process for the other plugins ────────────────
+
+
+@tool
+def handoff(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+    """Hands the conversation to another agent."""
+    return Command(
+        goto="other",
+        graph=Command.PARENT,
+        update={"messages": [ToolMessage(content="handed off", tool_call_id=tool_call_id)]},
+    )
+
+
+async def _langgraph_run_opens() -> None:
+    from watchlight_langgraph import WatchlightLangGraphPlugin
+
+    graph_plugin = WatchlightLangGraphPlugin(apdp_url="https://apdp.test")
+    graph_plugin.apdp = _mock()
+    handle = await graph_plugin.start_run(agent_slug=ROOT_SLUG)
+    await handle.complete()
+
+
+@pytest.mark.asyncio
+async def test_a_langgraph_run_opens_after_a_top_level_handoff(plugin, mock_apdp):
+    from langgraph.errors import ParentCommand
+
+    mock_apdp.default_decision = "Allow"
+    agent = create_governed_agent(scripted(call("handoff", {})), [handoff], agent_slug=ROOT_SLUG, plugin=plugin)
+    with pytest.raises(ParentCommand):
+        await agent.ainvoke(PROMPT)
+    assert terminals(mock_apdp) == ["execution_completed"] and nothing_open()
+    await _langgraph_run_opens()
+
+
+@pytest.mark.asyncio
+async def test_a_langgraph_run_opens_after_a_handoff_inside_a_parent_graph(plugin, mock_apdp):
+    from langchain.agents import AgentState
+    from langgraph.graph import END, START, StateGraph
+
+    mock_apdp.default_decision = "Allow"
+    agent = create_governed_agent(scripted(call("handoff", {})), [handoff], agent_slug=ROOT_SLUG, plugin=plugin)
+    graph = StateGraph(AgentState)
+    graph.add_node("agent", agent, destinations=("other",))
+    graph.add_node("other", lambda state: {})
+    graph.add_edge(START, "agent")
+    graph.add_edge("other", END)
+    await graph.compile().ainvoke(PROMPT)
+    assert terminals(mock_apdp) == ["execution_completed"] and nothing_open()
+    await _langgraph_run_opens()
