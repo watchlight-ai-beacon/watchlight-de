@@ -79,6 +79,8 @@ Not enforced:
 - Code inside a tool body runs as written once the call is allowed. Egress from it is governed only through the Watchlight proxy.
 - The goal (`goal_id=`) is checked by the server: the Developer Edition engine does not model goals.
 - Sub-agents are not supported in this version. A governed agent started from inside a governed run is refused (see the first section).
+- **Handoffs** are governed only as the tool call that returns the `Command` (for example `Command(goto=..., graph=Command.PARENT)`): that call is decided like any other, and the run closes, as completed, when the handoff leaves the agent. Whatever runs after the handoff is not governed by this run. To govern a delegated agent, use `plugin.subagent` (planned for the next version) or build the multi-agent graph with `watchlight-langgraph`.
+- A model call that your own middleware makes directly (calling `request.model` itself instead of passing the request on) does not go through the gate. A plain-chat call made that way is not recorded; one that binds a tool or a provider-hosted tool is refused with `UngovernedModelCall` before it is sent.
 
 ## Using your own middleware
 

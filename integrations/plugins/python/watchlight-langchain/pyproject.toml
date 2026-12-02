@@ -37,7 +37,7 @@ classifiers = [
 # hook surface (``before_agent`` / ``before_model`` / ``after_agent`` /
 # ``wrap_model_call`` / ``wrap_tool_call``, the ``tools`` / ``state_schema``
 # / ``name`` attributes, ``PrivateStateAttr``) and the ``create_agent``
-# signature, read from langchain 1.4. ``test_hook_surface.py`` asserts them
+# signature, read from langchain 1.4. ``tests/test_middleware_order.py`` asserts them
 # so a drift breaks CI instead of silently disabling governance; a major
 # bump needs an explicit range update and a security review.
 # ``langchain-core`` 1.3.3 and ``langgraph`` 1.0.10 are advisory floors
