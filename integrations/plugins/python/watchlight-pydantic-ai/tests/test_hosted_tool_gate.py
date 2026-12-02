@@ -924,6 +924,21 @@ def test_a_client_whose_cached_resource_is_swapped_is_refused() -> None:
     assert raw_sent == [] and provider.sent == [] and _hosted_decisions(apdp) == []
 
 
+@pytest.mark.parametrize("base", [str, int])
+def test_a_plain_value_subclass_at_a_resource_name_is_not_gated(base: type) -> None:
+    # Only exact plain types are config values: a subclass can carry methods
+    # that send around the SDK.
+    provider = _Provider()
+    model = provider.model()
+
+    class _Lookalike(base):  # type: ignore[misc, valid-type]
+        async def create(self, **kwargs: Any) -> Any:
+            raise RuntimeError("sent around the SDK")
+
+    model.client.__dict__["responses"] = _Lookalike(1 if base is int else "responses")
+    assert not sdk_gated(model)
+
+
 def test_a_client_whose_resource_method_is_swapped_is_not_gated() -> None:
     provider = _Provider()
     model = provider.model()

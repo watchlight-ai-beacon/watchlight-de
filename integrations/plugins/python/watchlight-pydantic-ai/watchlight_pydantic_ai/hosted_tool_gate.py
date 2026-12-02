@@ -361,7 +361,7 @@ def _stainless_untampered(
                     return False
                 if not _same(value, fresh):
                     return False
-            elif not isinstance(value, _PLAIN_CONFIG):
+            elif type(value) not in _PLAIN_CONFIG:  # exact types: a subclass can carry methods
                 return False
         elif callable(static) or hasattr(static, "__get__"):
             return False
