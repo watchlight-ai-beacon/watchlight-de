@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "watchlight-langchain"
+version = "0.1.0"
+description = "Independent Watchlight governance for LangChain v1 create_agent agents: every tool call decided before it runs and every model call checked before it is sent, fail-closed. Not affiliated with or endorsed by LangChain."
+readme = "README.md"
+# SPDX licence expression (PEP 639; setuptools 77 or later).
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    {name = "Watchlight AI", email = "team@watchlight.ai"},
+]
+keywords = [
+    "watchlight",
+    "langchain",
+    "ai-agents",
+    "ai-governance",
+    "agent-runtime",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+
+# The load-bearing external contract is the LangChain v1 ``AgentMiddleware``
+# hook surface (``before_agent`` / ``before_model`` / ``after_agent`` /
+# ``wrap_model_call`` / ``wrap_tool_call``, the ``tools`` / ``state_schema``
+# / ``name`` attributes, ``PrivateStateAttr``) and the ``create_agent``
+# signature, read from langchain 1.4. ``test_hook_surface.py`` asserts them
+# so a drift breaks CI instead of silently disabling governance; a major
+# bump needs an explicit range update and a security review.
+# ``langchain-core`` 1.3.3 and ``langgraph`` 1.0.10 are advisory floors
+# (earlier releases carry known advisories), as in watchlight-langgraph.
+# ``watchlight-agent-sdk`` 0.12.1: the owner rule
+# (``langchain_tool_backstop.owner_claim``) and the backstop's lineage of a
+# tool-binding provider request outside a governed model call.
+dependencies = [
+    "watchlight-agent-sdk>=0.12.1,<0.13",
+    "langchain>=1.4.5,<2",
+    "langchain-core>=1.3.3,<2",
+    "langgraph>=1.0.10",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+otlp = ["watchlight-agent-sdk[otlp]>=0.12.1,<0.13"]
+dev = ["pytest>=7", "pytest-asyncio>=0.21", "mypy>=1.8", "langchain-anthropic>=1.7.6"]
+
+[project.urls]
+Homepage = "https://watchlight.ai"
+Documentation = "https://docs.watchlight.ai/de"
+Repository = "https://github.com/watchlight-ai-beacon/watchlight-de"
+Issues = "https://github.com/watchlight-ai-beacon/watchlight-de/issues"
+"LangChain" = "https://github.com/langchain-ai/langchain"
+
+[tool.setuptools.packages.find]
+include = ["watchlight_langchain*"]
+
+[tool.setuptools.package-data]
+watchlight_langchain = ["py.typed"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
