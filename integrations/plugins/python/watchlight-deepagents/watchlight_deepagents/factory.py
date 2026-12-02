@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 
 from .middleware import (
+    STATE_TOKEN_KEY,
     build_governance_middleware,
     close_invocation,
     end_invocation,
@@ -127,43 +128,91 @@ def create_governed_deep_agent(
         subagents=governed_subagents,
         **create_deep_agent_kwargs,
     )
-    _close_runs_when_the_graph_raises(graph)
+    graph.__class__ = _governed_graph_class(type(graph))
     return graph
 
 
-def _close_runs_when_the_graph_raises(graph: Any) -> None:
-    """Close the runs an invocation opened when the graph exits by an
-    exception that no governance hook saw.
+#: The governed subclass made for each compiled-graph class.
+_GOVERNED_CLASSES: Dict[type, type] = {}
+
+
+def _governed_graph_class(base: type) -> type:
+    """A subclass of the compiled graph's class whose ``astream`` closes the
+    runs an invocation leaves open when the graph exits by an exception
+    that no governance hook saw.
 
     The governance middleware closes a run in ``after_agent``, and when an
     exception escapes its model or tool wrap. A graph can also end
     elsewhere: a recursion limit, an exception from another middleware's
-    hook, a cancel while another middleware runs. LangGraph runs no hook
-    then, so without this the root stayed open, and stayed counted as a
-    live governed run, refusing every tool-binding provider request in the
-    process. Every async entry point of a compiled graph (``ainvoke``,
-    ``abatch``, ``astream_events``) runs through ``astream``, so the graph
-    object this factory returns gets its own ``astream`` that records the
-    runs each invocation opens and closes those still open when it raises
-    (including a cancel, or a consumer that stops iterating). A normal
-    return closes nothing: the graph either ran ``after_agent`` or paused
-    on an interrupt, which a later invocation resumes. Only this instance
-    is changed; no framework class is patched.
+    hook, a cancel while another middleware runs, a stream the caller stops
+    reading. LangGraph runs no hook then, so without this the root stayed
+    open, and stayed counted as a live governed run, refusing every
+    tool-binding provider request in the process. Every async entry point
+    of a compiled graph (``ainvoke``, ``abatch``, ``astream_events``) runs
+    through ``astream``. The graph this factory returns is given this class
+    (its own object only; no framework class is changed), so the copies
+    LangGraph makes of it (``copy``, ``with_config``) keep it too.
     """
-    astream = graph.astream
+    cached = _GOVERNED_CLASSES.get(base)
+    if cached is not None:
+        return cached
 
-    async def governed_astream(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
-        invocation, token = open_invocation()
-        try:
-            async for part in astream(*args, **kwargs):
-                yield part
-        except BaseException as exc:
-            await close_invocation(invocation, exc)
-            raise
-        finally:
-            end_invocation(token)
+    class GovernedDeepAgentGraph(base):  # type: ignore[valid-type,misc]
+        async def astream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            invocation, token = open_invocation()
+            try:
+                async for part in super().astream(*args, **kwargs):
+                    yield part
+            except BaseException as exc:
+                await _close_unless_paused(self, invocation, exc, _config_of(args, kwargs))
+                raise
+            finally:
+                end_invocation(token)
 
-    graph.astream = governed_astream
+    GovernedDeepAgentGraph.__name__ = base.__name__
+    GovernedDeepAgentGraph.__qualname__ = base.__qualname__
+    _GOVERNED_CLASSES[base] = GovernedDeepAgentGraph
+    return GovernedDeepAgentGraph
+
+
+def _config_of(args: tuple, kwargs: Dict[str, Any]) -> Any:
+    """The ``config`` an ``astream(input, config, ...)`` call was given."""
+    if "config" in kwargs:
+        return kwargs["config"]
+    return args[1] if len(args) > 1 else None
+
+
+async def _close_unless_paused(
+    graph: Any, invocation: Any, exc: BaseException, config: Any
+) -> None:
+    """Close the runs the invocation opened or resolved, unless the thread
+    is paused.
+
+    The thread's latest checkpoint decides. With an interrupt pending there,
+    the run is paused, not ended (a caller that stops reading at the
+    interrupt, or a resume that failed before it answered the interrupt):
+    it stays open for the resume. Otherwise the run is over, even when the
+    caller merely stopped reading mid-run: LangGraph defines no pause there,
+    and a run left open keeps the process refusing every tool-binding
+    provider request, so closing it is the fail-closed choice; a later
+    invocation of that thread is refused with ``GovernanceUnavailable``.
+    The checkpoint also names the thread's root run, so a resumed run that
+    fails before any governance hook ran is closed too. A state that cannot
+    be read (no checkpointer) counts as not paused.
+    """
+    snapshot = None
+    try:
+        snapshot = await graph.aget_state(config)
+    except Exception:  # noqa: BLE001 - no checkpointer, or unreadable: not paused
+        snapshot = None
+    if snapshot is not None:
+        if getattr(snapshot, "interrupts", None):
+            return
+        values = getattr(snapshot, "values", None)
+        token = values.get(STATE_TOKEN_KEY) if isinstance(values, dict) else None
+        if isinstance(token, str):
+            invocation.note(token)
+    await close_invocation(invocation, exc)
 
 
 __all__ = ["create_governed_deep_agent"]

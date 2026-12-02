@@ -117,6 +117,19 @@ class _Invocation:
 
     tokens: List[str] = field(default_factory=list)
 
+    def note(self, token: Optional[str]) -> None:
+        """Record a run this invocation acts for (opened, or resumed)."""
+        if isinstance(token, str) and token in _HANDLE_REGISTRY and token not in self.tokens:
+            self.tokens.append(token)
+
+
+def _note_run(state: Any) -> None:
+    """Record the run ``state`` names in the current invocation, so a resumed
+    run is closed by the invocation that resumed it."""
+    invocation = _INVOCATION.get()
+    if invocation is not None:
+        invocation.note(_state_token(state))
+
 
 #: Set by :func:`watchlight_deepagents.create_governed_deep_agent`'s graph
 #: for the life of one invocation. LangGraph copies it into every node it
@@ -660,7 +673,7 @@ def _make_middleware_class(base_cls: type) -> type:
             _HANDLE_REGISTRY[token] = _RunEntry(handle, cvtoken, is_root)
             invocation = _INVOCATION.get()
             if invocation is not None:
-                invocation.tokens.append(token)
+                invocation.note(token)
             return {STATE_TOKEN_KEY: token}
 
         async def aafter_agent(
@@ -694,6 +707,7 @@ def _make_middleware_class(base_cls: type) -> type:
             # ``is_quarantined`` predicate is a local read; the actual
             # AgentQuarantinedError is raised by ``authorize_action`` on
             # the short-circuit path, but we surface it early here too.
+            _note_run(state)
             handle = _resolve_handle(state)
             if handle is not None and handle.is_quarantined:
                 from watchlight_core import AgentQuarantinedError
@@ -708,6 +722,7 @@ def _make_middleware_class(base_cls: type) -> type:
         async def awrap_model_call(self, request: Any, handler: Any) -> Any:
             # Observe the model turn, and mark it for the provider SDK gate.
             state = getattr(request, "state", None)
+            _note_run(state)
             handle = _resolve_handle(state)
             if handle is None:
                 # No governed run for this model turn — fail closed.
@@ -816,6 +831,7 @@ def _make_middleware_class(base_cls: type) -> type:
         # ── the authoritative tool gate ──────────────────────────────
 
         async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+            _note_run(getattr(request, "state", None))
             handle = _resolve_handle(getattr(request, "state", None))
             try:
                 return await self._awrap_tool_call(request, handler)

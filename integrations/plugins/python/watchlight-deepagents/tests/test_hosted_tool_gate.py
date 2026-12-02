@@ -654,6 +654,86 @@ async def test_an_interrupted_run_stays_open_for_its_resume(plugin, mock_apdp):
     assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
 
 
+def _hitl_agent(plugin: Any, calls: int = 1, **kw: Any) -> Any:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    @tool
+    def ping(query: str) -> str:
+        """Ping."""
+        return "pong"
+
+    turns = _turns(*[{"name": "ping", "args": {"query": "q"}, "id": f"c{i}"} for i in range(calls)])
+    return create_governed_deep_agent(
+        model=_ScriptedModel(messages=turns),
+        tools=[ping],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        interrupt_on={"ping": True},
+        checkpointer=InMemorySaver(),
+        **kw,
+    )
+
+
+APPROVE = {"decisions": [{"type": "approve"}]}
+
+
+async def test_a_stream_stopped_at_its_interrupt_keeps_the_paused_run(plugin, mock_apdp):
+    """The common approval pattern: stop reading at the interrupt, resume
+    later. The run is paused, not ended."""
+    from langgraph.types import Command
+
+    mock_apdp.default_decision = "Allow"
+    agent = _hitl_agent(plugin)
+    config = {"configurable": {"thread_id": "stopped-at-interrupt"}}
+    stream = agent.astream(PROMPT, config, stream_mode="updates")
+    async for chunk in stream:
+        if "__interrupt__" in chunk:
+            break
+    await stream.aclose()
+    assert provider_sdk_gate.live() and len(_HANDLE_REGISTRY) == 1
+    await agent.ainvoke(Command(resume=APPROVE), config)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_completed"]
+
+
+async def test_a_resumed_run_that_fails_outside_the_wraps_is_closed(plugin, mock_apdp):
+    """The run was opened by the first invocation and resumed by a second
+    one, which hits the recursion limit: the second one closes it."""
+    from langgraph.errors import GraphRecursionError
+    from langgraph.types import Command
+
+    mock_apdp.default_decision = "Allow"
+    agent = _hitl_agent(plugin, calls=40)
+    config = {"configurable": {"thread_id": "resumed-then-failed"}}
+    await agent.ainvoke(PROMPT, config)
+    assert provider_sdk_gate.live() and len(_HANDLE_REGISTRY) == 1
+    with pytest.raises(GraphRecursionError):
+        await agent.ainvoke(Command(resume=APPROVE), {**config, "recursion_limit": 1})
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_failed"]
+
+
+@pytest.mark.parametrize("derive", ["copy", "with_config", "with_retry", "bind"])
+async def test_a_copy_of_the_graph_still_closes_the_run(plugin, mock_apdp, derive):
+    mock_apdp.default_decision = "Allow"
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(messages=iter([AIMessage(content="done")])),
+        tools=[],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        middleware=[_RaisingAfterModel()],
+    )
+    derived = {
+        "copy": lambda: agent.copy(),
+        "with_config": lambda: agent.with_config({"tags": ["derived"]}),
+        "with_retry": lambda: agent.with_retry(stop_after_attempt=1),
+        "bind": lambda: agent.bind(),
+    }[derive]()
+    with pytest.raises(_Boom):
+        await derived.ainvoke(PROMPT)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+
+
 async def test_a_completed_run_stops_counting_as_live(plugin, mock_apdp):
     mock_apdp.default_decision = "Allow"
     agent = create_governed_deep_agent(
