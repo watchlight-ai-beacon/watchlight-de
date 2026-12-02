@@ -149,6 +149,17 @@ SCENARIOS: List[dict] = [
         "denied": ["execute"],
     },
     {
+        "file": "watchlight-langchain/README.md",
+        "policy": (
+            'permit(principal is Agent, action == Action::"execute", resource == Resource::"search_web") '
+            'when { principal.name == "research-agent" };'
+        ),
+        "agent": "research-agent",
+        "action": "execute",
+        "resource": "search_web",
+        "denied": ["read"],
+    },
+    {
         "file": "watchlight-langgraph/README.md",
         "policy": READ_RESEARCH,
         "agent": "research-agent",
