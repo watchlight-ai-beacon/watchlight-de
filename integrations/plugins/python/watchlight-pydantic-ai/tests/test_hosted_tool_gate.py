@@ -996,3 +996,23 @@ def test_the_conformance_hook_never_changes_the_plugins_registry() -> None:
 
     assert seen == [None] and plugin.registered_mcp_servers is None
     assert "start_run" not in vars(plugin)
+
+
+def test_an_anthropic_vertex_client_is_gated() -> None:
+    import anthropic
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    hx = getattr(anthropic._base_client, "httpx2", None) or anthropic._base_client.httpx
+    client = anthropic.AsyncAnthropicVertex(
+        region="us-east5",
+        project_id="test-project",
+        access_token="test-token",
+        http_client=hx.AsyncClient(transport=hx.MockTransport(lambda r: hx.Response(500))),
+    )
+    _ = client.messages
+    model = AnthropicModel("claude-test", provider=AnthropicProvider(anthropic_client=client))
+    assert sdk_gated(model)
+
+    client.__dict__["messages"] = object()
+    assert not sdk_gated(model)

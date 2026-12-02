@@ -91,7 +91,7 @@ that holds the SDK below 0.11 (the extras of `watchlight` do) keeps 0.5.1.
 and decides their hosted tools.** In a governed run, a model request goes
 ahead only to `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel` or
 `GoogleModel` (with a client class the SDK exports, nothing of its class
-replaced on the client instance, and only the SDK's own cached resources), whose provider-hosted tools are
+replaced on the client instance, and only the SDK's own resources on it), whose provider-hosted tools are
 decided before the request is sent, or to a fallback or wrapper model over
 them. Any other model class, including `FunctionModel`, `TestModel`, a
 subclass of one of those four, and models on other provider SDKs (Groq,

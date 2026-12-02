@@ -296,16 +296,72 @@ def _same(a: Any, b: Any, depth: int = 0, seen: Optional[Set[Tuple[int, int]]] =
     return True
 
 
-def _stainless_untampered(client: Any) -> bool:
+_PLAIN_CONFIG = (str, bytes, int, float, bool, type(None))
+
+
+def _declared_type(cls: type, name: str) -> Optional[type]:
+    """The class ``cls`` (or a base) declares for instance attribute
+    ``name`` in its annotations, when it is a plain class name."""
+    import sys
+
+    for klass in cls.__mro__:
+        annotation = vars(klass).get("__annotations__", {}).get(name)
+        if annotation is None:
+            continue
+        if isinstance(annotation, type):
+            return annotation
+        if isinstance(annotation, str):
+            found = vars(sys.modules.get(klass.__module__, object())).get(annotation.strip())
+            return found if isinstance(found, type) else None
+        return None
+    return None
+
+
+def _stainless_untampered(
+    client: Any, resource_bases: Tuple[type, ...], package: str
+) -> bool:
     """No method or descriptor of the client's class is replaced on the
-    client, and every resource it has cached is the one the SDK builds."""
+    client, and every resource it has cached is the one the SDK builds.
+
+    A cached value that is an SDK resource (an instance of the SDK's own
+    ``SyncAPIResource``/``AsyncAPIResource``, or of another class defined in
+    the SDK package, such as the client's ``with_raw_response`` view) is
+    compared with one the SDK builds fresh. Any other cached value must be plain configuration (a
+    string, number, boolean or ``None``, such as a Vertex client's
+    ``region``); its getter is never re-run, because a configuration getter
+    may raise or read the environment."""
     cls = type(client)
     for name, value in vars(client).items():
         static = _shadows(cls, name)
         if static is _MISSING:
-            continue  # client configuration (key, base URL, HTTP client, ...)
+            # Set in the constructor. A resource the class declares (as the
+            # Vertex and Bedrock clients do with ``messages``) must be the
+            # declared class, built on this client; anything else is client
+            # configuration (key, base URL, HTTP client, ...).
+            declared = _declared_type(cls, name)
+            if declared is not None and issubclass(declared, resource_bases):
+                if type(value) is not declared:
+                    return False
+                try:
+                    fresh = declared(client)
+                except Exception:  # noqa: BLE001 - cannot rebuild: not known
+                    return False
+                if not _same(value, fresh):
+                    return False
+            elif isinstance(value, resource_bases):
+                return False  # a resource where the class declares none
+            continue
         if isinstance(static, functools.cached_property):
-            if not _same(value, static.func(client)):
+            if isinstance(value, resource_bases) or str(
+                getattr(type(value), "__module__", "")
+            ).startswith(package + "."):
+                try:
+                    fresh = static.func(client)
+                except Exception:  # noqa: BLE001 - cannot rebuild: not known
+                    return False
+                if not _same(value, fresh):
+                    return False
+            elif not isinstance(value, _PLAIN_CONFIG):
                 return False
         elif callable(static) or hasattr(static, "__get__"):
             return False
@@ -357,13 +413,17 @@ def _client_wrapped(model: Any, sdk: str) -> bool:
             if sdk == "openai":
                 import openai as module
                 from openai import _base_client as base
+                from openai import _resource as resource
             else:
                 import anthropic as module
                 from anthropic import _base_client as base
+                from anthropic import _resource as resource
             client = model.client
             if type(client) not in _sdk_client_classes(module, base):
                 return False
-            if not _stainless_untampered(client):
+            if not _stainless_untampered(
+                client, (resource.SyncAPIResource, resource.AsyncAPIResource), sdk
+            ):
                 return False
             if isinstance(client, base.AsyncAPIClient):
                 return type(client).request is base.AsyncAPIClient.request

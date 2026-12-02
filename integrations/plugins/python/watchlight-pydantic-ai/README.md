@@ -69,7 +69,7 @@ Not enforced:
 - A tool you do not decorate runs without a Watchlight decision.
 - Model turns are not authorized; only the provider-hosted tools a model request enables are decided.
 - A failed lineage report does not stop the run.
-- In-process code that deliberately goes around the wraps: calling a wrapped method's `__wrapped__`, replacing methods on a model instance and passing it to `pydantic_ai.direct`, or defining a model class whose `__init_subclass__` skips `super()`. Such code has the same power as raw HTTP in a tool body, which no plugin can see either.
+- In-process code that deliberately goes around the wraps: calling a wrapped method's `__wrapped__`, replacing methods on a model instance and passing it to `pydantic_ai.direct`, defining a model class whose `__init_subclass__` skips `super()`, or patching an SDK resource method on its class (for example `Responses.create = ...`). Such code has the same power as raw HTTP in a tool body, which no plugin can see either.
 - `auto_instrument=False` does not install the `Agent` instrumentation. If no other plugin in the process installed it, `Agent.run` opens no governed run, and a guarded tool called with no live governed run is refused with `GovernanceUnavailable`. If another plugin installed it, that plugin governs every `Agent` run and the guarded tools called in them; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process).
 
 ## Settings
@@ -224,9 +224,11 @@ In a governed run each request is checked there, before the model is called:
   `GoogleModel` pass, and the SDK gate decides what they send. Each must use
   a client class the SDK itself exports (`AsyncOpenAI`, `AsyncAnthropic`,
   `genai.Client`, ...). Checked on that client: no method or descriptor of
-  its class is replaced on the instance, and each resource it has cached
-  (`client.responses`, `client.chat`, ...) is the one the SDK itself builds,
-  down to the methods it sends with. For `google-genai`, every object the
+  its class is replaced on the instance, and each resource it holds
+  (`client.responses`, `client.chat`, a Vertex or Bedrock client's
+  `messages`, ...) is the one the SDK itself builds, down to the methods it
+  sends with. Plain configuration values (a Vertex `region` or `project_id`)
+  are left as they are. For `google-genai`, every object the
   client holds is `google-genai`'s own and bound to the client's API client,
   and nothing is replaced on that API client. A model whose `request` or
   `request_stream` is replaced on the instance does not pass either.
