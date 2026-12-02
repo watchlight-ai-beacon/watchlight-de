@@ -496,11 +496,10 @@ plugin that calls the model without the gate, or after a refusal, and a
 plugin whose hook raises while every hosted tool is allowed. The plugins
 whose frameworks can carry hosted tools are listed in
 `HOSTED_TOOL_PLUGINS_REQUIRED`; one of them that does not declare support
-fails, unless it is still in `HOSTED_TOOL_PLUGINS_PENDING`. This release,
-0.12.0, ships with `watchlight-deepagents` and `watchlight-pydantic-ai` still
-pending, by a one-time exception to the rule that the set be empty after
-0.11.0: neither yet decides provider-hosted tools before a model call. The set
-must be empty before the next core release after 0.12.0. `check_required_hosted_tool_plugin(module)`
+fails, unless it is still in `HOSTED_TOOL_PLUGINS_PENDING`. That set is
+empty from this release, 0.12.1: every listed plugin decides provider-hosted
+tools before a model call, so one that does not declare support fails.
+`check_required_hosted_tool_plugin(module)`
 runs invariant 19 for one listed plugin on its own (some never call
 `run_conformance`); the core tests run it for every listed plugin in the
 environment that installs them all, where a plugin that cannot be imported

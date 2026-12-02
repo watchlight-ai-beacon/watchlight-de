@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight-langgraph"
-version = "0.5.3"
+version = "0.5.4"
 description = "Watchlight governance for LangGraph agents: while a governed run is open, every tool a ToolNode runs is decided by policy before it runs, fail-closed. Also explicit calls to authorize actions, validate plans and spawn attenuated sub-agents. Independent plugin, not affiliated with or endorsed by LangChain."
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).
@@ -32,11 +32,14 @@ classifiers = [
 # imports is not in 0.11.x, so the plugin does not import against it. The
 # minor bump also keeps watchlight-deepagents 0.1.2 (which caps the SDK
 # below 0.12 and claims no owner) from installing next to this release.
+# Floor 0.12.1: the events recorded before a run-ending decision reach
+# lineage before the run's terminal event, and a tool binding refused
+# outside a governed model call is recorded, from 0.12.1.
 dependencies = [
     "httpx>=0.27",
     "langchain-core>=1.3.3,<2",
     "langgraph>=1.0.10",
-    "watchlight-agent-sdk>=0.12.0,<0.13",
+    "watchlight-agent-sdk>=0.12.1,<0.13",
 ]
 
 [project.optional-dependencies]

@@ -551,4 +551,4 @@ try:  # pragma: no cover - trivial, and environment-dependent
 
     __version__ = _dist_version("watchlight-agent-sdk")
 except Exception:  # noqa: BLE001 - a version string must never fail an import
-    __version__ = "0.12.0"
+    __version__ = "0.12.1"
