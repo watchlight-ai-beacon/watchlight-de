@@ -734,6 +734,190 @@ async def test_a_copy_of_the_graph_still_closes_the_run(plugin, mock_apdp, deriv
     assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
 
 
+def _slow_saver() -> Any:
+    """A checkpointer whose reads can be slowed down, or made to hang."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    class _SlowSaver(InMemorySaver):
+        delay = 0.0
+        hang = False
+
+        async def aget_tuple(self, config: Any) -> Any:
+            if self.hang:
+                await asyncio.Event().wait()
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            return await super().aget_tuple(config)
+
+    return _SlowSaver()
+
+
+def _blocked_agent(plugin: Any, saver: Any, entered: asyncio.Event) -> Any:
+    return create_governed_deep_agent(
+        model=_ScriptedModel(messages=iter([AIMessage(content="done")])),
+        tools=[],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        checkpointer=saver,
+        middleware=[_BlockingBeforeModel(entered)],
+    )
+
+
+async def test_a_second_cancel_while_the_checkpoint_is_read_still_closes_the_run(
+    plugin, mock_apdp
+):
+    """The run stops counting as live before the checkpoint is read, and a
+    cancel of that read closes it."""
+    mock_apdp.default_decision = "Allow"
+    saver, entered = _slow_saver(), asyncio.Event()
+    agent = _blocked_agent(plugin, saver, entered)
+    task = asyncio.ensure_future(agent.ainvoke(PROMPT, {"configurable": {"thread_id": "c2"}}))
+    await asyncio.wait_for(entered.wait(), 10)
+    saver.delay = 0.5
+    task.cancel()
+    await asyncio.sleep(0.05)  # the checkpoint read is under way
+    assert not provider_sdk_gate.live()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)  # the detached close finishes
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_failed"]
+
+
+async def test_a_hung_checkpointer_does_not_hold_the_run_open(plugin, mock_apdp):
+    from watchlight_deepagents.factory import STATE_READ_TIMEOUT_S
+
+    mock_apdp.default_decision = "Allow"
+    saver, entered = _slow_saver(), asyncio.Event()
+    agent = _blocked_agent(plugin, saver, entered)
+    task = asyncio.ensure_future(agent.ainvoke(PROMPT, {"configurable": {"thread_id": "hung"}}))
+    await asyncio.wait_for(entered.wait(), 10)
+    saver.hang = True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(task), STATE_READ_TIMEOUT_S + 2)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_failed"]
+
+
+async def test_a_refused_invocation_leaves_the_threads_running_run_alone(plugin, mock_apdp):
+    """B is refused on the thread A is running on: A's run is not B's to
+    close, and A completes."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from watchlight_core import NestedRunEscapedError
+
+    mock_apdp.default_decision = "Allow"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    @tool
+    async def wait(query: str) -> str:
+        """Waits."""
+        entered.set()
+        await release.wait()
+        return "waited"
+
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(messages=_turns({"name": "wait", "args": {"query": "q"}, "id": "c1"})),
+        tools=[wait],
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "shared"}}
+    first = asyncio.ensure_future(agent.ainvoke(PROMPT, config))
+    await asyncio.wait_for(entered.wait(), 10)
+    with pytest.raises(NestedRunEscapedError):
+        await agent.ainvoke(PROMPT, config)
+    assert provider_sdk_gate.live() and len(_HANDLE_REGISTRY) == 1
+    release.set()
+    await asyncio.wait_for(first, 10)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_completed"]
+
+
+async def test_new_input_on_a_paused_thread_closes_the_run_it_replaced(plugin, mock_apdp):
+    """New input moves the thread past its interrupt, so the paused run can
+    never be resumed: it is closed, and the thread runs again."""
+    from watchlight_core import NestedRunEscapedError
+
+    mock_apdp.default_decision = "Allow"
+    agent = _hitl_agent(plugin)
+    config = {"configurable": {"thread_id": "replaced"}}
+    await agent.ainvoke(PROMPT, config)
+    assert provider_sdk_gate.live() and len(_HANDLE_REGISTRY) == 1
+    with pytest.raises(NestedRunEscapedError):  # the paused root was live
+        await agent.ainvoke(PROMPT, config)
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_failed"]
+
+
+async def test_a_stream_stopped_at_a_sub_agents_interrupt_keeps_the_paused_run(
+    plugin, mock_apdp
+):
+    """With ``subgraphs=True`` the sub-agent's interrupt is streamed before
+    the parent's. Stopping there leaves the parent's ``task`` call to be
+    cancelled before the interrupt reaches it; the run is still paused, not
+    ended, and the resume completes it."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    mock_apdp.default_decision = "Allow"
+
+    @tool
+    def ping(query: str) -> str:
+        """Ping."""
+        return "pong"
+
+    agent = create_governed_deep_agent(
+        model=_ScriptedModel(
+            messages=_turns(
+                {"name": "task", "args": {"description": "find", "subagent_type": "researcher"}, "id": "t1"}
+            )
+        ),
+        tools=[],
+        subagents=[
+            {
+                "name": "researcher",
+                "description": "research",
+                "system_prompt": "research",
+                "tools": [ping],
+                "model": _ScriptedModel(messages=_turns({"name": "ping", "args": {"query": "q"}, "id": "p1"})),
+                "interrupt_on": {"ping": True},
+            }
+        ],
+        subagent_scopes={"researcher": {"allowed_tools": ["ping"], "max_depth": 0}},
+        agent_slug=ROOT_SLUG,
+        plugin=plugin,
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "nested-interrupt"}}
+    stream = agent.astream(PROMPT, config, stream_mode="updates", subgraphs=True)
+    stopped_in = None
+    async for namespace, chunk in stream:
+        if "__interrupt__" in chunk:
+            stopped_in = namespace
+            break
+    await stream.aclose()
+    assert stopped_in, "the sub-agent's interrupt was not streamed first"
+    assert provider_sdk_gate.live() and len(_HANDLE_REGISTRY) == 2  # root and sub-agent
+    out = await agent.ainvoke(Command(resume=APPROVE), config)
+    assert out["messages"][-1].content == "done"
+    assert _decisions(mock_apdp, "ping"), "the resumed sub-agent's tool call was not decided"
+    assert not provider_sdk_gate.live() and not _HANDLE_REGISTRY
+    assert _root_terminals(mock_apdp) == ["execution_completed"]
+
+
+def test_the_governed_graph_class_names_itself() -> None:
+    from langgraph.graph.state import CompiledStateGraph
+
+    from watchlight_deepagents import factory
+
+    cls = factory._governed_graph_class(CompiledStateGraph)
+    assert issubclass(cls, CompiledStateGraph)
+    assert (cls.__module__, cls.__qualname__) == (factory.__name__, "GovernedCompiledStateGraph")
+
+
 async def test_a_completed_run_stops_counting_as_live(plugin, mock_apdp):
     mock_apdp.default_decision = "Allow"
     agent = create_governed_deep_agent(

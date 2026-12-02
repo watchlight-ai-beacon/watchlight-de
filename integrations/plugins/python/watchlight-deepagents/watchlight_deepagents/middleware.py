@@ -108,19 +108,44 @@ _ACTIVE_HANDLE: contextvars.ContextVar[Optional[RunHandle]] = contextvars.Contex
 )
 
 
-@dataclass
+@dataclass(eq=False)
 class _Invocation:
-    """The run tokens registered during one invocation of a governed
-    graph (its root and every sub-agent it spawned), so the invocation can
-    close what is still open when the graph exits by an exception that no
-    governance hook saw (see :func:`close_invocation`)."""
+    """The run tokens one invocation of a governed graph acts for (the root
+    and every sub-agent it opened, or the paused run it resumed), so the
+    invocation can close what is still open when the graph exits by an
+    exception that no governance hook saw (see :func:`close_invocation`)."""
 
     tokens: List[str] = field(default_factory=list)
+    #: False once the invocation has ended.
+    live: bool = True
+    #: True once an interrupt raised in a sub-agent passed through a
+    #: governance wrap of this invocation: the run is pausing.
+    interrupted: bool = False
 
     def note(self, token: Optional[str]) -> None:
-        """Record a run this invocation acts for (opened, or resumed)."""
-        if isinstance(token, str) and token in _HANDLE_REGISTRY and token not in self.tokens:
+        """Record a run this invocation acts for (opened, or resumed). A
+        run another live invocation already acts for is never recorded, so
+        one invocation can never close another's run."""
+        if not isinstance(token, str) or token not in _HANDLE_REGISTRY:
+            return
+        owner = _RUN_OWNERS.get(token)
+        if owner is not None and owner is not self and owner.live:
+            return
+        _RUN_OWNERS[token] = self
+        if token not in self.tokens:
             self.tokens.append(token)
+
+    def end(self) -> None:
+        """The invocation has ended: its runs (a paused one included) may
+        be resumed, and so recorded, by another invocation."""
+        self.live = False
+        for token in self.tokens:
+            if _RUN_OWNERS.get(token) is self:
+                del _RUN_OWNERS[token]
+
+
+#: The live invocation acting for each run token.
+_RUN_OWNERS: Dict[str, _Invocation] = {}
 
 
 def _note_run(state: Any) -> None:
@@ -129,6 +154,36 @@ def _note_run(state: Any) -> None:
     invocation = _INVOCATION.get()
     if invocation is not None:
         invocation.note(_state_token(state))
+
+
+def note_interrupt() -> None:
+    """Record in the current invocation that an interrupt is pausing the
+    run: LangGraph streamed it, or one a sub-agent raised passed through
+    the parent's ``task`` tool call."""
+    invocation = _INVOCATION.get()
+    if invocation is not None:
+        invocation.interrupted = True
+
+
+def _pausing(exc: BaseException) -> bool:
+    """Whether ``exc`` escaping a governance wrap pauses the run rather than
+    ending it: a graph control-flow exception (an interrupt), or a cancel
+    after an interrupt of this invocation (the caller stopped reading the
+    stream at a sub-agent's interrupt, before it reached the parent)."""
+    if _is_graph_control_flow(exc):
+        try:
+            from langgraph.errors import GraphInterrupt
+        except ImportError:  # pragma: no cover — stub-only environments
+            return True
+        if isinstance(exc, GraphInterrupt):
+            note_interrupt()
+        return True
+    invocation = _INVOCATION.get()
+    return (
+        isinstance(exc, asyncio.CancelledError)
+        and invocation is not None
+        and invocation.interrupted
+    )
 
 
 #: Set by :func:`watchlight_deepagents.create_governed_deep_agent`'s graph
@@ -145,31 +200,49 @@ def open_invocation() -> "tuple[_Invocation, contextvars.Token]":
     return invocation, _INVOCATION.set(invocation)
 
 
-def end_invocation(token: contextvars.Token) -> None:
+def end_invocation(invocation: _Invocation, token: contextvars.Token) -> None:
+    invocation.end()
     try:
         _INVOCATION.reset(token)
     except (ValueError, LookupError):  # ended in another context
         pass
 
 
+#: Closes running detached from the invocation that started them, kept
+#: referenced until they finish.
+_BACKGROUND_CLOSES: "set[asyncio.Task[None]]" = set()
+
+
 async def close_invocation(invocation: _Invocation, exc: BaseException) -> None:
-    """Close every run ``invocation`` opened that is still open, after the
+    """Close every run ``invocation`` acts for that is still open, after the
     graph exited with ``exc``: LangGraph never runs ``after_agent`` for a
     graph that raised (a recursion limit, another middleware's error, a
     cancel outside the model and tool wraps). Sub-agents close first, then
-    the root, each under its own handle. Every live count is released
-    before any await, so a close that is itself cancelled still releases
-    them. A graph control-flow exception (an interrupt) closes nothing: the
-    run is paused, not ended."""
+    the root, each under its own handle.
+
+    Every run leaves the registry and stops counting as live before any
+    await. The closes (refusal lineage, terminal event) then run in a task
+    of their own: a cancel of the caller does not stop them. A graph
+    control-flow exception (an interrupt) closes nothing: the run is
+    paused, not ended."""
     if _is_graph_control_flow(exc):
         return
-    open_tokens = [t for t in reversed(invocation.tokens) if t in _HANDLE_REGISTRY]
-    for token in open_tokens:
-        entry = _HANDLE_REGISTRY.get(token)
-        if entry is not None:
-            _release_hosted_gate(entry.handle)
-    for token in open_tokens:
-        await _close_run_on_escape({STATE_TOKEN_KEY: token}, exc)
+    entries = [
+        entry
+        for entry in (_detach_run(t) for t in reversed(invocation.tokens))
+        if entry is not None
+    ]
+    if not entries:
+        return
+
+    async def _finish_all() -> None:
+        for entry in entries:
+            await _finish_run(entry, exc)
+
+    task = asyncio.get_running_loop().create_task(_finish_all())
+    _BACKGROUND_CLOSES.add(task)
+    task.add_done_callback(_BACKGROUND_CLOSES.discard)
+    await asyncio.shield(task)
 
 
 @dataclass
@@ -277,20 +350,32 @@ async def _close_run_on_escape(state: Any, exc: BaseException) -> None:
     """
     if _is_graph_control_flow(exc):
         return
-    token = _state_token(state)
+    entry = _detach_run(_state_token(state))
+    if entry is not None:
+        await _finish_run(entry, exc)
+
+
+def _detach_run(token: Optional[str]) -> Optional[_RunEntry]:
+    """Take the run ``token`` names out of the registry and stop it counting
+    as live for the provider SDK gate. Synchronous, so a close that is
+    itself cancelled has still done both."""
     entry = _HANDLE_REGISTRY.pop(token, None) if token else None
     if entry is None:
-        return
-    # Before any await: a close that is itself cancelled still stops the
-    # run counting as live for the provider SDK gate.
+        return None
     _release_hosted_gate(entry.handle)
     try:
         _ACTIVE_HANDLE.reset(entry.cvtoken)
     except (ValueError, LookupError):  # different context — best-effort
         pass
+    return entry
+
+
+async def _finish_run(entry: _RunEntry, exc: BaseException) -> None:
+    """Record the refusals and the terminal event of a run that ended with
+    ``exc``, under its own handle. Best-effort."""
     handle = entry.handle
-    await _publish_backstop_refusals(handle)
     try:
+        await _publish_backstop_refusals(handle)
         if handle.is_quarantined:
             # ``terminate`` is a no-op on a quarantined handle; the
             # quarantined completion is its terminal event.
@@ -760,8 +845,10 @@ def _make_middleware_class(base_cls: type) -> type:
             except (Exception, asyncio.CancelledError) as exc:
                 # A model call that raises (a refused hosted tool or model
                 # class included) ends the run, as does a cancel: LangGraph
-                # never runs after_agent for either.
-                await _close_run_on_escape(state, exc)
+                # never runs after_agent for either. A cancel while the run
+                # pauses at an interrupt does not end it.
+                if not _pausing(exc):
+                    await _close_run_on_escape(state, exc)
                 raise
 
         async def _emit_api_request_observed(
@@ -838,10 +925,14 @@ def _make_middleware_class(base_cls: type) -> type:
             except (Exception, asyncio.CancelledError) as exc:
                 # An exception escaping the tool gate (the tool body, a
                 # sub-agent run under ``task``, or a quarantine raised by
-                # authorize) ends the run, as does a cancel.
+                # authorize) ends the run, as does a cancel. An interrupt
+                # a sub-agent raised pauses it instead, and so does a cancel
+                # once it has (the caller stopped reading at that interrupt).
+                pausing = _pausing(exc)
                 if handle is not None:
                     await _publish_backstop_refusals(handle)
-                await _close_run_on_escape(getattr(request, "state", None), exc)
+                if not pausing:
+                    await _close_run_on_escape(getattr(request, "state", None), exc)
                 raise
             finally:
                 # What the backstop refused inside this call's body.
