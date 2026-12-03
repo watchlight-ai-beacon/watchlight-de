@@ -11,8 +11,11 @@ mocks) against a local HTTP/1.1 server that keeps connections open.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import os
+import select
+import signal
 import threading
 import time
 import uuid
@@ -62,6 +65,17 @@ class _Context:
         return self._remaining_ms
 
 
+class _LambdaContext:
+    """A Lambda context whose remaining time runs down with the clock, as
+    the real one does."""
+
+    def __init__(self, budget_ms: int) -> None:
+        self._deadline = time.monotonic() + budget_ms / 1000.0
+
+    def get_remaining_time_in_millis(self) -> int:
+        return max(0, int((self._deadline - time.monotonic()) * 1000))
+
+
 class KeepAliveServer:
     """A loopback HTTP/1.1 server that keeps connections open and answers
     the requests ``ApdpClient`` makes for a decorated invocation.
@@ -74,7 +88,9 @@ class KeepAliveServer:
 
     def __init__(self) -> None:
         self.requests: list = []
+        self.event_types: list = []
         self.stall_authorize = False
+        self.stalled = threading.Event()
         self.release = threading.Event()
         self.agent_id = str(uuid.uuid4())
         self._lock = threading.Lock()
@@ -127,10 +143,35 @@ class KeepAliveServer:
             return {"manifest": {"agent_id": self.agent_id}}
         if path == "/authorize":
             if self.stall_authorize:
+                self.stalled.set()
                 self.release.wait(30)
             action = json.loads(body or b"{}").get("action", "")
             return {"decision": "Deny" if '/denied"' in action else "Allow"}
+        if path == "/v1/events":
+            events = json.loads(body or b"[]")
+            if isinstance(events, dict):
+                events = events.get("events", [])
+            with self._lock:
+                self.event_types.extend(
+                    e.get("event_type") for e in events if isinstance(e, dict)
+                )
         return {}
+
+    def wait_for(self, predicate, timeout: float = 10.0) -> bool:
+        """Wait (bounded) until ``predicate(self)`` holds."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if predicate(self):
+                    return True
+            time.sleep(0.02)
+        return False
+
+    def closed_sessions(self) -> list:
+        return [
+            r[2] for r in self.requests
+            if r[2].startswith("/sessions/") and r[2].endswith("/complete")
+        ]
 
     def paths(self, path: str) -> list:
         with self._lock:
@@ -152,6 +193,7 @@ def _fresh_cache(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     plugin_module._PLUGIN_CACHE.clear()
     yield
+    plugin_module._wait_for_pending(10)
     _close_cached_clients()
     plugin_module._PLUGIN_CACHE.clear()
 
@@ -201,7 +243,11 @@ def test_two_invocations_reuse_one_keepalive_connection(server, caplog, capfd):
     handler = _handler(server.url, ran)
 
     first = handler(_event(), None)
+    # The run is closed in the background; on Lambda that finishes
+    # before the environment freezes or as it thaws.
+    assert plugin_module._wait_for_pending(10)
     second = handler(_event(), None)
+    assert plugin_module._wait_for_pending(10)
 
     assert first == {"ok": "/allowed"}
     assert second == {"ok": "/allowed"}
@@ -289,10 +335,167 @@ def test_a_decision_slower_than_the_remaining_time_is_refused(server):
     result = handler(_event(), _Context(1_500))
     elapsed = time.monotonic() - started
 
-    assert _status(result) in (403, 500)
+    assert _status(result) == 500
     assert "StepTimeout" in json.dumps(result)
     assert ran == ["/allowed"]  # only the warm-up call ran its body
-    assert elapsed < 2.9, elapsed  # one bounded decision plus the close
+    assert elapsed < 2.0, elapsed  # one bounded decision; the close does not wait
+
+
+def test_a_timed_out_decision_still_closes_its_run(server):
+    """With a context that runs down, the decision uses up the time to the
+    margin. The run is closed anyway, in the background, with its
+    ``execution_completed`` event."""
+    ran: list = []
+    handler = _handler(server.url, ran)
+    assert handler(_event(), None) == {"ok": "/allowed"}  # warm plugin
+    assert plugin_module._wait_for_pending(10)
+    closed_before = len(server.closed_sessions())
+    completed_before = server.event_types.count("execution_completed")
+    server.stall_authorize = True
+
+    result = handler(_event(), _LambdaContext(1_500))
+
+    assert _status(result) == 500
+    assert "StepTimeout" in json.dumps(result)
+    assert ran == ["/allowed"]
+    server.release.set()  # the stalled request may now end
+    assert server.wait_for(lambda s: len(s.closed_sessions()) == closed_before + 1)
+    assert server.wait_for(
+        lambda s: s.event_types.count("execution_completed") == completed_before + 1
+    )
+
+
+def test_a_body_that_leaves_no_time_still_closes_its_run(server):
+    ran: list = []
+
+    @watchlight_bedrock_action(
+        apdp_url=server.url,
+        tenant_id="tenant-a",
+        apdp_api_key="test-key-1f3e5d7c",
+        fallback_agent_slug="research-agent",
+        fallback_allowed_actions=list(ALLOWED),
+    )
+    def slow_handler(event, context):
+        # Leave less than the 0.5 s margin.
+        while context.get_remaining_time_in_millis() > 200:
+            time.sleep(0.02)
+        ran.append(event["apiPath"])
+        return {"ok": event["apiPath"]}
+
+    result = slow_handler(_event(), _LambdaContext(2_000))
+
+    assert result == {"ok": "/allowed"}
+    assert ran == ["/allowed"]
+    assert server.wait_for(lambda s: len(s.closed_sessions()) == 1)
+    assert server.wait_for(lambda s: s.event_types.count("execution_completed") == 1)
+
+
+def test_a_run_opened_just_after_the_bound_is_closed(server, monkeypatch):
+    """The race at the bound: the run opens on the loop, then the loop is
+    held past the bound before the result reaches the caller. The call is
+    refused and the run nobody will use is closed."""
+    ran: list = []
+    handler = _handler(server.url, ran)
+    assert handler(_event(), None) == {"ok": "/allowed"}  # warm plugin
+    assert plugin_module._wait_for_pending(10)
+    (plugin,) = plugin_module._PLUGIN_CACHE.values()
+    original = plugin.start_run
+
+    async def _late_start_run(*args, **kwargs):
+        handle = await original(*args, **kwargs)
+        # Hold the loop thread past the bound, so the cancel cannot reach
+        # this step before it returns its handle.
+        time.sleep(1.3)
+        return handle
+
+    monkeypatch.setattr(plugin, "start_run", _late_start_run)
+    closed_before = len(server.closed_sessions())
+
+    result = handler(_event(), _Context(1_500))  # each step waits 1 s
+
+    assert _status(result) == 500
+    assert "StepTimeout" in json.dumps(result)
+    assert ran == ["/allowed"]
+    assert server.wait_for(lambda s: len(s.closed_sessions()) == closed_before + 1)
+    # The late run was never decided on: only the warm-up call's decision.
+    assert len(server.paths("/authorize")) == 1
+
+
+def test_a_step_finishing_just_after_the_bound_goes_to_on_abandoned():
+    """Deterministic: the step blocks the loop thread past the bound and
+    then returns. The caller is refused, and the result is handed to
+    ``on_abandoned`` (never dropped)."""
+    seen: list = []
+    cleaned = threading.Event()
+
+    async def _step():
+        time.sleep(1.2)  # holds the loop thread; the cancel arrives too late
+        return "late-handle"
+
+    async def _cleanup(value):
+        seen.append(value)
+        cleaned.set()
+
+    with pytest.raises(plugin_module.StepTimeout):
+        plugin_module._run(_step(), _Context(1_500), on_abandoned=_cleanup)
+
+    assert cleaned.wait(5)
+    assert seen == ["late-handle"]
+
+
+def test_a_result_delivered_before_the_caller_gave_up_is_cleaned_up_by_the_caller():
+    """The other order of the same race: the step's result is handed over
+    before the caller gives up, but the caller has not read it yet."""
+    seen: list = []
+
+    async def _cleanup(value):
+        seen.append(value)
+
+    async def _step():
+        return "handle"
+
+    handoff = plugin_module._Handoff(_cleanup)
+    assert asyncio.run(handoff.guard(_step())) == "handle"
+    runner = plugin_module._loop_runner()
+    pending: concurrent.futures.Future = concurrent.futures.Future()
+
+    assert plugin_module._give_up(pending, handoff, runner) is True
+    assert pending.cancelled()
+    assert plugin_module._wait_for_pending(5)
+    assert seen == ["handle"]
+
+
+def test_a_loop_thread_that_stops_mid_call_refuses_and_is_rebuilt(server):
+    ran: list = []
+    handler = _handler(server.url, ran)
+    assert handler(_event(), None) == {"ok": "/allowed"}  # warm plugin
+    assert plugin_module._wait_for_pending(10)
+    old_runner = plugin_module._loop_runner()
+    server.stall_authorize = True
+    results: list = []
+
+    caller = threading.Thread(target=lambda: results.append(handler(_event(), _Context(20_000))))
+    started = time.monotonic()
+    caller.start()
+    assert server.stalled.wait(10)
+    old_runner.loop.call_soon_threadsafe(old_runner.loop.stop)
+    caller.join(10)
+    elapsed = time.monotonic() - started
+
+    assert not caller.is_alive()
+    (result,) = results
+    assert _status(result) == 500
+    assert "LoopStoppedRefused" in json.dumps(result)
+    assert ran == ["/allowed"]
+    assert elapsed < 5, elapsed  # refused when the loop stopped, not at the bound
+
+    server.stall_authorize = False
+    server.release.set()
+    assert handler(_event(), None) == {"ok": "/allowed"}
+    new_runner = plugin_module._loop_runner()
+    assert new_runner is not old_runner and new_runner.usable()
+    assert ran == ["/allowed", "/allowed"]
+    old_runner.loop.close()
 
 
 def test_no_time_left_is_refused_before_any_request(server):
@@ -398,6 +601,7 @@ def test_a_forked_child_decides_on_its_own_loop(server):
     ran: list = []
     handler = _handler(server.url, ran)
     assert handler(_event(), None) == {"ok": "/allowed"}
+    assert plugin_module._wait_for_pending(10)
     parent_runner = plugin_module._loop_runner()
     (parent_plugin,) = plugin_module._PLUGIN_CACHE.values()
     before = len(server.paths("/authorize"))
@@ -412,6 +616,7 @@ def test_a_forked_child_decides_on_its_own_loop(server):
         try:
             os.close(read_fd)
             result = handler(_event(), None)
+            closed = plugin_module._wait_for_pending(10)
             runner = plugin_module._LOOP_RUNNER
             plugins = list(plugin_module._PLUGIN_CACHE.values())
             report = {
@@ -422,6 +627,7 @@ def test_a_forked_child_decides_on_its_own_loop(server):
                 "pid": os.getpid(),
                 "new_loop": runner is not None and runner.loop is not parent_runner.loop,
                 "new_plugin": len(plugins) == 1 and plugins[0] is not parent_plugin,
+                "closed": closed,
             }
             os.write(write_fd, json.dumps(report).encode())
             code = 0
@@ -430,12 +636,21 @@ def test_a_forked_child_decides_on_its_own_loop(server):
 
     os.close(write_fd)
     chunks = []
-    while True:
-        chunk = os.read(read_fd, 65536)
-        if not chunk:
-            break
-        chunks.append(chunk)
-    os.close(read_fd)
+    deadline = time.monotonic() + 30
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            ready, _, _ = select.select([read_fd], [], [], max(0.0, left))
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                pytest.fail("the forked child did not report within 30 s")
+            chunk = os.read(read_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(read_fd)
     _, status = os.waitpid(pid, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
     report = json.loads(b"".join(chunks))
@@ -444,7 +659,40 @@ def test_a_forked_child_decides_on_its_own_loop(server):
     assert report["ran"] == ["/allowed", "/allowed"]  # the parent's call, then the child's
     assert report["new_runner"] and report["new_loop"] and report["new_plugin"]
     assert report["runner_pid"] == report["pid"] == pid
+    assert report["closed"]
     assert len(server.paths("/authorize")) == before + 1
     # The parent's loop and plugin are unchanged and still work.
     assert plugin_module._loop_runner() is parent_runner
     assert handler(_event(), None) == {"ok": "/allowed"}
+
+
+class _Pool:
+    pass
+
+
+class _Transport:
+    def __init__(self, pool):
+        self._pool = pool
+
+
+class _Client:
+    def __init__(self, pool):
+        self._transport = _Transport(pool)
+
+
+def test_keepalive_expiry_is_not_set_on_a_pool_without_the_attribute(caplog):
+    pool = _Pool()
+
+    plugin_module._apply_keepalive_expiry(_Client(pool))
+
+    assert not hasattr(pool, "_keepalive_expiry")
+    assert "keep-alive expiry" in caplog.text
+
+
+def test_keepalive_expiry_is_set_on_the_expected_pool():
+    pool = _Pool()
+    pool._keepalive_expiry = 5.0
+
+    plugin_module._apply_keepalive_expiry(_Client(pool))
+
+    assert pool._keepalive_expiry == 30.0

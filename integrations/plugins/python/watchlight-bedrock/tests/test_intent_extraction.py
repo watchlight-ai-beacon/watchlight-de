@@ -35,7 +35,7 @@ from watchlight_bedrock.plugin import (
 )
 from watchlight_core import INTENT_OBJECTIVE_MAX_BYTES, IntentProvenance
 
-from .conftest import as_session
+from .conftest import as_session, wait_for_closes
 
 
 # ─── Fixtures ─────────────────────────────────────────────────────────
@@ -293,10 +293,8 @@ class TestLambdaDecoratorPath:
         carrying that exact string, which emits an
         ``execution_started`` event with provenance=plugin_derived.
 
-        Sync test because Lambda handlers are sync — the
-        :func:`watchlight_bedrock_action` decorator uses
-        :func:`asyncio.run` internally to drive the async client calls,
-        which would crash from inside a running event loop."""
+        Sync test because Lambda handlers are sync. The fallback run is
+        closed in the background, so the test waits for the close."""
 
         # Patch the cached-plugin factory so the decorator uses our
         # mocked plugin instance instead of constructing a real one.
@@ -318,6 +316,7 @@ class TestLambdaDecoratorPath:
 
         # The wrapped handler ran (decision was Allow via the fixture).
         assert result["response"]["ok"] is True
+        wait_for_closes()
 
         # start_run was called with the extracted inputText threaded
         # through as intent_objective.
@@ -360,6 +359,7 @@ class TestLambdaDecoratorPath:
             event = _bedrock_event(input_text="")
             handler(event, None)
 
+        wait_for_closes()
         plugin.apdp.create_session.assert_awaited_once()
         assert _published_types(plugin) == ["execution_completed"]
 
@@ -388,6 +388,7 @@ class TestLambdaDecoratorPath:
             assert "inputText" not in event
             handler(event, None)
 
+        wait_for_closes()
         plugin.apdp.create_session.assert_awaited_once()
         assert _published_types(plugin) == ["execution_completed"]
 

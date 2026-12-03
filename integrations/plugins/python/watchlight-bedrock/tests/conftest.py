@@ -41,3 +41,14 @@ def as_session(apdp, payload):
         root_run_handle_id=payload.get("root_run_handle_id"),
         session=payload["session"],
     )
+
+
+def wait_for_closes(timeout: float = 5.0) -> None:
+    """Wait for the runs a decorated handler closes in the background.
+
+    The decorator starts the close of its fallback run without waiting
+    for it (the close is never refused for lack of time), so a test that
+    checks the close waits for it first."""
+    from watchlight_bedrock import plugin as plugin_module
+
+    assert plugin_module._wait_for_pending(timeout), "a background close did not finish"

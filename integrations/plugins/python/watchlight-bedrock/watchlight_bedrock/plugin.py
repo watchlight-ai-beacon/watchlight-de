@@ -46,6 +46,7 @@ import math
 import os
 import secrets
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -947,7 +948,11 @@ def watchlight_bedrock_action(
     (``context.get_remaining_time_in_millis()``) less 0.5 s, and at most
     30 s; a step that does not finish in time is cancelled and the call
     is refused without running the handler. A call made on that loop's
-    own thread is refused at once.
+    own thread is refused at once. The fallback run is closed in the
+    background after the call, without waiting, so it is closed even
+    when no time is left. With ``WATCHLIGHT_PROXY_URL`` set, one run per
+    process holds the Watchlight proxy, so a concurrent invocation is
+    refused (``SidecarRunActive``).
     """
     base_url = apdp_url or os.environ.get("APDP_URL", "http://localhost:8081")
     fallback_scope: Optional[frozenset] = None
@@ -1206,7 +1211,15 @@ def _enforce_authz(
             logger.warning("fallback start_run failed: %s", type(e).__name__)
             return None
 
-    handle = _run(_bootstrap(), context)
+    def _close_unused(late_handle: Optional["RunHandle"]) -> Any:
+        # The run opened after the wait ran out: nobody will use it, so
+        # close it (without waiting).
+        if late_handle is None:
+            return None
+        return late_handle.complete()
+
+    runner = _loop_runner()
+    handle = _run(_bootstrap(), context, runner=runner, on_abandoned=_close_unused)
     if handle is None or not handle.session_id or not handle.agent_uuid:
         return False, _bedrock_deny_response(
             event,
@@ -1214,8 +1227,17 @@ def _enforce_authz(
         ), None
 
     def _finalize() -> None:
+        # Started on the run's loop without waiting: the close is never
+        # refused for lack of time (a refusal or a body may leave less
+        # than the margin), its lineage retries are not cut short, and
+        # the decorator's response never depends on it. A failure is
+        # logged.
         try:
-            _run(handle.complete(), context)
+            _schedule(
+                handle.complete(),
+                f"closing fallback session {handle.session_id}",
+                runner,
+            )
         except Exception as e:  # noqa: BLE001 — closing must not mask the result
             logger.warning(
                 "closing fallback session %s failed: %s",
@@ -1545,6 +1567,11 @@ class LoopReentryRefused(RuntimeError):
     thread. Waiting there would wait on itself, so the call is refused."""
 
 
+class LoopStoppedRefused(RuntimeError):
+    """The decorator's event loop thread stopped while a step waited for
+    it. The call is refused; the next call builds a new loop."""
+
+
 class _LoopRunner:
     """One daemon thread running one event loop, for one process."""
 
@@ -1602,9 +1629,11 @@ def _reset_after_fork() -> None:
     """In a forked child: forget the parent's loop thread (it does not
     exist in the child), its cached plugins and its locks, which another
     parent thread may have held at the fork."""
-    global _LOOP_RUNNER, _LOOP_LOCK, _PLUGIN_CACHE_LOCK
+    global _LOOP_RUNNER, _LOOP_LOCK, _PLUGIN_CACHE_LOCK, _PENDING_LOCK
     _LOOP_LOCK = threading.Lock()
     _PLUGIN_CACHE_LOCK = threading.Lock()
+    _PENDING_LOCK = threading.Lock()
+    _PENDING.clear()
     _LOOP_RUNNER = None
     _PLUGIN_CACHE.clear()
 
@@ -1637,7 +1666,121 @@ def _step_timeout(context: Any) -> float:
     return max(0.0, min(_DEFAULT_STEP_TIMEOUT_S, remaining_ms / 1000.0 - _LAMBDA_TIME_MARGIN_S))
 
 
-def _run(coro, context: Any = None):
+#: How often a waiting caller checks that the loop thread is still alive.
+_LIVENESS_CHECK_S = 0.25
+
+
+class _Handoff:
+    """Hands a step's result to exactly one side: the caller still
+    waiting for it, or, once the caller has given up, ``on_abandoned``.
+
+    Both sides decide under one lock, so a result that arrives just as
+    the wait runs out is never dropped: whichever side comes second sees
+    what the first did.
+    """
+
+    def __init__(self, on_abandoned: Optional[Callable[[Any], Any]]) -> None:
+        self.lock = threading.Lock()
+        self.on_abandoned = on_abandoned
+        self.abandoned = False
+        self.delivered = False
+        self.result: Any = None
+
+    async def guard(self, coro) -> Any:
+        result = await coro
+        with self.lock:
+            if not self.abandoned:
+                self.delivered = True
+                self.result = result
+                return result
+        # The caller already gave up: clean up here, on the loop.
+        self._clean_up(result)
+        return result
+
+    def abandon(self) -> Tuple[bool, Any]:
+        """Called by the caller when it stops waiting. Returns
+        ``(delivered, result)``: whether the step had already finished."""
+        with self.lock:
+            self.abandoned = True
+            return self.delivered, self.result
+
+    def _clean_up(self, result: Any) -> None:
+        if self.on_abandoned is None:
+            return
+        try:
+            cleanup = self.on_abandoned(result)
+        except Exception as e:  # noqa: BLE001 — cleanup is best-effort
+            logger.warning("cleaning up an abandoned Watchlight step failed: %s", type(e).__name__)
+            return
+        if cleanup is not None:
+            _schedule(cleanup, "cleaning up an abandoned Watchlight step")
+
+
+#: Closes started by :func:`_schedule` that have not finished yet. Each
+#: removes itself when it finishes.
+_PENDING: "set[concurrent.futures.Future]" = set()
+_PENDING_LOCK = threading.Lock()
+
+
+def _wait_for_pending(timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for every close started by
+    :func:`_schedule` to finish. Returns whether they all did."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with _PENDING_LOCK:
+            pending = list(_PENDING)
+        if not pending:
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        concurrent.futures.wait(pending, timeout=left)
+
+
+def _schedule(coro, what: str, runner: Optional[_LoopRunner] = None) -> Optional[concurrent.futures.Future]:
+    """Start ``coro`` on the decorator loop and return without waiting.
+
+    Used to close a run: the close is never refused for lack of time and
+    the decorator's response never waits for it. It finishes in the
+    background, or, on Lambda, when the environment thaws for the next
+    invocation. A failure is logged. ``runner`` names the loop the run
+    belongs to; when that loop is no longer usable (its thread stopped,
+    or this is a forked child) the close is not attempted there and that
+    is logged.
+    """
+    try:
+        target = runner if runner is not None else _loop_runner()
+        if not target.usable():
+            coro.close()
+            logger.warning("%s skipped: the loop it belongs to has stopped", what)
+            return None
+        future = asyncio.run_coroutine_threadsafe(coro, target.loop)
+    except Exception as e:  # noqa: BLE001 — scheduling must not raise into the decorator
+        coro.close()
+        logger.warning("%s could not be started: %s", what, type(e).__name__)
+        return None
+
+    def _report(f: concurrent.futures.Future) -> None:
+        with _PENDING_LOCK:
+            _PENDING.discard(f)
+        if f.cancelled():
+            logger.warning("%s was cancelled", what)
+        elif f.exception() is not None:
+            logger.warning("%s failed: %s", what, type(f.exception()).__name__)
+
+    with _PENDING_LOCK:
+        _PENDING.add(future)
+    future.add_done_callback(_report)
+    return future
+
+
+def _run(
+    coro,
+    context: Any = None,
+    *,
+    runner: Optional[_LoopRunner] = None,
+    on_abandoned: Optional[Callable[[Any], Any]] = None,
+):
     """Run an async coroutine from the sync Lambda handler.
 
     The coroutine runs on the process's decorator loop (see
@@ -1649,12 +1792,21 @@ def _run(coro, context: Any = None):
     * with no time left it raises :class:`StepTimeout` without
       running the coroutine;
     * when the wait runs out, the coroutine is cancelled and it raises
-      :class:`StepTimeout`.
+      :class:`StepTimeout`;
+    * when the loop thread stops while it waits, it raises
+      :class:`LoopStoppedRefused`.
+
+    ``on_abandoned(result)`` is called with the result of a step that
+    finished after the caller stopped waiting (it may finish between the
+    end of the wait and the cancel). It may return a coroutine, which is
+    started on the same loop without waiting (see :func:`_schedule`): the
+    bootstrap uses it to close a run nobody will use.
 
     It works whether or not the calling thread has a running event loop
     of its own, and from any number of threads at once.
     """
-    runner = _loop_runner()
+    if runner is None:
+        runner = _loop_runner()
     if threading.get_ident() == runner.thread.ident:
         coro.close()
         raise LoopReentryRefused(
@@ -1667,21 +1819,52 @@ def _run(coro, context: Any = None):
         raise StepTimeout(
             "no time is left in this invocation for the Watchlight step; refusing"
         )
-    future = asyncio.run_coroutine_threadsafe(coro, runner.loop)
+    if not runner.usable():
+        coro.close()
+        raise LoopStoppedRefused("the Watchlight decorator's event loop has stopped; refusing")
+    handoff = _Handoff(on_abandoned)
+    future = asyncio.run_coroutine_threadsafe(handoff.guard(coro), runner.loop)
+    deadline = time.monotonic() + timeout
     try:
-        return future.result(timeout=timeout)
-    except concurrent.futures.TimeoutError:
-        if future.done():
-            # The coroutine itself raised a timeout: report it as it is.
-            raise
-        future.cancel()
-        raise StepTimeout(
-            f"the Watchlight step did not finish within {timeout:.3f}s; "
-            "it was cancelled and the call is refused"
-        ) from None
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                return future.result(timeout=min(left, _LIVENESS_CHECK_S))
+            except concurrent.futures.TimeoutError:
+                if future.done():
+                    # It finished as this slice of the wait ended: its
+                    # result, or the step's own error, as it is.
+                    return future.result()
+                if not runner.usable():
+                    _give_up(future, handoff, runner)
+                    raise LoopStoppedRefused(
+                        "the Watchlight decorator's event loop stopped during the "
+                        "step; refusing"
+                    ) from None
     except BaseException:
-        future.cancel()
+        if not future.done():
+            _give_up(future, handoff, runner)
         raise
+    # The wait ran out. The step may have finished in the meantime; it
+    # is refused either way, and a finished result goes to on_abandoned.
+    late = _give_up(future, handoff, runner)
+    raise StepTimeout(
+        f"the Watchlight step did not finish within {timeout:.3f}s"
+        + (" (it finished just after)" if late else "; it was cancelled")
+        + " and the call is refused"
+    )
+
+
+def _give_up(future: concurrent.futures.Future, handoff: _Handoff, runner: _LoopRunner) -> bool:
+    """Stop waiting for ``future``: cancel it, and pass a result that
+    already arrived to ``on_abandoned``. Returns whether one had."""
+    delivered, result = handoff.abandon()
+    future.cancel()
+    if delivered:
+        handoff._clean_up(result)
+    return delivered
 
 
 def _apply_keepalive_expiry(client: Any) -> None:
@@ -1691,16 +1874,23 @@ def _apply_keepalive_expiry(client: Any) -> None:
     httpx takes the expiry only when the client is built, and the client
     is built inside ``watchlight-agent-sdk``, so it is set on the
     client's connection pool. When the pool is not the expected shape
-    the client keeps httpx's own expiry (5 s, shorter), and that is
-    logged: a stale connection then still fails as a transport error,
-    which refuses the call.
+    (no pool, or no ``_keepalive_expiry`` attribute holding a number or
+    ``None``) nothing is set and that is logged; the client keeps
+    httpx's own expiry (5 s, shorter). A stale connection then still
+    fails as a transport error, which refuses the call.
     """
     pool = getattr(getattr(client, "_transport", None), "_pool", None)
-    current = getattr(pool, "_keepalive_expiry", None)
-    if pool is None or not (current is None or isinstance(current, (int, float))):
+    if pool is None or not hasattr(pool, "_keepalive_expiry"):
         logger.warning(
-            "could not set the keep-alive expiry of the Watchlight client; "
-            "it keeps the httpx default"
+            "could not set the keep-alive expiry of the Watchlight client "
+            "(unexpected connection pool); it keeps the httpx default"
+        )
+        return
+    current = pool._keepalive_expiry
+    if isinstance(current, bool) or not (current is None or isinstance(current, (int, float))):
+        logger.warning(
+            "could not set the keep-alive expiry of the Watchlight client "
+            "(unexpected expiry value); it keeps the httpx default"
         )
         return
     pool._keepalive_expiry = _KEEPALIVE_EXPIRY_S
