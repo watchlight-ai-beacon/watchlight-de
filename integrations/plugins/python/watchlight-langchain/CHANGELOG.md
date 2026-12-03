@@ -11,3 +11,5 @@ First release.
 - The synchronous `invoke`, `stream` and `batch` are refused.
 - Greenfield `watchlight.declare_intent`, narrowing within the goal set in code.
 - No argument value and no prompt text leaves the process.
+- Governed sub-agents: `create_governed_subagent(...)` builds a sub-agent graph, `plugin.subagent(...)` turns it into a tool, and `create_governed_agent(subagents=...)` adds it. Each call is a spawn the server decides with the configured, required `scope`; a refused spawn never runs the sub-agent. The sub-agent gets one `request` of at most 32 KiB and fresh state, and returns the text of its last answer. Its granted time budget is also enforced in process. A quarantine, terminate, revoke or sever decision in a sub-agent ends the whole tree, the parent included.
+- Two tools with one name in one agent are refused when the agent is built.

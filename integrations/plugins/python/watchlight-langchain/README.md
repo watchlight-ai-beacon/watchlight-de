@@ -8,7 +8,7 @@ Watchlight authorization for LangChain `create_agent` tool calls and model calls
 
 **Two limits to know first.**
 
-- **One governed root run at a time in a process**, unless each is declared with `root_run()`. A second governed agent invoked while a run is live, for example from a tool body, is refused with `NestedRunEscapedError` before its first model call. A server that handles one request per run wraps each request:
+- **One governed root run at a time in a process**, unless each is declared with `root_run()`. A second governed agent invoked while a run is live, for example from a tool body, is refused with `NestedRunEscapedError` before its first model call. To run an agent from your agent, make it a governed [sub-agent](#sub-agents). A server that handles one request per run wraps each request:
 
   ```python
   from watchlight_langchain import root_run
@@ -78,9 +78,49 @@ Not enforced:
 
 - Code inside a tool body runs as written once the call is allowed. Egress from it is governed only through the Watchlight proxy.
 - The goal (`goal_id=`) is checked by the server: the Developer Edition engine does not model goals.
-- Sub-agents are not supported in this version. A governed agent started from inside a governed run is refused (see the first section).
-- **Handoffs** are governed only as the tool call that returns the `Command` (for example `Command(goto=..., graph=Command.PARENT)`): that call is decided like any other, and the run closes, as completed, when the handoff leaves the agent. Whatever runs after the handoff is not governed by this run. To govern a delegated agent, use `plugin.subagent` (planned for the next version) or build the multi-agent graph with `watchlight-langgraph`.
+- A governed agent started from inside a governed run is refused (see the first section) unless it is a governed [sub-agent](#sub-agents).
+- **Handoffs** are governed only as the tool call that returns the `Command` (for example `Command(goto=..., graph=Command.PARENT)`): that call is decided like any other, and the run closes, as completed, when the handoff leaves the agent. Whatever runs after the handoff is not governed by this run. To govern a delegated agent, use a [sub-agent](#sub-agents) or build the multi-agent graph with `watchlight-langgraph`.
 - A model call that your own middleware makes directly (calling `request.model` itself instead of passing the request on) does not go through the gate. A plain-chat call made that way is not recorded; one that binds a tool or a provider-hosted tool is refused with `UngovernedModelCall` before it is sent.
+
+## Sub-agents
+
+A sub-agent is an agent your agent calls as a tool. Build it with `create_governed_subagent`, turn it into a tool with `plugin.subagent`, and give the tool to the parent:
+
+```python
+from watchlight_core import RequestedScope
+from watchlight_langchain import create_governed_subagent
+
+researcher = create_governed_subagent("anthropic:claude-sonnet-5-5", [search_web], plugin=plugin)
+research = plugin.subagent(
+    researcher,
+    name="research",
+    description="Research one question on the web and answer in one paragraph.",
+    agent_slug="research-subagent",
+    scope=RequestedScope(allowed_tools=["search_web"]),
+)
+agent = create_governed_agent("anthropic:claude-sonnet-5-5", [send_email], subagents=[research], agent_slug="research-agent", plugin=plugin)
+```
+
+**A quarantine, terminate, revoke or sever decision in a sub-agent ends the whole tree, the parent included.** The sub-agent's run closes, the decision's exception (`AgentQuarantinedError`, `ExecutionTerminatedError`, `AgentRevokedError` or `SubtreeSeveredError`) is raised from the parent's `ainvoke` instead of being returned to the parent model, the parent's run closes, and any sub-agent still running beside it is stopped. The record names the sub-agent the decision came from. A tree that one of these decisions reached is no longer trusted, so the parent does not go on with the sub-agent's output or try another route to the same goal.
+
+How a sub-agent is governed:
+
+- **Built governed.** `plugin.subagent` accepts only a graph from `create_governed_subagent` built for the same plugin. A plain `create_agent` graph, a `create_governed_agent` agent, a runnable or a factory is refused with `GovernanceUnavailable`, and so is a sub-agent with a `checkpointer`, `interrupt_before`, `interrupt_after` or a `HumanInTheLoopMiddleware`. Invoked directly, a sub-agent graph is refused before its first model call: it runs only from its tool.
+- **Each call is a spawn the server decides.** The sub-agent runs as `agent_slug` with `scope`, which the server accepts only when it is within the parent's own; it is never widened or shortened. A refused spawn never runs the sub-agent: no model call, no tool call. There is no separate `Action::"execute"` decision on the sub-agent tool. The sub-agent then calls only the tools its scope names, each decided as the sub-agent.
+- **`scope` is required.** `RequestedScope()` grants nothing. `allowed_tools` may name only tools the sub-agent has. A sub-agent that holds a sub-agent tool of its own must name that tool in `allowed_tools` and give it a scope within its own, with a smaller `max_depth`. A named `time_budget_seconds` above what the parent or the tenant allows is refused, never shortened, and the granted budget is also enforced in your process: a sub-agent still running at its end is stopped.
+- **Isolated.** The tool takes one string, `request` (at most 32 KiB), which is the sub-agent's only message. The sub-agent starts from empty state and sees nothing of the parent's conversation. The tool returns the text of the sub-agent's last answer, or `Watchlight: the sub-agent finished without a text answer.`; the sub-agent's state never reaches the parent's.
+- **Intent from configuration.** The sub-agent's objective is the tool's `description`, never the request text. Its intent category is `child_intent=`, else the plugin's `child_intent_category=`, else the parent's.
+- **Fixed messages.** The parent model gets one of these, with `<name>` the tool name, and never a reason from the server or the sub-agent:
+
+  | Case | Message |
+  |---|---|
+  | The spawn was refused | `Watchlight: the sub-agent '<name>' was not started. Do not retry it.` |
+  | The spawn needs approval | `Watchlight: starting this sub-agent needs human approval, which this agent does not support yet. The sub-agent did not run. Do not retry it.` |
+  | The sub-agent stopped for human input | `Watchlight: the sub-agent '<name>' asked for human input, which a sub-agent does not support yet. It was stopped. Do not retry it.` |
+  | The sub-agent failed or ran out of time | `Watchlight: the sub-agent '<name>' did not complete. Its result is not available.` |
+
+  A sub-agent that stops for human input (an `interrupt`) is closed as failed, and the parent goes on. A handoff, a drain or a cancel in a sub-agent closes it and reaches the parent as it would from a tool.
+- Parallel tool calls each spawn their own sub-agent. Two tools with one name in one agent are refused when the agent is built.
 
 ## Using your own middleware
 
@@ -113,6 +153,7 @@ A provider can run a tool on its own servers inside a model call (web search, co
 | `agent_slug` | Required. The registered slug of the agent. Configuration only, never taken from a prompt. |
 | `plugin` | The `WatchlightLangChainPlugin` to use. Without it, the factory calls `WatchlightLangChainPlugin.from_env()`. |
 | `middleware` | Your own middleware, placed between the Watchlight middleware. |
+| `subagents` | Governed sub-agents: tools from `plugin.subagent`, or mappings of its keyword arguments. |
 | `goal_id` | The run's goal, set in code. |
 | `ttl_seconds` | The session TTL, and how long a paused run waits for its resume. Default 3600. |
 
@@ -124,6 +165,9 @@ A provider can run a tool on its own servers inside a model call (web search, co
 | `allowed_model_classes` | Chat model classes a governed run may use beyond the supported ones: `["package.module:ClassName"]`. A malformed entry raises `ValueError` when the plugin is built. |
 | `intent_enforcement_mode` | `brownfield` (the default) or `greenfield`. |
 | `application_id` | The AI application the runs belong to (Enterprise). |
+| `child_intent_category` | The intent category of a sub-agent whose `plugin.subagent` names none. |
+
+`plugin.subagent(agent, ...)` takes `name` (the tool name), `description` (what the model reads and the sub-agent's objective), `agent_slug` (the registered agent it runs as), `scope` (required) and `child_intent` (its intent category).
 
 It reads these variables:
 
@@ -142,7 +186,7 @@ A refused tool call is not an exception: the model gets an error tool message an
 
 | Error | Meaning |
 |---|---|
-| `GovernanceUnavailable` | A governed run could not be opened or kept: `from_env()` without `WATCHLIGHT_APDP_URL`, a backend that did not open the run, a synchronous `invoke`, `stream` or `batch`, or Watchlight middleware used outside `create_governed_agent`. |
+| `GovernanceUnavailable` | A governed run could not be opened or kept: `from_env()` without `WATCHLIGHT_APDP_URL`, a backend that did not open the run, a synchronous `invoke`, `stream` or `batch`, Watchlight middleware used outside `create_governed_agent`, or a sub-agent that is refused when it is built or called without its spawn. |
 | `RunNotOpen` | A hook found no open run: the run was closed, its pause expired, or it was opened on another thread or in another process. A kind of `GovernanceUnavailable`. |
 | `AgentNotRegistered` | The agent's slug is not registered. |
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
@@ -150,7 +194,8 @@ A refused tool call is not an exception: the model gets an error tool message an
 | `OtherPluginGoverns` | Another LangChain-governing Watchlight plugin has a run live in this process. A kind of `GovernanceUnavailable`. |
 | `UngovernedModelCall`, `UngovernedToolCall` | A model or tool call that no governed agent authorized was refused. |
 | `HostedToolRefused`, `UnknownModelClassRefused`, `UnmarkedToolBindingRefused` | A model call or provider request was refused before it was sent. |
-| `AgentQuarantinedError` | The backend quarantined the run, and the agent stops. |
+| `AgentQuarantinedError` | The backend quarantined the run, and the agent stops. Raised by a sub-agent, it ends the whole tree. |
+| `ExecutionTerminatedError`, `AgentRevokedError`, `SubtreeSeveredError` | From `watchlight_core`. The backend ended the run; raised by a sub-agent, they end the whole tree. |
 
 ## Moving to Watchlight Beacon (Enterprise)
 

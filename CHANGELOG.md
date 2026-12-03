@@ -122,7 +122,7 @@ Each entry links to its release, which carries the reasoning and the measurement
   `https://` with certificate verification.
 
 **Added**
-- `watchlight-langchain` 0.1.0 (not yet published): Watchlight governance for LangChain v1 `create_agent` agents. `create_governed_agent(...)` decides every tool call as `Action::"execute"` on the exact tool name before it runs, checks every model call before its provider request is sent, opens a run before the first model call and closes it on every exit, refuses the synchronous `invoke`, `stream` and `batch`, and refuses an action that needs approval. No argument value or prompt text leaves the process.
+- `watchlight-langchain` 0.1.0 (not yet published): Watchlight governance for LangChain v1 `create_agent` agents. `create_governed_agent(...)` decides every tool call as `Action::"execute"` on the exact tool name before it runs, checks every model call before its provider request is sent, opens a run before the first model call and closes it on every exit, refuses the synchronous `invoke`, `stream` and `batch`, and refuses an action that needs approval. No argument value or prompt text leaves the process. Governed sub-agents (`create_governed_subagent`, `plugin.subagent`, `subagents=`): each call is a spawn the server decides with a required scope, a refused spawn never runs the sub-agent, and a quarantine, terminate, revoke or sever decision in a sub-agent ends the whole tree.
 - A test reads every Cedar policy in the README, `docs/` and `examples/` and decides it against the scenario its page describes: a `permit` must allow it and a `forbid` must deny it. A policy whose principal, action or condition never matches its own example now fails the suite (`tests/test_doc_policy_examples.py`).
 
 **Changed**
