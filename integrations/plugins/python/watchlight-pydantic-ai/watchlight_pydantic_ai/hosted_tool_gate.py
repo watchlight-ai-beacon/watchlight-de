@@ -58,6 +58,7 @@ import functools
 import inspect
 import logging
 import re
+import sys
 import threading
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -81,8 +82,15 @@ __all__ = [
     "sdk_gated",
 ]
 
-#: ``module:qualname`` of each Pydantic AI model class whose requests go
-#: through a provider SDK the gate wraps, and that SDK.
+#: The public ``module:qualname`` of each Pydantic AI model class whose
+#: requests go through a provider SDK the gate wraps, and that SDK. A model
+#: matches by class identity with the class this public name resolves to
+#: (:func:`_public_class`), never by its own ``__module__``: a Pydantic AI
+#: release may define the class in a private submodule and re-export it.
+#: Replacing the public export itself (``pydantic_ai.models.openai.
+#: OpenAIChatModel = X``) is tampering with the framework, out of scope as
+#: replacing one of Watchlight's wraps is: the plugin must be installed
+#: before any code that does so runs.
 SDK_GATED_MODEL_CLASSES: Dict[str, str] = {
     "pydantic_ai.models.openai:OpenAIChatModel": "openai",
     "pydantic_ai.models.openai:OpenAIResponsesModel": "openai",
@@ -91,7 +99,12 @@ SDK_GATED_MODEL_CLASSES: Dict[str, str] = {
 }
 
 #: Wrappers whose requests are their wrapped models' requests, each of
-#: which is checked when it is made.
+#: which is checked when it is made (public names, matched by identity).
+#: ``BatchedModel`` (``pydantic_ai.models._batch_model``, from Pydantic AI
+#: 2.78) is not one: it encodes its requests into a provider batch job
+#: instead of sending them through the wrapped model's request, so it stays
+#: unknown and a request of it is refused unless it is plain chat. The
+#: provider SDK gate refuses the batch APIs in a governed run as well.
 _TRANSPARENT_WRAPPERS = frozenset(
     {
         "pydantic_ai.models.wrapper:WrapperModel",
@@ -196,6 +209,42 @@ class UnknownModelClassRefused(WatchlightError):
 def _class_name(obj: Any) -> str:
     cls = type(obj)
     return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _public_class(path: str) -> Optional[type]:
+    """The class a public ``module:qualname`` name resolves to, read from an
+    already imported module (a model of that class has imported it), or
+    ``None`` when it is not imported or does not resolve to a class."""
+    module_name, _, qualname = path.partition(":")
+    obj: Any = sys.modules.get(module_name)
+    if obj is None:
+        return None
+    try:
+        for part in qualname.split("."):
+            obj = getattr(obj, part)
+    except AttributeError:
+        return None
+    return obj if isinstance(obj, type) else None
+
+
+def _matches(model: Any, path: str) -> bool:
+    """Is ``model`` exactly of the class the public name ``path`` names? A
+    subclass does not match."""
+    cls = _public_class(path)
+    return cls is not None and type(model) is cls
+
+
+def _gated_sdk(model: Any) -> Optional[str]:
+    """The SDK of ``model``'s class in :data:`SDK_GATED_MODEL_CLASSES`, or
+    ``None``."""
+    for path, sdk in SDK_GATED_MODEL_CLASSES.items():
+        if _matches(model, path):
+            return sdk
+    return None
+
+
+def _is_transparent_wrapper(model: Any) -> bool:
+    return any(_matches(model, path) for path in _TRANSPARENT_WRAPPERS)
 
 
 def model_class_names(classes: Optional[Iterable[Any]]) -> FrozenSet[str]:
@@ -451,14 +500,13 @@ def sdk_gated(model: Any, _depth: int = 0) -> bool:
         return False
     if not _no_instance_overrides(model):
         return False
-    name = _class_name(model)
-    sdk = SDK_GATED_MODEL_CLASSES.get(name)
+    sdk = _gated_sdk(model)
     if sdk is not None:
         return _client_wrapped(model, sdk)
-    if name == _FALLBACK:
+    if _matches(model, _FALLBACK):
         models = list(getattr(model, "models", None) or ())
         return bool(models) and all(sdk_gated(m, _depth + 1) for m in models)
-    if name in _TRANSPARENT_WRAPPERS:
+    if _is_transparent_wrapper(model):
         return sdk_gated(getattr(model, "wrapped", None), _depth + 1)
     return False
 
@@ -567,9 +615,9 @@ def check_request(model: Any, model_settings: Any, params: Any) -> None:
     if not governed:
         return
     name = _class_name(model)
-    if name in _TRANSPARENT_WRAPPERS and _no_instance_overrides(model):
+    if _is_transparent_wrapper(model) and _no_instance_overrides(model):
         return  # each model it calls is checked when called
-    if name in SDK_GATED_MODEL_CLASSES and sdk_gated(model):
+    if _gated_sdk(model) is not None and sdk_gated(model):
         return  # the SDK gate decides the body it sends
     if allowed is not None and name not in allowed:
         _refuse(UnknownModelClassRefused(name), name, "unknown_model_class")

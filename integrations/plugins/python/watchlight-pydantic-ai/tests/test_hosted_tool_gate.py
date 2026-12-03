@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import sys
 import types
 from typing import Any, Iterator, List, Optional
 
@@ -431,6 +432,66 @@ def test_which_models_the_gate_sees() -> None:
     assert not sdk_gated(FallbackModel(known, FunctionModel(lambda m, i: ModelResponse(parts=[]))))
     assert not sdk_gated(provider.model(cls=_ResponsesSubclass))
     assert not sdk_gated(None)
+
+
+
+def _public_classes() -> List[type]:
+    # Import every module the gate names, so each known class resolves.
+    import pydantic_ai.models.anthropic  # noqa: F401
+    import pydantic_ai.models.concurrency  # noqa: F401
+    import pydantic_ai.models.fallback  # noqa: F401
+    import pydantic_ai.models.google  # noqa: F401
+    import pydantic_ai.models.instrumented  # noqa: F401
+    import pydantic_ai.models.openai  # noqa: F401
+    import pydantic_ai.models.wrapper  # noqa: F401
+
+    paths = [*hosted_tool_gate.SDK_GATED_MODEL_CLASSES, *hosted_tool_gate._TRANSPARENT_WRAPPERS]
+    out = []
+    for path in paths:
+        module, _, name = path.partition(":")
+        out.append(getattr(sys.modules[module], name))
+    return out
+
+
+@pytest.fixture
+def moved_classes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every known class defined in a private submodule of its public module
+    and re-exported, as newer Pydantic AI releases do."""
+    for cls in _public_classes():
+        monkeypatch.setattr(cls, "__module__", f"{cls.__module__}._{cls.__name__.lower()}")
+
+
+def test_a_known_class_defined_in_a_private_submodule_is_still_known(moved_classes: None) -> None:
+    _, apdp = _plugin()
+    provider = _Provider()
+    known = provider.model()
+    assert sdk_gated(known)
+    assert sdk_gated(FallbackModel(known, provider.model()))
+    assert not sdk_gated(provider.model(cls=_ResponsesSubclass))
+
+    result = asyncio.run(_web_search_agent(provider).run("find it"))
+
+    assert result.output == "ok"
+    assert [t["type"] for t in provider.tools()] == ["web_search"]
+    assert len(_hosted_decisions(apdp)) == 1
+
+
+def test_a_subclass_is_refused_wherever_its_base_is_defined(moved_classes: None) -> None:
+    _plugin()
+    provider = _Provider()
+    with pytest.raises(UnknownModelClassRefused):
+        asyncio.run(_web_search_agent(provider, cls=_ResponsesSubclass).run("find it"))
+    assert provider.sent == []
+
+
+def test_a_known_class_that_cannot_be_imported_is_not_known(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _Provider()
+    known = provider.model()
+    monkeypatch.setitem(
+        hosted_tool_gate.SDK_GATED_MODEL_CLASSES, "pydantic_ai.models.no_such_module:OpenAIResponsesModel", "openai"
+    )
+    monkeypatch.delitem(hosted_tool_gate.SDK_GATED_MODEL_CLASSES, "pydantic_ai.models.openai:OpenAIResponsesModel")
+    assert not sdk_gated(known)
 
 
 # ─── A replaced wrap refuses the run ─────────────────────────────────
