@@ -28,35 +28,20 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 
-# The plugin's translator is *pure-function* and doesn't import MAF
-# itself. No middleware shim ships yet; the caller builds the captures. This lets the translator be unit-tested
-# without the framework dependency, and lets operators on different
-# MAF release cadences pin compatible versions.
+# The translator is a pure function and doesn't import MAF itself. No
+# middleware shim ships; the caller builds the captures. The package
+# depends on no framework or model provider SDK and has no optional
+# extras besides `dev` (test tools).
 dependencies = [
     "watchlight-agent-sdk>=0.12.1,<0.13",
 ]
 
 [project.optional-dependencies]
-# Installs Microsoft Agent Framework. No middleware shim ships yet: the
-# caller builds the captures the translator consumes.
-msaf = [
-    "agent-framework>=1.0",
-]
-# OTel exporter dependencies. This package ships no exporter wiring yet.
-# Floor 1.45.2: earlier opentelemetry-api releases parse an inbound W3C
-# `tracestate` header (before 1.45.1, CVE-2026-114603) or `traceparent`
-# header (before 1.45.2, CVE-2026-126360) in quadratic time. The SDK, API
-# and exporters release in lockstep, so all three share the floor.
-otlp = [
-    "opentelemetry-api>=1.45.2",
-    "opentelemetry-sdk>=1.45.2",
-    "opentelemetry-exporter-otlp>=1.45.2",
-]
-nats = ["nats-py>=2.0"]
 dev = ["pytest>=7", "pytest-asyncio>=0.21"]
 
 [project.urls]
@@ -67,6 +52,9 @@ Issues = "https://github.com/watchlight-ai-beacon/watchlight-de/issues"
 
 [tool.setuptools.packages.find]
 include = ["watchlight_msaf*"]
+
+[tool.setuptools.package-data]
+watchlight_msaf = ["py.typed"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
