@@ -19,6 +19,7 @@ WORKFLOW = cd.ROOT / ".github" / "workflows" / "publish-plugins.yml"
 REVIEWED = [
     "watchlight-agent-sdk",
     "watchlight-agent-sdk-testing",
+    "watchlight-adk",
     "watchlight-claude-agent",
     "watchlight-langgraph",
     "watchlight-deepagents",
