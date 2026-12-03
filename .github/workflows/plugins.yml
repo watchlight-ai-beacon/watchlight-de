@@ -19,7 +19,10 @@
 #                 (python/ci/adk-min.txt): a floor the suite only passes above
 #                 is a wrong floor.
 #   * dist        every published Python package built offline and its wheel
-#                 and sdist scanned (python/ci/check_dist.py).
+#                 and sdist scanned (python/ci/check_dist.py); then each
+#                 plugin's conformance run from its built wheel alone, with
+#                 each provider SDK by itself and with none
+#                 (python/ci/check_wheel_conformance.py).
 #   * locks       every hash-pinned lock under python/ci/ regenerates from its
 #                 .in byte for byte (python/ci/regen.sh --check), after
 #                 positive controls show a lock edited by hand fails it
@@ -295,7 +298,7 @@ jobs:
     needs: discover
     if: needs.discover.outputs.count != '0'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -310,7 +313,7 @@ jobs:
       # workflow's safety properties.
       - name: Test the distribution checks
         working-directory: integrations/plugins/python/ci
-        run: python -m unittest -v test_check_dist test_check_published_deps test_publish_workflow
+        run: python -m unittest -v test_check_dist test_check_published_deps test_publish_workflow test_check_wheel_conformance
 
       - name: Build and scan every published package
         run: |
@@ -319,7 +322,18 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           py="$RUNNER_TEMP/venv/bin/python"
           "$py" -m pip install --disable-pip-version-check --quiet --require-hashes --only-binary :all: --no-deps -r "$base/ci/dist.txt"
-          "$py" "$base/ci/check_dist.py" --build --python "$py"
+          "$py" "$base/ci/check_dist.py" --build --out "$RUNNER_TEMP/dist" --python "$py"
+
+      # Each plugin's conformance from its built wheel, in a fresh venv with
+      # only that wheel and watchlight-agent-sdk-testing, resolved with no
+      # index from this commit's wheels and the hash-checked lock wheels.
+      # A plugin whose hosted-tool probe sends through a provider SDK runs
+      # again with each SDK by itself, and with none, where it must fail.
+      - name: Run conformance from each plugin's wheel
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python "$base/ci/check_wheel_conformance.py" --dist "$RUNNER_TEMP/dist" --python "$(command -v python)"
 
   locks:
     name: locks reproduce
