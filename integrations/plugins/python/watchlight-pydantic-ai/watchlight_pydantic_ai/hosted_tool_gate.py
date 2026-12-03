@@ -87,6 +87,10 @@ __all__ = [
 #: matches by class identity with the class this public name resolves to
 #: (:func:`_public_class`), never by its own ``__module__``: a Pydantic AI
 #: release may define the class in a private submodule and re-export it.
+#: Replacing the public export itself (``pydantic_ai.models.openai.
+#: OpenAIChatModel = X``) is tampering with the framework, out of scope as
+#: replacing one of Watchlight's wraps is: the plugin must be installed
+#: before any code that does so runs.
 SDK_GATED_MODEL_CLASSES: Dict[str, str] = {
     "pydantic_ai.models.openai:OpenAIChatModel": "openai",
     "pydantic_ai.models.openai:OpenAIResponsesModel": "openai",
@@ -96,6 +100,11 @@ SDK_GATED_MODEL_CLASSES: Dict[str, str] = {
 
 #: Wrappers whose requests are their wrapped models' requests, each of
 #: which is checked when it is made (public names, matched by identity).
+#: ``BatchedModel`` (``pydantic_ai.models._batch_model``, from Pydantic AI
+#: 2.78) is not one: it encodes its requests into a provider batch job
+#: instead of sending them through the wrapped model's request, so it stays
+#: unknown and a request of it is refused unless it is plain chat. The
+#: provider SDK gate refuses the batch APIs in a governed run as well.
 _TRANSPARENT_WRAPPERS = frozenset(
     {
         "pydantic_ai.models.wrapper:WrapperModel",

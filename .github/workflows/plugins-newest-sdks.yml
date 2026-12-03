@@ -33,6 +33,8 @@ on:
       - "integrations/plugins/python/ci/plugins.txt"
       - "integrations/plugins/python/ci/engine.txt"
       - "integrations/plugins/python/watchlight-*/pyproject.toml"
+      - "integrations/plugins/python/ci/newest_frameworks.py"
+      - "integrations/plugins/python/ci/test_newest_frameworks.py"
       - "integrations/plugins/python/watchlight-pydantic-ai/watchlight_pydantic_ai/hosted_tool_gate.py"
       - "integrations/plugins/python/watchlight-core/watchlight_core/langchain_backstop.py"
       - ".github/workflows/plugins-newest-sdks.yml"
@@ -97,6 +99,9 @@ jobs:
   # cannot drift, and runs the plugin suites. A failure here means a release
   # users can install today breaks a plugin.
   #
+  # watchlight-msaf and watchlight-bedrock are not in this job: neither
+  # declares a framework range for it to upgrade.
+  #
   # watchlight-claude-agent is not in this job: it refuses a Claude Code CLI
   # its maintainers have not reviewed, and claude-agent-sdk bundles the CLI,
   # so a newer SDK fails its review tests by design until the new CLI is
@@ -131,18 +136,11 @@ jobs:
             "${pip[@]}" --no-deps --no-build-isolation -e "$dir"
           done
           # Every non-Watchlight requirement of the framework plugins, with
-          # the range its pyproject.toml states.
-          "$py" - "$base" > "$RUNNER_TEMP/frameworks.txt" <<'PY'
-          import pathlib, sys, tomllib
-          base = pathlib.Path(sys.argv[1])
-          seen = set()
-          for name in ("pydantic-ai", "langchain", "langgraph", "deepagents", "strands", "adk"):
-              project = tomllib.loads((base / f"watchlight-{name}" / "pyproject.toml").read_text())["project"]
-              for requirement in project["dependencies"]:
-                  if not requirement.startswith("watchlight-") and requirement not in seen:
-                      seen.add(requirement)
-                      print(requirement)
-          PY
+          # the range its pyproject.toml states. The reader's tests run
+          # first; a line that is not a plain requirement (a pip option, a
+          # direct URL, a line that does not parse) stops the job.
+          (cd "$base/ci" && "$py" -m unittest -v test_newest_frameworks)
+          "$py" "$base/ci/newest_frameworks.py" "$base" > "$RUNNER_TEMP/frameworks.txt"
           cat "$RUNNER_TEMP/frameworks.txt"
           "${pip[@]}" --upgrade --only-binary :all: -r "$RUNNER_TEMP/frameworks.txt"
           "$py" -m pip check
