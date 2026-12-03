@@ -65,8 +65,10 @@ the capture holds:
 
 - A capture that is not a mapping, or has no mapped hook, is skipped
   (logged at ``debug``); the translator does not raise for it.
-  ``plan_observed`` is also skipped when its tool name is missing or
-  does not match the tool-name pattern.
+  ``plan_observed`` is also skipped when its tool name, derived as for
+  the tool call (cleaned, or ``unknown``), does not match the
+  tool-name pattern; downstream may then report a plan/act mismatch
+  for that tool's call.
 - ``execution_started``, ``execution_completed`` and
   ``tool_call_observed`` are never dropped over a bad field: a lineage
   record of a run or a tool call matters more.
@@ -85,19 +87,24 @@ the capture holds:
 
 # What is normalized
 
-The translator never invents a value, but it does normalize these:
+These defaults are filled in when a value is missing or unusable:
+counters 0, ``depth`` 0 (or 1 under a ``parent_execution_id``), action
+verb ``invoke``, and ``unknown`` for a tool or model name. Other values
+are normalized:
 
 - Every free-text value (objective, outcome, intent category,
   decision, action verb, tool and model names, plan rationale, the
-  argument summaries) loses surrogates, NUL and other control
-  characters (tab, newline and carriage return are kept in text, not
-  in names), so every event encodes as UTF-8 and the store accepts it.
-  Then it is cut to its bound.
+  argument summaries) loses surrogates, NUL and other C0 and C1
+  control characters (tab, newline and carriage return are kept in
+  text, not in names), so every event encodes as UTF-8 and the store
+  accepts it. Tool and model names also lose Unicode format characters
+  (bidirectional overrides, zero-width characters), so a name cannot
+  display as another. Then each value is cut to its bound.
 - ``intent_provenance``: ``declared`` and ``plugin_derived`` are kept;
   ``absent`` drops the objective (the caller says there is none); any
   other value, or none, becomes ``plugin_derived``.
-- A tool name on ``tool_call_observed`` that is missing, not a string
-  or empty once cleaned is ``unknown``; a model name that is not a
+- A tool name that is missing, not a string or empty once cleaned is
+  ``unknown``, on the tool call and on its plan alike; a model name that is not a
   plain model name (a URL, credentials, a query string) is ``unknown``.
 - A missing ``action_verb`` is ``invoke``.
 - An error type is an exception class name matching an identifier
@@ -496,9 +503,14 @@ def _on_run_start(
     """
     raw_objective = capture.get("intent_objective")
     explicit = capture.get("intent_provenance")
+    if type(explicit) is not str:
+        # Only a plain str is compared: a str subclass or another object
+        # could raise from, or answer oddly to, ``==`` and drop the
+        # run's start. Anything else reads as no provenance.
+        explicit = None
     intent_objective: Optional[str] = None
     intent_provenance: Optional[str] = None
-    if explicit == IntentProvenance.ABSENT.value:
+    if explicit is not None and explicit == IntentProvenance.ABSENT.value:
         # The caller says the run states no intent. That is respected:
         # no objective is sent, from the capture or from messages.
         pass
@@ -508,7 +520,7 @@ def _on_run_start(
             # empty once cleaned is left out (the event is kept).
             intent_objective = truncate_intent_objective(raw_objective)
         if intent_objective:
-            if isinstance(explicit, str) and explicit in _ACCEPTED_PROVENANCES:
+            if explicit is not None and explicit in _ACCEPTED_PROVENANCES:
                 intent_provenance = explicit
             else:
                 intent_provenance = IntentProvenance.PLUGIN_DERIVED.value
@@ -667,14 +679,16 @@ def _on_tool_start(
     """tool_invocation_start → PlanObserved (incremental).
 
     MAF's tool middleware fires once per tool invocation, so this
-    emits a single-tool plan event. A missing tool name, or one that
-    is not a string matching the tool-name pattern (e.g. names with
-    shell metacharacters), drops the event, the same as the other
-    plugins.
+    emits a single-tool plan event, under the same tool name the
+    tool call is recorded under (:func:`_tool_call_name`). A name that
+    still does not match the tool-name pattern (e.g. names with shell
+    metacharacters) drops the event, the same as the other plugins.
     """
-    tool_name = _tool_name(capture.get("tool_name"))
-    if tool_name is None:
-        logger.debug("msaf plan_observed dropped: no valid tool name")
+    # The same name the tool call is recorded under, so the planned tool
+    # and the call always match downstream.
+    tool_name = _tool_call_name(capture.get("tool_name"))
+    if not PLAN_TOOL_NAME_RE.fullmatch(tool_name):
+        logger.debug("msaf plan_observed dropped: tool name outside the tool-name pattern")
         return None
     tool_args = capture.get("tool_args")
     rationale: Optional[str] = None
@@ -883,16 +897,10 @@ def _bounded_str(value: Any, max_chars: int) -> Optional[str]:
     return clean_text(value)[:max_chars] or None
 
 
-def _tool_name(value: Any) -> Optional[str]:
-    """A tool name that matches the tool-name pattern, else ``None``."""
-    if isinstance(value, str) and PLAN_TOOL_NAME_RE.fullmatch(value):
-        return value
-    return None
-
-
 def _tool_call_name(value: Any) -> str:
-    """The tool name a tool call is recorded under: cleaned and cut to
-    128 characters, or ``unknown``."""
+    """The tool name a tool call, and its plan, are recorded under:
+    cleaned (:func:`._text.clean_text` as a name), stripped and cut to
+    128 characters, or ``unknown`` when missing, not a string or empty."""
     if not isinstance(value, str):
         return "unknown"
     return clean_text(value, name=True).strip()[:_MAX_TOOL_NAME_LEN] or "unknown"

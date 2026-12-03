@@ -326,7 +326,9 @@ def test_tool_invocation_start_emits_plan_observed():
 def test_tool_invocation_start_invalid_name_returns_none():
     """Tool names with shell metacharacters drop the event rather
     than form a malformed plan."""
-    for bad in ("tool with space", "tool;rm -rf", "tool/path", "tool\nnewline"):
+    # (A control character is removed before the check, so "tool\nnewline"
+    # is planned as "toolnewline", the name its tool call is recorded under.)
+    for bad in ("tool with space", "tool;rm -rf", "tool/path", "tool:colon"):
         result = translate_msaf_event(
             capture=_tool_start(bad),
             execution_id="exec",

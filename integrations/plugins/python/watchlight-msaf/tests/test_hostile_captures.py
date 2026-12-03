@@ -216,12 +216,48 @@ def test_a_mapping_whose_get_raises_yields_none():
 # ─── 4. free text that leaves the process ────────────────────────────
 
 
-@pytest.mark.parametrize("name", [{"name": "calc"}, None, 7, "calc\n", "a b", "x" * 129])
-def test_a_tool_name_outside_the_pattern_drops_only_the_plan(name: Any):
-    capture: Dict[str, Any] = {"hook": "tool_invocation_start"}
+@pytest.mark.parametrize("name", ["a b", "tool;rm -rf", "tool/path", "caf\u00e9"])
+def test_a_tool_name_outside_the_pattern_drops_only_the_plan(name: str):
+    assert _one({"hook": "tool_invocation_start", "tool_name": name}) is None
+    call = _one({"hook": "tool_invocation_complete", "tool_name": name})
+    assert call["payload"]["tool"]["identifier"] == name
+
+
+@pytest.mark.parametrize("name", ["calc ", "calc\x00", None, "mcp_tool", "calc\u202e", {"n": 1}, 7, "x" * 500])
+def test_the_planned_tool_is_the_tool_call_identifier(name: Any):
+    """The correlator matches each tool call to a planned tool, so the
+    plan and the call carry the same name."""
+    start: Dict[str, Any] = {"hook": "tool_invocation_start"}
+    done: Dict[str, Any] = {"hook": "tool_invocation_complete"}
     if name is not None:
-        capture["tool_name"] = name
-    assert _one(capture) is None
+        start["tool_name"] = done["tool_name"] = name
+    plan, call = _one(start), _one(done)
+    assert plan is not None
+    assert plan["payload"]["intended_tools"] == [call["payload"]["tool"]["identifier"]]
+    assert plan["metadata"]["tool_name"] == call["metadata"]["tool_name"]
+
+
+class _HostileEq(str):
+    """A str subclass whose comparison raises."""
+
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("eq")
+
+    __hash__ = str.__hash__
+
+
+class _WeirdEq:
+    """Not a str; its comparison returns a non-bool."""
+
+    def __eq__(self, other: object) -> Any:
+        return [1]
+
+
+@pytest.mark.parametrize("provenance", [_HostileEq("absent"), _HostileEq("declared"), _WeirdEq(), object()])
+def test_a_provenance_that_is_not_a_string_never_drops_the_start(provenance: Any):
+    event = _start(intent_objective="Summarise Q3", intent_provenance=provenance)
+    assert event["payload"]["intent_objective"] == "Summarise Q3"
+    assert event["payload"]["intent_provenance"] == "plugin_derived"
 
 
 @pytest.mark.parametrize(

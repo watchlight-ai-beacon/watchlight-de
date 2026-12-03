@@ -49,14 +49,16 @@ For a batch of captures, use `translate_msaf_events(captures=[...])`. Order is p
 | `workflow_run_start`, `agent_step_start` | `execution_started` |
 | `workflow_run_complete`, `agent_step_complete` | `execution_completed` |
 | `workflow_run_error` | `execution_failed` |
-| `tool_invocation_start` | `plan_observed` (one tool per event; dropped when the tool name is missing or outside the tool-name pattern) |
-| `tool_invocation_complete` | `tool_call_observed`, always: a tool name that is missing, not a string or empty once cleaned is recorded as `unknown` |
+| `tool_invocation_start` | `plan_observed` (one tool per event, under the same tool name as its `tool_call_observed`; dropped when that name is outside the tool-name pattern) |
+| `tool_invocation_complete` | `tool_call_observed`, always: a tool name that is missing, not a string or empty once cleaned is recorded as `unknown` (on its plan too) |
 | `chat_completion_request` | nothing: each model call is recorded once, on completion |
 | `chat_completion_complete` | `api_request_observed`, with an empty `method` and `path` (the hook sees no HTTP request) |
 
-Every event is one the server accepts and encodes as UTF-8 JSON. The translator normalizes, but never invents, values:
 
-- Every free-text value loses surrogates, NUL and other control characters, then is cut to its bound: 256 bytes for the objective, 128 characters for a tool name, 120 for outcome, intent category, decision, action verb and model name.
+A tool whose name is outside the tool-name pattern (letters, digits, `_`, `.` and `-`, at most 128 characters) gets no `plan_observed`, so downstream may report a plan/act mismatch for its call.
+Every event is one the server accepts and encodes as UTF-8 JSON. When a value is missing or unusable, the translator fills in exactly these defaults: 0 for a counter, `depth` 0 (or 1 under a `parent_execution_id`), `invoke` for the action verb, and `unknown` for a tool or model name. Otherwise it normalizes values, as follows:
+
+- Every free-text value loses surrogates, NUL and other C0 and C1 control characters, then is cut to its bound: 256 bytes for the objective, 128 characters for a tool name, 120 for outcome, intent category, decision, action verb and model name. Tool and model names also lose Unicode format characters (bidirectional overrides, zero-width characters, the byte order mark), so a name cannot display as another.
 - A counter (`depth`, `duration_ms`, `actions_taken`, `actions_denied`, `response_status`) that is not an unsigned integer in its field's range, a bool included, is treated as absent: it takes the default it has when omitted (`depth` 0, or 1 under a `parent_execution_id`; 0 for the others on `execution_completed`) or is left out. The start and end of a run are never dropped over a counter.
 - `intent_provenance` `declared` and `plugin_derived` are kept; `absent` leaves the objective out; any other value becomes `plugin_derived`.
 - A model name that is a URL or carries credentials or a query string is recorded as `unknown`. An error is recorded by its class name only, and only when that name is an identifier. `policy_denied` is true only for `True`. A message's role must be exactly `user` (or `Role.USER`).

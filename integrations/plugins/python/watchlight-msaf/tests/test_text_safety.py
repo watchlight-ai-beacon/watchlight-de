@@ -104,9 +104,48 @@ def test_a_surrogate_argument_key_keeps_the_plan():
     assert "ab(int)" in event["payload"]["rationale"]
 
 
-def test_a_tool_name_with_a_surrogate_drops_only_the_plan():
-    capture = {"hook": "tool_invocation_start", "tool_name": "calc\ud800"}
-    assert translate_msaf_event(capture=capture, execution_id="exec", agent_id="agent-1") is None
+def test_a_tool_name_with_a_surrogate_is_planned_under_its_clean_name():
+    event = _one({"hook": "tool_invocation_start", "tool_name": "calc\ud800"})
+    assert event["payload"]["intended_tools"] == ["calc"]
+
+
+@pytest.mark.parametrize("c1", ["\x80", "\x85", "\x9b", "\x9f"])
+def test_c1_controls_are_removed_from_text_and_names(c1: str):
+    assert clean_text(f"a{c1}b") == "ab"
+    assert clean_text(f"a{c1}b", name=True) == "ab"
+    event = _one({"hook": "workflow_run_start", "intent_objective": f"a{c1}b", "intent_category": f"c{c1}d"})
+    assert event["payload"]["intent_objective"] == "ab"
+    assert event["payload"]["intent_category"] == "cd"
+
+
+#: Format (Cf) characters: bidi embeddings and overrides, isolates,
+#: zero-width space/joiners, LRM/RLM, the byte order mark, soft hyphen.
+FORMAT = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069",
+          "\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\ufeff", "\u00ad"]
+
+
+@pytest.mark.parametrize("cf", FORMAT)
+def test_format_characters_are_removed_from_tool_and_model_names(cf: str):
+    assert clean_text(f"calc{cf}x", name=True) == "calcx"
+    call = _one({"hook": "tool_invocation_complete", "tool_name": f"calc{cf}"})
+    assert call["payload"]["tool"]["identifier"] == "calc"
+    plan = _one({"hook": "tool_invocation_start", "tool_name": f"{cf}calc"})
+    assert plan["payload"]["intended_tools"] == ["calc"]
+    model = _one({"hook": "chat_completion_complete", "model": f"gpt-4o{cf}"})
+    assert model["payload"]["resource"]["identifier"] == "gpt-4o"
+
+
+def test_a_spoofed_tool_name_displays_as_what_it_is():
+    # "calc" followed by a right-to-left override and "exe.txt".
+    call = _one({"hook": "tool_invocation_complete", "tool_name": "calc\u202etxt.exe"})
+    assert call["payload"]["tool"]["identifier"] == "calctxt.exe"
+
+
+@pytest.mark.parametrize("cf", ["\u200d", "\u202e", "\ufeff"])
+def test_format_characters_are_kept_in_free_text(cf: str):
+    assert clean_text(f"a{cf}b") == f"a{cf}b"
+    event = _one({"hook": "workflow_run_start", "intent_objective": f"a{cf}b"})
+    assert event["payload"]["intent_objective"] == f"a{cf}b"
 
 
 def test_model_is_cleaned():
