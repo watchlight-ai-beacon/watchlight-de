@@ -128,6 +128,16 @@ class _SubagentSpec:
     lifecycle: WatchlightChildLifecycleMiddleware
     tool: Any = None
 
+    def config_ok(self) -> bool:
+        """The child graph still carries no checkpointer and no static
+        interrupt (checked again on every spawn)."""
+        graph = self.graph
+        return (
+            getattr(graph, "checkpointer", None) is None
+            and not getattr(graph, "interrupt_before_nodes", None)
+            and not getattr(graph, "interrupt_after_nodes", None)
+        )
+
     @staticmethod
     def request_ok(args: Any) -> bool:
         """One string argument, ``request``, of at most 32 KiB."""
@@ -268,9 +278,12 @@ def build_subagent_tool(
     if outside:
         raise _refused(f"allowed_tools names tools the sub-agent does not have: {sorted(outside)}")
     _check_nested(requested, marker.nested)
-    category = child_intent or getattr(plugin, "child_intent_category", None)
-    if requested.allowed_intents and category and requested.allowed_intents != [category]:
-        raise _refused("the scope's intent category differs from the configured child_intent")
+    # The category: the sub-agent's own, else the one the scope pins, else
+    # the plugin's, else (at spawn) the parent's.
+    pinned = requested.allowed_intents[0] if len(requested.allowed_intents) == 1 else None
+    if child_intent and pinned and child_intent != pinned:
+        raise _refused("the scope's intent category differs from child_intent")
+    category = child_intent or pinned or getattr(plugin, "child_intent_category", None)
 
     spec = _SubagentSpec(
         plugin=plugin,
@@ -358,28 +371,44 @@ def _final_text(result: Any) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def _budget_of(child: Any) -> Optional[int]:
-    budget = getattr(getattr(child, "granted_scope", None), "time_budget_seconds", None)
-    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
+def _callbacks_only(config: Any) -> Any:
+    """The parent's callbacks, so tracing nests the child, without the tags
+    and metadata they would otherwise pass on. Callbacks only observe."""
+    callbacks = config.get("callbacks") if isinstance(config, dict) else None
+    if callbacks is None or isinstance(callbacks, list):
+        return callbacks
+    try:
+        return type(callbacks)(
+            handlers=list(callbacks.handlers),
+            inheritable_handlers=list(callbacks.inheritable_handlers),
+            parent_run_id=callbacks.parent_run_id,
+        )
+    except Exception:  # noqa: BLE001 - tracing is not governance
+        logger.debug("the parent's callbacks could not be passed on", exc_info=True)
         return None
-    return budget
 
 
-async def _invoke_detached(graph: Any, request: str, budget: Optional[int]) -> Any:
-    """Run the child as a top-level graph: no parent config, checkpointer,
-    thread or state, and under its time budget when it has one."""
+async def _invoke_detached(graph: Any, request: str, timeout_s: Optional[float]) -> Any:
+    """Run the child as a top-level graph: with the parent's callbacks and
+    nothing else of its config (no configurable keys, checkpoint namespace,
+    thread, store, interrupt or resume state, tags or metadata), under its
+    local timer."""
     from langchain_core.messages import HumanMessage
     from langchain_core.runnables.config import var_child_runnable_config
 
+    callbacks = _callbacks_only(var_child_runnable_config.get())
     reset = var_child_runnable_config.set(None)
     try:
-        call = graph.ainvoke({"messages": [HumanMessage(content=request)]})
-        if budget is None:
+        call = graph.ainvoke(
+            {"messages": [HumanMessage(content=request)]},
+            {"callbacks": callbacks} if callbacks is not None else None,
+        )
+        if timeout_s is None:
             return await call
         timeout = getattr(asyncio, "timeout", None)
         if timeout is None:  # Python 3.10
-            return await asyncio.wait_for(call, budget)
-        async with timeout(budget):
+            return await asyncio.wait_for(call, timeout_s)
+        async with timeout(timeout_s):
             return await call
     finally:
         var_child_runnable_config.reset(reset)
@@ -405,16 +434,47 @@ async def _run_child(spec: _SubagentSpec, tool: Any, request: Any, call_id: Any)
     grant.started = True
     child = grant.child
     try:
-        result = await _invoke_detached(spec.graph, request, _budget_of(child))
+        outcome = await _child_outcome(spec, grant, request, call_id)
+    except asyncio.CancelledError:
+        raise
+    except BaseException:
+        ended = lc.tree_ended(child)
+        if ended is None:
+            raise
+        await _end_tree(grant, ended)
+        raise ended from None
+    # A decision that ends the tree was raised in the child and swallowed
+    # there (a middleware turned it into a message): it still ends the
+    # tree, whatever the child returned.
+    ended = lc.tree_ended(child)
+    if ended is not None:
+        await _end_tree(grant, ended)
+        raise ended
+    return outcome
+
+
+async def _end_tree(grant: Any, exc: BaseException) -> None:
+    await lc.close_run(grant.token, exc)
+    _tag_origin(exc, grant.child)
+
+
+def _tag_origin(exc: BaseException, child: Any) -> None:
+    if getattr(exc, lc.SUBAGENT_ORIGIN_ATTR, None) is None:
+        try:
+            setattr(exc, lc.SUBAGENT_ORIGIN_ATTR, getattr(child, "execution_id", None))
+        except Exception:  # noqa: BLE001 - the record is best-effort
+            pass
+
+
+async def _child_outcome(spec: _SubagentSpec, grant: Any, request: str, call_id: Any) -> Any:
+    child = grant.child
+    try:
+        result = await _invoke_detached(spec.graph, request, grant.timeout)
     except TREE_ENDING_ERRORS as exc:
         # The tree is no longer trusted: the typed decision leaves this
         # tool as itself and ends the parent too, named as its origin.
-        await lc.close_run(grant.token, exc)
-        if getattr(exc, lc.SUBAGENT_ORIGIN_ATTR, None) is None:
-            try:
-                setattr(exc, lc.SUBAGENT_ORIGIN_ATTR, getattr(child, "execution_id", None))
-            except Exception:  # noqa: BLE001 - the record is best-effort
-                pass
+        lc.note_tree_ending(child, exc)
+        await _end_tree(grant, exc)
         raise
     except asyncio.CancelledError as exc:
         await lc.close_run(grant.token, exc)

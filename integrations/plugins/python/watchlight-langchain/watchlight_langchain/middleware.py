@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from langchain.agents.middleware.types import AgentMiddleware
@@ -131,12 +132,7 @@ RUN_ENDING_ERRORS = (
 
 #: The decisions that end a run and, raised in a sub-agent, the whole tree:
 #: they leave a sub-agent tool as the same exception, never as a message.
-TREE_ENDING_ERRORS = (
-    AgentQuarantinedError,
-    ExecutionTerminatedError,
-    SubtreeSeveredError,
-    AgentRevokedError,
-)
+TREE_ENDING_ERRORS = lc.TREE_ENDING_ERRORS
 
 #: The run whose governed model or tool call is running in this context.
 _CURRENT: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
@@ -162,8 +158,9 @@ class SpawnGrant:
     child: Any
     #: The child graph's lifecycle middleware: only it may claim the grant.
     lifecycle: Any
-    #: Loop time the child's local time budget ends at, or ``None``.
+    #: Loop time the child's local timer ends at, and its length in seconds.
     deadline: Optional[float] = None
+    timeout: Optional[float] = None
     started: bool = False
     claimed: bool = False
     revoked: bool = False
@@ -193,6 +190,39 @@ def _within_granted_tools(handle: Any, tool_name: str) -> bool:
     if not isinstance(allowed, (list, tuple)):
         return False
     return any(isinstance(t, str) and t == tool_name for t in allowed)
+
+
+def child_timer(child: Any, plugin: Any) -> Tuple[Optional[float], str]:
+    """The child's local timer in seconds, or ``(None, reason)`` when the
+    spawn must be refused. The smallest of the granted budget (1 or more;
+    0 means none was named) and the time left to the granted deadline;
+    with neither, the plugin's ``subagent_timeout_seconds``, a local
+    ceiling that is never sent. A grant that cannot be read, or a deadline
+    already passed, refuses."""
+    granted = getattr(child, "granted_scope", None)
+    budget = getattr(granted, "time_budget_seconds", None)
+    deadline = getattr(granted, "deadline", None)
+    limits = []
+    if budget is not None:
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+            return None, "unreadable_grant"
+        if budget >= 1:
+            limits.append(float(budget))
+    if deadline is not None:
+        if not isinstance(deadline, datetime):
+            return None, "unreadable_grant"
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        left = (deadline - datetime.now(timezone.utc)).total_seconds()
+        if left <= 0:
+            return None, "deadline_passed"
+        limits.append(left)
+    if not limits:
+        ceiling = getattr(plugin, "subagent_timeout_seconds", None)
+        if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) or ceiling < 1:
+            return None, "unreadable_grant"
+        limits.append(float(ceiling))
+    return min(limits), ""
 
 
 def _may_spawn_nested(handle: Any, tool_name: str) -> bool:
@@ -329,6 +359,7 @@ class WatchlightLifecycleMiddleware(AgentMiddleware):  # type: ignore[misc]
                 if decision is not None
                 else GovernanceUnavailable("the governed run is quarantined")
             )
+            lc.note_tree_ending(handle, exc)
             await lc.close_on_escape(state, exc)
             raise exc
         if handle.state is not RunHandleState.ACTIVE:
@@ -478,6 +509,7 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
             finally:
                 langchain_backstop.leave_run(gate)
         except (Exception, asyncio.CancelledError) as exc:
+            lc.note_tree_ending(handle, exc)
             await _record_model_refusal(handle, model_name, exc)
             if lc.ends_run(exc) or (isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc)):
                 await lc.close_on_escape(state, exc)
@@ -494,6 +526,9 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
         try:
             return await self._decide_and_run(handle, request, handler)
         except (Exception, asyncio.CancelledError) as exc:
+            # Recorded where it is raised: a middleware placed before the
+            # gate that swallows it cannot keep a sub-agent's tree alive.
+            lc.note_tree_ending(handle, exc)
             await lc.publish_backstop_refusals(handle)
             if lc.ends_run(exc) or (isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc)):
                 await lc.close_on_escape(state, exc)
@@ -599,6 +634,10 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
             return await refuse(not_started, "Deny", refused="invalid_request")
         if not _may_spawn_nested(handle, name):
             return await refuse(not_started, "Deny", refused="not_granted")
+        if not spec.config_ok():
+            # Re-checked on every spawn: the child graph must still carry
+            # no checkpointer and no static interrupt.
+            return await refuse(not_started, "Deny", refused="child_config")
         scope = spec.scope
         child_intent = plugin_child_intent(
             spec.description,
@@ -628,6 +667,11 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
         except asyncio.TimeoutError:
             return await refuse(not_started, "Deny", refused="timeout")
         except WatchlightError as exc:
+            # The SDK has no typed needs-approval outcome for a spawn yet;
+            # an error that carries an approval request id is labelled as
+            # one. Either way the spawn is refused: only the text and the
+            # lineage label differ. Replace with the typed outcome once the
+            # SDK raises one.
             approval = getattr(exc, "approval_request_id", None)
             if isinstance(approval, str) and approval:
                 return await refuse(
@@ -636,21 +680,25 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
             return await refuse(not_started, "Deny", refused=type(exc).__name__)
         except Exception:  # noqa: BLE001 - no decision: refused
             return await refuse(not_started, "Deny", refused="unreachable")
+        timeout, unusable = child_timer(child, self._plugin)
+        if timeout is None:
+            # An expired or unreadable grant: the child never runs.
+            try:
+                await child.terminate(reason=f"spawn_refused: {unusable}")
+            except Exception:  # noqa: BLE001 - best-effort close
+                logger.debug("closing a refused sub-agent failed", exc_info=True)
+            return await refuse(not_started, "Deny", refused=unusable)
         root_admission.register_run(child)
         await _emit_tool(
             handle, name, args, "Allow", extra={"subagent": True}, action="spawn_subagent"
         )
-        budget = getattr(getattr(child, "granted_scope", None), "time_budget_seconds", None)
         grant = SpawnGrant(
             tool=spec.tool,
             call_id=call_id,
             child=child,
             lifecycle=spec.lifecycle,
-            deadline=(
-                asyncio.get_running_loop().time() + budget
-                if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0
-                else None
-            ),
+            deadline=asyncio.get_running_loop().time() + timeout,
+            timeout=timeout,
         )
         grant_token = _SPAWN_GRANT.set(grant)
         current = _CURRENT.set(handle)

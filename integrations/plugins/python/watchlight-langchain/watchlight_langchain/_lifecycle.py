@@ -35,7 +35,16 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from watchlight_core import GovernanceUnavailable, RunHandleState, get_logger, root_admission
+from watchlight_core import (
+    AgentQuarantinedError,
+    AgentRevokedError,
+    ExecutionTerminatedError,
+    GovernanceUnavailable,
+    RunHandleState,
+    SubtreeSeveredError,
+    get_logger,
+    root_admission,
+)
 from watchlight_core import langchain_tool_backstop as backstop
 
 logger = get_logger("watchlight_langchain.lifecycle")
@@ -248,6 +257,38 @@ class SubagentTimedOut(GovernanceUnavailable):
 class SubagentInterrupted(GovernanceUnavailable):
     """A sub-agent stopped for human input, which a sub-agent does not
     support; its run is closed as failed."""
+
+
+#: The decisions that end a run and, raised in a sub-agent, the whole tree.
+TREE_ENDING_ERRORS = (
+    AgentQuarantinedError,
+    ExecutionTerminatedError,
+    SubtreeSeveredError,
+    AgentRevokedError,
+)
+
+#: The attribute on a run handle that holds the first tree-ending decision
+#: raised under it, recorded where it was raised. A middleware that later
+#: swallows the exception cannot hide it.
+TREE_ENDED_ATTR = "_watchlight_tree_ended"
+
+
+def note_tree_ending(handle: Any, exc: BaseException) -> None:
+    """Record ``exc`` on ``handle`` when it is a tree-ending decision (the
+    first one wins)."""
+    if handle is None or not isinstance(exc, TREE_ENDING_ERRORS):
+        return
+    if getattr(handle, TREE_ENDED_ATTR, None) is None:
+        try:
+            setattr(handle, TREE_ENDED_ATTR, exc)
+        except Exception:  # noqa: BLE001 - pragma: a handle always takes it
+            logger.warning("a tree-ending decision could not be recorded on its run")
+
+
+def tree_ended(handle: Any) -> Optional[BaseException]:
+    """The tree-ending decision raised under ``handle``, or ``None``."""
+    exc = getattr(handle, TREE_ENDED_ATTR, None)
+    return exc if isinstance(exc, TREE_ENDING_ERRORS) else None
 
 
 #: The attribute a tree-ending exception raised in a sub-agent carries:

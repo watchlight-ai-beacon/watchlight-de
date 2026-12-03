@@ -57,6 +57,9 @@ _OBSERVATION_SOURCE = "langchain.workload"
 #: The default bound of a run's session, and of a run paused at an interrupt.
 DEFAULT_TTL_SECONDS = 3600
 
+#: The default local timer of a sub-agent whose grant names no time limit.
+DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
+
 
 def _check_ttl(ttl_seconds: Any) -> int:
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 1:
@@ -305,8 +308,19 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
         registered_mcp_servers: Optional[Dict[str, str]] = None,
         allowed_model_classes: Optional[List[str]] = None,
         child_intent_category: Optional[str] = None,
+        subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     ) -> None:
         super().__init__()
+        if (
+            isinstance(subagent_timeout_seconds, bool)
+            or not isinstance(subagent_timeout_seconds, (int, float))
+            or not subagent_timeout_seconds >= 1
+        ):
+            raise ValueError("subagent_timeout_seconds must be a number of seconds of 1 or more")
+        #: The local timer of a sub-agent whose grant names neither a
+        #: budget nor a deadline. A ceiling in this process only: it is
+        #: never sent as a named budget.
+        self.subagent_timeout_seconds = subagent_timeout_seconds
         if child_intent_category is not None and (
             not isinstance(child_intent_category, str) or not child_intent_category.strip()
         ):
