@@ -28,6 +28,7 @@ from .plugin import (
 )
 from .agent_runtime import CustomOrchestrationObserved, GovernedBedrockAgentRuntime
 from .runtime import BedrockRequestRefused, BedrockToolUseRefused, GovernedBedrockRuntime
+from .sdk_model import SdkModelOutdated
 from .collaborator import (
     ENV_DEFAULT_SUBAGENT_SCOPE,
     SESSION_ATTR_PARENT_AGENT_ID,
@@ -74,6 +75,8 @@ __all__ = [
     "GovernedBedrockAgentRuntime",
     "BedrockToolUseRefused",
     "BedrockRequestRefused",
+    # A client whose botocore model lacks a field the checks read.
+    "SdkModelOutdated",
     # Cross-process collaborator pattern. Governed spawn itself is
     # deferred to a future single-use spawn-authorization token; these
     # are the pattern + non-sensitive reference plumbing.

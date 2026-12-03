@@ -293,6 +293,11 @@ class GovernedBedrockRuntime:
         service = getattr(getattr(meta, "service_model", None), "service_name", None)
         if service != "bedrock-runtime":
             raise TypeError("GovernedBedrockRuntime needs a boto3 'bedrock-runtime' client")
+        # A model that lacks a field the tool-use gate reads would drop it
+        # from every response: refuse the wrap instead.
+        from .sdk_model import require_service_model
+
+        require_service_model(client, "bedrock-runtime")
         self._client = client
         self._handle = handle
         self._timeout = authorize_timeout_seconds

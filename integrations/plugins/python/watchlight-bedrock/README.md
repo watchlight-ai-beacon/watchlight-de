@@ -8,6 +8,14 @@ pip install watchlight-bedrock
 
 > **Independent third-party plugin.** This is an independent integration built by Watchlight AI. It is **not affiliated with, endorsed by, or sponsored by** Amazon Web Services (AWS). `Amazon Bedrock` and related names are trademarks of Amazon Web Services (AWS), used here nominatively only to describe compatibility.
 
+## Requirements: boto3 and botocore
+
+The plugin does not install boto3 or botocore, and offers no extra that does: install them yourself. The Lambda decorator (`@watchlight_bedrock_action`) does not need them. The wrapped clients (`bedrock_agent_runtime()`, `bedrock_runtime()`) need **boto3 1.35.74 and botocore 1.35.74 or later**.
+
+botocore reads each response with the service model it ships, and drops every field that model does not know. With an older model, an agent's orchestration type or collaboration mode would never reach the plugin's checks. So wrapping a client checks that client's own service model (`client.meta.service_model`) for every field the checks read. If one is missing, or the model cannot be read, the wrap is refused with `SdkModelOutdated` (a `BedrockRequestRefused`, `reason="sdk_model_outdated"`), which names the missing fields. The check reads the model, not the version number, so models loaded from `AWS_DATA_PATH` or a vendored botocore are judged by what they contain.
+
+CI tests the plugin at exactly boto3 1.35.74 and botocore 1.35.74, at the newest boto3, and with no boto3 installed.
+
 ## What it does
 
 `watchlight-bedrock` puts a Watchlight authorization decision in front of the action-group tool calls an AWS Bedrock agent makes through your Lambdas. Each call is allowed or denied by Watchlight *before* your Lambda body runs. It is a thin layer over Watchlight's governance primitives; the policy decisions run on Watchlight's engine, in-process for local development or on the governed control plane in production.
