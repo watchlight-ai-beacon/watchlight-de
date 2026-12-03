@@ -36,7 +36,8 @@ def test_a_bad_ttl_is_refused(plugin, ttl):
 def test_the_plugin_declares_hosted_tool_support():
     plugin = WatchlightLangChainPlugin(apdp_url="https://apdp.test")
     assert plugin.supports_hosted_tools is True
-    assert plugin.hosted_tool_provider == "anthropic"
+    # The probe sets the provider from the SDK it sends through.
+    assert plugin.hosted_tool_provider is None
 
 
 def test_the_run_token_is_private_to_the_graph(plugin):

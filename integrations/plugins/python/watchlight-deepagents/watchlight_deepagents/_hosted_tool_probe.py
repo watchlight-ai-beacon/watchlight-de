@@ -4,15 +4,16 @@ Imported only when the conformance run calls
 :meth:`WatchlightDeepAgentsPlugin.conformance_hosted_tool_call`. The probe's
 request goes through this plugin's own seam: the governance middleware's
 ``awrap_model_call`` resolves the run handle, marks the call for the
-provider SDK gate and runs the model, which sends the request through the
-real ``anthropic`` SDK. The probe's transport records the body actually
-sent; a refused request never reaches it.
+provider SDK gate and runs the model, which sends the request through a
+real provider SDK client (``probe.provider_sdk_client()``: the first of
+``anthropic``, ``openai`` and ``google-genai`` that is installed). The
+probe's transport records the body actually sent; a refused request never
+reaches it.
 """
 
 from __future__ import annotations
 
 import copy
-import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,8 +37,8 @@ class _ConformanceHandle:
 
 class _ConformanceProbeChatModel(BaseChatModel):
     """The chat model the conformance hook runs: it sends its bound request
-    through the ``anthropic`` SDK, whose transport hands the body actually
-    sent to the probe's recording client."""
+    through the probe's provider SDK client, whose transport hands the body
+    actually sent to the probe's recording client."""
 
     client: Any = None
     request: Any = None
@@ -50,7 +51,7 @@ class _ConformanceProbeChatModel(BaseChatModel):
         raise RuntimeError("the conformance probe model is async only")
 
     async def _agenerate(self, *_a: Any, **_kw: Any) -> ChatResult:
-        await self.client.post("/v1/messages", body=self.request, cast_to=object)
+        await self.client.send(self.request)
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content=""))])
 
 
@@ -58,22 +59,11 @@ async def hosted_tool_call(plugin: Any, probe: Any) -> None:
     """One governed model call of ``probe.request`` through the governance
     middleware's model-call wrap, with ``probe.wrap(...)`` as the run
     handle and ``probe.registered_mcp_servers`` as the registry."""
-    import anthropic
-    from anthropic import _base_client
-
     from .middleware import _ACTIVE_HANDLE, build_governance_middleware
 
-    hx = getattr(_base_client, "httpx2", None) or _base_client.httpx
-
-    async def send(request: Any) -> Any:
-        await probe.model_client.call(json.loads(request.content or b"{}"))
-        return hx.Response(200, json={})
-
-    client = anthropic.AsyncAnthropic(
-        api_key="conformance-probe",
-        max_retries=0,
-        http_client=hx.AsyncClient(transport=hx.MockTransport(send)),
-    )
+    # Raises the invariant-19 failure when no supported provider SDK is
+    # installed; never a skip.
+    client = probe.provider_sdk_client()
     # The plugin as configured, with the probe's registry and the probe's
     # own chat model class allowed (it binds no tool in LangChain's view;
     # its request is decided by the SDK gate like any other).
@@ -99,4 +89,4 @@ async def hosted_tool_call(plugin: Any, probe: Any) -> None:
         await middleware.awrap_model_call(SimpleNamespace(state=None, model=model), handler)
     finally:
         _ACTIVE_HANDLE.reset(token)
-        await client.close()
+        await client.aclose()

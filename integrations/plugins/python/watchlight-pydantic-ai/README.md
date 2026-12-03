@@ -277,6 +277,8 @@ refused with `GovernanceUnavailable` before the model is called. A Pydantic AI
 version whose model-request functions the plugin cannot find refuses
 construction with `GovernanceUnavailable`.
 
+**Conformance.** To run the conformance suite against this plugin (`watchlight-conformance watchlight_pydantic_ai`), the hosted-tool check sends its probe through whichever supported provider SDK is installed (`anthropic`, `openai` or `google-genai`, tried in that order), so install any one of them with the plugin and `watchlight-agent-sdk-testing`. With none installed the check fails, never skips. With Gemini the probe's hosted tools go on the request as Pydantic AI native tools, because `GoogleModel` takes no `extra_body`.
+
 ## Nested runs and declared roots
 
 A tool body that calls another agent through `await`, `iter` or `asyncio.to_thread` keeps the run's context, and the agent is spawned as a governed sub-agent. A call through `loop.run_in_executor`, a `ThreadPoolExecutor`, a `threading.Thread` or a fresh `contextvars.Context` drops that context. Such a call is refused with `NestedRunEscapedError` (a `WatchlightError`) before its first model turn while any governed run is live in the process, including a deferred start that runs after the tool returned and a re-run of the same agent. It is not opened as an independent root. With no governed run live, a top-level call opens a root as before.

@@ -980,10 +980,11 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
     #: provider SDK gate (``watchlight_core.provider_sdk_gate``), and a
     #: request that carries Pydantic AI native tools to a model the gate
     #: does not see is refused (``hosted_tool_gate``). The conformance hook
-    #: sends the probe through the ``openai`` SDK, which the gate reads as
-    #: ``openai``.
+    #: sends its probe through the first supported provider SDK that is
+    #: installed (``anthropic``, ``openai`` or ``google-genai``); the probe
+    #: sets the provider from it, so none is named here.
     supports_hosted_tools = True
-    hosted_tool_provider: Optional[str] = "openai"
+    hosted_tool_provider: Optional[str] = None
 
     def __init__(
         self,
@@ -1363,7 +1364,9 @@ class WatchlightPydanticAIPlugin(GovernanceTelemetry):
         """Invariant 19: one governed model call of ``probe.request``, made
         by a real ``pydantic_ai.Agent`` run through the plugin's own wiring:
         the run's context is marked as the instrumentation marks it, and
-        the request goes through the real ``openai`` SDK, whose transport
+        the request goes through a real provider SDK client
+        (``probe.provider_sdk_client()``: the first of ``anthropic``,
+        ``openai`` and ``google-genai`` that is installed), whose transport
         hands the body actually sent to the probe's recording client."""
         await _conformance_hosted_tool_call(self, probe)
 
@@ -1416,19 +1419,18 @@ class _ConformanceRun:
 async def _conformance_hosted_tool_call(plugin: Any, probe: Any) -> None:
     """Invariant 19 through the plugin's own wiring: ``agent.run`` of a real
     ``pydantic_ai.Agent`` goes through the instrumentation (run open, gate
-    mark, model-request check, close), with ``OpenAIChatModel`` on the real
-    ``openai`` SDK, whose transport hands the body actually sent to the
-    probe's recording client. Only the run's opening is different: in this
-    call's context, ``start_run`` returns the probe's run
-    (``probe.wrap(_ConformanceRun())``) instead of asking a server."""
+    mark, model-request check, close), with the Pydantic AI model class of
+    the first supported provider SDK that is installed
+    (``probe.provider_sdk_client()``: ``AnthropicModel``,
+    ``OpenAIChatModel`` or ``GoogleModel``), whose transport hands the body
+    actually sent to the probe's recording client. Only the run's opening is
+    different: in this call's context, ``start_run`` returns the probe's run
+    (``probe.wrap(_ConformanceRun())``) instead of asking a server. With no
+    supported SDK installed the probe raises the invariant-19 failure."""
+    import contextlib
     import contextvars
-    import json
 
-    import openai
-    from openai import _base_client
     from pydantic_ai import Agent
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.openai import OpenAIProvider
 
     from . import hosted_tool_gate, instrumentation
 
@@ -1438,36 +1440,37 @@ async def _conformance_hosted_tool_call(plugin: Any, probe: Any) -> None:
             "and this plugin does not instrument pydantic_ai.Agent"
         )
 
-    hx = getattr(_base_client, "httpx2", None) or _base_client.httpx
+    sdk = probe.provider_sdk_client()
+    run_kwargs: Dict[str, Any] = {}
+    tools: Any = contextlib.nullcontext()
+    if sdk.provider == "anthropic":
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    async def send(request: Any) -> Any:
-        await probe.model_client.call(json.loads(request.content or b"{}"))
-        return hx.Response(
-            200,
-            json={
-                "id": "conformance-probe",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "gpt-4o",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "ok"},
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
+        model: Any = AnthropicModel(
+            "conformance-probe", provider=AnthropicProvider(anthropic_client=sdk.client)
         )
+    elif sdk.provider == "openai":
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
 
-    client = openai.AsyncOpenAI(
-        api_key="conformance-probe",
-        max_retries=0,
-        http_client=hx.AsyncClient(transport=hx.MockTransport(send)),
-    )
-    agent = Agent(
-        OpenAIChatModel("gpt-4o", provider=OpenAIProvider(openai_client=client)),
-        name="conformance-probe",
-    )
+        model = OpenAIChatModel("conformance-probe", provider=OpenAIProvider(openai_client=sdk.client))
+    else:
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.native_tools import CodeExecutionTool, WebSearchTool
+        from pydantic_ai.providers.google import GoogleProvider
+
+        model = GoogleModel("conformance-probe", provider=GoogleProvider(client=sdk.client))
+    agent = Agent(model, name="conformance-probe")
+    if sdk.provider == "gemini":
+        # GoogleModel takes no ``extra_body``: the probe's hosted tools go on
+        # the request as Pydantic AI native tools, which GoogleModel sends as
+        # Gemini tools (Gemini has no request-level remote MCP server).
+        tools = agent.override(native_tools=[WebSearchTool(), CodeExecutionTool()])
+    else:
+        # The probe request rides in ``extra_body``, which the SDK merges
+        # into the body it sends (and the gate reads the same merge).
+        run_kwargs["model_settings"] = {"extra_body": probe.request}
     probing: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
         "watchlight_pydantic_ai_conformance_probe", default=False
     )
@@ -1482,12 +1485,11 @@ async def _conformance_hosted_tool_call(plugin: Any, probe: Any) -> None:
     token = probing.set(True)
     servers_token = hosted_tool_gate._PROBE_SERVERS.set(dict(probe.registered_mcp_servers))
     try:
-        # The probe request rides in ``extra_body``, which the SDK merges
-        # into the body it sends (and the gate reads the same merge).
-        await agent.run("probe", model_settings={"extra_body": probe.request})
+        with tools:
+            await agent.run("probe", **run_kwargs)
     finally:
         hosted_tool_gate._PROBE_SERVERS.reset(servers_token)
         probing.reset(token)
         if vars(plugin).get("start_run") is start_run:
             del plugin.start_run
-        await client.close()
+        await sdk.aclose()

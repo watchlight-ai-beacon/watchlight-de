@@ -1347,14 +1347,15 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
     #: Invariant 19: every provider-hosted tool a model call in a governed
     #: run sends is authorized before the request is sent, by the provider
     #: SDK gate (``watchlight_core.provider_sdk_gate``). The conformance
-    #: hook sends the probe through the ``openai`` SDK, which the gate reads
-    #: as ``openai``.
+    #: hook sends its probe through the first supported provider SDK that is
+    #: installed (``anthropic``, ``openai`` or ``google-genai``); the probe
+    #: sets the provider from it, so none is named here.
     supports_hosted_tools = True
-    hosted_tool_provider: Optional[str] = "openai"
+    hosted_tool_provider: Optional[str] = None
 
     async def conformance_hosted_tool_call(self, probe: Any) -> None:
         """Invariant 19: one governed model call of ``probe.request``."""
-        await _conformance_hosted_tool_call(probe)
+        await _conformance_hosted_tool_call(self, probe)
 
     def __init__(
         self,
@@ -1827,8 +1828,8 @@ class _ConformanceHandle:
 
 class _ConformanceProbeChatModel(BaseChatModel):
     """The chat model the conformance hook runs: it sends its bound request
-    through the ``openai`` SDK, whose transport hands the body actually sent
-    to the probe's recording client."""
+    through the probe's provider SDK client, whose transport hands the body
+    actually sent to the probe's recording client."""
 
     client: Any = None
     request: Any = None
@@ -1841,35 +1842,33 @@ class _ConformanceProbeChatModel(BaseChatModel):
         raise RuntimeError("the conformance probe model is async only")
 
     async def _agenerate(self, *_a: Any, **_kw: Any) -> ChatResult:
-        await self.client.post("/responses", body=self.request, cast_to=object)
+        await self.client.send(self.request)
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content=""))])
 
 
-async def _conformance_hosted_tool_call(probe: Any) -> None:
+async def _conformance_hosted_tool_call(plugin: "WatchlightLangGraphPlugin", probe: Any) -> None:
     """Invariant 19: one LangChain chat model call of ``probe.request`` in a
-    marked run, sent through the real ``openai`` SDK, so the provider SDK
-    gate decides it as it decides every request in a run."""
-    import json
+    governed run the plugin opens itself (``start_run`` and ``async with``,
+    against an in-memory server double), sent through a real provider SDK
+    client (``probe.provider_sdk_client()``: the first of ``anthropic``,
+    ``openai`` and ``google-genai`` that is installed). The run marks its
+    own context as every run does, so the probe sees what a real run does:
+    a plugin whose run does not attach the gate fails. Only the run's
+    hosted-tool decisions are answered by the probe. With no provider SDK
+    installed the probe raises the invariant-19 failure; never a skip."""
+    import copy
 
-    import openai
-    from openai import _base_client
-
-    hx = getattr(_base_client, "httpx2", None) or _base_client.httpx
-
-    async def send(request: Any) -> Any:
-        await probe.model_client.call(json.loads(request.content or b"{}"))
-        return hx.Response(200, json={})
-
-    client = openai.AsyncOpenAI(
-        api_key="conformance-probe", max_retries=0, http_client=hx.AsyncClient(transport=hx.MockTransport(send))
-    )
-    run = langchain_backstop.enter_run(
-        probe.wrap(_ConformanceHandle()),
-        registered_mcp_servers=probe.registered_mcp_servers,
-        allowed_model_classes=[f"{__name__}:_ConformanceProbeChatModel"],
-    )
+    client = probe.provider_sdk_client()
+    view = copy.copy(plugin)
+    view.registered_mcp_servers = dict(probe.registered_mcp_servers)
+    view.allowed_model_classes = [f"{__name__}:_ConformanceProbeChatModel"]
+    view.apdp = probe.server_double("conformance-probe")
     try:
-        await _ConformanceProbeChatModel(client=client, request=probe.request).ainvoke("probe")
+        handle = await view.start_run("conformance-probe")
+        # The provider SDK gate asks the run's own handle for each hosted
+        # tool; the probe answers and records those decisions.
+        handle.authorize_action_detailed = probe.wrap(_ConformanceHandle()).authorize_action_detailed
+        async with handle:
+            await _ConformanceProbeChatModel(client=client, request=probe.request).ainvoke("probe")
     finally:
-        langchain_backstop.leave_run(run)
-        await client.close()
+        await client.aclose()

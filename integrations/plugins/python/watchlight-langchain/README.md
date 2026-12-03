@@ -147,6 +147,8 @@ With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_M
 
 A provider can run a tool on its own servers inside a model call (web search, code execution, a remote MCP server). Every hosted tool on a governed model call is decided on the request the provider SDK sends, and a refused one is never sent; the refusal is written to the run's events. A chat model class the plugin does not know is refused unless you list it in `allowed_model_classes=` (as plain chat only). The SDK README describes [provider-hosted tools](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md) in full.
 
+**Conformance.** To run the conformance suite against this plugin (`watchlight-conformance watchlight_langchain`), the hosted-tool check sends its probe through whichever supported provider SDK is installed (`anthropic`, `openai` or `google-genai`, tried in that order), so install any one of them with the plugin and `watchlight-agent-sdk-testing`. With none installed the check fails, never skips.
+
 ## Settings
 
 `create_governed_agent(model, tools, ...)` takes the arguments of `create_agent` and these:
