@@ -22,10 +22,10 @@ from typing import Iterable, List
 
 from packaging.requirements import InvalidRequirement, Requirement
 
-#: The plugins whose framework the lane upgrades. watchlight-msaf and
-#: watchlight-bedrock require no agent framework, so they have no
-#: framework range to upgrade;
-#: watchlight-claude-agent refuses a CLI that has not been reviewed.
+#: The plugins whose framework the lane upgrades. watchlight-msaf declares
+#: no framework range to upgrade, and watchlight-bedrock no provider SDK (its
+#: newest boto3 has its own job); watchlight-claude-agent refuses a CLI that
+#: has not been reviewed.
 PLUGINS = ("pydantic-ai", "langchain", "langgraph", "deepagents", "strands", "adk")
 
 

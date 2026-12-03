@@ -18,6 +18,13 @@
 #   * adk-min     watchlight-adk again at its declared minimum google-adk
 #                 (python/ci/adk-min.txt): a floor the suite only passes above
 #                 is a wrong floor.
+#   * bedrock-min watchlight-bedrock again at its documented minimum boto3 and
+#                 botocore (python/ci/bedrock-min.txt), whose service models
+#                 must have every member the plugin checks.
+#   * bedrock-no-boto3
+#                 watchlight-bedrock with no boto3 or botocore installed
+#                 (python/ci/bedrock-no-boto3.txt): the plugin declares
+#                 neither, so it must import and decide without them.
 #   * dist        every published Python package built offline and its wheel
 #                 and sdist scanned (python/ci/check_dist.py); then each
 #                 plugin's conformance run from its built wheel alone, with
@@ -289,6 +296,83 @@ jobs:
 
       - name: Run the tests
         working-directory: integrations/plugins/python/watchlight-adk
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q
+
+  bedrock-min:
+    name: python (watchlight-bedrock at its minimum boto3)
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install watchlight-bedrock at its floor
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          pip=("$py" -m pip install --disable-pip-version-check --quiet)
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/bedrock-min.txt"
+          for dir in watchlight-core watchlight-agent-sdk-testing watchlight-bedrock; do
+            "${pip[@]}" --no-deps --no-build-isolation -e "$base/$dir"
+          done
+          "$py" -m pip check --disable-pip-version-check
+          "$py" -m pip list --disable-pip-version-check 2>/dev/null | grep -Ei '^(boto3|botocore) '
+
+      # tests/test_sdk_model.py checks the installed models against the
+      # members the plugin reads, and that this lock pins the floor the
+      # README states.
+      - name: Run the tests
+        working-directory: integrations/plugins/python/watchlight-bedrock
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q
+
+  bedrock-no-boto3:
+    name: python (watchlight-bedrock without boto3)
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install watchlight-bedrock without boto3
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          pip=("$py" -m pip install --disable-pip-version-check --quiet)
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/bedrock-no-boto3.txt"
+          for dir in watchlight-core watchlight-agent-sdk-testing watchlight-bedrock; do
+            "${pip[@]}" --no-deps --no-build-isolation -e "$base/$dir"
+          done
+          "$py" -m pip check --disable-pip-version-check
+
+      # The modules that drive real boto3 clients are left out
+      # (tests/conftest.py); tests/test_no_boto3.py fails if boto3 or
+      # botocore is installed.
+      - name: Run the tests
+        working-directory: integrations/plugins/python/watchlight-bedrock
+        env:
+          WATCHLIGHT_BEDROCK_NO_BOTO3: "1"
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/venv/bin/python" -m pytest -q
