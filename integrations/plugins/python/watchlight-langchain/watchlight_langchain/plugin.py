@@ -285,9 +285,11 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
 
     #: Invariant 19: every provider-hosted tool a model call in a governed
     #: run sends is authorized before the request is sent. The conformance
-    #: hook sends its probe through the ``anthropic`` SDK.
+    #: hook sends its probe through the first supported provider SDK that is
+    #: installed (``anthropic``, ``openai`` or ``google-genai``); the probe
+    #: sets the provider from it, so none is named here.
     supports_hosted_tools = True
-    hosted_tool_provider: Optional[str] = "anthropic"
+    hosted_tool_provider: Optional[str] = None
 
     async def conformance_hosted_tool_call(self, probe: Any) -> None:
         """Invariant 19: one governed model call of ``probe.request``
