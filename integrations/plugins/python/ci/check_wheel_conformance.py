@@ -84,30 +84,65 @@ TRANSLATOR_ONLY: dict[str, str] = {
 #: when every event conforms.
 TRANSLATOR_CHECKS: dict[str, str] = {
     "watchlight-msaf": """\
+import importlib
+import json
+import pkgutil
+
+import watchlight_msaf
+from watchlight_core import GovernanceTelemetry
 from watchlight_core_testing import assert_canonical_event, assert_payload_matches_schema
 from watchlight_msaf import translate_msaf_events
 
+# Translator only, from the installed wheel: no module exports a plugin class.
+for info in pkgutil.walk_packages(watchlight_msaf.__path__, "watchlight_msaf."):
+    module = importlib.import_module(info.name)
+    for name, value in vars(module).items():
+        assert not (isinstance(value, type) and issubclass(value, GovernanceTelemetry)), f"{info.name}.{name}"
+for name, value in vars(watchlight_msaf).items():
+    assert not (isinstance(value, type) and issubclass(value, GovernanceTelemetry)), name
+
+BAD = "\\udfff" "\\ud800" "\\x00"
 captures = [
     {"hook": "workflow_run_start", "intent_objective": "Summarise Q3", "intent_category": "research", "depth": 0},
     {"hook": "agent_step_start", "messages": [{"role": "user", "content": "drill in"}], "depth": 1},
-    {"hook": "tool_invocation_start", "tool_name": "fetch_news", "tool_args": {"q": "x"}},
+    {"hook": "workflow_run_start", "intent_objective": "x", "intent_provenance": "proxy_inferred", "depth": 2**40},
+    {"hook": "workflow_run_start", "intent_objective": "x", "intent_provenance": "absent"},
+    {"hook": "tool_invocation_start", "tool_name": "fetch_news", "tool_args": {"q": "x", BAD: 1}},
     {"hook": "tool_invocation_complete", "tool_name": "fetch_news", "decision": "Allow", "duration_ms": 5,
-     "tool_args": {"q": "x"}},
+     "tool_args": {"q": "x", BAD: 1}},
+    {"hook": "tool_invocation_complete", "tool_name": {"not": "a name"}, "duration_ms": -1, "action_verb": BAD},
     {"hook": "chat_completion_request", "model": "gpt-4o"},
     {"hook": "chat_completion_complete", "model": "gpt-4o", "response_status": 200, "duration_ms": 9},
+    {"hook": "chat_completion_complete", "model": "https://u:pw@h/?q=1", "response_status": 70000,
+     "duration_ms": 2**80},
     {"hook": "agent_step_complete", "duration_ms": 20, "actions_taken": 1, "tools_used": ["fetch_news"]},
     {"hook": "workflow_run_error", "error": "x", "error_type": "TimeoutError", "duration_ms": 30},
-    {"hook": "workflow_run_complete", "duration_ms": 40, "actions_taken": 2, "outcome": "done"},
+    {"hook": "workflow_run_complete", "duration_ms": True, "actions_taken": -3, "outcome": "done" + BAD},
 ]
 events = translate_msaf_events(captures=captures, execution_id="exec-conformance", agent_id="agent-conformance",
                                parent_execution_id="exec-parent", root_execution_id="exec-root")
 assert [e["event_type"] for e in events] == [
-    "execution_started", "execution_started", "plan_observed", "tool_call_observed", "api_request_observed",
+    "execution_started", "execution_started", "execution_started", "execution_started", "plan_observed",
+    "tool_call_observed", "tool_call_observed", "api_request_observed", "api_request_observed",
     "execution_completed", "execution_failed", "execution_completed",
 ], [e["event_type"] for e in events]
+RANGES = {"depth": 2**32 - 1, "actions_taken": 2**32 - 1, "actions_denied": 2**32 - 1,
+          "duration_ms": 2**64 - 1, "response_status": 2**16 - 1}
 for event in events:
     assert_payload_matches_schema(event)
     assert_canonical_event(event, expected_source="msaf.callback", expected_uri_prefix="msaf://")
+    body = json.dumps(event, ensure_ascii=False).encode("utf-8")
+    assert b"\\x00" not in body and b"\\\\u0000" not in body, event["event_type"]
+    payload = event["payload"]
+    for key, top in RANGES.items():
+        if key in payload:
+            value = payload[key]
+            assert type(value) is int and 0 <= value <= top, (event["event_type"], key, value)
+    if event["event_type"] == "execution_started":
+        has_objective = payload.get("intent_objective") is not None
+        provenance = payload.get("intent_provenance")
+        assert provenance not in ("proxy_inferred", "absent"), provenance
+        assert has_objective == (provenance is not None), payload
 print(f"OK translator events: {len(events)} conform")
 """,
 }

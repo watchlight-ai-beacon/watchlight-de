@@ -113,6 +113,18 @@ class TranslatorOnlyTest(unittest.TestCase):
             for path in (PACKAGES / package / module).rglob("*.py"):
                 self.assertNotIn("GovernanceTelemetry", path.read_text(encoding="utf-8"), path)
 
+    def test_the_event_level_check_covers_the_wheel_and_the_server_contract(self) -> None:
+        """The check asserts, from the installed wheel, that no module
+        exports a GovernanceTelemetry subclass; that execution_started
+        never pairs an objective with proxy_inferred or absent; that the
+        integer fields fit u16/u32/u64; and that each event encodes as
+        UTF-8 with no NUL."""
+        script = cwc.TRANSLATOR_CHECKS["watchlight-msaf"]
+        for needle in ("pkgutil.walk_packages", "issubclass(value, GovernanceTelemetry)",
+                       '("proxy_inferred", "absent")', "2**16 - 1", "2**32 - 1", "2**64 - 1",
+                       "ensure_ascii=False", 'b"\\x00" not in body'):
+            self.assertIn(needle, script)
+
     def test_the_event_level_check_is_judged_on_its_ok_line_and_exit(self) -> None:
         self.assertIsNone(cwc.judge_translator("OK translator events: 8 conform\n", 0))
         self.assertIsNotNone(cwc.judge_translator("OK translator events: 8 conform\n", 1))
