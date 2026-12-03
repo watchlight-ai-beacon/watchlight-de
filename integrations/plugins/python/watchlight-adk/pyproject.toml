@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight-adk"
-version = "0.4.3"
+version = "0.4.4"
 description = "Governed Google ADK agents with Watchlight: authorize every tool call, model turn, built-in tool and sub-agent spawn before it runs, fail-closed. Independent plugin, not affiliated with Google."
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).
@@ -43,9 +43,10 @@ dependencies = [
     # governance). CI tests the plugin at this floor too
     # (ci/min-versions.txt).
     "google-adk>=2.5.0,<3",
-    # Floor 0.12.1: the SDK every package in this directory requires (the
-    # hosted-tool gate came in 0.11.0).
-    "watchlight-agent-sdk>=0.12.1,<0.13",
+    # Floor 0.12.2: the provider SDK gate this plugin installs decides
+    # provider-hosted tools on every request google-genai sends, including
+    # options set on the client, and refuses the NextGen and socket APIs.
+    "watchlight-agent-sdk>=0.12.2,<0.13",
 ]
 
 [project.optional-dependencies]

@@ -15,6 +15,7 @@ ADK callback hook           Agentic stage               Canonical Watchlight eve
 ``after_tool_callback``     Observe                     ``ToolCallObserved``
 ``before_model_callback``   Act                         ``ApiRequestObserved`` (LLM call)
 ``hosted_tool_observed``    Observe                     ``ToolCallObserved`` (a hosted tool the response shows ran)
+``provider_api_refused``    Observe (refusal)           ``ToolCallObserved`` (a provider API the provider SDK gate refused)
 ``after_agent_callback``    Observe                     ``ExecutionCompleted``
 ``on_tool_error_callback``  Observe (failure)           ``ExecutionFailed`` (hook name only)
 ``on_model_error_callback`` Observe (failure)           ``ExecutionFailed`` (hook name only)
@@ -286,6 +287,16 @@ def _translate_one(
         )
     if hook == "hosted_tool_observed":
         return _on_hosted_tool(
+            capture,
+            execution_id,
+            agent_id,
+            session_id,
+            tenant_id,
+            parent_execution_id,
+            root_execution_id,
+        )
+    if hook == "provider_api_refused":
+        return _on_provider_api_refused(
             capture,
             execution_id,
             agent_id,
@@ -590,6 +601,35 @@ def _on_hosted_tool(
         root_execution_id=root_execution_id,
         payload=dict(payload),
         metadata={"source": _PROVENANCE_TAG, "hosted_tool": True, "phase": "completed"},
+    )
+
+
+def _on_provider_api_refused(
+    capture: Dict[str, Any],
+    execution_id: str,
+    agent_id: str,
+    session_id: Optional[str],
+    tenant_id: Optional[str],
+    parent_execution_id: Optional[str],
+    root_execution_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """A provider API the provider SDK gate refused before it was sent →
+    ToolCallObserved with the value-free payload
+    (``watchlight_core.provider_sdk_gate.provider_api_refusal_observation``)
+    and ``metadata.provider_api_refused = true``."""
+    payload = capture.get("provider_api_payload")
+    if not isinstance(payload, dict):
+        return None
+    return _build_event(
+        event_type=_EVENT_TYPE_TOOL_CALL,
+        execution_id=execution_id,
+        agent_id=agent_id,
+        session_id=session_id,
+        tenant_id=tenant_id,
+        parent_execution_id=parent_execution_id,
+        root_execution_id=root_execution_id,
+        payload=dict(payload),
+        metadata={"source": _PROVENANCE_TAG, "provider_api_refused": True, "phase": "completed"},
     )
 
 

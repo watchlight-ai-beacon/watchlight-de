@@ -10,6 +10,27 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-adk` 0.4.4 and `watchlight-strands` 0.1.3.**
+
+- *Versions move together.* Both require `watchlight-agent-sdk>=0.12.2,<0.13`.
+  Upgrade the plugin and the SDK together.
+- *A request that binds a tool from outside a governed model call is
+  refused.* While a governed run is live in the process, a provider SDK
+  request that binds a tool (a hosted tool included) and is not made by a
+  governed model call raises `UnmarkedToolBindingRefused` before it is sent:
+  for example, a tool body that calls `genai.Client.models.generate_content`
+  with `google_search`. Plain chat calls are not affected. Run unrelated
+  agents that need tools in a separate process. Fails closed.
+- *`watchlight-strands`: `direct_model_use()` covers plain model calls only.*
+  A call inside the block that binds a tool is refused while a governed run
+  is live. Fails closed.
+- *The NextGen and socket APIs are refused in a governed run.*
+  `watchlight-adk`: `Gemini(use_interactions_api=True)` raises
+  `ProviderApiRefused`. Fails closed.
+- *A hosted tool is decided twice.* Expect two decisions and two audit
+  records for each hosted tool a model call enables. A policy that allows
+  the tool allows both.
+
 **`watchlight-agent-sdk` 0.12.1, `watchlight-langgraph` 0.5.4,
 `watchlight-deepagents` 0.2.0, `watchlight-pydantic-ai` 0.5.0,
 `watchlight-strands` 0.1.2, `watchlight-claude-agent` 0.3.2 and

@@ -21,6 +21,7 @@ import asyncio
 import contextvars
 import time
 import uuid
+import weakref
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from google.adk.agents.callback_context import CallbackContext
@@ -54,6 +55,7 @@ from watchlight_core import (
     trust_from_resolved,
     load_default_credential,
 )
+from watchlight_core import provider_sdk_gate
 from watchlight_core.backend import RunRef, SessionInfo, egress_binding_for
 
 from .actions import resolve_action
@@ -348,6 +350,12 @@ class _Frame:
         self.hosted_turn: Optional[HostedToolTurn] = None
         self.hosted_handle: Any = None
         self.hosted_tools: Tuple[HostedTool, ...] = ()
+        # The provider SDK gate's mark of this model turn: every request a
+        # provider SDK sends in the turn's context is decided under the
+        # turn's agent (``watchlight_core.provider_sdk_gate``). Released
+        # when the response arrives, the model call fails, the next turn
+        # starts, or the frame closes.
+        self.sdk_turn: Optional[Any] = None
 
         # Every identifier inside Watchlight is a UUID. The framework
         # gives us a slug; it is resolved to a UUID once in
@@ -588,6 +596,8 @@ def _checked_answer(answer: Any) -> Dict[str, Any]:
 
 #: The lineage capture hook for a hosted tool a model response shows ran.
 _HOSTED_TOOL_HOOK = "hosted_tool_observed"
+#: The lineage capture hook for a provider API the provider SDK gate refused.
+_PROVIDER_API_REFUSED_HOOK = "provider_api_refused"
 
 #: The lineage ``decision`` of a hosted tool a model response shows ran
 #: although the turn did not authorize it. Never ``Allow``: lineage
@@ -656,12 +666,42 @@ class _HostedToolGateHandle:
         active_handle: Optional[Any],
         execution_id: str,
         run: Optional[Any],
+        root_execution_id: Optional[str] = None,
+        parent_execution_id: Optional[str] = None,
     ) -> None:
         self._plugin = plugin
         self._agent_id = agent_id
         self._active_handle = active_handle
         self._execution_id = execution_id
         self._run = run
+        self._root_execution_id = root_execution_id
+        self._parent_execution_id = parent_execution_id
+
+    async def publish_observation(
+        self,
+        event_type: str,
+        payload: Dict[str, Any],
+        *,
+        extra_metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Record a provider API the provider SDK gate refused, on the
+        turn's execution (value-free; see
+        ``watchlight_core.provider_sdk_gate.provider_api_refusal_observation``).
+        Only that record is accepted."""
+        if event_type != "tool_call_observed" or not (extra_metadata or {}).get(
+            "provider_api_refused"
+        ):
+            raise ValueError("the ADK gate handle records only provider API refusals")
+        await self._plugin.lineage.emit(
+            hook=_PROVIDER_API_REFUSED_HOOK,
+            execution_id=self._execution_id,
+            agent_id=self._agent_id,
+            run=self._run,
+            provider_api_payload=dict(payload),
+            root_execution_id=self._root_execution_id,
+            parent_execution_id=self._parent_execution_id,
+            tenant_id=self._plugin.tenant_id,
+        )
 
     async def authorize_action_detailed(
         self, action: str, resource: str, *, context: Optional[Dict[str, Any]] = None, **_: Any
@@ -2320,6 +2360,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         frame = self._enter(callback_context)
         if frame is None:
             return None
+        self._release_sdk_turn(frame)
         await self._close_hosted_turn(frame, llm_response)
         if not self._session_id:
             # No open session: the run was refused before it started (a
@@ -2562,6 +2603,8 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             active_handle=active_handle,
             execution_id=self._current_execution_id,
             run=self._current_run,
+            root_execution_id=self._root_execution_id,
+            parent_execution_id=self._current_parent_execution_id,
         )
         frame.hosted_tools = ()
         turn_agent = frame.agent or self._agent_of(callback_context)
@@ -2597,7 +2640,36 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
             run=self._current_run,
         )
 
+        # Every request a provider SDK sends for this turn is decided on
+        # the body it sends, under this turn's agent, including options set
+        # on the model's client (``http_options.extra_body``) and the
+        # google-genai NextGen APIs (``use_interactions_api``). The gate's
+        # refusal raises before anything is sent.
+        self._mark_sdk_turn(frame)
         return None
+
+    def _mark_sdk_turn(self, frame: _Frame) -> None:
+        """Mark this context as the frame's model turn for the provider
+        SDK gate. Raises ``GovernanceUnavailable`` when one of its wraps
+        was replaced, so the turn never reaches the model."""
+        self._release_sdk_turn(frame)
+        attachment = provider_sdk_gate.attach_run(
+            frame.hosted_handle,
+            run_loop=asyncio.get_running_loop(),
+            registered_mcp_servers=self.registered_mcp_servers,
+        )
+        frame.sdk_turn = attachment
+        # A frame that is dropped without a close stops counting when it is
+        # collected.
+        weakref.finalize(frame, provider_sdk_gate.detach_run, attachment)
+
+    @staticmethod
+    def _release_sdk_turn(frame: _Frame) -> None:
+        """End the frame's model-turn mark. Idempotent, safe from any
+        context."""
+        attachment, frame.sdk_turn = frame.sdk_turn, None
+        if attachment is not None:
+            provider_sdk_gate.detach_run(attachment)
 
     async def on_tool_error_callback(
         self,
@@ -2640,8 +2712,10 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
     ) -> None:
         """Record that a model call raised in the current frame. As for
         tools, the frame's close emits the terminal event."""
-        if self._enter(callback_context) is None:
+        frame = self._enter(callback_context)
+        if frame is None:
             return None
+        self._release_sdk_turn(frame)
         self._note_frame_error("on_model_error_callback", error)
 
     def _observe_transfer(self, frame: _Frame, tool_context: Any) -> None:
@@ -2836,6 +2910,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         if frame.closed:
             return
         frame.closed = True
+        self._release_sdk_turn(frame)
         # Per-call bookkeeping ends with the frame: nothing is left to grow,
         # and no key (a call id, or a tool context's id) carries into a
         # later run.

@@ -117,6 +117,7 @@ from watchlight_core import (
     typed_intent,
     load_default_credential,
 )
+from watchlight_core import provider_sdk_gate
 from watchlight_core.backend import egress_binding_for
 from watchlight_core.hosted_tools import HostedToolTurn, require_hosted_request_allowed
 
@@ -378,6 +379,65 @@ class _Run:
     allowed_hosted: Set[Any] = field(default_factory=set)
     closed: bool = False
     suspended: bool = False
+    #: The run's count as live for the provider SDK gate (see
+    #: :func:`_count_sdk_live`), and the timer that ends it when an approval
+    #: wait is abandoned.
+    sdk_live: Optional[Any] = None
+    sdk_live_timer: Optional[threading.Timer] = None
+
+
+class _SdkLiveOnly:
+    """The handle of a run's provider SDK gate count. Its mark is set in a
+    throwaway context, so no request is decided through it; if one were, it
+    is refused."""
+
+    async def authorize_action_detailed(self, *_args: Any, **_kw: Any) -> AuthorizeResult:
+        return AuthorizeResult("deny", reason="no_governed_model_call")
+
+
+def _count_sdk_live(run: _Run) -> None:
+    """Count ``run`` as live for the provider SDK gate until it closes: while
+    it counts, a provider SDK request that binds a tool and is not made by a
+    governed model call is refused. Each model call marks itself
+    (``_gate_model_call``). Idempotent; a resumed run counts again."""
+    timer, run.sdk_live_timer = run.sdk_live_timer, None
+    if timer is not None:
+        timer.cancel()
+    if run.sdk_live is not None:
+        return
+    attachment = contextvars.copy_context().run(provider_sdk_gate.attach_run, _SdkLiveOnly())
+    run.sdk_live = attachment
+    # A run nobody closes stops counting when it is collected.
+    weakref.finalize(run, provider_sdk_gate.detach_run, attachment)
+
+
+def _release_sdk_live(run: _Run) -> None:
+    """Stop counting ``run`` as live. Idempotent, safe from any thread."""
+    timer, run.sdk_live_timer = run.sdk_live_timer, None
+    if timer is not None:
+        timer.cancel()
+    attachment, run.sdk_live = run.sdk_live, None
+    if attachment is not None:
+        provider_sdk_gate.detach_run(attachment)
+
+
+def _release_sdk_live_later(run: _Run, seconds: float) -> None:
+    """End the count after ``seconds`` unless the run resumes or closes
+    first: an approval wait nobody resumes stops counting, as it leaves
+    ``model_backstop``'s live set."""
+    ref = weakref.ref(run)  # the timer must not keep the run alive
+
+    def release() -> None:
+        target = ref()
+        if target is not None:
+            _release_sdk_live(target)
+
+    timer = threading.Timer(max(0.0, seconds), release)
+    timer.daemon = True
+    previous, run.sdk_live_timer = run.sdk_live_timer, timer
+    if previous is not None:
+        previous.cancel()
+    timer.start()
 
 
 #: The governed runs active in this context, innermost last. Asyncio tasks
@@ -426,15 +486,32 @@ def _push_run(run: _Run) -> None:
     model_backstop.mark_governed()
 
 
+def _mark_sdk_call(run: _Run) -> Callable[[], None]:
+    """Mark this context as a governed model call of ``run`` for the
+    provider SDK gate: every request a provider SDK sends for the call is
+    decided again on the body it sends, under the run, including options set
+    on the model's client (``client_args``, a client's
+    ``http_options.extra_body``), and the provider APIs the gate refuses are
+    refused. Returns the release."""
+    attachment = provider_sdk_gate.attach_run(
+        run.handle,
+        run_loop=asyncio.get_running_loop(),
+        registered_mcp_servers=getattr(run.plugin, "registered_mcp_servers", None),
+    )
+    return functools.partial(provider_sdk_gate.detach_run, attachment)
+
+
 async def _check_model_call(
     model: Any, invocation_state: Any = None
-) -> Optional[Callable[[], None]]:
+) -> Tuple[Optional[Callable[[], None]], Optional[Callable[[], Callable[[], None]]]]:
     """The per-call backstop's check (see ``model_backstop``): the innermost
     governed run of this context is open and live, a turn of an agent's loop
     comes from an agent with an open governed run, and every hosted tool
     the model's configuration enables is allowed on it. Returns a check the
     backstop runs again after the model's response, before Strands
-    dispatches any tool it asked for, or ``None``."""
+    dispatches any tool it asked for, or ``None``; and, for a call of a
+    governed run, the provider SDK gate mark the backstop sets around the
+    call (:func:`_mark_sdk_call`)."""
     from .model_reach import config_requests
 
     # Strands passes the calling agent in ``invocation_state["agent"]`` on
@@ -449,12 +526,12 @@ async def _check_model_call(
         # covers direct model calls, never a turn of an agent that can run
         # tools.
         if not model_backstop.GOVERNED_CONTEXT.get() and model_backstop.live_run_count() == 0:
-            return None
+            return None, None
         if model_backstop.direct_use_declared():
             if caller is None:
-                return None
+                return None, None
             if _calls_no_tools(caller):
-                return functools.partial(_require_no_tools, caller)
+                return functools.partial(_require_no_tools, caller), None
             raise UngovernedModelCall(_UNGOVERNED_AGENT_TURN)
         raise UngovernedModelCall(
             "Watchlight refused a model call made outside any open governed run. A thread, "
@@ -510,7 +587,7 @@ async def _check_model_call(
         finally:
             turn.seal()
         run.allowed_hosted.update(gate.tools)
-    return recheck
+    return recheck, functools.partial(_mark_sdk_call, run)
 
 
 _UNGOVERNED_AGENT_TURN = (
@@ -1224,6 +1301,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
                     if suspended not in self._open_runs:
                         self._open_runs.append(suspended)
                 model_backstop.run_live(suspended)
+                _count_sdk_live(suspended)
                 _push_run(suspended)
                 return suspended
             await self._close_run(suspended, InvocationCancelled("superseded"))
@@ -1232,6 +1310,11 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
             raise GovernanceUnavailable(
                 "Watchlight refused to start this agent: the governed run it "
                 "would belong to has already ended, so it was not run."
+            )
+        provider_sdk_gate.install()
+        if not provider_sdk_gate.intact():
+            raise GovernanceUnavailable(
+                "a Watchlight provider SDK wrap was replaced; refusing the run"
             )
 
         child_intent: Optional[ChildIntent] = None
@@ -1311,6 +1394,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         with self._lock:
             self._open_runs.append(run)
         model_backstop.run_live(run)
+        _count_sdk_live(run)
         if parent is not None:
             parent.children.append(run)
         _push_run(run)
@@ -1332,6 +1416,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         # unchecked. A wait nobody resumes is abandoned when the session
         # expires (or when the agent is garbage collected).
         model_backstop.run_suspended(run, APPROVAL_WAIT_SECONDS)
+        _release_sdk_live_later(run, APPROVAL_WAIT_SECONDS)
         with self._lock:
             previous = self._suspended.get(id(run.owner))
             self._suspended[id(run.owner)] = run
@@ -1345,6 +1430,7 @@ class WatchlightStrandsPlugin(GovernanceTelemetry, _StrandsPlugin, _StrandsMulti
         run.closed = True
         run.suspended = False
         model_backstop.run_ended(run)
+        _release_sdk_live(run)
         for child in list(run.children):
             if not child.closed:
                 await child.plugin._close_run(child, EndedWithParent("ended_with_parent"))

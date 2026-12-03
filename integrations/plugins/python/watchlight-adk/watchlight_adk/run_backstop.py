@@ -34,6 +34,13 @@ its own root: a root agent outside a step of a governed runner's
 ``before_agent_callback``. That check is per run, not process-wide, so
 another governed run being live does not let an unwrapped run through.
 
+A governed run also counts as live for the provider SDK gate
+(``watchlight_core.provider_sdk_gate``) from its first step until it ends:
+while it does, a provider SDK request that binds a tool and is not made
+in a governed model turn's context is refused. The plugin marks each model
+turn (``before_model_callback``), so the turn's requests are decided under
+its agent.
+
 "Live" is process-wide, not per task or thread, so a raw thread or a fresh
 ``contextvars.Context`` is covered. The cost is that an unrelated ungoverned
 agent in the same process is refused while a governed run is live: run such
@@ -57,6 +64,8 @@ from google.adk import Runner
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.plugin_manager import PluginManager
 from google.genai import types
+from watchlight_core import provider_sdk_gate
+from watchlight_core.results import AuthorizeResult
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +219,21 @@ def _on_tool(pm: Any, _kw: dict) -> Any:
     return {"result": REFUSAL} if _refused(pm) else None
 
 
+class _LiveOnly:
+    """The handle of a run's provider SDK gate count. Its mark is set in a
+    throwaway context, so no request is ever decided through it; if one
+    were, it is refused."""
+
+    async def authorize_action_detailed(self, *_args: Any, **_kw: Any) -> AuthorizeResult:
+        return AuthorizeResult("deny", reason="no_governed_model_turn")
+
+
+def _count_sdk_live() -> provider_sdk_gate.RunAttachment:
+    """Count a governed run as live for the provider SDK gate. Raises
+    ``GovernanceUnavailable`` when one of its wraps was replaced."""
+    return contextvars.copy_context().run(provider_sdk_gate.attach_run, _LiveOnly())
+
+
 def _wrap_runner() -> None:
     run_async = Runner.run_async
 
@@ -219,6 +243,7 @@ def _wrap_runner() -> None:
             async for event in run_async(self, *args, **kwargs):
                 yield event
             return
+        sdk_live = _count_sdk_live()
         _enter()
         steps = run_async(self, *args, **kwargs)
         try:
@@ -239,6 +264,7 @@ def _wrap_runner() -> None:
                 await steps.aclose()
             finally:
                 _leave()
+                provider_sdk_gate.detach_run(sdk_live)
 
     setattr(wrapped_run_async, _MARK, True)
     Runner.run_async = wrapped_run_async  # type: ignore[method-assign]
