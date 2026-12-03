@@ -170,6 +170,7 @@ class KeepAliveServer:
             with self._lock:
                 if predicate(self):
                     return True
+            # nosemgrep: community.python.lang.best-practice.arbitrary-sleep bounded poll with a deadline while a server thread records requests
             time.sleep(0.02)
         return False
 
@@ -213,6 +214,7 @@ def _close_cached_clients() -> None:
         return
     for plugin in list(plugin_module._PLUGIN_CACHE.values()):
         client = getattr(plugin.apdp, "_client", None)
+        # nosemgrep: community.python.lang.maintainability.is-function-without-parentheses httpx.AsyncClient.is_closed is a property, not a method
         if client is not None and not client.is_closed:
             plugin_module._run(client.aclose())
 
@@ -385,6 +387,7 @@ def test_a_body_that_leaves_no_time_still_closes_its_run(server):
     def slow_handler(event, context):
         # Leave less than the 0.5 s margin.
         while context.get_remaining_time_in_millis() > 200:
+            # nosemgrep: community.python.lang.best-practice.arbitrary-sleep simulates a handler body that uses up the Lambda time on purpose
             time.sleep(0.02)
         ran.append(event["apiPath"])
         return {"ok": event["apiPath"]}
@@ -412,6 +415,7 @@ def test_a_run_opened_just_after_the_bound_is_closed(server, monkeypatch):
         handle = await original(*args, **kwargs)
         # Hold the loop thread past the bound, so the cancel cannot reach
         # this step before it returns its handle.
+        # nosemgrep: community.python.lang.best-practice.arbitrary-sleep, community.python.lang.correctness.sync-sleep-in-async-code blocks the loop thread on purpose so the cancel arrives after the step returns
         time.sleep(1.3)
         return handle
 
@@ -436,6 +440,7 @@ def test_a_step_finishing_just_after_the_bound_goes_to_on_abandoned():
     cleaned = threading.Event()
 
     async def _step():
+        # nosemgrep: community.python.lang.best-practice.arbitrary-sleep, community.python.lang.correctness.sync-sleep-in-async-code blocks the loop thread on purpose so the cancel arrives after the step returns
         time.sleep(1.2)  # holds the loop thread; the cancel arrives too late
         return "late-handle"
 
@@ -459,6 +464,7 @@ def test_an_abandoned_step_is_cleaned_up_on_the_loop_it_ran_on():
     cleaned = threading.Event()
 
     async def _step():
+        # nosemgrep: community.python.lang.best-practice.arbitrary-sleep, community.python.lang.correctness.sync-sleep-in-async-code blocks the loop thread on purpose so the cancel arrives after the step returns
         time.sleep(1.2)
         return "late-handle"
 
