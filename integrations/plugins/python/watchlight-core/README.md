@@ -521,13 +521,19 @@ request body the SDK is about to send.
 | SDK | Wrapped | Body read |
 |---|---|---|
 | `anthropic` (from 0.69) | `SyncAPIClient.request`, `AsyncAPIClient.request` | `json_data` merged with `extra_body`, as the SDK merges them |
-| `openai` (from 1.109; also xAI through its base URL) | `SyncAPIClient.request`, `AsyncAPIClient.request`; Realtime `connect` | the same |
-| `google-genai` (from 1.53) | `BaseApiClient.request`, `async_request`, `request_streamed`, `async_request_streamed`; Live `connect` | the REST body |
+| `openai` (from 1.109; also xAI through its base URL) | `SyncAPIClient.request`, `AsyncAPIClient.request`; the `connect` of Realtime, Responses WebSocket, Live and its sideband and forks | the same |
+| `google-genai` (from 1.53) | `BaseApiClient.request`, `async_request`, `request_streamed`, `async_request_streamed`; Live `connect`; the NextGen base SDK's `do_request` and `do_request_async` | the REST body, with the `extra_body` of the client's and the call's `http_options` merged in as the SDK merges it |
 
 That covers every resource method of those SDKs, including streams, `parse`,
 the beta resources and batches. Each request is then treated by its
 endpoint. Reads and deletes always pass. A write that matches no row below is
 refused, because an API the gate does not know is never assumed to be safe.
+
+Each refusal of a socket API or a NextGen write is recorded on the run as a
+value-free `tool_call_observed` event: the provider, the API family and, for
+an HTTP request, its method. A client subclass that changes the request
+after the gate (its own `_prepare_options` hook or `default_query`) is
+operator code and out of scope.
 
 | Endpoint | Treatment |
 |---|---|
@@ -537,7 +543,8 @@ refused, because an API the gate does not know is never assumed to be safe.
 | OpenAI Responses with `previous_response_id` or `conversation` | refused (the tools of the stored response are not in the request) |
 | OpenAI Batches | refused (the requests are in a file, not in the request) |
 | OpenAI Assistants, Threads and runs | refused (the tools are stored on the server) |
-| OpenAI Realtime, Gemini Live | refused (the tools are set over the socket) |
+| OpenAI Realtime, Responses WebSocket, Live (and its sideband and forks), Gemini Live | refused before the socket opens (the tools are set over the socket) |
+| Gemini NextGen APIs (interactions, agents, triggers, environments, webhooks, credentials, voices) | a write (anything but GET or HEAD) is refused (tools and agents run on the server); reads pass |
 | Gemini `generateContent`, `streamGenerateContent`, `countTokens`, cached contents | decided |
 | Gemini batches | refused |
 | Files, uploads, embeddings, moderations, audio, images, vector stores, containers, conversations, cancels | pass (they send no tools) |
