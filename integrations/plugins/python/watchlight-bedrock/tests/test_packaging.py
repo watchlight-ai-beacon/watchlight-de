@@ -46,6 +46,7 @@ def test_built_metadata_offers_no_aws_extra(tmp_path: Path) -> None:
         "import sys, setuptools.build_meta as b; "
         "print(b.prepare_metadata_for_build_wheel(sys.argv[1]))"
     )
+    # nosemgrep: community.python.lang.security.audit.dangerous-subprocess-use-audit runs this interpreter on a constant script with a pytest tmp_path, no outside input
     out = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path)],
         cwd=_ROOT,

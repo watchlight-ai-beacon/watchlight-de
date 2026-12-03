@@ -380,8 +380,7 @@ def _reads() -> set:
     async def drain() -> None:
         rt = _bare_runtime(log, "ConverseStream", {"stream": events})
         out = await rt.converse_stream(modelId="m", messages=[])
-        async for _ in out["stream"]:
-            pass
+        assert [event async for event in out["stream"]]
 
     asyncio.run(drain())
 

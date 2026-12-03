@@ -72,6 +72,7 @@ def test_the_lane_matches_what_is_installed() -> None:
 
 
 def test_the_plugin_imports_and_decides_without_boto3(tmp_path: Path) -> None:
+    # nosemgrep: community.python.lang.security.audit.dangerous-subprocess-use-audit runs this interpreter on the constant script above, no outside input
     out = subprocess.run(
         [sys.executable, "-c", _SCRIPT],
         cwd=tmp_path,
