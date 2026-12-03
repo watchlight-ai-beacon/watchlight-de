@@ -1,0 +1,82 @@
+# Run the provider SDK gate's tests against the newest provider SDKs.
+#
+# The plugin jobs (plugins.yml) test the hash-pinned SDK releases of
+# python/ci/plugins.txt. Users install the newest anthropic, openai and
+# google-genai, and a newer SDK can add a way to send a request (a new socket
+# API, a new resource class) that the gate must decide or refuse. This job
+# installs the locked environment, upgrades only those three SDKs to their
+# newest wheels on PyPI, and runs the gate's tests, including the ones that
+# enumerate every socket manager and NextGen class of the installed SDK. A
+# failure here means a newer SDK has a surface the gate does not cover yet.
+#
+# It runs every day, on demand, and on a pull request that changes the gate
+# or its tests. Only the three SDKs are unpinned (wheels only, so nothing
+# from PyPI runs at install time); everything else comes from the locks.
+#
+# The same rules as plugins.yml apply: `pull_request`, never
+# `pull_request_target`; the token is read-only and not persisted into the
+# checkout; every action is pinned to a full commit SHA.
+
+name: Plugins (newest provider SDKs)
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "integrations/plugins/python/watchlight-core/watchlight_core/provider_sdk_gate.py"
+      - "integrations/plugins/python/watchlight-core/tests/test_provider_sdk_gate*.py"
+      - ".github/workflows/plugins-newest-sdks.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugins-newest-sdks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  newest-sdks:
+    name: provider SDK gate (newest anthropic, openai, google-genai)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install the locks, then the newest provider SDKs
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          pip=("$py" -m pip install --disable-pip-version-check --quiet)
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/plugins.txt"
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/engine.txt"
+          for dir in watchlight-core watchlight-agent-sdk-testing; do
+            "${pip[@]}" --no-deps --no-build-isolation -e "$base/$dir"
+          done
+          # The newest wheels, with whatever new dependencies they need.
+          "${pip[@]}" --upgrade --only-binary :all: anthropic openai google-genai
+          "$py" -m pip list --disable-pip-version-check 2>/dev/null \
+            | grep -Ei '^(anthropic|openai|google-genai|websockets|httpx2?) '
+
+      - name: Run the provider SDK gate's tests
+        working-directory: integrations/plugins/python/watchlight-core
+        env:
+          OTEL_SDK_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q tests/test_provider_sdk_gate.py \
+            tests/test_provider_sdk_gate_genai.py tests/test_provider_sdk_gate_sockets.py \
+            tests/test_provider_sdk_marker.py

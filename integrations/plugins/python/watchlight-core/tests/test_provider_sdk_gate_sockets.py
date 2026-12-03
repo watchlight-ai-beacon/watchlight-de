@@ -88,6 +88,10 @@ def _realtime(c: Any) -> Any:
     return c.realtime.connect(model="gpt-realtime")
 
 
+def _translations(c: Any) -> Any:
+    return c.realtime.translations.connect(model="gpt-realtime")
+
+
 def _beta_realtime(c: Any) -> Any:
     return c.beta.realtime.connect(model="gpt-realtime")
 
@@ -116,6 +120,7 @@ def _forks(c: Any) -> Any:
 SOCKETS: List[tuple] = [
     ("realtime", "realtime", _realtime),
     ("beta.realtime", "realtime", _beta_realtime),
+    ("realtime.translations", "realtime_translations", _translations),
     ("responses", "responses_websocket", _responses),
     ("beta.responses", "responses_websocket", _beta_responses),
     ("live", "live", _live),
@@ -176,6 +181,33 @@ async def test_a_socket_api_is_refused_and_recorded_before_it_connects(
 
 @pytest.mark.parametrize("name, family, connect", SOCKETS, ids=[s[0] for s in SOCKETS])
 @pytest.mark.asyncio
+async def test_a_socket_api_opened_with_enter_is_refused_before_it_connects(
+    listener: _Listener, name: str, family: str, connect: Callable[[Any], Any]
+) -> None:
+    # The managers bind `enter` to `__enter__` / `__aenter__` in their class
+    # body; it must not reach the original.
+    aclient, sclient = _client(listener, True), _client(listener, False)
+    if not _present(connect, aclient):
+        pytest.skip(f"this openai release has no {name}")
+    handle = _Handle()
+    run = gate.attach_run(handle, run_loop=asyncio.get_running_loop())
+    try:
+        with pytest.raises(ProviderApiRefused):
+            await connect(aclient).enter()
+
+        def sync_enter() -> None:
+            connect(sclient).enter()
+
+        with pytest.raises(ProviderApiRefused):
+            await asyncio.to_thread(contextvars.copy_context().run, sync_enter)
+    finally:
+        gate.detach_run(run)
+    assert listener.connections == 0
+    assert len(handle.published) == 2
+
+
+@pytest.mark.parametrize("name, family, connect", SOCKETS, ids=[s[0] for s in SOCKETS])
+@pytest.mark.asyncio
 async def test_a_socket_api_outside_the_run_is_refused_while_a_run_is_live(
     listener: _Listener, name: str, family: str, connect: Callable[[Any], Any]
 ) -> None:
@@ -228,41 +260,195 @@ def _connection_managers() -> Dict[str, type]:
     return found
 
 
+def _is_wrapped_with_aliases(qualname: str, cls: type) -> None:
+    methods = [m for m in ("__enter__", "__aenter__") if m in vars(cls)]
+    assert methods, qualname
+    for method in methods:
+        assert getattr(vars(cls)[method], gate._MARK, False) is True, f"{qualname}.{method}"
+        # the wrapper does not hand out the original
+        assert not hasattr(vars(cls)[method], "__wrapped__"), f"{qualname}.{method}"
+    # Every other name bound to the same function (`enter`) is wrapped.
+    assert "enter" in vars(cls), f"{qualname} has no enter alias: review this test"
+    assert getattr(vars(cls)["enter"], gate._MARK, False) is True, f"{qualname}.enter"
+    bases = {gate._base_id(vars(cls)[m]) for m in methods}
+    for attr, value in vars(cls).items():
+        if callable(value) and gate._base_id(value) in bases:
+            assert getattr(value, gate._MARK, False) is True, f"{qualname}.{attr}"
+
+
 def test_every_openai_connection_manager_is_refused() -> None:
+    # Found by walking the installed SDK, whatever its release: a manager
+    # in a module OPENAI_SOCKET_MODULES does not name is refused too.
     managers = _connection_managers()
     assert managers, "no connection managers found: the discovery is broken"
-    covered = {name for name, _api, _family in gate.OPENAI_SOCKET_MODULES}
     for qualname, cls in managers.items():
-        assert cls.__module__ in covered, (
-            f"{qualname} is a socket API the gate does not know: review it and add its "
-            "module to OPENAI_SOCKET_MODULES"
-        )
-        methods = [m for m in ("__enter__", "__aenter__") if m in vars(cls)]
-        assert methods, qualname
-        for method in methods:
-            assert getattr(vars(cls)[method], gate._MARK, False) is True, f"{qualname}.{method}"
+        _is_wrapped_with_aliases(qualname, cls)
     assert gate.intact()
 
 
-def test_only_connection_managers_open_sockets() -> None:
-    """Every module of ``openai`` that imports a WebSocket client is either a
-    reviewed socket module or the SDK's own WebSocket helpers, which only
-    those modules use."""
+def test_the_sdk_websocket_helpers_refuse_a_socket_no_manager_check_saw(listener: _Listener) -> None:
+    import openai.lib._websocket as helpers
+
+    present = [n for _m, n in gate.OPENAI_SOCKET_HELPERS if n in vars(helpers)]
+    assert "_WebSocketConnect" in present
+    for name in present:
+        assert getattr(vars(helpers)[name], gate._MARK, False) is True, name
+    handle = _Handle()
+    run = gate.attach_run(handle, run_loop=None)
+    try:
+        with pytest.raises(ProviderApiRefused):
+            helpers._WebSocketConnect(listener.url)
+        if "_connect_sync" in present:
+            with pytest.raises(ProviderApiRefused):
+                helpers._connect_sync(listener.url)
+    finally:
+        gate.detach_run(run)
+    assert listener.connections == 0
+    # A subclass made after install (the SDK's Azure helper is one) inherits it.
+    sub = type("Sub", (helpers._WebSocketConnect,), {})
+    run = gate.attach_run(_Handle(), run_loop=None)
+    try:
+        with pytest.raises(ProviderApiRefused):
+            sub(listener.url)
+    finally:
+        gate.detach_run(run)
+
+
+_FAKE_MODULE = """
+import socket
+
+
+class FakeFeedConnectionManager:
+    def __init__(self, port):
+        self.port = port
+
+    async def __aenter__(self):
+        return socket.create_connection(("127.0.0.1", self.port))
+
+    enter = __aenter__
+
+    async def __aexit__(self, *exc):
+        return None
+
+    def __enter__(self):
+        return socket.create_connection(("127.0.0.1", self.port))
+
+    def __exit__(self, *exc):
+        return None
+
+
+class FakeStream:
+    # no ConnectionManager name, in a module that uses a websocket client
+    def __enter__(self):
+        return socket.create_connection(("127.0.0.1", self.port))
+
+
+class PlainHelper:
+    def __enter__(self):
+        return self
+"""
+
+
+@pytest.fixture
+def fake_socket_module(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """A new socket API in a submodule of the installed ``openai.resources``,
+    and a fresh discovery."""
+    import sys
+
+    import openai.resources as resources
+
+    pkg = tmp_path / "wl_fake_feed"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "feed.py").write_text("# websockets client stand-in\n" + _FAKE_MODULE)
+    (pkg / "plain.py").write_text(
+        _FAKE_MODULE.replace("FakeFeedConnectionManager", "PlainFeedConnectionManager").replace("websocket", "network")
+    )
+    monkeypatch.setattr(resources, "__path__", [*resources.__path__, str(tmp_path)])
+    monkeypatch.setattr(gate, "_openai_socket_cache", None)
+    gate.install()
+    yield sys.modules["openai.resources.wl_fake_feed.feed"], sys.modules["openai.resources.wl_fake_feed.plain"]
+    for name in [n for n in sys.modules if n.startswith("openai.resources.wl_fake_feed")]:
+        del sys.modules[name]
+
+
+@pytest.mark.asyncio
+async def test_a_socket_api_the_table_does_not_name_is_found_and_refused(
+    fake_socket_module: Any, listener: _Listener
+) -> None:
+    feed, plain = fake_socket_module
+    port = listener.sock.getsockname()[1]
+    _is_wrapped_with_aliases("FakeFeedConnectionManager", feed.FakeFeedConnectionManager)
+    assert getattr(vars(feed.FakeStream)["__enter__"], gate._MARK, False) is True
+    assert getattr(vars(feed.PlainHelper)["__enter__"], gate._MARK, False) is True
+    # A module that never mentions a websocket client: only its
+    # *ConnectionManager classes are refused.
+    assert getattr(vars(plain.PlainFeedConnectionManager)["__enter__"], gate._MARK, False) is True
+    assert not getattr(vars(plain.PlainHelper)["__enter__"], gate._MARK, False)
+    handle = _Handle()
+    run = gate.attach_run(handle, run_loop=asyncio.get_running_loop())
+    try:
+        with pytest.raises(ProviderApiRefused, match="unreviewed"):
+            await feed.FakeFeedConnectionManager(port).enter()
+        with pytest.raises(ProviderApiRefused):
+            async with feed.FakeFeedConnectionManager(port):
+                pytest.fail("the socket must not open")
+        with pytest.raises(ProviderApiRefused):
+            await asyncio.to_thread(
+                contextvars.copy_context().run, feed.FakeFeedConnectionManager(port).__enter__
+            )
+    finally:
+        gate.detach_run(run)
+    assert listener.connections == 0
+    expected = gate.provider_api_refusal_observation("openai", gate.OPENAI_UNREVIEWED_SOCKET_FAMILY)
+    ToolCallObservedPayload.model_validate(expected)
+    assert [p for _e, p, _m in handle.published] == [expected] * 3
+
+
+def test_a_discovery_that_cannot_import_a_module_is_logged_and_run_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    real = importlib.import_module
+    broken = gate.OPENAI_SOCKET_MODULES[0][0]
+
+    def import_module(name: str, *args: Any) -> Any:
+        if name == broken:
+            raise ImportError("simulated")
+        return real(name, *args)
+
+    monkeypatch.setattr(gate, "_openai_socket_cache", None)
+    monkeypatch.setattr(gate.importlib, "import_module", import_module)
+    with caplog.at_level("ERROR", logger=gate.logger.name):
+        targets = gate._openai_socket_targets()
+    assert gate._openai_socket_cache is None, "an incomplete discovery must not be kept"
+    assert any(broken in r.getMessage() for r in caplog.records)
+    assert any("could not all be read" in r.getMessage() for r in caplog.records)
+    # The helpers are still among the targets, so a socket the SDK opens
+    # through them is refused.
+    assert {(getattr(c, "__name__", ""), n) for c, n, _m in targets} >= {
+        ("openai.lib._websocket", "_WebSocketConnect")
+    }
+    # Every other manager is still found.
+    assert any(n == "__aenter__" for _c, n, _m in targets)
+    monkeypatch.setattr(gate.importlib, "import_module", real)
+    gate.install()
+    assert gate._openai_socket_cache is not None
+    assert gate.intact()
+
+
+def test_only_known_helpers_outside_resources_import_a_websocket_client() -> None:
+    """Outside ``openai.resources`` (walked at install), a module that
+    imports a WebSocket client's connect is one of the SDK's helpers."""
     import pathlib
+    import re
 
     root = pathlib.Path(openai.__file__).parent
-    helpers = {"openai.lib._websocket", "openai.lib._azure_websocket", "openai._client",
-               "openai.lib.azure", "openai.lib.bedrock", "openai._data_residency", "openai",
-               "openai.lib.responses_websocket._session"}
-    covered = {name for name, _api, _family in gate.OPENAI_SOCKET_MODULES}
-    seen = 0
+    helpers = {"openai.lib._websocket", "openai.lib._azure_websocket", "openai._websocket_connection"}
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(root.parent).with_suffix("")
         name = ".".join(rel.parts).removesuffix(".__init__")
-        if ".types." in name:
+        if name.startswith("openai.resources.") or ".types." in name:
             continue
         text = path.read_text(encoding="utf-8")
-        if "websockets" in text and "connect" in text:
-            seen += 1
-            assert name in covered | helpers, f"{name} may open a socket: review it"
-    assert seen >= len(covered), "the scan found fewer socket modules than the gate covers"
+        if re.search(r"from websockets[\w.]* import [^\n]*\bconnect\b", text):
+            assert name in helpers, f"{name} opens a WebSocket outside the reviewed helpers: review it"

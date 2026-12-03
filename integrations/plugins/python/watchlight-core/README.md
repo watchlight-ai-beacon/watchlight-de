@@ -543,8 +543,8 @@ operator code and out of scope.
 | OpenAI Responses with `previous_response_id` or `conversation` | refused (the tools of the stored response are not in the request) |
 | OpenAI Batches | refused (the requests are in a file, not in the request) |
 | OpenAI Assistants, Threads and runs | refused (the tools are stored on the server) |
-| OpenAI Realtime, Responses WebSocket, Live (and its sideband and forks), Gemini Live | refused before the socket opens (the tools are set over the socket) |
-| Gemini NextGen APIs (interactions, agents, triggers, environments, webhooks, credentials, voices) | a write (anything but GET or HEAD) is refused (tools and agents run on the server); reads pass |
+| OpenAI Realtime, Responses WebSocket, Live (and its sideband and forks), Gemini Live | refused before the socket opens (the tools are set over the socket), whether opened with `with`, `async with` or `enter()`; the OpenAI ones are found in the installed SDK, so a socket API a newer SDK adds is refused too |
+| Gemini NextGen APIs (interactions, agents, triggers, environments, webhooks, credentials, voices) | a write (anything but GET or HEAD, or a read with an `X-HTTP-Method-Override` or `X-HTTP-Method` header) is refused (tools and agents run on the server); reads pass |
 | Gemini `generateContent`, `streamGenerateContent`, `countTokens`, cached contents | decided |
 | Gemini batches | refused |
 | Files, uploads, embeddings, moderations, audio, images, vector stores, containers, conversations, cancels | pass (they send no tools) |

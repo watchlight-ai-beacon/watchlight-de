@@ -20,17 +20,32 @@ of a supported SDK passes through:
 * the google-genai NextGen APIs (interactions, agents, triggers,
   environments, webhooks, credentials, voices), which send through their
   own base SDK (``do_request`` / ``do_request_async``): a write (anything
-  but GET or HEAD) in a governed context is refused and recorded on the
-  run as a value-free ``tool_call_observed`` with the provider, the API
-  family and the HTTP method; a read passes;
+  but GET or HEAD, or a request that names another method in an
+  ``X-HTTP-Method-Override`` or ``X-HTTP-Method`` header) in a governed
+  context is refused and recorded on the run as a value-free
+  ``tool_call_observed`` with the provider, the API family and the HTTP
+  method; a read passes, without the connector's run marker (an attribution
+  gap only: a GET or HEAD cannot bind a tool);
 * the socket APIs whose tools are set over the socket (OpenAI Realtime,
   Responses WebSocket and Live, Gemini Live), which are refused in a
   governed context before the socket opens, and recorded on the run with
-  the provider and the API family.
+  the provider and the API family. Every name a socket manager's class
+  binds to its ``__enter__`` / ``__aenter__`` (``enter``) is wrapped too.
+  The OpenAI socket managers are found by walking the installed
+  ``openai.resources`` package when the gate is installed, so a socket API
+  a newer SDK adds is refused (as an unreviewed socket API) without a code
+  change; the SDK's own WebSocket helpers are wrapped as well, so a socket
+  opened through them is refused even if the walk missed its manager.
+
+:func:`install` must run before other code takes a reference to an SDK
+method (``f = Class.method``): a reference taken earlier points at the
+unwrapped method. Every governed run calls it when it starts.
 
 A client subclass that changes the request after this wrap (its own
 ``_prepare_options`` hook, a ``default_query``) is operator code and out of
 scope: the decision is made on the request as the SDK's own client builds it.
+So are the NextGen base SDK's before-request hooks, which run after this wrap
+and can only be registered through its private ``_hooks``.
 
 The same wrap names the run on each request for the Watchlight connector.
 While this process has a run on the connector, a request that
@@ -81,6 +96,8 @@ import functools
 import importlib.util
 import inspect
 import logging
+import pathlib
+import pkgutil
 import re
 import threading
 from contextvars import ContextVar
@@ -105,6 +122,7 @@ from .hosted_tools import (
 __all__ = [
     "ENDPOINTS",
     "UNMARKED_TOOL_BINDING",
+    "NEXTGEN_METHOD_OVERRIDE_HEADERS",
     "NEXTGEN_READ_METHODS",
     "OPENAI_SOCKET_MODULES",
     "PROVIDER_API_REFUSED_METADATA",
@@ -923,6 +941,11 @@ def _google_wrap(original: Callable[..., Any]) -> Callable[..., Any]:
     return wrapped
 
 
+#: Set on a wrapper whose ``__wrapped__`` is removed: the ``id`` of the
+#: function it wraps, so an alias of that function is still recognised.
+_BASE_ID = "__watchlight_base_id__"
+
+
 def _socket_refusal(
     api: str, provider: str, family: str, original: Callable[..., Any]
 ) -> Callable[..., Any]:
@@ -935,6 +958,29 @@ def _socket_refusal(
         if marker is None and not live():
             return None
         return marker if marker is not None and not marker.closed else _NO_RUN
+
+    if inspect.isclass(original):
+        # A connect class (the OpenAI SDK's WebSocket helper): a subclass
+        # that refuses when it is built, before it can connect. A class
+        # that subclasses the helper later inherits the check.
+        def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+            marker = refused()
+            if marker is not None:
+                if marker is not _NO_RUN:
+                    _count_denied(marker)
+                    _record_refusal_blocking(marker, provider, family, None)
+                _refuse_api(api)
+            original.__init__(self, *args, **kwargs)
+
+        gated = type(
+            original.__name__,
+            (original,),
+            {"__init__": __init__, "__module__": original.__module__,
+             "__qualname__": original.__qualname__, "__doc__": original.__doc__},
+        )
+        setattr(gated, _MARK, True)
+        setattr(gated, _BASE_ID, id(original))
+        return gated
 
     if inspect.iscoroutinefunction(original):
 
@@ -963,6 +1009,12 @@ def _socket_refusal(
 
         wrapped = wrapped_sync
     setattr(wrapped, _MARK, True)
+    # The original stays reachable only through this wrapper.
+    setattr(wrapped, _BASE_ID, id(original))
+    try:
+        del wrapped.__wrapped__
+    except AttributeError:
+        pass
     return wrapped
 
 
@@ -989,12 +1041,22 @@ def _nextgen_family(request: Any) -> str:
     return match.group(1) if match else _NEXTGEN_UNKNOWN
 
 
+#: Headers by which a server may take a request's method from the request
+#: (compared without case). A request that carries one is a write.
+NEXTGEN_METHOD_OVERRIDE_HEADERS: Tuple[str, ...] = ("x-http-method-override", "x-http-method")
+
+
 def _nextgen_method(request: Any) -> str:
     try:
         method = str(request.method).upper()
+        names = {str(k).lower() for k in request.headers.keys()}
     except Exception:  # noqa: BLE001 - unreadable: treated as a write
         return "UNKNOWN"
-    return method if re.fullmatch(r"[A-Z]{1,16}", method) else "UNKNOWN"
+    if not re.fullmatch(r"[A-Z]{1,16}", method):
+        return "UNKNOWN"
+    if method in NEXTGEN_READ_METHODS and names & set(NEXTGEN_METHOD_OVERRIDE_HEADERS):
+        return f"{method}+OVERRIDE"
+    return method
 
 
 def provider_api_refusal_observation(
@@ -1185,13 +1247,16 @@ def _sdk_modules(sdk: str) -> Tuple[Any, Any]:
     return base, types_module
 
 
-#: The OpenAI socket APIs, whose tools are set over the socket: the module
-#: of each, the name it is refused under and the API family it is recorded
-#: under. Every ``*ConnectionManager`` class of a module is refused
-#: (``__enter__`` / ``__aenter__``) before its socket opens.
+#: The reviewed OpenAI socket APIs, whose tools are set over the socket: the
+#: module of each, the name it is refused under and the API family it is
+#: recorded under. This table only names them: every socket connection
+#: manager the installed SDK has is found when the gate is installed
+#: (:func:`_openai_socket_targets`), and one in a module not listed here is
+#: refused as :data:`OPENAI_UNREVIEWED_SOCKET_API`.
 OPENAI_SOCKET_MODULES: Tuple[Tuple[str, str, str], ...] = (
     ("openai.resources.realtime.realtime", "OpenAI Realtime", "realtime"),
     ("openai.resources.beta.realtime.realtime", "OpenAI Realtime", "realtime"),
+    ("openai.resources.realtime.translations.translations", "OpenAI Realtime translations", "realtime_translations"),
     ("openai.resources.responses.responses", "OpenAI Responses WebSocket", "responses_websocket"),
     ("openai.resources.beta.responses.responses", "OpenAI Responses WebSocket", "responses_websocket"),
     ("openai.resources.live.live", "OpenAI Live", "live"),
@@ -1199,38 +1264,178 @@ OPENAI_SOCKET_MODULES: Tuple[Tuple[str, str, str], ...] = (
     ("openai.resources.live.forks", "OpenAI Live forks", "live_forks"),
 )
 
+#: The name and the lineage family of an OpenAI socket API that is not in
+#: :data:`OPENAI_SOCKET_MODULES`: refused all the same.
+OPENAI_UNREVIEWED_SOCKET_API = "OpenAI socket API (unreviewed)"
+OPENAI_UNREVIEWED_SOCKET_FAMILY = "socket_unreviewed"
+
+#: The OpenAI SDK's own WebSocket helpers, which its socket APIs open their
+#: sockets through (looked up when they connect). Wrapped as well, so a
+#: socket API the discovery did not find is refused when it connects.
+OPENAI_SOCKET_HELPERS: Tuple[Tuple[str, str], ...] = (
+    ("openai.lib._websocket", "_WebSocketConnect"),
+    ("openai.lib._websocket", "_connect_sync"),
+)
+
+#: The OpenAI socket targets found by a discovery that completed; ``None``
+#: until one has. A discovery that could not import every module runs again
+#: at the next :func:`install`, which every run calls.
+_openai_socket_cache: Optional[
+    List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]]
+] = None
+
+
+def _opens_sockets(module: Any) -> bool:
+    """Does this module's source use a WebSocket client? Unreadable: yes."""
+    try:
+        text = pathlib.Path(module.__file__).read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001 - unreadable: treated as a socket module
+        return True
+    return "websocket" in text.lower()
+
+
+def _discovery_failed(name: str) -> None:
+    logger.error("[PROVIDER-SDK-GATE] could not read %s for its socket APIs", name)
+
+
+def _openai_resource_modules() -> Tuple[List[Any], bool]:
+    """Every module of the installed ``openai.resources`` package and of
+    :data:`OPENAI_SOCKET_MODULES`, imported; and whether every one could be
+    walked and imported."""
+    failures: List[str] = []
+    names: List[str] = []
+    try:
+        resources = importlib.import_module("openai.resources")
+        for info in pkgutil.walk_packages(
+            resources.__path__, resources.__name__ + ".", onerror=failures.append
+        ):
+            names.append(info.name)
+    except Exception:  # noqa: BLE001 - the walk is incomplete: recorded below
+        failures.append("openai.resources")
+    reviewed = [name for name, _api, _family in OPENAI_SOCKET_MODULES]
+    names.extend(n for n in reviewed if n not in names and _sdk_installed(n))
+    modules = []
+    for name in names:
+        try:
+            # nosemgrep: community.python.lang.security.audit.non-literal-import the names come only from the installed openai.resources package and the fixed OPENAI_SOCKET_MODULES table, never from input
+            modules.append(importlib.import_module(name))
+        except Exception:  # noqa: BLE001 - recorded: the discovery is incomplete
+            failures.append(name)
+    for name in failures:
+        _discovery_failed(name)
+    return modules, not failures
+
 
 def _openai_socket_targets() -> List[
     Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]
 ]:
-    """Every socket connection manager of the OpenAI socket modules this SDK
-    release has."""
+    """Every socket connection manager of the installed OpenAI SDK, found by
+    walking ``openai.resources``: each class with its own ``__enter__`` /
+    ``__aenter__`` that is named ``*ConnectionManager`` or is defined in a
+    module that uses a WebSocket client; and the SDK's own WebSocket
+    helpers (:data:`OPENAI_SOCKET_HELPERS`). A discovery that cannot import
+    a module is logged and runs again at the next :func:`install`; the
+    helpers refuse every socket the SDK opens through them meanwhile."""
+    global _openai_socket_cache
+    if _openai_socket_cache is not None:
+        return list(_openai_socket_cache)
+    reviewed = {name: (api, family) for name, api, family in OPENAI_SOCKET_MODULES}
+    modules, complete = _openai_resource_modules()
     out: List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]] = []
-    for name, api, family in OPENAI_SOCKET_MODULES:
+    for module in modules:
+        name = module.__name__
+        api, family = reviewed.get(
+            name, (OPENAI_UNREVIEWED_SOCKET_API, OPENAI_UNREVIEWED_SOCKET_FAMILY)
+        )
+        sockets: Optional[bool] = None
+        for attr, cls in sorted(vars(module).items()):
+            if not (inspect.isclass(cls) and cls.__module__ == name):
+                continue
+            methods = [m for m in ("__enter__", "__aenter__") if m in vars(cls)]
+            if not methods:
+                continue
+            if not attr.endswith("ConnectionManager"):
+                if sockets is None:
+                    sockets = _opens_sockets(module)
+                if not sockets:
+                    continue
+            for method in methods:
+                out.append(
+                    (cls, method, functools.partial(_socket_refusal, api, "openai", family))
+                )
+    for name, attr in OPENAI_SOCKET_HELPERS:
         if not _sdk_installed(name):
             continue
-        # nosemgrep: community.python.lang.security.audit.non-literal-import the name comes only from the fixed OPENAI_SOCKET_MODULES table, never from input
-        module = importlib.import_module(name)
-        for attr, cls in sorted(vars(module).items()):
-            if not (
-                inspect.isclass(cls)
-                and cls.__module__ == name
-                and attr.endswith("ConnectionManager")
-            ):
-                continue
-            for method in ("__enter__", "__aenter__"):
-                if method in vars(cls):
-                    out.append(
-                        (cls, method, functools.partial(_socket_refusal, api, "openai", family))
-                    )
+        try:
+            # nosemgrep: community.python.lang.security.audit.non-literal-import the name comes only from the fixed OPENAI_SOCKET_HELPERS table, never from input
+            helper = importlib.import_module(name)
+        except Exception:  # noqa: BLE001 - recorded: the discovery is incomplete
+            complete = False
+            _discovery_failed(name)
+            continue
+        if attr in vars(helper):
+            out.append(
+                (
+                    helper,
+                    attr,
+                    functools.partial(
+                        _socket_refusal,
+                        OPENAI_UNREVIEWED_SOCKET_API,
+                        "openai",
+                        OPENAI_UNREVIEWED_SOCKET_FAMILY,
+                    ),
+                )
+            )
+    if complete:
+        _openai_socket_cache = list(out)
+    else:
+        logger.error(
+            "[PROVIDER-SDK-GATE] the OpenAI socket APIs could not all be read; every socket the "
+            "SDK opens through its WebSocket helpers is refused in a governed context, and the "
+            "discovery runs again when the next run starts"
+        )
     return out
+
+
+def _unwrapped(value: Any) -> Any:
+    try:
+        return inspect.unwrap(value)
+    except ValueError:  # a __wrapped__ cycle: compare the value itself
+        return value
+
+
+def _base_id(value: Any) -> int:
+    """The ``id`` of the function ``value`` wraps (itself when it wraps
+    none)."""
+    base = getattr(value, _BASE_ID, None)
+    return base if isinstance(base, int) else id(_unwrapped(value))
 
 
 def _targets(
     sdk: str,
 ) -> List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]]:
     """``(class, attribute, make_wrapper)`` for every method wrapped in an
-    installed SDK."""
+    installed SDK: each method of :func:`_primary_targets`, and every other
+    name its class binds to the same function (``enter = __aenter__`` in
+    the OpenAI socket managers), so no alias reaches the original."""
+    out = []
+    for cls, name, make in _primary_targets(sdk):
+        out.append((cls, name, make))
+        current = vars(cls).get(name)
+        if current is None:
+            continue
+        base = _base_id(current)
+        for alias, value in list(vars(cls).items()):
+            if alias != name and callable(value) and _base_id(value) == base:
+                out.append((cls, alias, make))
+    return out
+
+
+def _primary_targets(
+    sdk: str,
+) -> List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]]:
+    """``(class, attribute, make_wrapper)`` for every method wrapped in an
+    installed SDK, by its own name."""
     if sdk in ("anthropic", "openai"):
         base = _sdk_modules(sdk)[0]
         out: List[
@@ -1270,13 +1475,21 @@ def _sdk_installed(module: str) -> bool:
 
 def install() -> None:
     """Wrap every installed supported SDK once; installing again does
-    nothing. An SDK that is not installed is skipped."""
+    nothing (but run again an OpenAI socket discovery that could not
+    complete). An SDK that is not installed is skipped.
+
+    It must run before other code captures an SDK method (``f =
+    Class.method``, or a subclass that copies one): a reference taken
+    earlier points at the unwrapped method. Every governed run calls it
+    when it starts."""
     global _SENTINELS
     with _lock:
         for sdk, module in _SDKS.items():
-            if _installed.get(sdk) or not _sdk_installed(module):
+            if not _sdk_installed(module):
                 continue
-            if sdk in ("anthropic", "openai"):
+            if _installed.get(sdk) and not (sdk == "openai" and _openai_socket_cache is None):
+                continue
+            if sdk in ("anthropic", "openai") and not _installed.get(sdk):
                 types_module = _sdk_modules(sdk)[1]
                 _SENTINELS = _SENTINELS + tuple(
                     getattr(types_module, n)
