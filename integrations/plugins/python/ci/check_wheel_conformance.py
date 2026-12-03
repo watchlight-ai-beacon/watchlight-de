@@ -33,7 +33,12 @@ the locks (ci/plugins.txt, ci/engine.txt):
     `pip check` reports) is reported and not run; every plugin must still
     run at least one lane that passes;
   * a plugin in KNOWN_FAILURES must fail with exactly its known FAIL line
-    and nothing else; if it passes, the entry must be removed.
+    and nothing else; if it passes, the entry must be removed;
+  * a package in TRANSLATOR_ONLY exports no plugin class by design, so the
+    plugin conformance runner does not apply to it. Its lane instead
+    translates a fixed set of captures with the installed wheel and checks
+    every event with the test package's event-level assertions
+    (assert_payload_matches_schema, assert_canonical_event).
 
 Every finding is printed. Exit code 0 = every lane as expected, 1 = findings,
 2 = the check could not run (no wheel, a download failed, bad usage).
@@ -66,6 +71,46 @@ HERE = Path(__file__).resolve().parent
 #: Published packages that are not plugins: the SDK and the test package
 #: that ships the conformance runner.
 NOT_PLUGINS = ("watchlight-core", "watchlight-agent-sdk-testing")
+#: Published packages that are pure translators by design: they map a
+#: framework's captures to canonical events, enforce nothing, and export no
+#: GovernanceTelemetry plugin class, so the plugin conformance runner does
+#: not apply. package -> why. Each is checked at the event level instead
+#: (TRANSLATOR_CHECKS). Not a pending failure: see KNOWN_FAILURES for those.
+TRANSLATOR_ONLY: dict[str, str] = {
+    "watchlight-msaf": "pure translator; exports no GovernanceTelemetry plugin by design",
+}
+#: The event-level check each TRANSLATOR_ONLY package runs from its wheel:
+#: a script for the venv's interpreter that prints one OK line and exits 0
+#: when every event conforms.
+TRANSLATOR_CHECKS: dict[str, str] = {
+    "watchlight-msaf": """\
+from watchlight_core_testing import assert_canonical_event, assert_payload_matches_schema
+from watchlight_msaf import translate_msaf_events
+
+captures = [
+    {"hook": "workflow_run_start", "intent_objective": "Summarise Q3", "intent_category": "research", "depth": 0},
+    {"hook": "agent_step_start", "messages": [{"role": "user", "content": "drill in"}], "depth": 1},
+    {"hook": "tool_invocation_start", "tool_name": "fetch_news", "tool_args": {"q": "x"}},
+    {"hook": "tool_invocation_complete", "tool_name": "fetch_news", "decision": "Allow", "duration_ms": 5,
+     "tool_args": {"q": "x"}},
+    {"hook": "chat_completion_request", "model": "gpt-4o"},
+    {"hook": "chat_completion_complete", "model": "gpt-4o", "response_status": 200, "duration_ms": 9},
+    {"hook": "agent_step_complete", "duration_ms": 20, "actions_taken": 1, "tools_used": ["fetch_news"]},
+    {"hook": "workflow_run_error", "error": "x", "error_type": "TimeoutError", "duration_ms": 30},
+    {"hook": "workflow_run_complete", "duration_ms": 40, "actions_taken": 2, "outcome": "done"},
+]
+events = translate_msaf_events(captures=captures, execution_id="exec-conformance", agent_id="agent-conformance",
+                               parent_execution_id="exec-parent", root_execution_id="exec-root")
+assert [e["event_type"] for e in events] == [
+    "execution_started", "execution_started", "plan_observed", "tool_call_observed", "api_request_observed",
+    "execution_completed", "execution_failed", "execution_completed",
+], [e["event_type"] for e in events]
+for event in events:
+    assert_payload_matches_schema(event)
+    assert_canonical_event(event, expected_source="msaf.callback", expected_uri_prefix="msaf://")
+print(f"OK translator events: {len(events)} conform")
+""",
+}
 TESTING = "watchlight-agent-sdk-testing"
 PLUGINS = tuple(p for p in cd.PUBLISHED_PLUGINS if p not in NOT_PLUGINS)
 #: Plugins whose hosted-tool hook sends the probe through a provider SDK.
@@ -109,10 +154,6 @@ KNOWN_FAILURES: dict[str, tuple[str, str]] = {
         "agent's identity, trust state and policies.",
         "the plugin needs its governed identity at construction, which the conformance runner does not pass",
     ),
-    "watchlight-msaf": (
-        "FAIL: watchlight_msaf does not export a *Plugin class subclassing GovernanceTelemetry",
-        "the package exports no plugin class the conformance runner can build",
-    ),
 }
 #: The locks the third-party wheels come from.
 LOCKS = (HERE / "plugins.txt", HERE / "engine.txt")
@@ -135,6 +176,14 @@ class Lane:
     name: str
     keep: str | None = None
     as_installed: bool = False
+
+
+def judge_translator(output: str, returncode: int) -> str | None:
+    """The finding for a TRANSLATOR_ONLY package's event-level check, or
+    ``None`` when it passed (exit 0 and its OK line)."""
+    if returncode == 0 and re.search(r"^OK translator events: [1-9][0-9]* conform$", output, re.M):
+        return None
+    return "event-level conformance failed:\n" + _tail(output)
 
 
 def lanes(plugin: str) -> list[Lane]:
@@ -279,6 +328,17 @@ def check_plugin(plugin: str, dist_dir: Path, wheelhouse: Path, python: str, wor
             sdk_expected = lane.keep is not None
         run_dir = work / f"{plugin}-{i}-run"
         run_dir.mkdir()
+        if plugin in TRANSLATOR_ONLY:
+            # Run from an empty directory, isolated (-I), so nothing of this
+            # checkout is importable.
+            out = _run([venv.py, "-I", "-c", TRANSLATOR_CHECKS[plugin]], cwd=run_dir)
+            finding = judge_translator(out.stdout + out.stderr, out.returncode)
+            if finding is not None:
+                findings.append(f"{dist} ({lane.name}): {finding}")
+                continue
+            print(f"{dist} ({lane.name}): translator only ({TRANSLATOR_ONLY[plugin]}); its events conform")
+            passed += 1
+            continue
         # Run from an empty directory, so nothing of this checkout is importable.
         out = _run([str(venv.bin / "watchlight-conformance"), module], cwd=run_dir)
         known = KNOWN_FAILURES.get(plugin)
@@ -328,6 +388,12 @@ def main(argv: list[str]) -> int:
     if covered:
         print(f"check_wheel_conformance: a known failure may not cover the no-SDK invariant: {', '.join(covered)}",
               file=sys.stderr)
+        return 2
+    misfiled = sorted((set(TRANSLATOR_ONLY) & (set(KNOWN_FAILURES) | set(SDK_PROBE_PLUGINS)))
+                      | (set(TRANSLATOR_ONLY) ^ set(TRANSLATOR_CHECKS)))
+    if misfiled:
+        print("check_wheel_conformance: a translator-only package needs an event-level check and may not be "
+              f"a known failure or an SDK probe plugin: {', '.join(misfiled)}", file=sys.stderr)
         return 2
     findings: list[str] = []
     try:
