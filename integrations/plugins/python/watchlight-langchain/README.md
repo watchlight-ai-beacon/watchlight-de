@@ -101,15 +101,16 @@ research = plugin.subagent(
 agent = create_governed_agent("anthropic:claude-sonnet-5-5", [send_email], subagents=[research], agent_slug="research-agent", plugin=plugin)
 ```
 
-**A quarantine, terminate, revoke or sever decision in a sub-agent ends the whole tree, the parent included.** The sub-agent's run closes, the decision's exception (`AgentQuarantinedError`, `ExecutionTerminatedError`, `AgentRevokedError` or `SubtreeSeveredError`) is raised from the parent's `ainvoke` instead of being returned to the parent model, the parent's run closes, and any sub-agent still running beside it is stopped. The record names the sub-agent the decision came from. A tree that one of these decisions reached is no longer trusted, so the parent does not go on with the sub-agent's output or try another route to the same goal.
+**A quarantine, terminate, revoke or sever decision in a sub-agent ends the whole tree, the parent included,** even when a middleware inside the sub-agent catches the error. The sub-agent's run closes, the decision's exception (`AgentQuarantinedError`, `ExecutionTerminatedError`, `AgentRevokedError` or `SubtreeSeveredError`) is raised from the parent's `ainvoke` instead of being returned to the parent model, the parent's run closes, and any sub-agent still running beside it is stopped. The record names the sub-agent the decision came from. A tree that one of these decisions reached is no longer trusted, so the parent does not go on with the sub-agent's output or try another route to the same goal.
 
 How a sub-agent is governed:
 
 - **Built governed.** `plugin.subagent` accepts only a graph from `create_governed_subagent` built for the same plugin. A plain `create_agent` graph, a `create_governed_agent` agent, a runnable or a factory is refused with `GovernanceUnavailable`, and so is a sub-agent with a `checkpointer`, `interrupt_before`, `interrupt_after` or a `HumanInTheLoopMiddleware`. Invoked directly, a sub-agent graph is refused before its first model call: it runs only from its tool.
 - **Each call is a spawn the server decides.** The sub-agent runs as `agent_slug` with `scope`, which the server accepts only when it is within the parent's own; it is never widened or shortened. A refused spawn never runs the sub-agent: no model call, no tool call. There is no separate `Action::"execute"` decision on the sub-agent tool. The sub-agent then calls only the tools its scope names, each decided as the sub-agent.
-- **`scope` is required.** `RequestedScope()` grants nothing. `allowed_tools` may name only tools the sub-agent has. A sub-agent that holds a sub-agent tool of its own must name that tool in `allowed_tools` and give it a scope within its own, with a smaller `max_depth`. A named `time_budget_seconds` above what the parent or the tenant allows is refused, never shortened, and the granted budget is also enforced in your process: a sub-agent still running at its end is stopped.
-- **Isolated.** The tool takes one string, `request` (at most 32 KiB), which is the sub-agent's only message. The sub-agent starts from empty state and sees nothing of the parent's conversation. The tool returns the text of the sub-agent's last answer, or `Watchlight: the sub-agent finished without a text answer.`; the sub-agent's state never reaches the parent's.
-- **Intent from configuration.** The sub-agent's objective is the tool's `description`, never the request text. Its intent category is `child_intent=`, else the plugin's `child_intent_category=`, else the parent's.
+- **`scope` is required.** `RequestedScope()` grants nothing. `allowed_tools` may name only tools the sub-agent has. A sub-agent that holds a sub-agent tool of its own must name that tool in `allowed_tools` and give it a scope within its own, with a smaller `max_depth`. A named `time_budget_seconds` above what the parent or the tenant allows is refused, never shortened.
+- **Always timed.** Every sub-agent runs under a timer in your process, set to the nearer of its granted budget and its granted deadline. When the grant names neither, the timer is the plugin's `subagent_timeout_seconds` (600 by default). That setting is a ceiling in your process only, never sent as a named budget. A sub-agent still running when its timer ends is stopped. A grant whose deadline has already passed, or whose budget or deadline cannot be read, refuses the spawn before the sub-agent runs.
+- **Isolated.** The tool takes one string, `request` (at most 32 KiB), which is the sub-agent's only message. The sub-agent starts from empty state and sees nothing of the parent's conversation. It runs as a graph of its own: it gets the parent's callbacks, so your tracing shows it under the parent, and nothing else of the parent's config (no `configurable` keys, thread, checkpoint, store, tags or metadata). The tool returns the text of the sub-agent's last answer, or `Watchlight: the sub-agent finished without a text answer.`; the sub-agent's state never reaches the parent's.
+- **Intent from configuration.** The sub-agent's objective is the tool's `description`, never the request text. Its intent category is `child_intent=`, else the one category the scope's `allowed_intents` pins, else the plugin's `child_intent_category=`, else the parent's. A `child_intent=` that differs from the pinned category is refused when the tool is built.
 - **Fixed messages.** The parent model gets one of these, with `<name>` the tool name, and never a reason from the server or the sub-agent:
 
   | Case | Message |
@@ -118,6 +119,8 @@ How a sub-agent is governed:
   | The spawn needs approval | `Watchlight: starting this sub-agent needs human approval, which this agent does not support yet. The sub-agent did not run. Do not retry it.` |
   | The sub-agent stopped for human input | `Watchlight: the sub-agent '<name>' asked for human input, which a sub-agent does not support yet. It was stopped. Do not retry it.` |
   | The sub-agent failed or ran out of time | `Watchlight: the sub-agent '<name>' did not complete. Its result is not available.` |
+
+  At a spawn, the server cannot yet signal that an approval is needed in a way this plugin can read for certain, so a spawn that needs approval may be recorded as a Deny with the first message. Either way the sub-agent does not run.
 
   A sub-agent that stops for human input (an `interrupt`) is closed as failed, and the parent goes on. A handoff, a drain or a cancel in a sub-agent closes it and reaches the parent as it would from a tool.
 - Parallel tool calls each spawn their own sub-agent. Two tools with one name in one agent are refused when the agent is built.
@@ -165,7 +168,8 @@ A provider can run a tool on its own servers inside a model call (web search, co
 | `allowed_model_classes` | Chat model classes a governed run may use beyond the supported ones: `["package.module:ClassName"]`. A malformed entry raises `ValueError` when the plugin is built. |
 | `intent_enforcement_mode` | `brownfield` (the default) or `greenfield`. |
 | `application_id` | The AI application the runs belong to (Enterprise). |
-| `child_intent_category` | The intent category of a sub-agent whose `plugin.subagent` names none. |
+| `child_intent_category` | The intent category of a sub-agent whose `plugin.subagent` names none and whose scope pins none. |
+| `subagent_timeout_seconds` | The timer of a sub-agent whose grant names no budget and no deadline. Default 600; below 1 raises `ValueError`. Never sent to the server. |
 
 `plugin.subagent(agent, ...)` takes `name` (the tool name), `description` (what the model reads and the sub-agent's objective), `agent_slug` (the registered agent it runs as), `scope` (required) and `child_intent` (its intent category).
 
