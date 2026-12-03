@@ -92,6 +92,7 @@ def test_tool_call_text_and_argument_keys_are_cleaned():
     payload = event["payload"]
     assert payload["tool"]["identifier"] == "calc"
     assert payload["tool"]["endpoint"] == "msaf://tool/calc"
+    assert event["metadata"]["tool_name_cleaned"] is True
     assert payload["action"]["action"] == "ab"
     assert payload["decision"] == "ab"
     assert "ab(int)" in payload["input_summary"]
@@ -104,9 +105,12 @@ def test_a_surrogate_argument_key_keeps_the_plan():
     assert "ab(int)" in event["payload"]["rationale"]
 
 
-def test_a_tool_name_with_a_surrogate_is_planned_under_its_clean_name():
-    event = _one({"hook": "tool_invocation_start", "tool_name": "calc\ud800"})
-    assert event["payload"]["intended_tools"] == ["calc"]
+def test_a_tool_name_with_a_surrogate_withholds_the_plan_and_flags_the_call():
+    capture = {"hook": "tool_invocation_start", "tool_name": "calc\ud800"}
+    assert translate_msaf_event(capture=capture, execution_id="exec", agent_id="agent-1") is None
+    call = _one({"hook": "tool_invocation_complete", "tool_name": "calc\ud800"})
+    assert call["payload"]["tool"]["identifier"] == "calc"
+    assert call["metadata"]["tool_name_cleaned"] is True
 
 
 @pytest.mark.parametrize("c1", ["\x80", "\x85", "\x9b", "\x9f"])
@@ -129,16 +133,21 @@ def test_format_characters_are_removed_from_tool_and_model_names(cf: str):
     assert clean_text(f"calc{cf}x", name=True) == "calcx"
     call = _one({"hook": "tool_invocation_complete", "tool_name": f"calc{cf}"})
     assert call["payload"]["tool"]["identifier"] == "calc"
-    plan = _one({"hook": "tool_invocation_start", "tool_name": f"{cf}calc"})
-    assert plan["payload"]["intended_tools"] == ["calc"]
+    assert call["metadata"]["tool_name_cleaned"] is True
+    plan = translate_msaf_event(
+        capture={"hook": "tool_invocation_start", "tool_name": f"{cf}calc"}, execution_id="exec", agent_id="a"
+    )
+    assert plan is None
     model = _one({"hook": "chat_completion_complete", "model": f"gpt-4o{cf}"})
     assert model["payload"]["resource"]["identifier"] == "gpt-4o"
+    assert model["metadata"]["model_name_cleaned"] is True
 
 
 def test_a_spoofed_tool_name_displays_as_what_it_is():
     # "calc" followed by a right-to-left override and "exe.txt".
     call = _one({"hook": "tool_invocation_complete", "tool_name": "calc\u202etxt.exe"})
     assert call["payload"]["tool"]["identifier"] == "calctxt.exe"
+    assert call["metadata"]["tool_name_cleaned"] is True
 
 
 @pytest.mark.parametrize("cf", ["\u200d", "\u202e", "\ufeff"])
@@ -151,6 +160,7 @@ def test_format_characters_are_kept_in_free_text(cf: str):
 def test_model_is_cleaned():
     event = _one({"hook": "chat_completion_complete", "model": f"gpt-4o{BAD}"})
     assert event["payload"]["resource"]["identifier"] == "gpt-4o"
+    assert event["metadata"]["model_name_cleaned"] is True
 
 
 @pytest.mark.parametrize("value", [TEXT, "Value\ud800Error", "Value\x00Error"])

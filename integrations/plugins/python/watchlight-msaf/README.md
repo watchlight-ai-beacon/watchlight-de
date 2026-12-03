@@ -49,13 +49,13 @@ For a batch of captures, use `translate_msaf_events(captures=[...])`. Order is p
 | `workflow_run_start`, `agent_step_start` | `execution_started` |
 | `workflow_run_complete`, `agent_step_complete` | `execution_completed` |
 | `workflow_run_error` | `execution_failed` |
-| `tool_invocation_start` | `plan_observed` (one tool per event, under the same tool name as its `tool_call_observed`; dropped when that name is outside the tool-name pattern) |
-| `tool_invocation_complete` | `tool_call_observed`, always: a tool name that is missing, not a string or empty once cleaned is recorded as `unknown` (on its plan too) |
+| `tool_invocation_start` | `plan_observed` (one tool per event, under the same tool name as its `tool_call_observed`; withheld when that name was cleaned or is outside the tool-name pattern) |
+| `tool_invocation_complete` | `tool_call_observed`, always: a tool name that is missing, not a string or empty once cleaned is recorded as `unknown` (on its plan too); a cleaned name is flagged |
 | `chat_completion_request` | nothing: each model call is recorded once, on completion |
 | `chat_completion_complete` | `api_request_observed`, with an empty `method` and `path` (the hook sees no HTTP request) |
 
+A tool or model name from which invisible, control or format characters were removed (anything beyond outer ASCII whitespace; a tool name cut at 128 characters counts too) is recorded cleaned and flagged in the event's `metadata`: `"tool_name_cleaned": true` on `tool_call_observed`, `"model_name_cleaned": true` on `api_request_observed`. Such a tool gets no `plan_observed`, so downstream reports a plan/act mismatch for its call instead of matching a lookalike such as `read\u200bfile` to the real `readfile`. A tool whose name is outside the tool-name pattern (letters, digits, `_`, `.` and `-`, at most 128 characters) also gets no `plan_observed`, with the same result. A missing or non-string name is `unknown` and is not flagged.
 
-A tool whose name is outside the tool-name pattern (letters, digits, `_`, `.` and `-`, at most 128 characters) gets no `plan_observed`, so downstream may report a plan/act mismatch for its call.
 Every event is one the server accepts and encodes as UTF-8 JSON. When a value is missing or unusable, the translator fills in exactly these defaults: 0 for a counter, `depth` 0 (or 1 under a `parent_execution_id`), `invoke` for the action verb, and `unknown` for a tool or model name. Otherwise it normalizes values, as follows:
 
 - Every free-text value loses surrogates, NUL and other C0 and C1 control characters, then is cut to its bound: 256 bytes for the objective, 128 characters for a tool name, 120 for outcome, intent category, decision, action verb and model name. Tool and model names also lose Unicode format characters (bidirectional overrides, zero-width characters, the byte order mark), so a name cannot display as another.

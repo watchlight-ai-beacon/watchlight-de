@@ -74,3 +74,10 @@ def test_readme_says_a_model_call_is_recorded_once():
     readme = (_ROOT / "README.md").read_text()
     assert "| `chat_completion_request` | nothing" in readme
 
+
+
+def test_readme_says_a_cleaned_name_is_flagged_and_its_plan_withheld():
+    readme = (_ROOT / "README.md").read_text()
+    assert '"tool_name_cleaned": true' in readme
+    assert '"model_name_cleaned": true' in readme
+    assert "gets no `plan_observed`, so downstream reports a plan/act mismatch" in readme

@@ -66,9 +66,9 @@ the capture holds:
 - A capture that is not a mapping, or has no mapped hook, is skipped
   (logged at ``debug``); the translator does not raise for it.
   ``plan_observed`` is also skipped when its tool name, derived as for
-  the tool call (cleaned, or ``unknown``), does not match the
-  tool-name pattern; downstream may then report a plan/act mismatch
-  for that tool's call.
+  the tool call (cleaned, or ``unknown``), was changed by cleaning or
+  does not match the tool-name pattern; downstream then reports a
+  plan/act mismatch for that tool's call.
 - ``execution_started``, ``execution_completed`` and
   ``tool_call_observed`` are never dropped over a bad field: a lineage
   record of a run or a tool call matters more.
@@ -103,6 +103,12 @@ are normalized:
 - ``intent_provenance``: ``declared`` and ``plugin_derived`` are kept;
   ``absent`` drops the objective (the caller says there is none); any
   other value, or none, becomes ``plugin_derived``.
+- A tool or model name that cleaning changed (beyond outer ASCII
+  whitespace) is recorded cleaned and flagged in the event's metadata
+  (``tool_name_cleaned`` or ``model_name_cleaned``: ``true``), and its
+  tool gets no ``plan_observed``, so downstream reports a plan/act
+  mismatch for the call instead of matching a lookalike to the real
+  tool.
 - A tool name that is missing, not a string or empty once cleaned is
   ``unknown``, on the tool call and on its plan alike; a model name that is not a
   plain model name (a URL, credentials, a query string) is ``unknown``.
@@ -145,7 +151,7 @@ import math
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from watchlight_core import (
     PLAN_INTENDED_TOOLS_MAX,
@@ -202,6 +208,9 @@ _NO_HTTP_REQUEST: Dict[str, str] = {"method": "", "path": ""}
 _MAX_INPUT_SUMMARY_LEN = 120
 _MAX_ERROR_MESSAGE_LEN = 512
 _MAX_TOOL_NAME_LEN = 128
+#: Outer whitespace a tool or model name may carry without being
+#: flagged as cleaned: ASCII whitespace only.
+_ASCII_WHITESPACE = " \t\n\r\x0b\x0c"
 
 # The ranges of the server's integer fields: ``depth``,
 # ``actions_taken`` and ``actions_denied`` are u32, ``duration_ms`` is
@@ -680,13 +689,20 @@ def _on_tool_start(
 
     MAF's tool middleware fires once per tool invocation, so this
     emits a single-tool plan event, under the same tool name the
-    tool call is recorded under (:func:`_tool_call_name`). A name that
-    still does not match the tool-name pattern (e.g. names with shell
-    metacharacters) drops the event, the same as the other plugins.
+    tool call is recorded under (:func:`_tool_call_name`). No plan is
+    emitted for a name that cleaning changed (beyond outer ASCII
+    whitespace), or that does not match the tool-name pattern (e.g.
+    names with shell metacharacters): its tool call then has no planned
+    tool, and downstream reports a plan/act mismatch for it.
     """
     # The same name the tool call is recorded under, so the planned tool
-    # and the call always match downstream.
-    tool_name = _tool_call_name(capture.get("tool_name"))
+    # and the call match downstream.
+    tool_name, cleaned = _tool_call_name(capture.get("tool_name"))
+    if cleaned:
+        # A lookalike ("read\u200bfile") must not plan as the real tool:
+        # its call is flagged and left without a plan.
+        logger.debug("msaf plan_observed withheld: the tool name was cleaned")
+        return None
     if not PLAN_TOOL_NAME_RE.fullmatch(tool_name):
         logger.debug("msaf plan_observed dropped: tool name outside the tool-name pattern")
         return None
@@ -735,9 +751,11 @@ def _on_tool_complete(
 
     Always emitted: the record that a tool ran is kept. The tool name
     is cleaned and cut to 128 characters; a missing name, one that is
-    not a string, or one that is empty once cleaned is ``unknown``.
+    not a string, or one that is empty once cleaned is ``unknown``. A
+    name that cleaning changed (beyond outer ASCII whitespace) is
+    flagged with ``metadata.tool_name_cleaned: true``.
     """
-    tool_name = _tool_call_name(capture.get("tool_name"))
+    tool_name, tool_name_cleaned = _tool_call_name(capture.get("tool_name"))
     action_verb = _bounded_str(capture.get("action_verb"), _MAX_INPUT_SUMMARY_LEN) or "invoke"
     duration_ms = _to_uint(capture.get("duration_ms"), _U64_MAX)
     decision = _bounded_str(capture.get("decision"), _MAX_INPUT_SUMMARY_LEN)
@@ -785,6 +803,7 @@ def _on_tool_complete(
             "source": _PROVENANCE_TAG,
             "tool_name": tool_name,
             "phase": "completed",
+            **({"tool_name_cleaned": True} if tool_name_cleaned else {}),
         },
     )
 
@@ -808,7 +827,8 @@ def _on_chat_complete(
     string) is recorded as ``unknown``. ``method`` and ``path`` are
     empty: the hook sees no HTTP request.
     """
-    model = _model_name(capture.get("model")) or "unknown"
+    model_name, model_name_cleaned = _model_name(capture.get("model"))
+    model = model_name or "unknown"
     duration_ms = _to_uint(capture.get("duration_ms"), _U64_MAX)
     response_status = _to_uint(capture.get("response_status"), _U16_MAX)
 
@@ -842,6 +862,7 @@ def _on_chat_complete(
             "source": _PROVENANCE_TAG,
             "model": model,
             "phase": "completed",
+            **({"model_name_cleaned": True} if model_name_cleaned else {}),
         },
     )
 
@@ -897,17 +918,26 @@ def _bounded_str(value: Any, max_chars: int) -> Optional[str]:
     return clean_text(value)[:max_chars] or None
 
 
-def _tool_call_name(value: Any) -> str:
-    """The tool name a tool call, and its plan, are recorded under:
-    cleaned (:func:`._text.clean_text` as a name), stripped and cut to
-    128 characters, or ``unknown`` when missing, not a string or empty."""
+def _tool_call_name(value: Any) -> Tuple[str, bool]:
+    """The tool name a tool call, and its plan, are recorded under, and
+    whether cleaning changed it.
+
+    Outer ASCII whitespace is stripped; then the name is cleaned
+    (:func:`._text.clean_text` as a name) and cut to 128 characters.
+    The flag is true when that changed the stripped name: an invisible,
+    control or format character was removed, or it was cut. A missing
+    name, one that is not a string, or one that is empty is ``unknown``;
+    only a string name can be flagged."""
     if not isinstance(value, str):
-        return "unknown"
-    return clean_text(value, name=True).strip()[:_MAX_TOOL_NAME_LEN] or "unknown"
+        return "unknown", False
+    stripped = value.strip(_ASCII_WHITESPACE)
+    name = clean_text(stripped, name=True).strip(_ASCII_WHITESPACE)[:_MAX_TOOL_NAME_LEN]
+    return (name or "unknown"), name != stripped
 
 
-def _model_name(value: Any) -> Optional[str]:
-    """A plain model name, else ``None``.
+def _model_name(value: Any) -> Tuple[Optional[str], bool]:
+    """A plain model name (else ``None``), and whether cleaning changed
+    it (beyond outer ASCII whitespace).
 
     Letters, digits and ``. _ : / @ -``, at most 120 characters. A
     URL (``://`` or a leading ``//``), an empty or dot path segment, or
@@ -916,19 +946,21 @@ def _model_name(value: Any) -> Optional[str]:
     ever recorded.
     """
     if not isinstance(value, str):
-        return None
-    value = clean_text(value, name=True)
+        return None, False
+    stripped = value.strip(_ASCII_WHITESPACE)
+    value = clean_text(stripped, name=True)
+    cleaned = value != stripped
     if not _MODEL_NAME_RE.fullmatch(value):
-        return None
+        return None, cleaned
     if "://" in value:
-        return None
+        return None, cleaned
     if any(seg in ("", ".", "..") for seg in value.split("/")):
-        return None
+        return None, cleaned
     if "@" in value:
         head, _, version = value.partition("@")
         if ":" in head or not _MODEL_VERSION_RE.fullmatch(version):
-            return None
-    return value
+            return None, cleaned
+    return value, cleaned
 
 
 def _error_type(value: Any) -> Optional[str]:

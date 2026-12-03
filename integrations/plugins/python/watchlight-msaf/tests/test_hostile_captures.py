@@ -223,10 +223,10 @@ def test_a_tool_name_outside_the_pattern_drops_only_the_plan(name: str):
     assert call["payload"]["tool"]["identifier"] == name
 
 
-@pytest.mark.parametrize("name", ["calc ", "calc\x00", None, "mcp_tool", "calc\u202e", {"n": 1}, 7, "x" * 500])
+@pytest.mark.parametrize("name", ["calc", " calc ", "calc ", "\tcalc\n", None, "mcp_tool", {"n": 1}, 7])
 def test_the_planned_tool_is_the_tool_call_identifier(name: Any):
     """The correlator matches each tool call to a planned tool, so the
-    plan and the call carry the same name."""
+    plan and the call carry the same name, and neither is flagged."""
     start: Dict[str, Any] = {"hook": "tool_invocation_start"}
     done: Dict[str, Any] = {"hook": "tool_invocation_complete"}
     if name is not None:
@@ -235,6 +235,63 @@ def test_the_planned_tool_is_the_tool_call_identifier(name: Any):
     assert plan is not None
     assert plan["payload"]["intended_tools"] == [call["payload"]["tool"]["identifier"]]
     assert plan["metadata"]["tool_name"] == call["metadata"]["tool_name"]
+    assert "tool_name_cleaned" not in call["metadata"]
+    assert "tool_name_cleaned" not in plan["metadata"]
+
+
+@pytest.mark.parametrize(
+    "name, recorded",
+    [
+        ("read\u200bfile", "readfile"),
+        ("\ufeffcalc", "calc"),
+        ("\u202egnp.exe", "gnp.exe"),
+        ("calc\x00", "calc"),
+        ("calc\x85", "calc"),
+        ("ca\nlc", "calc"),
+        ("\u200b", "unknown"),
+        ("x" * 500, "x" * 128),
+    ],
+)
+def test_a_cleaned_tool_name_flags_the_call_and_withholds_the_plan(name: str, recorded: str):
+    """A lookalike of a real tool must not plan as that tool: its call is
+    recorded cleaned and flagged, and it has no plan, so downstream
+    reports a plan/act mismatch."""
+    assert _one({"hook": "tool_invocation_start", "tool_name": name}) is None
+    call = _one({"hook": "tool_invocation_complete", "tool_name": name})
+    assert call["payload"]["tool"]["identifier"] == recorded
+    assert call["metadata"]["tool_name"] == recorded
+    assert call["metadata"]["tool_name_cleaned"] is True
+
+
+@pytest.mark.parametrize(
+    "model, recorded",
+    [
+        ("gpt\u200b-4o", "gpt-4o"),
+        ("\ufeffgpt-4o", "gpt-4o"),
+        ("\u202egpt-4o", "gpt-4o"),
+        ("gpt-4o\x00", "gpt-4o"),
+        ("gpt-4o\x85", "gpt-4o"),
+        ("\u200b", "unknown"),
+    ],
+)
+def test_a_cleaned_model_name_is_flagged(model: str, recorded: str):
+    event = _one({"hook": "chat_completion_complete", "model": model})
+    assert event["payload"]["resource"]["identifier"] == recorded
+    assert event["metadata"]["model"] == recorded
+    assert event["metadata"]["model_name_cleaned"] is True
+
+
+@pytest.mark.parametrize(
+    "model, recorded", [("gpt-4o", "gpt-4o"), (" gpt-4o ", "gpt-4o"), (None, "unknown"), ({"m": 1}, "unknown"),
+                        ("https://u:pw@h/x", "unknown")]
+)
+def test_an_uncleaned_model_name_is_not_flagged(model: Any, recorded: str):
+    capture: Dict[str, Any] = {"hook": "chat_completion_complete"}
+    if model is not None:
+        capture["model"] = model
+    event = _one(capture)
+    assert event["payload"]["resource"]["identifier"] == recorded
+    assert "model_name_cleaned" not in event["metadata"]
 
 
 class _HostileEq(str):
@@ -261,19 +318,19 @@ def test_a_provenance_that_is_not_a_string_never_drops_the_start(provenance: Any
 
 
 @pytest.mark.parametrize(
-    "name, recorded",
+    "name, recorded, flagged",
     [
-        ({"name": "calc"}, "unknown"),
-        (None, "unknown"),
-        (7, "unknown"),
-        ("", "unknown"),
-        ("\x00\ud800\n", "unknown"),
-        ("calc\n", "calc"),
-        ("a b", "a b"),
-        ("x" * 500, "x" * 128),
+        ({"name": "calc"}, "unknown", False),
+        (None, "unknown", False),
+        (7, "unknown", False),
+        ("", "unknown", False),
+        ("\x00\ud800\n", "unknown", True),
+        ("calc\n", "calc", False),
+        ("a b", "a b", False),
+        ("x" * 500, "x" * 128, True),
     ],
 )
-def test_a_tool_call_is_always_recorded_under_a_bounded_clean_name(name: Any, recorded: str):
+def test_a_tool_call_is_always_recorded_under_a_bounded_clean_name(name: Any, recorded: str, flagged: bool):
     capture: Dict[str, Any] = {"hook": "tool_invocation_complete"}
     if name is not None:
         capture["tool_name"] = name
@@ -281,6 +338,7 @@ def test_a_tool_call_is_always_recorded_under_a_bounded_clean_name(name: Any, re
     assert event["event_type"] == "tool_call_observed"
     assert event["payload"]["tool"]["identifier"] == recorded
     assert event["metadata"]["tool_name"] == recorded
+    assert event["metadata"].get("tool_name_cleaned", False) is flagged
 
 
 @pytest.mark.parametrize(
