@@ -15,9 +15,37 @@ of a supported SDK passes through:
   the way the SDK merges it;
 * ``google-genai``: ``BaseApiClient.request``, ``async_request``,
   ``request_streamed`` and ``async_request_streamed``, reading the REST
-  body;
+  body as the SDK sends it: the client's ``http_options`` patched with the
+  call's, and their ``extra_body`` merged in;
+* the google-genai NextGen APIs (interactions, agents, triggers,
+  environments, webhooks, credentials, voices), which send through their
+  own base SDK (``do_request`` / ``do_request_async``): a write (anything
+  but GET or HEAD, or a request that names another method in an
+  ``X-HTTP-Method-Override`` or ``X-HTTP-Method`` header) in a governed
+  context is refused and recorded on the run as a value-free
+  ``tool_call_observed`` with the provider, the API family and the HTTP
+  method; a read passes, without the connector's run marker (an attribution
+  gap only: a GET or HEAD cannot bind a tool);
 * the socket APIs whose tools are set over the socket (OpenAI Realtime,
-  Google Live), which are refused in a governed context.
+  Responses WebSocket and Live, Gemini Live), which are refused in a
+  governed context before the socket opens, and recorded on the run with
+  the provider and the API family. Every name a socket manager's class
+  binds to its ``__enter__`` / ``__aenter__`` (``enter``) is wrapped too.
+  The OpenAI socket managers are found by walking the installed
+  ``openai.resources`` package when the gate is installed, so a socket API
+  a newer SDK adds is refused (as an unreviewed socket API) without a code
+  change; the SDK's own WebSocket helpers are wrapped as well, so a socket
+  opened through them is refused even if the walk missed its manager.
+
+:func:`install` must run before other code takes a reference to an SDK
+method (``f = Class.method``): a reference taken earlier points at the
+unwrapped method. Every governed run calls it when it starts.
+
+A client subclass that changes the request after this wrap (its own
+``_prepare_options`` hook, a ``default_query``) is operator code and out of
+scope: the decision is made on the request as the SDK's own client builds it.
+So are the NextGen base SDK's before-request hooks, which run after this wrap
+and can only be registered through its private ``_hooks``.
 
 The same wrap names the run on each request for the Watchlight connector.
 While this process has a run on the connector, a request that
@@ -63,10 +91,13 @@ none of the SDKs; :func:`install` wraps the ones that are installed.
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import importlib.util
 import inspect
 import logging
+import pathlib
+import pkgutil
 import re
 import threading
 from contextvars import ContextVar
@@ -91,6 +122,10 @@ from .hosted_tools import (
 __all__ = [
     "ENDPOINTS",
     "UNMARKED_TOOL_BINDING",
+    "NEXTGEN_METHOD_OVERRIDE_HEADERS",
+    "NEXTGEN_READ_METHODS",
+    "OPENAI_SOCKET_MODULES",
+    "PROVIDER_API_REFUSED_METADATA",
     "ProviderApiRefused",
     "RunAttachment",
     "UnmarkedToolBindingRefused",
@@ -102,6 +137,7 @@ __all__ = [
     "install",
     "intact",
     "live",
+    "provider_api_refusal_observation",
     "unmarked_refusals",
 ]
 
@@ -810,16 +846,56 @@ def _stainless_wrap(
     return request
 
 
+def _google_body(client: Any, body: Any, options: Any) -> Any:
+    """The JSON body google-genai sends for ``request_dict`` = ``body``.
+
+    ``BaseApiClient._build_request`` drops the keys that start with ``_``,
+    patches the client's ``_http_options`` with the per-call
+    ``http_options`` (``patch_http_options``) and merges the patched
+    ``extra_body`` into the body (``_common.recursive_dict_update``). This
+    does the same, with the SDK's own functions, on a copy (the caller's
+    dict is left alone). Anything that cannot be read is unreadable, and an
+    unreadable body is refused in a governed context."""
+    if not isinstance(body, Mapping):
+        return _UNREADABLE
+    try:
+        from google.genai import _api_client as api_client
+        from google.genai import _common, types
+
+        base = client._http_options
+        if not isinstance(base, types.HttpOptions):
+            return _UNREADABLE
+        if options:
+            if not isinstance(options, types.HttpOptions):
+                if not isinstance(options, Mapping):
+                    return _UNREADABLE
+                options = types.HttpOptions.model_validate(options)
+            effective = api_client.patch_http_options(base, options)
+        else:
+            effective = base
+        extra = getattr(effective, "extra_body", None)
+        if extra is not None and not isinstance(extra, Mapping):
+            return _UNREADABLE
+        merged = copy.deepcopy(dict(body))
+        for key in [k for k in merged if isinstance(k, str) and k.startswith("_")]:
+            del merged[key]
+        if extra:
+            _common.recursive_dict_update(merged, copy.deepcopy(dict(extra)))
+    except Exception:  # noqa: BLE001 - unreadable: fail closed
+        return _UNREADABLE
+    return _without_sentinels(merged)
+
+
 def _google_wrap(original: Callable[..., Any]) -> Callable[..., Any]:
     def _read(args: tuple, kwargs: dict) -> Tuple[str, str, Any]:
-        names = ("http_method", "path", "request_dict")
-        values = list(args[1:4]) + [None] * (3 - len(args[1:4]))
-        method, path, body = (kwargs.get(n, v) for n, v in zip(names, values))
-        return (
-            str(method),
-            str(path),
-            _without_sentinels(body) if isinstance(body, Mapping) else _UNREADABLE,
-        )
+        # request(self, http_method, path, request_dict, http_options=None)
+        names = ("http_method", "path", "request_dict", "http_options")
+        values = list(args[1:5]) + [None] * (4 - len(args[1:5]))
+        method, path, body, options = (kwargs.get(n, v) for n, v in zip(names, values))
+        if _RUN.get() is None and not live():
+            # Not governed: nothing is decided, so the body is not built.
+            return str(method), str(path), body
+        return str(method), str(path), _google_body(args[0], body, options)
 
     if inspect.isasyncgenfunction(original):
 
@@ -865,22 +941,57 @@ def _google_wrap(original: Callable[..., Any]) -> Callable[..., Any]:
     return wrapped
 
 
-def _socket_refusal(api: str, original: Callable[..., Any]) -> Callable[..., Any]:
-    """A socket API whose tools are set over the socket: refused in a
-    governed context, unchanged otherwise."""
+#: Set on a wrapper whose ``__wrapped__`` is removed: the ``id`` of the
+#: function it wraps, so an alias of that function is still recognised.
+_BASE_ID = "__watchlight_base_id__"
 
-    def check() -> None:
+
+def _socket_refusal(
+    api: str, provider: str, family: str, original: Callable[..., Any]
+) -> Callable[..., Any]:
+    """A socket API whose tools are set over the socket: refused in a
+    governed context before the socket opens, and recorded on the run;
+    unchanged otherwise."""
+
+    def refused() -> Optional[_RunMarker]:
         marker = _RUN.get()
-        if marker is not None or live():
-            if marker is not None and not marker.closed:
-                _count_denied(marker)
-            _refuse_api(api)
+        if marker is None and not live():
+            return None
+        return marker if marker is not None and not marker.closed else _NO_RUN
+
+    if inspect.isclass(original):
+        # A connect class (the OpenAI SDK's WebSocket helper): a subclass
+        # that refuses when it is built, before it can connect. A class
+        # that subclasses the helper later inherits the check.
+        def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+            marker = refused()
+            if marker is not None:
+                if marker is not _NO_RUN:
+                    _count_denied(marker)
+                    _record_refusal_blocking(marker, provider, family, None)
+                _refuse_api(api)
+            original.__init__(self, *args, **kwargs)
+
+        gated = type(
+            original.__name__,
+            (original,),
+            {"__init__": __init__, "__module__": original.__module__,
+             "__qualname__": original.__qualname__, "__doc__": original.__doc__},
+        )
+        setattr(gated, _MARK, True)
+        setattr(gated, _BASE_ID, id(original))
+        return gated
 
     if inspect.iscoroutinefunction(original):
 
         @functools.wraps(original)
         async def wrapped_async(*args: Any, **kwargs: Any) -> Any:
-            check()
+            marker = refused()
+            if marker is not None:
+                if marker is not _NO_RUN:
+                    _count_denied(marker)
+                    await _record_refusal(marker, provider, family, None)
+                _refuse_api(api)
             return await original(*args, **kwargs)
 
         wrapped: Callable[..., Any] = wrapped_async
@@ -888,12 +999,241 @@ def _socket_refusal(api: str, original: Callable[..., Any]) -> Callable[..., Any
 
         @functools.wraps(original)
         def wrapped_sync(*args: Any, **kwargs: Any) -> Any:
-            check()
+            marker = refused()
+            if marker is not None:
+                if marker is not _NO_RUN:
+                    _count_denied(marker)
+                    _record_refusal_blocking(marker, provider, family, None)
+                _refuse_api(api)
+            return original(*args, **kwargs)
+
+        wrapped = wrapped_sync
+    setattr(wrapped, _MARK, True)
+    # The original stays reachable only through this wrapper.
+    setattr(wrapped, _BASE_ID, id(original))
+    try:
+        del wrapped.__wrapped__
+    except AttributeError:
+        pass
+    return wrapped
+
+
+# ─── google-genai NextGen APIs ──────────────────────────────────────
+
+#: HTTP methods the google-genai NextGen request path may send in a governed
+#: context. Every other method is a write.
+NEXTGEN_READ_METHODS: Tuple[str, ...] = ("GET", "HEAD")
+
+#: The API family a refused NextGen request is reported under when its path
+#: cannot be read.
+_NEXTGEN_UNKNOWN = "unknown"
+_NEXTGEN_FAMILY = re.compile(r"^/?(?:v\d+[a-z0-9]*/)?([A-Za-z][A-Za-z0-9_-]{0,63})(?:[/:?]|$)")
+
+
+def _nextgen_family(request: Any) -> str:
+    """The first path segment after the API version (``interactions``,
+    ``agents``, ...), or ``unknown``. A name only: never an id or a query."""
+    try:
+        path = str(request.url.path)
+    except Exception:  # noqa: BLE001 - unreadable: reported as unknown
+        return _NEXTGEN_UNKNOWN
+    match = _NEXTGEN_FAMILY.match(path)
+    return match.group(1) if match else _NEXTGEN_UNKNOWN
+
+
+#: Headers by which a server may take a request's method from the request
+#: (compared without case). A request that carries one is a write.
+NEXTGEN_METHOD_OVERRIDE_HEADERS: Tuple[str, ...] = ("x-http-method-override", "x-http-method")
+
+
+def _nextgen_method(request: Any) -> str:
+    try:
+        method = str(request.method).upper()
+        names = {str(k).lower() for k in request.headers.keys()}
+    except Exception:  # noqa: BLE001 - unreadable: treated as a write
+        return "UNKNOWN"
+    if not re.fullmatch(r"[A-Z]{1,16}", method):
+        return "UNKNOWN"
+    if method in NEXTGEN_READ_METHODS and names & set(NEXTGEN_METHOD_OVERRIDE_HEADERS):
+        return f"{method}+OVERRIDE"
+    return method
+
+
+def provider_api_refusal_observation(
+    provider: str, family: str, method: Optional[str] = None
+) -> Dict[str, Any]:
+    """The value-free ``tool_call_observed`` payload that records a refused
+    provider API: the provider, the API family and, for an HTTP request,
+    its method (a socket is recorded as ``connect``). Nothing of the
+    request body, path ids or query is read into it."""
+    action: Dict[str, Any] = {"action": "request" if method else "connect"}
+    if method:
+        action["http_method"] = method
+    return {
+        "tool": {"resource_type": "provider_api", "identifier": f"{provider}/{family}"},
+        "action": action,
+        "decision": "Deny",
+    }
+
+
+#: Stands for "refuse, with no open run to record on".
+_NO_RUN: Any = object()
+
+
+#: ``extra_metadata`` of a refused provider API's record.
+PROVIDER_API_REFUSED_METADATA: Dict[str, Any] = {"provider_api_refused": True}
+
+_record_tasks: "set[asyncio.Future[Any]]" = set()
+
+
+def _record_failed(exc: BaseException) -> None:
+    logger.warning(
+        "[PROVIDER-API-REFUSAL-UNRECORDED] a refused provider request could not be recorded "
+        "in the run's lineage: %s",
+        type(exc).__name__,
+    )
+
+
+def _publish_refusal(
+    marker: _RunMarker, provider: str, family: str, method: Optional[str]
+) -> Optional[Any]:
+    """The coroutine that records the refusal on the run's handle, or
+    ``None`` when the handle cannot publish."""
+    publish = getattr(marker.handle, "publish_observation", None)
+    if not callable(publish):
+        return None
+    return publish(
+        "tool_call_observed",
+        provider_api_refusal_observation(provider, family, method),
+        extra_metadata=dict(PROVIDER_API_REFUSED_METADATA),
+    )
+
+
+async def _record_refusal(
+    marker: _RunMarker, provider: str, family: str, method: Optional[str]
+) -> None:
+    """Record the refusal before it is raised, on the run's own loop."""
+    try:
+        coro = _publish_refusal(marker, provider, family, method)
+        if coro is None:
+            return
+        loop = marker.run_loop
+        if loop is None or loop is asyncio.get_running_loop():
+            await asyncio.wait_for(coro, DECISION_TIMEOUT_SECONDS)
+        elif loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            await asyncio.wait_for(asyncio.wrap_future(future), DECISION_TIMEOUT_SECONDS)
+        else:
+            coro.close()
+            raise RuntimeError("the run's loop is not running")
+    except Exception as exc:  # noqa: BLE001 - the refusal stands; the gap is logged
+        _record_failed(exc)
+
+
+def _record_refusal_blocking(
+    marker: _RunMarker, provider: str, family: str, method: Optional[str]
+) -> None:
+    """Record the refusal from a synchronous request: wait for it on the
+    run's loop when that loop runs on another thread; when this thread is
+    running a loop (it cannot wait), schedule it there."""
+    try:
+        coro = _publish_refusal(marker, provider, family, method)
+        if coro is None:
+            return
+        try:
+            running: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        loop = marker.run_loop
+        if loop is not None and loop.is_running() and loop is not running:
+            asyncio.run_coroutine_threadsafe(coro, loop).result(DECISION_TIMEOUT_SECONDS)
+        elif running is not None:
+            task = running.create_task(coro)
+            _record_tasks.add(task)
+
+            def _done(t: "asyncio.Future[Any]") -> None:
+                _record_tasks.discard(t)
+                if not t.cancelled() and t.exception() is not None:
+                    _record_failed(t.exception())  # type: ignore[arg-type]
+
+            task.add_done_callback(_done)
+        else:
+            coro.close()
+            raise RuntimeError("no running loop to record on")
+    except Exception as exc:  # noqa: BLE001 - the refusal stands; the gap is logged
+        _record_failed(exc)
+
+
+def _nextgen_refusal(request: Any) -> Optional[Tuple[Optional[_RunMarker], str, str]]:
+    """``(marker, family, method)`` when this NextGen request is refused:
+    a write (anything but GET or HEAD) in a governed context, or while a
+    governed run is live in the process. ``None`` lets it through."""
+    method = _nextgen_method(request)
+    if method in NEXTGEN_READ_METHODS:
+        return None
+    marker = _RUN.get()
+    if marker is None and not live():
+        return None
+    return marker, _nextgen_family(request), method
+
+
+def _nextgen_api(family: str) -> str:
+    return f"Gemini {family} (NextGen API: tools and agents run server-side)"
+
+
+def _nextgen_wrap(original: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap the google-genai NextGen request method (``do_request`` /
+    ``do_request_async`` of its generated base SDK): every NextGen resource
+    sends through it. A write in a governed context is refused before it is
+    sent, and recorded on the run; a read passes."""
+
+    def _request_of(args: tuple, kwargs: dict) -> Any:
+        # do_request(self, hook_ctx, request, is_error_status_code, ...)
+        return args[2] if len(args) > 2 else kwargs.get("request")
+
+    if inspect.iscoroutinefunction(original):
+
+        @functools.wraps(original)
+        async def wrapped_async(*args: Any, **kwargs: Any) -> Any:
+            refused = _nextgen_refusal(_request_of(args, kwargs))
+            if refused is not None:
+                marker, family, method = refused
+                if marker is not None and not marker.closed:
+                    _count_denied(marker)
+                    await _record_refusal(marker, "gemini", family, method)
+                _refuse_api(_nextgen_api(family))
+            return await original(*args, **kwargs)
+
+        wrapped: Callable[..., Any] = wrapped_async
+    else:
+
+        @functools.wraps(original)
+        def wrapped_sync(*args: Any, **kwargs: Any) -> Any:
+            refused = _nextgen_refusal(_request_of(args, kwargs))
+            if refused is not None:
+                marker, family, method = refused
+                if marker is not None and not marker.closed:
+                    _count_denied(marker)
+                    _record_refusal_blocking(marker, "gemini", family, method)
+                _refuse_api(_nextgen_api(family))
             return original(*args, **kwargs)
 
         wrapped = wrapped_sync
     setattr(wrapped, _MARK, True)
     return wrapped
+
+
+def _nextgen_targets() -> List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]]:
+    """The NextGen request methods of this google-genai release (none
+    before the NextGen APIs shipped)."""
+    if not _sdk_installed("google.genai._gaos"):
+        return []
+    import google.genai._gaos.basesdk as basesdk
+
+    return [
+        (basesdk.BaseSDK, "do_request", _nextgen_wrap),
+        (basesdk.AsyncBaseSDK, "do_request_async", _nextgen_wrap),
+    ]
 
 
 def _sdk_modules(sdk: str) -> Tuple[Any, Any]:
@@ -907,29 +1247,195 @@ def _sdk_modules(sdk: str) -> Tuple[Any, Any]:
     return base, types_module
 
 
-def _openai_realtime_modules() -> List[Any]:
-    """The OpenAI Realtime modules this SDK release has (GA and beta)."""
-    out = []
-    try:
-        import openai.resources.realtime.realtime as ga
+#: The reviewed OpenAI socket APIs, whose tools are set over the socket: the
+#: module of each, the name it is refused under and the API family it is
+#: recorded under. This table only names them: every socket connection
+#: manager the installed SDK has is found when the gate is installed
+#: (:func:`_openai_socket_targets`), and one in a module not listed here is
+#: refused as :data:`OPENAI_UNREVIEWED_SOCKET_API`.
+OPENAI_SOCKET_MODULES: Tuple[Tuple[str, str, str], ...] = (
+    ("openai.resources.realtime.realtime", "OpenAI Realtime", "realtime"),
+    ("openai.resources.beta.realtime.realtime", "OpenAI Realtime", "realtime"),
+    ("openai.resources.realtime.translations.translations", "OpenAI Realtime translations", "realtime_translations"),
+    ("openai.resources.responses.responses", "OpenAI Responses WebSocket", "responses_websocket"),
+    ("openai.resources.beta.responses.responses", "OpenAI Responses WebSocket", "responses_websocket"),
+    ("openai.resources.live.live", "OpenAI Live", "live"),
+    ("openai.resources.live.sideband", "OpenAI Live sideband", "live_sideband"),
+    ("openai.resources.live.forks", "OpenAI Live forks", "live_forks"),
+)
 
-        out.append(ga)
-    except ImportError:
-        pass
-    try:
-        import openai.resources.beta.realtime.realtime as beta
+#: The name and the lineage family of an OpenAI socket API that is not in
+#: :data:`OPENAI_SOCKET_MODULES`: refused all the same.
+OPENAI_UNREVIEWED_SOCKET_API = "OpenAI socket API (unreviewed)"
+OPENAI_UNREVIEWED_SOCKET_FAMILY = "socket_unreviewed"
 
-        out.append(beta)
-    except ImportError:
-        pass
+#: The OpenAI SDK's own WebSocket helpers, which its socket APIs open their
+#: sockets through (looked up when they connect). Wrapped as well, so a
+#: socket API the discovery did not find is refused when it connects.
+OPENAI_SOCKET_HELPERS: Tuple[Tuple[str, str], ...] = (
+    ("openai.lib._websocket", "_WebSocketConnect"),
+    ("openai.lib._websocket", "_connect_sync"),
+)
+
+#: The OpenAI socket targets found by a discovery that completed; ``None``
+#: until one has. A discovery that could not import every module runs again
+#: at the next :func:`install`, which every run calls.
+_openai_socket_cache: Optional[
+    List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]]
+] = None
+
+
+def _opens_sockets(module: Any) -> bool:
+    """Does this module's source use a WebSocket client? Unreadable: yes."""
+    try:
+        text = pathlib.Path(module.__file__).read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001 - unreadable: treated as a socket module
+        return True
+    return "websocket" in text.lower()
+
+
+def _discovery_failed(name: str) -> None:
+    logger.error("[PROVIDER-SDK-GATE] could not read %s for its socket APIs", name)
+
+
+def _openai_resource_modules() -> Tuple[List[Any], bool]:
+    """Every module of the installed ``openai.resources`` package and of
+    :data:`OPENAI_SOCKET_MODULES`, imported; and whether every one could be
+    walked and imported."""
+    failures: List[str] = []
+    names: List[str] = []
+    try:
+        resources = importlib.import_module("openai.resources")
+        for info in pkgutil.walk_packages(
+            resources.__path__, resources.__name__ + ".", onerror=failures.append
+        ):
+            names.append(info.name)
+    except Exception:  # noqa: BLE001 - the walk is incomplete: recorded below
+        failures.append("openai.resources")
+    reviewed = [name for name, _api, _family in OPENAI_SOCKET_MODULES]
+    names.extend(n for n in reviewed if n not in names and _sdk_installed(n))
+    modules = []
+    for name in names:
+        try:
+            # nosemgrep: community.python.lang.security.audit.non-literal-import the names come only from the installed openai.resources package and the fixed OPENAI_SOCKET_MODULES table, never from input
+            modules.append(importlib.import_module(name))
+        except Exception:  # noqa: BLE001 - recorded: the discovery is incomplete
+            failures.append(name)
+    for name in failures:
+        _discovery_failed(name)
+    return modules, not failures
+
+
+def _openai_socket_targets() -> List[
+    Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]
+]:
+    """Every socket connection manager of the installed OpenAI SDK, found by
+    walking ``openai.resources``: each class with its own ``__enter__`` /
+    ``__aenter__`` that is named ``*ConnectionManager`` or is defined in a
+    module that uses a WebSocket client; and the SDK's own WebSocket
+    helpers (:data:`OPENAI_SOCKET_HELPERS`). A discovery that cannot import
+    a module is logged and runs again at the next :func:`install`; the
+    helpers refuse every socket the SDK opens through them meanwhile."""
+    global _openai_socket_cache
+    if _openai_socket_cache is not None:
+        return list(_openai_socket_cache)
+    reviewed = {name: (api, family) for name, api, family in OPENAI_SOCKET_MODULES}
+    modules, complete = _openai_resource_modules()
+    out: List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]] = []
+    for module in modules:
+        name = module.__name__
+        api, family = reviewed.get(
+            name, (OPENAI_UNREVIEWED_SOCKET_API, OPENAI_UNREVIEWED_SOCKET_FAMILY)
+        )
+        sockets: Optional[bool] = None
+        for attr, cls in sorted(vars(module).items()):
+            if not (inspect.isclass(cls) and cls.__module__ == name):
+                continue
+            methods = [m for m in ("__enter__", "__aenter__") if m in vars(cls)]
+            if not methods:
+                continue
+            if not attr.endswith("ConnectionManager"):
+                if sockets is None:
+                    sockets = _opens_sockets(module)
+                if not sockets:
+                    continue
+            for method in methods:
+                out.append(
+                    (cls, method, functools.partial(_socket_refusal, api, "openai", family))
+                )
+    for name, attr in OPENAI_SOCKET_HELPERS:
+        if not _sdk_installed(name):
+            continue
+        try:
+            # nosemgrep: community.python.lang.security.audit.non-literal-import the name comes only from the fixed OPENAI_SOCKET_HELPERS table, never from input
+            helper = importlib.import_module(name)
+        except Exception:  # noqa: BLE001 - recorded: the discovery is incomplete
+            complete = False
+            _discovery_failed(name)
+            continue
+        if attr in vars(helper):
+            out.append(
+                (
+                    helper,
+                    attr,
+                    functools.partial(
+                        _socket_refusal,
+                        OPENAI_UNREVIEWED_SOCKET_API,
+                        "openai",
+                        OPENAI_UNREVIEWED_SOCKET_FAMILY,
+                    ),
+                )
+            )
+    if complete:
+        _openai_socket_cache = list(out)
+    else:
+        logger.error(
+            "[PROVIDER-SDK-GATE] the OpenAI socket APIs could not all be read; every socket the "
+            "SDK opens through its WebSocket helpers is refused in a governed context, and the "
+            "discovery runs again when the next run starts"
+        )
     return out
+
+
+def _unwrapped(value: Any) -> Any:
+    try:
+        return inspect.unwrap(value)
+    except ValueError:  # a __wrapped__ cycle: compare the value itself
+        return value
+
+
+def _base_id(value: Any) -> int:
+    """The ``id`` of the function ``value`` wraps (itself when it wraps
+    none)."""
+    base = getattr(value, _BASE_ID, None)
+    return base if isinstance(base, int) else id(_unwrapped(value))
 
 
 def _targets(
     sdk: str,
 ) -> List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]]:
     """``(class, attribute, make_wrapper)`` for every method wrapped in an
-    installed SDK."""
+    installed SDK: each method of :func:`_primary_targets`, and every other
+    name its class binds to the same function (``enter = __aenter__`` in
+    the OpenAI socket managers), so no alias reaches the original."""
+    out = []
+    for cls, name, make in _primary_targets(sdk):
+        out.append((cls, name, make))
+        current = vars(cls).get(name)
+        if current is None:
+            continue
+        base = _base_id(current)
+        for alias, value in list(vars(cls).items()):
+            if alias != name and callable(value) and _base_id(value) == base:
+                out.append((cls, alias, make))
+    return out
+
+
+def _primary_targets(
+    sdk: str,
+) -> List[Tuple[Any, str, Callable[[Callable[..., Any]], Callable[..., Any]]]]:
+    """``(class, attribute, make_wrapper)`` for every method wrapped in an
+    installed SDK, by its own name."""
     if sdk in ("anthropic", "openai"):
         base = _sdk_modules(sdk)[0]
         out: List[
@@ -939,32 +1445,19 @@ def _targets(
             (base.AsyncAPIClient, "request", lambda f: _stainless_wrap(sdk, f, True)),
         ]
         if sdk == "openai":
-            for rt in _openai_realtime_modules():
-                out.append(
-                    (
-                        rt.RealtimeConnectionManager,
-                        "__enter__",
-                        functools.partial(_socket_refusal, "OpenAI Realtime"),
-                    )
-                )
-                out.append(
-                    (
-                        rt.AsyncRealtimeConnectionManager,
-                        "__aenter__",
-                        functools.partial(_socket_refusal, "OpenAI Realtime"),
-                    )
-                )
+            out.extend(_openai_socket_targets())
         return out
     import google.genai._api_client as api_client
     import google.genai.live as live_module
 
     names = ("request", "async_request", "request_streamed", "async_request_streamed")
     out = [(api_client.BaseApiClient, name, _google_wrap) for name in names]
+    out.extend(_nextgen_targets())
     out.append(
         (
             live_module.AsyncLive,
             "connect",
-            functools.partial(_socket_refusal, "Gemini Live"),
+            functools.partial(_socket_refusal, "Gemini Live", "gemini", "live"),
         )
     )
     return out
@@ -982,13 +1475,21 @@ def _sdk_installed(module: str) -> bool:
 
 def install() -> None:
     """Wrap every installed supported SDK once; installing again does
-    nothing. An SDK that is not installed is skipped."""
+    nothing (but run again an OpenAI socket discovery that could not
+    complete). An SDK that is not installed is skipped.
+
+    It must run before other code captures an SDK method (``f =
+    Class.method``, or a subclass that copies one): a reference taken
+    earlier points at the unwrapped method. Every governed run calls it
+    when it starts."""
     global _SENTINELS
     with _lock:
         for sdk, module in _SDKS.items():
-            if _installed.get(sdk) or not _sdk_installed(module):
+            if not _sdk_installed(module):
                 continue
-            if sdk in ("anthropic", "openai"):
+            if _installed.get(sdk) and not (sdk == "openai" and _openai_socket_cache is None):
+                continue
+            if sdk in ("anthropic", "openai") and not _installed.get(sdk):
                 types_module = _sdk_modules(sdk)[1]
                 _SENTINELS = _SENTINELS + tuple(
                     getattr(types_module, n)
