@@ -115,6 +115,70 @@ def test_a_denied_hosted_tool_set_on_the_call_is_never_sent(make_plugin, mock_ap
     assert _search_decisions(mock_apdp)
 
 
+def _search_from(client: Any) -> Any:
+    """A hosted-tool request on ``client`` (a coroutine)."""
+    from google.genai import types
+
+    return client.aio.models.generate_content(
+        model="gemini-2.5-flash", contents="x",
+        config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())]),
+    )
+
+
+def test_code_consuming_the_stream_is_not_marked_between_events(make_plugin, mock_apdp):
+    wire, other = _Wire(), _Wire()
+    agent = Agent(model=_gemini(wire.client(extra_body=SEARCH)), plugins=[make_plugin("agent-root")],
+                  callback_handler=None)
+    seen: Dict[str, Any] = {}
+
+    async def consume() -> None:
+        async for event in agent.stream_async("hi"):
+            if "data" not in event or "outcome" in seen:
+                continue
+            seen["marked"] = provider_sdk_gate.current_run() is not None
+            try:
+                await _search_from(other.client())
+                seen["outcome"] = "sent"
+            except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                seen["outcome"] = exc
+
+    asyncio.run(consume())
+
+    assert seen["marked"] is False
+    assert isinstance(seen["outcome"], UnmarkedToolBindingRefused)
+    assert other.requests == []
+    # The model's own request was still decided under the run and sent.
+    assert len(wire.with_search()) == 1
+    assert _search_decisions(mock_apdp)
+
+
+def test_a_callback_handler_is_not_marked_while_the_model_streams(make_plugin, mock_apdp):
+    wire, other = _Wire(), _Wire()
+    seen: Dict[str, Any] = {}
+
+    def handler(**event: Any) -> None:
+        if "data" not in event or "outcome" in seen:
+            return
+        seen["marked"] = provider_sdk_gate.current_run() is not None
+        try:
+            other.client().models.generate_content(
+                model="gemini-2.5-flash", contents="x",
+                config={"tools": [{"google_search": {}}]},
+            )
+            seen["outcome"] = "sent"
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+            seen["outcome"] = exc
+
+    agent = Agent(model=_gemini(wire.client(extra_body=SEARCH)), plugins=[make_plugin("agent-root")],
+                  callback_handler=handler)
+    agent("hi")
+
+    assert seen["marked"] is False
+    assert isinstance(seen["outcome"], UnmarkedToolBindingRefused)
+    assert other.requests == []
+    assert len(wire.with_search()) == 1
+
+
 def _tool_body_agent(make_plugin: Any, body: Any) -> Agent:
     @tool
     def work() -> str:

@@ -259,6 +259,58 @@ _installed = False
 _check_call: Optional[Callable[[Any, Any], Any]] = None
 
 
+class _InContext:
+    """Await ``coro`` with every step of it run in ``context``, in the
+    awaiting task. What the coroutine sets in ``context`` stays there; the
+    awaiting task's own context never sees it."""
+
+    __slots__ = ("_coro", "_context")
+
+    def __init__(self, coro: Any, context: contextvars.Context) -> None:
+        self._coro = coro
+        self._context = context
+
+    def __await__(self) -> Any:
+        coro, run = self._coro, self._context.run
+        value: Any = None
+        error: Optional[BaseException] = None
+        while True:
+            try:
+                if error is not None:
+                    step = run(coro.throw, error)
+                else:
+                    step = run(coro.send, value)
+            except StopIteration as stop:
+                return stop.value
+            error = None
+            try:
+                value = yield step
+            except BaseException as exc:  # noqa: BLE001 - passed into the coroutine
+                value, error = None, exc
+
+
+async def _marked_stream(stream: Any, mark: Callable[[], Callable[[], None]]) -> Any:
+    """Iterate the model's ``stream`` with the provider SDK gate's mark set
+    for the model's own steps only. The mark lives in a copy of the calling
+    context, and each step of the stream runs in that copy, so the code
+    consuming the stream (``agent.stream_async()``) is never marked between
+    events: a provider request it makes is decided as unmarked."""
+    context = contextvars.copy_context()
+    release = context.run(mark)
+    try:
+        while True:
+            try:
+                event = await _InContext(stream.__anext__(), context)
+            except StopAsyncIteration:
+                return
+            yield event
+    finally:
+        try:
+            await _InContext(stream.aclose(), context)
+        finally:
+            context.run(release)
+
+
 def _wrap(method: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(method)
     async def governed(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -266,15 +318,19 @@ def _wrap(method: Callable[..., Any]) -> Callable[..., Any]:
         if check is None:  # pragma: no cover - set before any wrap
             raise UngovernedModelCall("Watchlight refused the model call: no plugin is installed")
         recheck, mark = await check(self, kwargs.get("invocation_state"))
-        # The provider SDK gate decides every request the call sends, under
-        # the call's run (``watchlight_core.provider_sdk_gate``).
-        release = mark() if mark is not None else None
+        stream = method(self, *args, **kwargs)
+        if mark is not None:
+            # The provider SDK gate decides every request the call sends,
+            # under the call's run (``watchlight_core.provider_sdk_gate``).
+            stream = _marked_stream(stream, mark)
         try:
-            async for event in method(self, *args, **kwargs):
+            async for event in stream:
                 yield event
         finally:
-            if release is not None:
-                release()
+            if mark is not None:
+                # Release the mark when the caller stops early, not when the
+                # stream is collected.
+                await stream.aclose()
         if recheck is not None:
             # Before Strands dispatches any tool the response asked for.
             recheck()
