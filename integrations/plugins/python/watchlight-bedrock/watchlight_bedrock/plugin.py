@@ -948,11 +948,15 @@ def watchlight_bedrock_action(
     (``context.get_remaining_time_in_millis()``) less 0.5 s, and at most
     30 s; a step that does not finish in time is cancelled and the call
     is refused without running the handler. A call made on that loop's
-    own thread is refused at once. The fallback run is closed in the
-    background after the call, without waiting, so it is closed even
-    when no time is left. With ``WATCHLIGHT_PROXY_URL`` set, one run per
-    process holds the Watchlight proxy, so a concurrent invocation is
-    refused (``SidecarRunActive``).
+    own thread is refused at once. After the call the decorator closes
+    the fallback run and waits for the close within the remaining time
+    less the margin; a close that does not finish in time is not
+    cancelled and completes in the background, or at the next thaw.
+    With ``WATCHLIGHT_PROXY_URL`` set, one run per process holds the
+    Watchlight proxy: a concurrent invocation is refused
+    (``SidecarRunActive``), and a new invocation first waits, within its
+    step bound, for the previous invocation's close, and is refused when
+    that run is still closing.
     """
     base_url = apdp_url or os.environ.get("APDP_URL", "http://localhost:8081")
     fallback_scope: Optional[frozenset] = None
@@ -1219,7 +1223,12 @@ def _enforce_authz(
         return late_handle.complete()
 
     runner = _loop_runner()
-    handle = _run(_bootstrap(), context, runner=runner, on_abandoned=_close_unused)
+    refusal = _admit_new_run(plugin, context)
+    if refusal is not None:
+        return False, _bedrock_deny_response(event, refusal), None
+    handle = _run(
+        _bootstrap(), context, runner=runner, on_abandoned=_close_unused, owner=plugin
+    )
     if handle is None or not handle.session_id or not handle.agent_uuid:
         return False, _bedrock_deny_response(
             event,
@@ -1227,17 +1236,22 @@ def _enforce_authz(
         ), None
 
     def _finalize() -> None:
-        # Started on the run's loop without waiting: the close is never
-        # refused for lack of time (a refusal or a body may leave less
-        # than the margin), its lineage retries are not cut short, and
-        # the decorator's response never depends on it. A failure is
-        # logged.
+        # Started on the run's loop, then waited for within the remaining
+        # time less the margin, so on Lambda the close and its
+        # ``execution_completed`` are normally sent before the
+        # environment freezes. The close is never refused for lack of
+        # time and never cancelled: one that does not finish in time (a
+        # refusal or a body may leave less than the margin) continues in
+        # the background, or at the next thaw. The decorator's response
+        # never depends on it. A failure is logged.
         try:
-            _schedule(
+            close = _schedule(
                 handle.complete(),
                 f"closing fallback session {handle.session_id}",
                 runner,
+                owner=plugin,
             )
+            _wait_for_close(close, context)
         except Exception as e:  # noqa: BLE001 — closing must not mask the result
             logger.warning(
                 "closing fallback session %s failed: %s",
@@ -1679,9 +1693,18 @@ class _Handoff:
     what the first did.
     """
 
-    def __init__(self, on_abandoned: Optional[Callable[[Any], Any]]) -> None:
+    def __init__(
+        self,
+        on_abandoned: Optional[Callable[[Any], Any]],
+        runner: Optional["_LoopRunner"] = None,
+        owner: Any = None,
+    ) -> None:
         self.lock = threading.Lock()
         self.on_abandoned = on_abandoned
+        # The loop the step ran on: a cleanup runs there, never on a
+        # loop rebuilt since (whose clients are other objects).
+        self.runner = runner
+        self.owner = owner
         self.abandoned = False
         self.delivered = False
         self.result: Any = None
@@ -1713,13 +1736,97 @@ class _Handoff:
             logger.warning("cleaning up an abandoned Watchlight step failed: %s", type(e).__name__)
             return
         if cleanup is not None:
-            _schedule(cleanup, "cleaning up an abandoned Watchlight step")
+            _schedule(
+                cleanup,
+                "cleaning up an abandoned Watchlight step",
+                self.runner,
+                owner=self.owner,
+            )
 
 
-#: Closes started by :func:`_schedule` that have not finished yet. Each
-#: removes itself when it finishes.
-_PENDING: "set[concurrent.futures.Future]" = set()
+#: Closes started by :func:`_schedule` that have not finished yet, oldest
+#: first, each mapped to the plugin whose run it closes. Each removes
+#: itself when it finishes.
+_PENDING: "Dict[concurrent.futures.Future, Any]" = {}
 _PENDING_LOCK = threading.Lock()
+
+#: The most closes that may be in flight at once. Over it, a new
+#: invocation waits for the oldest within its step bound, or is refused.
+_MAX_PENDING = 64
+
+
+def _pending(owner: Any = None) -> List[concurrent.futures.Future]:
+    """The closes still in flight, oldest first; only ``owner``'s when
+    given."""
+    with _PENDING_LOCK:
+        return [f for f, o in _PENDING.items() if owner is None or o is owner]
+
+
+def _wait_for_close(future: Optional[concurrent.futures.Future], context: Any) -> None:
+    """Wait for a run's close within the invocation's remaining time less
+    the margin (at most :data:`_DEFAULT_STEP_TIMEOUT_S`; no wait when no
+    time is left). The close is never cancelled: one that has not
+    finished by then continues in the background, or, on Lambda, at the
+    next thaw. Never raises and never changes the response."""
+    if future is None:
+        return
+    try:
+        runner = _LOOP_RUNNER
+        if runner is not None and threading.get_ident() == runner.thread.ident:
+            return  # waiting on the loop thread would wait on itself
+        timeout = _step_timeout(context)
+        if timeout > 0:
+            concurrent.futures.wait([future], timeout=timeout)
+        if not future.done():
+            logger.warning(
+                "the Watchlight run did not close within the invocation's "
+                "remaining time; the close continues in the background"
+            )
+    except Exception as e:  # noqa: BLE001 — the response stands
+        logger.warning("waiting for the Watchlight run to close failed: %s", type(e).__name__)
+
+
+def _admit_new_run(plugin: Any, context: Any) -> Optional[str]:
+    """Before a new run opens: the refusal reason, or ``None`` to go on.
+
+    * With :data:`_MAX_PENDING` closes in flight, wait for the oldest
+      within the step bound; refuse when they are still in flight.
+    * With a Watchlight proxy configured, one run per process holds the
+      proxy, so a previous invocation's close of this plugin must finish
+      first: wait for it within the step bound; refuse when it is still
+      closing.
+    """
+    runner = _LOOP_RUNNER
+    if runner is not None and threading.get_ident() == runner.thread.ident:
+        return None  # the step itself refuses a call on the loop thread
+    deadline = time.monotonic() + _step_timeout(context)
+    pending = _pending()
+    if len(pending) >= _MAX_PENDING:
+        oldest = pending[: len(pending) - _MAX_PENDING + 1]
+        concurrent.futures.wait(oldest, timeout=max(0.0, deadline - time.monotonic()))
+        if len(_pending()) >= _MAX_PENDING:
+            logger.warning(
+                "%d Watchlight run closes are still in flight; refusing a new run",
+                len(_pending()),
+            )
+            return (
+                "Too many earlier Watchlight runs of this process are still "
+                "closing; refusing tool call."
+            )
+    if getattr(plugin, "connect_proxy_url", None):
+        mine = _pending(plugin)
+        if mine:
+            concurrent.futures.wait(mine, timeout=max(0.0, deadline - time.monotonic()))
+            if any(not f.done() for f in mine):
+                logger.warning(
+                    "the previous invocation's Watchlight run is still closing; "
+                    "refusing a new run (one run per process holds the proxy)"
+                )
+                return (
+                    "The previous invocation's Watchlight run is still closing; "
+                    "refusing tool call."
+                )
+    return None
 
 
 def _wait_for_pending(timeout: float) -> bool:
@@ -1737,13 +1844,22 @@ def _wait_for_pending(timeout: float) -> bool:
         concurrent.futures.wait(pending, timeout=left)
 
 
-def _schedule(coro, what: str, runner: Optional[_LoopRunner] = None) -> Optional[concurrent.futures.Future]:
-    """Start ``coro`` on the decorator loop and return without waiting.
+def _schedule(
+    coro,
+    what: str,
+    runner: Optional[_LoopRunner] = None,
+    *,
+    owner: Any = None,
+) -> Optional[concurrent.futures.Future]:
+    """Start ``coro`` on the decorator loop and return its future without
+    waiting.
 
     Used to close a run: the close is never refused for lack of time and
-    the decorator's response never waits for it. It finishes in the
-    background, or, on Lambda, when the environment thaws for the next
-    invocation. A failure is logged. ``runner`` names the loop the run
+    never cancelled. The caller may wait for it (see
+    :func:`_wait_for_close`); otherwise it finishes in the background,
+    or, on Lambda, when the environment thaws for the next invocation. A
+    failure is logged. ``owner`` is the plugin whose run it closes.
+    ``runner`` names the loop the run
     belongs to; when that loop is no longer usable (its thread stopped,
     or this is a forked child) the close is not attempted there and that
     is logged.
@@ -1762,14 +1878,14 @@ def _schedule(coro, what: str, runner: Optional[_LoopRunner] = None) -> Optional
 
     def _report(f: concurrent.futures.Future) -> None:
         with _PENDING_LOCK:
-            _PENDING.discard(f)
+            _PENDING.pop(f, None)
         if f.cancelled():
             logger.warning("%s was cancelled", what)
         elif f.exception() is not None:
             logger.warning("%s failed: %s", what, type(f.exception()).__name__)
 
     with _PENDING_LOCK:
-        _PENDING.add(future)
+        _PENDING[future] = owner
     future.add_done_callback(_report)
     return future
 
@@ -1780,6 +1896,7 @@ def _run(
     *,
     runner: Optional[_LoopRunner] = None,
     on_abandoned: Optional[Callable[[Any], Any]] = None,
+    owner: Any = None,
 ):
     """Run an async coroutine from the sync Lambda handler.
 
@@ -1822,7 +1939,7 @@ def _run(
     if not runner.usable():
         coro.close()
         raise LoopStoppedRefused("the Watchlight decorator's event loop has stopped; refusing")
-    handoff = _Handoff(on_abandoned)
+    handoff = _Handoff(on_abandoned, runner, owner)
     future = asyncio.run_coroutine_threadsafe(handoff.guard(coro), runner.loop)
     deadline = time.monotonic() + timeout
     try:

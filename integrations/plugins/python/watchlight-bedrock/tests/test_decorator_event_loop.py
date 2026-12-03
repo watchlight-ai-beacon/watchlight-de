@@ -90,6 +90,8 @@ class KeepAliveServer:
         self.requests: list = []
         self.event_types: list = []
         self.stall_authorize = False
+        self.stall_complete = False
+        self.release_complete = threading.Event()
         self.stalled = threading.Event()
         self.release = threading.Event()
         self.agent_id = str(uuid.uuid4())
@@ -147,6 +149,10 @@ class KeepAliveServer:
                 self.release.wait(30)
             action = json.loads(body or b"{}").get("action", "")
             return {"decision": "Deny" if '/denied"' in action else "Allow"}
+        if path.startswith("/sessions/") and path.endswith("/complete"):
+            if self.stall_complete:
+                self.release_complete.wait(30)
+            return {}
         if path == "/v1/events":
             events = json.loads(body or b"[]")
             if isinstance(events, dict):
@@ -183,6 +189,7 @@ class KeepAliveServer:
 
     def close(self) -> None:
         self.release.set()
+        self.release_complete.set()
         self.httpd.shutdown()
         self.httpd.server_close()
 
@@ -443,6 +450,35 @@ def test_a_step_finishing_just_after_the_bound_goes_to_on_abandoned():
     assert seen == ["late-handle"]
 
 
+def test_an_abandoned_step_is_cleaned_up_on_the_loop_it_ran_on():
+    """The cleanup runs on the step's own loop, never on the process's
+    current one (which may have been rebuilt with other clients)."""
+    other = plugin_module._LoopRunner()
+    assert other is not plugin_module._loop_runner()
+    ran_on: list = []
+    cleaned = threading.Event()
+
+    async def _step():
+        time.sleep(1.2)
+        return "late-handle"
+
+    async def _cleanup(value):
+        ran_on.append(threading.get_ident())
+        cleaned.set()
+
+    try:
+        with pytest.raises(plugin_module.StepTimeout):
+            plugin_module._run(
+                _step(), _Context(1_500), runner=other, on_abandoned=_cleanup
+            )
+        assert cleaned.wait(5)
+        assert ran_on == [other.thread.ident]
+    finally:
+        other.loop.call_soon_threadsafe(other.loop.stop)
+        other.thread.join(5)
+        other.loop.close()
+
+
 def test_a_result_delivered_before_the_caller_gave_up_is_cleaned_up_by_the_caller():
     """The other order of the same race: the step's result is handed over
     before the caller gives up, but the caller has not read it yet."""
@@ -696,3 +732,95 @@ def test_keepalive_expiry_is_set_on_the_expected_pool():
     plugin_module._apply_keepalive_expiry(_Client(pool))
 
     assert pool._keepalive_expiry == 30.0
+
+
+def test_a_normal_call_has_closed_its_run_when_it_returns(server):
+    """With time left, the decorator waits for the close: the session
+    close and ``execution_completed`` reached the server before the
+    handler returned (on Lambda, before the environment freezes)."""
+    ran: list = []
+    handler = _handler(server.url, ran)
+
+    for n, context in enumerate((_LambdaContext(60_000), None), start=1):
+        result = handler(_event(), context)
+
+        assert result == {"ok": "/allowed"}
+        # Checked at once, without waiting for background closes.
+        with server._lock:
+            assert len(server.closed_sessions()) == n
+            assert server.event_types.count("execution_completed") == n
+        assert plugin_module._pending() == []
+
+
+def _proxy_mode(plugin, monkeypatch) -> None:
+    """Turn on Watchlight proxy mode for ``plugin`` without a real proxy:
+    the session's egress binding and the sidecar install are stand-ins."""
+    import types
+
+    import watchlight_core
+
+    plugin.connect_proxy_url = "http://proxy.test:3128"
+    monkeypatch.setattr(
+        plugin_module,
+        "egress_binding_for",
+        lambda apdp, run: types.SimpleNamespace(proxy_authorization=lambda: "Bearer t"),
+    )
+    monkeypatch.setattr(watchlight_core, "install_connect_proxy", lambda *a, **k: None)
+
+
+def test_proxy_mode_waits_for_the_previous_close_then_refuses(server, monkeypatch):
+    ran: list = []
+    handler = _handler(server.url, ran)
+    assert handler(_event(), None) == {"ok": "/allowed"}  # warm plugin
+    (plugin,) = plugin_module._PLUGIN_CACHE.values()
+    _proxy_mode(plugin, monkeypatch)
+    server.stall_complete = True
+
+    # Its close stalls past the wait (1.5 s left less the margin), so it
+    # stays in flight; the call itself was allowed and stands.
+    assert handler(_event(), _Context(1_500)) == {"ok": "/allowed"}
+    assert len(plugin_module._pending(plugin)) == 1
+    sessions_before = len(server.paths("/sessions"))
+
+    started = time.monotonic()
+    refused = handler(_event(), _Context(1_500))
+    elapsed = time.monotonic() - started
+
+    assert _status(refused) == 403
+    assert "previous invocation" in json.dumps(refused)
+    assert "still closing" in json.dumps(refused)
+    assert ran == ["/allowed", "/allowed"]
+    assert len(server.paths("/sessions")) == sessions_before  # no run opened
+    assert 0.8 < elapsed < 2.0, elapsed  # it waited within its step bound
+
+    # When the close finishes within the bound, the next run opens.
+    server.stall_complete = False
+    threading.Timer(0.3, server.release_complete.set).start()
+    assert handler(_event(), _Context(5_000)) == {"ok": "/allowed"}
+    assert ran == ["/allowed", "/allowed", "/allowed"]
+    assert len(server.paths("/sessions")) == sessions_before + 1
+
+
+def test_background_closes_are_capped(server, monkeypatch, caplog):
+    monkeypatch.setattr(plugin_module, "_MAX_PENDING", 1)
+    ran: list = []
+    handler = _handler(server.url, ran)
+    assert handler(_event(), None) == {"ok": "/allowed"}  # warm plugin
+    server.stall_complete = True
+
+    assert handler(_event(), _Context(1_500)) == {"ok": "/allowed"}
+    assert len(plugin_module._pending()) == 1
+    sessions_before = len(server.paths("/sessions"))
+
+    refused = handler(_event(), _Context(1_500))
+
+    assert _status(refused) == 403
+    assert "still closing" in json.dumps(refused)
+    assert "still in flight" in caplog.text
+    assert len(server.paths("/sessions")) == sessions_before
+
+    # The oldest close finishes within the bound: the next call goes on.
+    server.stall_complete = False
+    threading.Timer(0.3, server.release_complete.set).start()
+    assert handler(_event(), _Context(5_000)) == {"ok": "/allowed"}
+    assert ran == ["/allowed", "/allowed", "/allowed"]
