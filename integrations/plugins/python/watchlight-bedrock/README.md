@@ -206,6 +206,8 @@ With no `apdp_api_key=`, the plugin loads the default Watchlight credential (`Cr
 
 Several decorated handlers can run in one process. Handlers given the same `apdp_url`, `tenant_id` and `apdp_api_key` share one plugin and its HTTP client; a handler given a different value for any of the three has its own plugin and sends its own credential. What a plugin reads from the environment (the default credential, `WATCHLIGHT_PROXY_URL`, `WATCHLIGHT_APPLICATION_ID`) is read once, when that plugin is first built.
 
+The decorator bounds each step (opening the run, the decision) by the Lambda's remaining time, `context.get_remaining_time_in_millis()`, less 0.5 s, and by 30 s. A step that does not finish in time is refused, and the body does not run. The run is then closed in the background, without waiting. With no context (`None`, or an object without that method) each step waits at most 30 s. In unit tests, pass `None` or a context whose `get_remaining_time_in_millis()` returns a number of milliseconds: a `MagicMock()` context returns no number, so every call is refused.
+
 Orchestrator side (governs the run that calls `invoke_agent`, and lets you publish the agent trace as Watchlight lineage). For local development, the zero-infrastructure **Developer Edition** runs the compiled engine in-process (requires the `watchlight-engine` package, `pip install watchlight-bedrock "watchlight-engine>=0.2.5,<0.3"`):
 
 ```python
