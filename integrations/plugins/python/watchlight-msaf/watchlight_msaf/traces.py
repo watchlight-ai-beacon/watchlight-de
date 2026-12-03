@@ -60,42 +60,76 @@ UUIDs and timestamps).
 
 # Failure modes
 
-The translator emits only events the server accepts, built only from
-what the capture holds:
+The translator emits only events the server accepts, built from what
+the capture holds:
 
-- A capture that is not a mapping, has no mapped hook, or lacks a
-  value its event requires is skipped (logged at ``debug``); the
-  translator does not raise for it.
-- A value that is present but cannot be carried faithfully (a number
-  outside its field's range, a bool where a number belongs, a tool
-  name outside the tool-name pattern, a provenance the server does not
-  accept on ``execution_started``) is never coerced or clamped: an
-  optional field is left out, and an event whose required field it is
-  is dropped.
+- A capture that is not a mapping, or has no mapped hook, is skipped
+  (logged at ``debug``); the translator does not raise for it.
+  ``plan_observed`` is also skipped when its tool name is missing or
+  does not match the tool-name pattern.
+- ``execution_started``, ``execution_completed`` and
+  ``tool_call_observed`` are never dropped over a bad field: a lineage
+  record of a run or a tool call matters more.
+- A counter (``depth``, ``duration_ms``, ``actions_taken``,
+  ``actions_denied``, ``response_status``) that is not an unsigned
+  integer within its field's range (u32, u64 or u16), a bool included,
+  is treated as absent: the field takes the default it has when the
+  capture omits it (``depth`` 0, or 1 under a ``parent_execution_id``;
+  0 for the required ``duration_ms`` and ``actions_taken``, and for
+  ``actions_denied``), or is left out when it is optional.
 - A caller error is raised: ``execution_id`` and ``agent_id`` must be
-  non-empty strings, the optional ids ``None`` or non-empty strings
-  (``TypeError`` for a wrong type, ``ValueError`` for an empty
-  string), and ``captures`` must be a list or tuple (``TypeError``).
+  non-empty strings, the optional ids ``None`` or non-empty strings,
+  and no id may hold a control character or a surrogate (``TypeError``
+  for a wrong type, ``ValueError`` otherwise); ``captures`` must be a
+  list or tuple (``TypeError``).
+
+# What is normalized
+
+The translator never invents a value, but it does normalize these:
+
+- Every free-text value (objective, outcome, intent category,
+  decision, action verb, tool and model names, plan rationale, the
+  argument summaries) loses surrogates, NUL and other control
+  characters (tab, newline and carriage return are kept in text, not
+  in names), so every event encodes as UTF-8 and the store accepts it.
+  Then it is cut to its bound.
+- ``intent_provenance``: ``declared`` and ``plugin_derived`` are kept;
+  ``absent`` drops the objective (the caller says there is none); any
+  other value, or none, becomes ``plugin_derived``.
+- A tool name on ``tool_call_observed`` that is missing, not a string
+  or empty once cleaned is ``unknown``; a model name that is not a
+  plain model name (a URL, credentials, a query string) is ``unknown``.
+- A missing ``action_verb`` is ``invoke``.
+- An error type is an exception class name matching an identifier
+  pattern, or is withheld; the ``error`` field is that class name,
+  ``unknown_error`` or ``error_detail_withheld``.
+- ``policy_denied`` is true only for ``True``.
 
 # Bounded per-event size
 
 Free text is capped: 120 characters for input summaries, outcomes,
 intent categories, action verbs and decisions; 256 bytes (UTF-8) for
 the intent objective; 512 characters for error summaries; 120
-characters for a model or error-type name; 1024 bytes for plan
-rationale; at most 64 tool names, each matching the tool-name
-pattern. Tool arguments reach an event only as a summary (argument
-names and value types), so their size does not set the size of the
-event.
+characters for a model or error-type name; 128 characters for a tool
+name; 1024 bytes for plan rationale; at most 64 tool names in
+``tools_used``, each matching the tool-name pattern. Tool arguments
+reach an event only as a summary (argument names and value types), so
+their size does not set the size of the event.
 
 # What leaves the process
 
-The intent objective, up to 256 bytes of it, is the one free text an
-event carries: a pre-resolved ``intent_objective`` from the capture,
-or else the text of the latest user message in ``messages``. It is
-sent as the run's objective on ``execution_started``. No argument
-value, prompt body other than that objective, or error message is
-sent.
+Each event carries, besides ids and counters:
+
+- the run's objective on ``execution_started``, up to 256 bytes: the
+  capture's ``intent_objective`` string, or else the text of the
+  latest user message in ``messages``;
+- the caller's bounded strings: outcome, intent category, decision
+  and action verb (120 characters each);
+- tool argument key names and value type names (never values);
+- tool names and model names;
+- exception class names.
+
+No argument value, no other prompt text and no error message is sent.
 """
 
 from __future__ import annotations
@@ -119,6 +153,7 @@ from watchlight_core import (
     summarize_arg_keys,
 )
 
+from ._text import clean_text
 from .intent import extract_intent_from_messages, truncate_intent_objective
 
 logger = get_logger(__name__)
@@ -159,7 +194,7 @@ _NO_HTTP_REQUEST: Dict[str, str] = {"method": "", "path": ""}
 # pin these.
 _MAX_INPUT_SUMMARY_LEN = 120
 _MAX_ERROR_MESSAGE_LEN = 512
-_MAX_NAME_LEN = 120
+_MAX_TOOL_NAME_LEN = 128
 
 # The ranges of the server's integer fields: ``depth``,
 # ``actions_taken`` and ``actions_denied`` are u32, ``duration_ms`` is
@@ -329,6 +364,8 @@ def _check_ids(
             raise TypeError(f"{name} must be {kind}, not {type(value).__name__}")
         if not value:
             raise ValueError(f"{name} must not be empty")
+        if clean_text(value, name=True) != value:
+            raise ValueError(f"{name} must not contain control characters or surrogates")
 
 
 def _translate_checked(
@@ -445,9 +482,10 @@ def _on_run_start(
       from the user's ``ChatAgent`` invocation. Only a string is read;
       it is cut to 256 UTF-8 bytes.
     - ``intent_provenance``: ``declared`` or ``plugin_derived``, the
-      two provenances the server accepts here. Any other value, or
-      none, is read as ``plugin_derived``. It applies only to the
-      capture's own ``intent_objective``.
+      two provenances the server accepts with an objective, apply to
+      the capture's own ``intent_objective``. ``absent`` means the run
+      states no intent: no objective is sent. Any other value, or
+      none, is read as ``plugin_derived``.
     - ``messages``: an MSAF message list. When there is no usable
       ``intent_objective``, the text of the latest user message
       (:func:`.intent.extract_intent_from_messages`) is the objective,
@@ -457,33 +495,37 @@ def _on_run_start(
     :attr:`IntentProvenance.ABSENT`.
     """
     raw_objective = capture.get("intent_objective")
+    explicit = capture.get("intent_provenance")
     intent_objective: Optional[str] = None
     intent_provenance: Optional[str] = None
-    if isinstance(raw_objective, str):
-        intent_objective = truncate_intent_objective(raw_objective)
-    if intent_objective:
-        explicit = capture.get("intent_provenance")
-        if isinstance(explicit, str) and explicit in _ACCEPTED_PROVENANCES:
-            intent_provenance = explicit
-        else:
-            intent_provenance = IntentProvenance.PLUGIN_DERIVED.value
+    if explicit == IntentProvenance.ABSENT.value:
+        # The caller says the run states no intent. That is respected:
+        # no objective is sent, from the capture or from messages.
+        pass
     else:
-        intent_objective = extract_intent_from_messages(capture.get("messages"))
+        if isinstance(raw_objective, str):
+            # Cleaned, then cut to 256 bytes; an objective that is
+            # empty once cleaned is left out (the event is kept).
+            intent_objective = truncate_intent_objective(raw_objective)
         if intent_objective:
-            intent_provenance = IntentProvenance.PLUGIN_DERIVED.value
+            if isinstance(explicit, str) and explicit in _ACCEPTED_PROVENANCES:
+                intent_provenance = explicit
+            else:
+                intent_provenance = IntentProvenance.PLUGIN_DERIVED.value
+        else:
+            intent_objective = extract_intent_from_messages(capture.get("messages"))
+            if intent_objective:
+                intent_provenance = IntentProvenance.PLUGIN_DERIVED.value
 
     # Spawn-tree depth, from the capture — never a literal. The
     # translator is stateless, so the caller stamps the real depth: 0
     # for the root run, +1 per nested agent step. A capture without
     # it is the root (0), or depth 1 when the caller passed a
-    # ``parent_execution_id``. A depth that is present but not a u32
-    # drops the event rather than be replaced.
-    depth: Optional[int] = 1 if parent_execution_id else 0
-    if capture.get("depth") is not None:
-        depth = _to_uint(capture.get("depth"), _U32_MAX)
-        if depth is None:
-            logger.debug("msaf execution_started dropped: depth is not a u32")
-            return None
+    # ``parent_execution_id``. A depth that is not a u32 is treated as
+    # absent: the run's start is never dropped over a counter.
+    depth = _to_uint(capture.get("depth"), _U32_MAX)
+    if depth is None:
+        depth = 1 if parent_execution_id else 0
     payload: Dict[str, Any] = {
         # Canonical ``PrincipalRef`` shape — ``principal_type`` + ``id``.
         # ``PrincipalRef`` requires BOTH. A pre-rendered Cedar string here
@@ -527,27 +569,18 @@ def _on_run_complete(
     """workflow_run_complete / agent_step_complete → ExecutionCompleted.
 
     ``duration_ms`` and ``actions_taken`` are required by the event: a
-    capture without them reports 0, and one whose value does not fit
-    the field drops the event.
+    capture without them, or with a value that does not fit the field,
+    reports 0, as for ``actions_denied``: the run's end is never dropped
+    over a counter.
     """
     payload: Dict[str, Any] = {}
-    for key, max_value in (("duration_ms", _U64_MAX), ("actions_taken", _U32_MAX)):
-        if capture.get(key) is None:
-            payload[key] = 0
-            continue
+    for key, max_value in (
+        ("duration_ms", _U64_MAX),
+        ("actions_taken", _U32_MAX),
+        ("actions_denied", _U32_MAX),
+    ):
         value = _to_uint(capture.get(key), max_value)
-        if value is None:
-            logger.debug("msaf execution_completed dropped: %s out of range", key)
-            return None
-        payload[key] = value
-    # Optional in the event (it defaults to 0): a capture without it
-    # reports 0, and a value that does not fit a u32 is left out.
-    if capture.get("actions_denied") is None:
-        payload["actions_denied"] = 0
-    else:
-        actions_denied = _to_uint(capture.get("actions_denied"), _U32_MAX)
-        if actions_denied is not None:
-            payload["actions_denied"] = actions_denied
+        payload[key] = value if value is not None else 0
     outcome = _bounded_str(capture.get("outcome"), _MAX_INPUT_SUMMARY_LEN)
     if outcome:
         payload["outcome"] = outcome
@@ -585,7 +618,11 @@ def _on_run_error(
     """workflow_run_error → ExecutionFailed."""
     error_obj = capture.get("error")
     # Value-free: the exception class only, never its message.
-    error_msg = redacted_error_summary(error_obj)[:_MAX_ERROR_MESSAGE_LEN] or "unknown"
+    error_msg = redacted_error_summary(error_obj)[:_MAX_ERROR_MESSAGE_LEN]
+    if not _ERROR_TYPE_RE.fullmatch(error_msg):
+        # A class name that is not an identifier (a class can be named
+        # anything) is withheld like a message.
+        error_msg = "error_detail_withheld"
 
     payload: Dict[str, Any] = {
         "error": error_msg,
@@ -642,8 +679,8 @@ def _on_tool_start(
     tool_args = capture.get("tool_args")
     rationale: Optional[str] = None
     if tool_args is not None:
-        # Value-free: argument names and value types only.
-        rationale = redacted_input_summary(tool_args)
+        # Value-free: argument names and value types only, cleaned.
+        rationale = clean_text(redacted_input_summary(tool_args)) or None
 
     try:
         payload = build_plan_payload(
@@ -682,13 +719,11 @@ def _on_tool_complete(
 ) -> Optional[Dict[str, Any]]:
     """tool_invocation_complete → ToolCallObserved with duration.
 
-    A missing tool name, or one that is not a string matching the
-    tool-name pattern, drops the event.
+    Always emitted: the record that a tool ran is kept. The tool name
+    is cleaned and cut to 128 characters; a missing name, one that is
+    not a string, or one that is empty once cleaned is ``unknown``.
     """
-    tool_name = _tool_name(capture.get("tool_name"))
-    if tool_name is None:
-        logger.debug("msaf tool_call_observed dropped: no valid tool name")
-        return None
+    tool_name = _tool_call_name(capture.get("tool_name"))
     action_verb = _bounded_str(capture.get("action_verb"), _MAX_INPUT_SUMMARY_LEN) or "invoke"
     duration_ms = _to_uint(capture.get("duration_ms"), _U64_MAX)
     decision = _bounded_str(capture.get("decision"), _MAX_INPUT_SUMMARY_LEN)
@@ -712,14 +747,14 @@ def _on_tool_complete(
     tool_args = capture.get("tool_args")
     if tool_args is not None:
         # Value-free: argument names and value types, never a value.
-        summary = redacted_input_summary(tool_args)
+        summary = clean_text(redacted_input_summary(tool_args) or "")
         if summary:
             payload["input_summary"] = summary
         # Sorted, comma-joined argument KEYS (never values) — the
         # behavioural feature Watchlight's argument-shape drift
         # detection consumes. None when tool_args isn't a structured
         # mapping.
-        arg_key_summary = summarize_arg_keys(tool_args)
+        arg_key_summary = clean_text(summarize_arg_keys(tool_args) or "")
         if arg_key_summary:
             payload["arg_key_summary"] = arg_key_summary
 
@@ -841,10 +876,11 @@ def _build_event(
 
 def _bounded_str(value: Any, max_chars: int) -> Optional[str]:
     """A string value cut to ``max_chars``; ``None`` for anything that
-    is not a non-empty string. Never ``str()``s another type."""
-    if not isinstance(value, str) or not value:
+    is not a string or is empty once cleaned (:func:`._text.clean_text`).
+    Never ``str()``s another type."""
+    if not isinstance(value, str):
         return None
-    return value[:max_chars]
+    return clean_text(value)[:max_chars] or None
 
 
 def _tool_name(value: Any) -> Optional[str]:
@@ -852,6 +888,14 @@ def _tool_name(value: Any) -> Optional[str]:
     if isinstance(value, str) and PLAN_TOOL_NAME_RE.fullmatch(value):
         return value
     return None
+
+
+def _tool_call_name(value: Any) -> str:
+    """The tool name a tool call is recorded under: cleaned and cut to
+    128 characters, or ``unknown``."""
+    if not isinstance(value, str):
+        return "unknown"
+    return clean_text(value, name=True).strip()[:_MAX_TOOL_NAME_LEN] or "unknown"
 
 
 def _model_name(value: Any) -> Optional[str]:
@@ -863,7 +907,10 @@ def _model_name(value: Any) -> Optional[str]:
     refused, so neither a URL with credentials nor a query string is
     ever recorded.
     """
-    if not isinstance(value, str) or not _MODEL_NAME_RE.fullmatch(value):
+    if not isinstance(value, str):
+        return None
+    value = clean_text(value, name=True)
+    if not _MODEL_NAME_RE.fullmatch(value):
         return None
     if "://" in value:
         return None
@@ -877,13 +924,15 @@ def _model_name(value: Any) -> Optional[str]:
 
 
 def _error_type(value: Any) -> Optional[str]:
-    """An exception class name: the class of an exception object, or
-    a string that is an identifier (optionally dotted). Anything else
-    is withheld (``None``)."""
+    """An exception class name (of an exception object or class, or a
+    string) that is an identifier, optionally dotted, of at most 120
+    characters. Anything else is withheld (``None``)."""
     if isinstance(value, BaseException):
-        return type(value).__name__[:_MAX_NAME_LEN]
-    if isinstance(value, type) and issubclass(value, BaseException):
-        return value.__name__[:_MAX_NAME_LEN]
+        value = type(value).__name__
+    elif isinstance(value, type) and issubclass(value, BaseException):
+        value = value.__name__
+    # A class can be named anything, so its name is held to the same
+    # identifier pattern as a string.
     if isinstance(value, str) and _ERROR_TYPE_RE.fullmatch(value):
         return value
     return None

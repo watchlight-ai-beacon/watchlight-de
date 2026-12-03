@@ -52,7 +52,22 @@ def test_no_doc_claims_a_parent_run_id_the_translator_never_reads():
 def test_readme_says_the_objective_leaves_the_process():
     readme = (_ROOT / "README.md").read_text()
     assert "cut to 256 bytes" in readme
-    assert "leaves your process" in readme
+    # Everything that leaves is listed, not only the objective.
+    for item in ("tool argument key names", "tool and model names", "exception class names",
+                 "outcome, intent category, decision and action verb"):
+        assert item in readme
+    assert "the one free text" not in readme
+
+
+def test_docs_say_values_are_normalized_not_that_none_is_replaced():
+    from watchlight_msaf import traces
+
+    readme = (_ROOT / "README.md").read_text()
+    for text in (readme, traces.__doc__):
+        assert "never replaced with a value the translator did not see" not in text
+        assert "one free text" not in text
+    assert "recorded as `unknown`" in readme
+    assert "never dropped over a counter" in readme
 
 
 def test_readme_says_a_model_call_is_recorded_once():

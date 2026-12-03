@@ -184,15 +184,16 @@ def test_workflow_start_truncates_long_intent():
     assert result["payload"]["intent_objective"] == "x" * 256
 
 
-def test_workflow_start_drops_negative_depth():
-    """A negative depth is not a u32. The translator does not replace
-    it with a depth it never saw: the event is dropped."""
+def test_workflow_start_treats_a_negative_depth_as_absent():
+    """A negative depth is not a u32. It is treated as absent (the
+    root's 0); the run's start is never dropped over a counter."""
     result = translate_msaf_event(
         capture={"hook": "workflow_run_start", "depth": -5},
         execution_id="exec",
         agent_id="agent-1",
     )
-    assert result is None
+    assert result is not None
+    assert result["payload"]["depth"] == 0
 
 
 def test_workflow_start_without_depth_is_the_root_or_a_first_level_child():
@@ -245,18 +246,20 @@ def test_workflow_complete_coerces_string_int_fields():
 
 def test_workflow_complete_rejects_boolean_int():
     """bool is a subclass of int in Python — a boolean slip in the
-    capture must NOT become duration_ms=0/1 in the payload. Both
-    fields are required by the event, so it is dropped."""
+    capture must NOT become duration_ms=1 in the payload. Both are
+    treated as absent (0); the run's end is never dropped."""
     result = translate_msaf_event(
         capture={
             "hook": "workflow_run_complete",
             "duration_ms": True,
-            "actions_taken": False,
+            "actions_taken": True,
         },
         execution_id="exec",
         agent_id="agent-1",
     )
-    assert result is None
+    assert result is not None
+    assert result["payload"]["duration_ms"] == 0
+    assert result["payload"]["actions_taken"] == 0
 
 
 # ─── ExecutionFailed ───────────────────────────────────────────────

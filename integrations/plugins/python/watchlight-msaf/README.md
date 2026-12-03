@@ -49,16 +49,21 @@ For a batch of captures, use `translate_msaf_events(captures=[...])`. Order is p
 | `workflow_run_start`, `agent_step_start` | `execution_started` |
 | `workflow_run_complete`, `agent_step_complete` | `execution_completed` |
 | `workflow_run_error` | `execution_failed` |
-| `tool_invocation_start` | `plan_observed` (one tool per event) |
-| `tool_invocation_complete` | `tool_call_observed` |
+| `tool_invocation_start` | `plan_observed` (one tool per event; dropped when the tool name is missing or outside the tool-name pattern) |
+| `tool_invocation_complete` | `tool_call_observed`, always: a tool name that is missing, not a string or empty once cleaned is recorded as `unknown` |
 | `chat_completion_request` | nothing: each model call is recorded once, on completion |
 | `chat_completion_complete` | `api_request_observed`, with an empty `method` and `path` (the hook sees no HTTP request) |
 
-Every event is one the server accepts. A value that does not fit its field (a negative or oversized number, a bool where a number belongs, a tool name outside the tool-name pattern) is left out, and an event that needs it is dropped; it is never replaced with a value the translator did not see. Free text is bounded: a model name that is a URL or carries credentials or a query string is recorded as `unknown`, and an error is recorded by its class name only.
+Every event is one the server accepts and encodes as UTF-8 JSON. The translator normalizes, but never invents, values:
+
+- Every free-text value loses surrogates, NUL and other control characters, then is cut to its bound: 256 bytes for the objective, 128 characters for a tool name, 120 for outcome, intent category, decision, action verb and model name.
+- A counter (`depth`, `duration_ms`, `actions_taken`, `actions_denied`, `response_status`) that is not an unsigned integer in its field's range, a bool included, is treated as absent: it takes the default it has when omitted (`depth` 0, or 1 under a `parent_execution_id`; 0 for the others on `execution_completed`) or is left out. The start and end of a run are never dropped over a counter.
+- `intent_provenance` `declared` and `plugin_derived` are kept; `absent` leaves the objective out; any other value becomes `plugin_derived`.
+- A model name that is a URL or carries credentials or a query string is recorded as `unknown`. An error is recorded by its class name only, and only when that name is an identifier. `policy_denied` is true only for `True`. A message's role must be exactly `user` (or `Role.USER`).
 
 **Sub-agents.** The translator reads no parent pointer from a capture. An `agent_step_*` event belongs to a sub-agent only through the ids you pass: for each agent step, call the translator with that step's own `execution_id` and with `parent_execution_id` set to the run that started it. Called with the root run's ids, an agent step's events duplicate the root's.
 
-**What leaves the process.** The run's objective on `execution_started` is the capture's `intent_objective` string, or else the text of the latest user message in its `messages`, cut to 256 bytes. That text leaves your process with the event. No argument value, other prompt text or error message does.
+**What leaves the process.** Besides ids and counters, events carry: the run's objective on `execution_started` (the capture's `intent_objective` string, or else the text of the latest user message in its `messages`, cut to 256 bytes); your bounded strings (outcome, intent category, decision and action verb, up to 120 characters each); tool argument key names and value type names; tool and model names; and exception class names. No argument value, other prompt text or error message leaves the process.
 
 ### Wiring in authorization
 

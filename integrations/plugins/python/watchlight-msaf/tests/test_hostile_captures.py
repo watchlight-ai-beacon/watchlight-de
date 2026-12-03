@@ -44,7 +44,7 @@ def test_emoji_objective_is_cut_to_256_bytes_on_a_codepoint_boundary():
     ExecutionStartedPayload.model_validate(event["payload"])
 
 
-@pytest.mark.parametrize("provenance", ["absent", "proxy_inferred", "made_up", "", 7, None])
+@pytest.mark.parametrize("provenance", ["proxy_inferred", "made_up", "", 7, None])
 def test_a_provenance_the_server_refuses_falls_back_to_plugin_derived(provenance: Any):
     fields: Dict[str, Any] = {"intent_objective": "Summarise Q3"}
     if provenance is not None:
@@ -52,6 +52,16 @@ def test_a_provenance_the_server_refuses_falls_back_to_plugin_derived(provenance
     event = _start(**fields)
     assert event["payload"]["intent_provenance"] == "plugin_derived"
     ExecutionStartedPayload.model_validate(event["payload"])
+
+
+def test_absent_provenance_is_respected_and_the_objective_left_out():
+    event = _start(
+        intent_objective="Summarise Q3",
+        intent_provenance="absent",
+        messages=[{"role": "user", "content": "from the user"}],
+    )
+    assert "intent_objective" not in event["payload"]
+    assert "intent_provenance" not in event["payload"]
 
 
 def test_declared_provenance_is_kept():
@@ -103,8 +113,10 @@ def test_intent_category_is_bounded_and_typed():
 
 
 @pytest.mark.parametrize("depth", [True, False, -1, 10**30, 2**32, float("nan"), float("inf"), "1_0", "x"])
-def test_a_depth_that_is_not_a_u32_drops_the_event(depth: Any):
-    assert _start(depth=depth) is None
+def test_a_depth_that_is_not_a_u32_is_treated_as_absent(depth: Any):
+    assert _start(depth=depth)["payload"]["depth"] == 0
+    child = _one({"hook": "agent_step_start", "depth": depth}, parent_execution_id="exec_root")
+    assert child["payload"]["depth"] == 1
 
 
 def test_the_largest_u32_depth_is_kept():
@@ -112,18 +124,21 @@ def test_the_largest_u32_depth_is_kept():
 
 
 @pytest.mark.parametrize("duration", [-5, 2**80, True, float("-inf"), "-5", "١٢"])
-def test_a_bad_required_duration_drops_the_completed_event(duration: Any):
-    assert _one({"hook": "workflow_run_complete", "duration_ms": duration, "actions_taken": 1}) is None
+def test_a_bad_required_duration_is_treated_as_absent(duration: Any):
+    event = _one({"hook": "workflow_run_complete", "duration_ms": duration, "actions_taken": 1})
+    assert event["payload"]["duration_ms"] == 0
+    assert event["payload"]["actions_taken"] == 1
 
 
 @pytest.mark.parametrize("taken", [-1, 2**32, True])
-def test_a_bad_actions_taken_drops_the_completed_event(taken: Any):
-    assert _one({"hook": "workflow_run_complete", "duration_ms": 5, "actions_taken": taken}) is None
+def test_a_bad_actions_taken_is_treated_as_absent(taken: Any):
+    event = _one({"hook": "workflow_run_complete", "duration_ms": 5, "actions_taken": taken})
+    assert event["payload"]["actions_taken"] == 0
 
 
-def test_a_bad_optional_actions_denied_is_left_out():
+def test_a_bad_actions_denied_is_treated_as_absent():
     event = _one({"hook": "workflow_run_complete", "duration_ms": 5, "actions_taken": 1, "actions_denied": -1})
-    assert "actions_denied" not in event["payload"]
+    assert event["payload"]["actions_denied"] == 0
 
 
 @pytest.mark.parametrize("duration", [-5, 2**80, True, float("nan")])
@@ -202,12 +217,34 @@ def test_a_mapping_whose_get_raises_yields_none():
 
 
 @pytest.mark.parametrize("name", [{"name": "calc"}, None, 7, "calc\n", "a b", "x" * 129])
-def test_a_tool_name_that_is_not_a_valid_name_drops_the_tool_events(name: Any):
-    for hook in ("tool_invocation_complete", "tool_invocation_start"):
-        capture: Dict[str, Any] = {"hook": hook}
-        if name is not None:
-            capture["tool_name"] = name
-        assert _one(capture) is None
+def test_a_tool_name_outside_the_pattern_drops_only_the_plan(name: Any):
+    capture: Dict[str, Any] = {"hook": "tool_invocation_start"}
+    if name is not None:
+        capture["tool_name"] = name
+    assert _one(capture) is None
+
+
+@pytest.mark.parametrize(
+    "name, recorded",
+    [
+        ({"name": "calc"}, "unknown"),
+        (None, "unknown"),
+        (7, "unknown"),
+        ("", "unknown"),
+        ("\x00\ud800\n", "unknown"),
+        ("calc\n", "calc"),
+        ("a b", "a b"),
+        ("x" * 500, "x" * 128),
+    ],
+)
+def test_a_tool_call_is_always_recorded_under_a_bounded_clean_name(name: Any, recorded: str):
+    capture: Dict[str, Any] = {"hook": "tool_invocation_complete"}
+    if name is not None:
+        capture["tool_name"] = name
+    event = _one(capture)
+    assert event["event_type"] == "tool_call_observed"
+    assert event["payload"]["tool"]["identifier"] == recorded
+    assert event["metadata"]["tool_name"] == recorded
 
 
 @pytest.mark.parametrize(
