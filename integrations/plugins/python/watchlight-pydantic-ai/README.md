@@ -21,6 +21,21 @@ pip install watchlight-pydantic-ai "watchlight-engine>=0.2.5,<0.3"
 install it on Python 3.10) and `pydantic-ai` 2.61 or later. CI tests it on
 Python 3.12 and 3.13.
 
+### Supported Pydantic AI releases
+
+The plugin supports `pydantic-ai>=2.61,<3`, the range its package requires.
+CI runs the plugin's tests on the locked release at the bottom of the range
+and, every day, on the newest release the range allows, so a new Pydantic AI
+release that changes what the plugin relies on fails a check before you
+upgrade into it.
+
+The model classes the plugin knows (see
+[Provider-hosted tools](#provider-hosted-tools)) are matched by the class
+object Pydantic AI exports, such as `pydantic_ai.models.openai.OpenAIChatModel`,
+wherever a release defines it. A model class the plugin does not know is
+refused with `UnknownModelClassRefused` in a governed run, before anything is
+sent, unless you list it in `allowed_model_classes`.
+
 ## Quickstart
 
 ```python
