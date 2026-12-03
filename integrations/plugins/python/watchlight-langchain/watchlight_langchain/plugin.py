@@ -15,6 +15,7 @@ its provider request is sent.
 from __future__ import annotations
 
 import contextvars
+import math
 import os
 import time
 import uuid
@@ -314,9 +315,10 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
         if (
             isinstance(subagent_timeout_seconds, bool)
             or not isinstance(subagent_timeout_seconds, (int, float))
+            or not math.isfinite(subagent_timeout_seconds)
             or not subagent_timeout_seconds >= 1
         ):
-            raise ValueError("subagent_timeout_seconds must be a number of seconds of 1 or more")
+            raise ValueError("subagent_timeout_seconds must be a finite number of seconds of 1 or more")
         #: The local timer of a sub-agent whose grant names neither a
         #: budget nor a deadline. A ceiling in this process only: it is
         #: never sent as a named budget.

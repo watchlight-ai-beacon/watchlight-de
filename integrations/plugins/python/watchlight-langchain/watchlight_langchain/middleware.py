@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
@@ -219,7 +220,12 @@ def child_timer(child: Any, plugin: Any) -> Tuple[Optional[float], str]:
         limits.append(left)
     if not limits:
         ceiling = getattr(plugin, "subagent_timeout_seconds", None)
-        if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) or ceiling < 1:
+        if (
+            isinstance(ceiling, bool)
+            or not isinstance(ceiling, (int, float))
+            or not math.isfinite(ceiling)
+            or not ceiling >= 1
+        ):
             return None, "unreadable_grant"
         limits.append(float(ceiling))
     return min(limits), ""

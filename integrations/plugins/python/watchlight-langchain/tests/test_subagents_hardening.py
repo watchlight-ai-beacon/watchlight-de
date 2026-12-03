@@ -289,7 +289,7 @@ async def test_an_unreadable_grant_refuses_the_spawn(plugin, mock_apdp, monkeypa
     assert spawn_events(mock_apdp)[0]["metadata"]["refused"] == "unreadable_grant"
 
 
-@pytest.mark.parametrize("value", [0, 0.5, -1, True, "600"])
+@pytest.mark.parametrize("value", [0, 0.5, -1, True, "600", float("inf"), float("nan")])
 def test_a_plugin_ceiling_below_one_second_is_refused(value):
     with pytest.raises(ValueError, match="subagent_timeout_seconds"):
         WatchlightLangChainPlugin(log_decisions=False, subagent_timeout_seconds=value)
@@ -358,3 +358,17 @@ async def test_the_request_limit_is_32768_bytes(plugin, mock_apdp, size, accepte
     out = await parent(plugin, [research_tool(plugin)], ask("a" * size)).ainvoke(PROMPT)
     assert (tool_messages(out)[0].content == "child answer") is accepted
     assert len(mock_apdp.spawn_subagent_calls) == (1 if accepted else 0)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), 0.5, True])
+def test_a_ceiling_changed_after_construction_to_an_unusable_value_refuses(value):
+    """The ceiling is read again at each spawn: a value set after the
+    plugin was built that is not a finite number of 1 or more refuses the
+    spawn rather than running the child without a timer."""
+    from types import SimpleNamespace
+
+    from watchlight_langchain.middleware import child_timer
+
+    child = SimpleNamespace(granted_scope=SimpleNamespace(time_budget_seconds=0, deadline=None))
+    assert child_timer(child, SimpleNamespace(subagent_timeout_seconds=value)) == (None, "unreadable_grant")
+    assert child_timer(child, SimpleNamespace(subagent_timeout_seconds=600)) == (600.0, "")
