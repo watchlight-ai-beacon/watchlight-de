@@ -27,6 +27,9 @@ on:
     paths:
       - "integrations/plugins/python/watchlight-core/watchlight_core/provider_sdk_gate.py"
       - "integrations/plugins/python/watchlight-core/tests/test_provider_sdk_gate*.py"
+      - "integrations/plugins/python/watchlight-core/tests/test_provider_sdk_marker.py"
+      - "integrations/plugins/python/ci/plugins.txt"
+      - "integrations/plugins/python/ci/engine.txt"
       - ".github/workflows/plugins-newest-sdks.yml"
 
 permissions:
