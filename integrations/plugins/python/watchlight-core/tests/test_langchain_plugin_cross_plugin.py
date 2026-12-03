@@ -4,7 +4,8 @@ One LangChain-governing Watchlight plugin per process while a run is live: a
 live langchain run refuses a langgraph or deepagents root, and a live
 langgraph or deepagents run refuses a langchain root, with
 ``OtherPluginGoverns`` before anything is opened, registered or run. A
-langchain run closed by a handoff no longer blocks the other plugins.
+langchain run closed by a handoff no longer blocks the other plugins. A
+langchain sub-agent runs under its root's claim.
 
 These tests need all three plugins, which only this package's CI job
 installs, so they live here. They never skip."""
@@ -333,4 +334,50 @@ async def test_a_langgraph_run_opens_after_a_handoff_inside_a_parent_graph(plugi
     graph.add_edge("other", END)
     await graph.compile().ainvoke(PROMPT)
     assert terminals(mock_apdp) == ["execution_completed"] and nothing_open()
+    await _langgraph_run_opens()
+
+
+# ── a langchain sub-agent ─────────────────────────────────────────────
+
+CHILD_SLUG = "research-subagent"
+CHILD_UUID = "22222222-2222-4222-8222-222222222222"
+
+
+@pytest.mark.asyncio
+async def test_a_running_langchain_subagent_refuses_a_langgraph_root(plugin, mock_apdp):
+    """The sub-agent runs under its root's claim: while it runs, another
+    plugin's root is refused; once the tree has ended, it opens."""
+    from watchlight_core import RequestedScope
+    from watchlight_langchain import create_governed_subagent
+    from watchlight_langgraph import WatchlightLangGraphPlugin
+    from watchlight_langgraph import tool_gate
+
+    mock_apdp.default_decision = "Allow"
+    mock_apdp.known_agents[CHILD_SLUG] = CHILD_UUID
+    other = _mock()
+    graph_plugin = WatchlightLangGraphPlugin(apdp_url="https://apdp.test")
+    graph_plugin.apdp = other
+
+    async def check() -> None:
+        with pytest.raises(OtherPluginGoverns) as err:
+            await graph_plugin.start_run(agent_slug=ROOT_SLUG)
+        assert (err.value.owner, err.value.governing) == (tool_gate.OWNER, lc.OWNER)
+
+    def start(held: Any) -> Any:
+        child = create_governed_subagent(scripted(call("hold")), [held], plugin=plugin)
+        research = plugin.subagent(
+            child,
+            name="research",
+            description="Research a question.",
+            agent_slug=CHILD_SLUG,
+            scope=RequestedScope(allowed_tools=["hold"]),
+        )
+        parent = create_governed_agent(
+            scripted(call("research", {"request": "go"})), [research], agent_slug=ROOT_SLUG, plugin=plugin
+        )
+        return parent.ainvoke(PROMPT)
+
+    await _while_live(start, check)
+    assert other.published_events == [] and other.authorize_calls == []
+    assert terminals(mock_apdp) == ["execution_completed", "execution_completed"] and nothing_open()
     await _langgraph_run_opens()

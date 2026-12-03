@@ -31,9 +31,18 @@ from watchlight_core.langchain_tool_backstop import (
 
 from ._lifecycle import STATE_TOKEN_KEY, PausedRunExpired, RunNotOpen
 from .factory import create_governed_agent
-from .middleware import APPROVAL_MESSAGE, REFUSED_MESSAGE, root_run
+from .middleware import (
+    APPROVAL_MESSAGE,
+    REFUSED_MESSAGE,
+    SUBAGENT_APPROVAL,
+    SUBAGENT_DID_NOT_COMPLETE,
+    SUBAGENT_INTERRUPTED,
+    SUBAGENT_NOT_STARTED,
+    root_run,
+)
 from .plugin import RunHandle, WatchlightLangChainPlugin
 from .state_adapter import state_from_langchain_plugin
+from .subagents import SUBAGENT_NO_TEXT, SUBAGENT_REQUEST_MAX_BYTES, create_governed_subagent
 from .traces import (
     SOURCE_TAG,
     URI_SCHEME,
@@ -46,6 +55,7 @@ __all__ = [
     "WatchlightLangChainPlugin",
     "RunHandle",
     "create_governed_agent",
+    "create_governed_subagent",
     "root_run",
     "direct_model_use",
     "AgentNotRegistered",
@@ -59,6 +69,12 @@ __all__ = [
     "UngovernedToolCall",
     "APPROVAL_MESSAGE",
     "REFUSED_MESSAGE",
+    "SUBAGENT_APPROVAL",
+    "SUBAGENT_DID_NOT_COMPLETE",
+    "SUBAGENT_INTERRUPTED",
+    "SUBAGENT_NOT_STARTED",
+    "SUBAGENT_NO_TEXT",
+    "SUBAGENT_REQUEST_MAX_BYTES",
     "STATE_TOKEN_KEY",
     "SOURCE_TAG",
     "URI_SCHEME",
