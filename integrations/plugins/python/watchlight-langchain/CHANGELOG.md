@@ -2,7 +2,7 @@
 
 ## 0.1.0 (unreleased)
 
-First release.
+First release. Requires `watchlight-agent-sdk>=0.12.2,<0.13`.
 
 - `create_governed_agent(...)`: a LangChain v1 `create_agent` agent with a Watchlight lifecycle middleware placed first and a Watchlight gate placed last.
 - Every tool call is decided as `Action::"execute"` on the exact tool name before it runs; a denied, unreachable or timed-out decision returns an opaque error to the model, and an action that needs approval is refused and recorded as `needs_approval`.

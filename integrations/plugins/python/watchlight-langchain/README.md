@@ -8,7 +8,7 @@ Watchlight authorization for LangChain `create_agent` tool calls and model calls
 
 **Two limits to know first.**
 
-- **One governed root run at a time in a process**, unless each is declared with `root_run()`. A second governed agent invoked while a run is live, for example from a tool body, is refused with `NestedRunEscapedError` before its first model call. To run an agent from your agent, make it a governed [sub-agent](#sub-agents). A server that handles one request per run wraps each request:
+- **One governed root run at a time in a process**, unless each is declared with `root_run()`. A second governed agent invoked while a run is live, for example from a tool body, is refused with `NestedRunEscapedError` before its first model call. To run an agent from your agent, make it a governed [sub-agent](#sub-agents). With Watchlight Beacon (Enterprise), a server that handles one request per run wraps each request:
 
   ```python
   from watchlight_langchain import root_run
@@ -16,6 +16,8 @@ Watchlight authorization for LangChain `create_agent` tool calls and model calls
   async with root_run():
       result = await agent.ainvoke(request)
   ```
+
+  `root_run()` needs Watchlight Beacon (Enterprise). The Developer Edition engine refuses a declared root with `DeclaredRootRefused` before anything runs. With the Developer Edition, run one governed root run per process.
 
 - **One run per process can send its egress through the Watchlight proxy.** With `WATCHLIGHT_PROXY_URL` set, a second run that would use the proxy while one is open is refused with `SidecarRunActive`. Run one agent process per concurrent proxied run.
 
@@ -25,7 +27,7 @@ Watchlight authorization for LangChain `create_agent` tool calls and model calls
 pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"
 ```
 
-`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.10 or later, `langchain` 1.4.5 or later (below 2) and `watchlight-agent-sdk` 0.12; `pip` installs both with it. The quickstart model needs `langchain-anthropic` and `ANTHROPIC_API_KEY`.
+`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.10 or later, `langchain` 1.4.5 or later (below 2) and `watchlight-agent-sdk` 0.12.2 or later (below 0.13); `pip` installs both with it. The quickstart model needs `langchain-anthropic` and `ANTHROPIC_API_KEY`.
 
 ## Quickstart
 
@@ -180,7 +182,7 @@ It reads these variables:
 | Variable | What it sets |
 |---|---|
 | `WATCHLIGHT_APDP_URL` | Enterprise: the server URL. `from_env()` requires it and raises `GovernanceUnavailable` when it is not set. |
-| `WATCHLIGHT_TENANT_ID` | Enterprise: the tenant, read by `from_env()`. |
+| `WATCHLIGHT_TENANT_ID` | Enterprise: the tenant, read by `from_env()`. Required with `WATCHLIGHT_PLUGIN_TOKEN`. |
 | `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential. |
 | `WATCHLIGHT_PROXY_URL` | The Watchlight proxy that egress goes through. The same as `connect_proxy_url=`. |
 | `WATCHLIGHT_APPLICATION_ID` | The AI application the runs belong to. An explicit argument wins. |
@@ -197,6 +199,7 @@ A refused tool call is not an exception: the model gets an error tool message an
 | `AgentNotRegistered` | The agent's slug is not registered. |
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
 | `NestedRunEscapedError` | A governed agent tried to open a root while a governed run was live, without `root_run()`. |
+| `DeclaredRootRefused` | From `watchlight_core`. A root declared with `root_run()` was not opened, for example on the Developer Edition engine, which does not support declared roots. A kind of `GovernanceUnavailable`. |
 | `OtherPluginGoverns` | Another LangChain-governing Watchlight plugin has a run live in this process. A kind of `GovernanceUnavailable`. |
 | `UngovernedModelCall`, `UngovernedToolCall` | A model or tool call that no governed agent authorized was refused. |
 | `HostedToolRefused`, `UnknownModelClassRefused`, `UnmarkedToolBindingRefused` | A model call or provider request was refused before it was sent. |
@@ -205,7 +208,7 @@ A refused tool call is not an exception: the model gets an error tool message an
 
 ## Moving to Watchlight Beacon (Enterprise)
 
-The Developer Edition decides with the engine inside your process. Watchlight Beacon is the Enterprise server. Your agent code stays the same: set `WATCHLIGHT_APDP_URL`, a credential (`WATCHLIGHT_PLUGIN_TOKEN`) and, in a multi-tenant deployment, `WATCHLIGHT_TENANT_ID`, and leave out `plugin=`, so the factory builds the plugin with `WatchlightLangChainPlugin.from_env()`. What changes when you move is described in the SDK README: [Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).
+The Developer Edition decides with the engine inside your process. Watchlight Beacon is the Enterprise server. Your agent code stays the same: set `WATCHLIGHT_APDP_URL`, a credential (`WATCHLIGHT_PLUGIN_TOKEN`) and its tenant (`WATCHLIGHT_TENANT_ID`, required with a plugin token), and leave out `plugin=`, so the factory builds the plugin with `WatchlightLangChainPlugin.from_env()`. What changes when you move is described in the SDK README: [Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).
 
 ## Links
 
