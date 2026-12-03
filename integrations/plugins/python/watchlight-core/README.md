@@ -489,7 +489,15 @@ A plugin whose framework can put hosted tools on a model call sets
 call of `probe.request` through the plugin's own wiring, using
 `probe.wrap(handle)` as the run handle, `probe.registered_mcp_servers` as the
 registry and `probe.model_client` as the provider client. A plugin that passes
-a provider hint to the gate also sets `hosted_tool_provider`. The probe request
+a provider hint to the gate also sets `hosted_tool_provider`. A plugin whose
+model call goes through a provider SDK (where `provider_sdk_gate` decides it)
+sends it with `probe.provider_sdk_client()`: a real client of the first
+supported SDK that is installed (`anthropic`, `openai`, `google-genai`), on a
+mock transport, whose `send(request)` posts the request to that provider's
+model-call endpoint and whose `client` a framework model class can take. The
+probe then reads the request as that SDK's provider, so such a plugin leaves
+`hosted_tool_provider` unset. With no supported SDK installed it fails
+invariant 19 with a message that names them; it never skips. The probe request
 carries request-level hosted tools, so a plugin that gates only
 `request["tools"]` fails. Conformance invariant 19 drives that hook and fails a
 plugin that calls the model without the gate, or after a refusal, and a

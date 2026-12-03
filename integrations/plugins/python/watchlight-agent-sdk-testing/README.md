@@ -28,6 +28,14 @@ python -m watchlight_core_testing.conformance my_plugin_package
 watchlight-conformance my_plugin_package
 ```
 
+The hosted-tool check (invariant 19) of a plugin whose hook calls
+`probe.provider_sdk_client()` sends its probe through a real client of the
+first supported provider SDK that is installed: `anthropic`, `openai` or
+`google-genai`, in that order, on a mock transport (nothing reaches a
+network). Install any one of them to run it. With none installed the check
+fails with "the hosted-tool conformance check needs one provider SDK
+installed (anthropic, openai or google-genai)"; it is never skipped.
+
 ## Moving from `watchlight_core.testing`
 
 | Before | After |

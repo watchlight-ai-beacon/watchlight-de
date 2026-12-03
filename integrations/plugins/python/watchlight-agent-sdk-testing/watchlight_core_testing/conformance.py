@@ -142,6 +142,11 @@ __all__ = [
     "HOSTED_TOOL_PROBE_MCP_URL",
     "HOSTED_TOOL_PROBE_REGISTRY",
     "HOSTED_TOOL_PROVIDER_ATTR",
+    "HOSTED_TOOL_PROBE_SDKS",
+    "HOSTED_TOOL_PROBE_NO_SDK",
+    "HOSTED_TOOL_PROBE_PATHS",
+    "ProviderSdkProbeClient",
+    "hosted_tool_probe_provider",
 ]
 
 
@@ -780,6 +785,177 @@ class HostedToolConformanceProbe:
     def wrap(self, handle: Any) -> Any:
         return _RecordingHandle(handle, self)
 
+    def server_double(self, agent_slug: str) -> Any:
+        """An in-memory server double (:class:`MockApdpClient`, allowing by
+        default) that knows ``agent_slug``, for a hook that opens its run
+        through the plugin's own ``start_run``. The run's hosted-tool
+        decisions are still the probe's (:meth:`wrap`)."""
+        import uuid
+
+        double = MockApdpClient(default_decision="Allow")
+        double.known_agents[agent_slug] = str(uuid.uuid4())
+        return double
+
+    def provider_sdk_client(self) -> "ProviderSdkProbeClient":
+        """A real client of the first supported provider SDK that is
+        installed (:data:`HOSTED_TOOL_PROBE_SDKS`), whose transport hands
+        each request body to :attr:`model_client` instead of the network.
+
+        The probe then reads requests as that SDK's provider, the provider
+        the SDK gate decides them as. With no supported SDK installed it
+        raises :class:`ConformanceFailure` (invariant 19), never a skip.
+        """
+        provider = hosted_tool_probe_provider()
+        self.provider = provider
+        self.model_client._provider = provider
+        return ProviderSdkProbeClient(self, provider)
+
+
+#: The provider SDKs the hosted-tool probe can send through, in the order it
+#: tries them: ``(provider, import name, distribution)``. These are the SDKs
+#: ``watchlight_core.provider_sdk_gate`` decides requests in.
+HOSTED_TOOL_PROBE_SDKS: Tuple[Tuple[str, str, str], ...] = (
+    ("anthropic", "anthropic", "anthropic"),
+    ("openai", "openai", "openai"),
+    ("gemini", "google.genai", "google-genai"),
+)
+
+#: The invariant 19 failure when no supported provider SDK is installed.
+HOSTED_TOOL_PROBE_NO_SDK = (
+    "the hosted-tool conformance check needs one provider SDK installed "
+    "(anthropic, openai or google-genai)"
+)
+
+#: The model-call endpoint the probe sends ``probe.request`` to, per provider.
+HOSTED_TOOL_PROBE_PATHS: Dict[str, str] = {
+    "anthropic": "/v1/messages",
+    "openai": "/responses",
+    "gemini": "models/conformance-probe:generateContent",
+}
+
+
+def _module_installed(name: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def hosted_tool_probe_provider() -> str:
+    """The provider of the first installed SDK in
+    :data:`HOSTED_TOOL_PROBE_SDKS`. Raises :class:`ConformanceFailure`
+    (invariant 19) with :data:`HOSTED_TOOL_PROBE_NO_SDK` when none is."""
+    for provider, module, _dist in HOSTED_TOOL_PROBE_SDKS:
+        if _module_installed(module):
+            return provider
+    raise ConformanceFailure(HOSTED_TOOLS_AUTHORIZED_INVARIANT_NUMBER, HOSTED_TOOL_PROBE_NO_SDK)
+
+
+def _probe_response(provider: str, path: str) -> Dict[str, Any]:
+    """A minimal well-formed model response, so a framework that parses it
+    (a chat model class) finishes the call."""
+    if provider == "anthropic":
+        return {
+            "id": "msg_conformance_probe",
+            "type": "message",
+            "role": "assistant",
+            "model": "conformance-probe",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        }
+    if provider == "openai" and path.endswith("/chat/completions"):
+        return {
+            "id": "conformance-probe",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "conformance-probe",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+    if provider == "gemini":
+        return {
+            "candidates": [
+                {"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}
+            ],
+            "modelVersion": "conformance-probe",
+        }
+    return {}
+
+
+class ProviderSdkProbeClient:
+    """A real ``anthropic``, ``openai`` or ``google-genai`` client for the
+    hosted-tool probe. Every request it sends goes through the SDK's own
+    request method (where the SDK gate decides it) and then to a mock
+    transport, which hands the body to the probe's recording client and
+    answers with a minimal model response. Nothing reaches a network.
+
+    ``client`` is the SDK client (``AsyncAnthropic``, ``AsyncOpenAI`` or
+    ``genai.Client``), for a framework model class that takes one;
+    :meth:`send` sends a request as is on :data:`HOSTED_TOOL_PROBE_PATHS`."""
+
+    def __init__(self, probe: "HostedToolConformanceProbe", provider: str) -> None:
+        import json
+
+        self.provider = provider
+        self._probe = probe
+        if provider == "gemini":
+            import httpx
+            from google import genai
+            from google.genai import types
+
+            hx: Any = httpx
+        elif provider == "anthropic":
+            import anthropic as sdk
+            from anthropic import _base_client as base
+
+            hx = getattr(base, "httpx2", None) or base.httpx
+        else:
+            import openai as sdk  # type: ignore[no-redef]
+            from openai import _base_client as base  # type: ignore[no-redef]
+
+            hx = getattr(base, "httpx2", None) or base.httpx
+
+        async def transport(request: Any) -> Any:
+            await probe.model_client.call(json.loads(request.content or b"{}"))
+            return hx.Response(200, json=_probe_response(provider, request.url.path))
+
+        self._http = hx.AsyncClient(transport=hx.MockTransport(transport))
+        if provider == "gemini":
+            self.client: Any = genai.Client(
+                api_key="conformance-probe",
+                http_options=types.HttpOptions(httpx_async_client=self._http),
+            )
+        elif provider == "anthropic":
+            self.client = sdk.AsyncAnthropic(
+                api_key="conformance-probe", max_retries=0, http_client=self._http
+            )
+        else:
+            self.client = sdk.AsyncOpenAI(
+                api_key="conformance-probe", max_retries=0, http_client=self._http
+            )
+
+    async def send(self, request: Optional[Dict[str, Any]] = None) -> None:
+        """Send ``request`` (default: the probe's) to the provider's
+        model-call endpoint through the SDK's request method."""
+        body = copy.deepcopy(self._probe.request if request is None else request)
+        path = HOSTED_TOOL_PROBE_PATHS[self.provider]
+        if self.provider == "gemini":
+            await self.client.aio._api_client.async_request("post", path, body, None)
+        else:
+            await self.client.post(path, body=body, cast_to=object)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
 
 #: What :func:`check_hosted_tool_gate_wired` returns for a required plugin
 #: whose wiring is still pending.
@@ -787,7 +963,7 @@ HOSTED_TOOL_PENDING = "pending"
 
 
 async def check_hosted_tool_gate_wired(
-    plugin: Any, module_name: Optional[str] = None
+    plugin: Any, module_name: Optional[str] = None, *, seen: Optional[Dict[str, Any]] = None
 ) -> Optional[str]:
     """Invariant #19 against a live plugin.
 
@@ -839,6 +1015,9 @@ async def check_hosted_tool_gate_wired(
             "with every hosted tool allowed, the plugin made no model call",
         )
     check_hosted_tools_authorized_before_model_call(allow.steps)
+    if seen is not None:
+        # The provider the probe sent through, for the report.
+        seen["provider"] = allow.provider
     deny = HostedToolConformanceProbe("Deny", provider=provider)
     try:
         await hook(deny)
@@ -2443,7 +2622,8 @@ async def run_conformance(
     # skipped (each plugin's own hosted-tool change wires its hook).
     try:
         inv19_plugin = _build_plugin(plugin_cls)
-        inv19 = await check_hosted_tool_gate_wired(inv19_plugin, module_name)
+        inv19_seen: Dict[str, Any] = {}
+        inv19 = await check_hosted_tool_gate_wired(inv19_plugin, module_name, seen=inv19_seen)
     except ConformanceFailure as exc:
         inv_num, reason = exc.args
         report.append(
@@ -2464,7 +2644,10 @@ async def run_conformance(
             f"does not declare `{SUPPORTS_HOSTED_TOOLS_ATTR} = True`"
         )
     else:
-        report.append(f"OK   invariant 19 ({HOSTED_TOOLS_AUTHORIZED_INVARIANT_NAME})")
+        report.append(
+            f"OK   invariant 19 ({HOSTED_TOOLS_AUTHORIZED_INVARIANT_NAME}) "
+            f"probe provider: {inv19_seen.get('provider') or 'unknown'}"
+        )
 
     # --- Step 5g: assert invariant 14 (execution_started precedes non-lifecycle events) ─
     # Every non-mint event in the captured stream

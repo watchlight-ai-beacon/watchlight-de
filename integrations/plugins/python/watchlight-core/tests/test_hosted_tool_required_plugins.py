@@ -54,3 +54,74 @@ async def test_a_required_plugin_passes_or_is_pending(dist: str) -> None:
         assert result in (HOSTED_TOOL_PENDING, "ok")
     else:
         assert result == "ok"
+
+
+# ─── The probe's provider SDK ─────────────────────────────────────────
+
+#: Required plugins whose hook sends the probe through a provider SDK
+#: client (``probe.provider_sdk_client()``).
+SDK_PROBE_PLUGINS = (
+    "watchlight-deepagents",
+    "watchlight-langchain",
+    "watchlight-langgraph",
+    "watchlight-pydantic-ai",
+)
+
+
+def _only(monkeypatch: pytest.MonkeyPatch, keep: str | None) -> list:
+    """Make the probe see only the SDK ``keep`` (or none), and record the
+    provider of each probe client it builds."""
+    from watchlight_core_testing import conformance
+
+    real = conformance._module_installed
+    sdk_modules = {module for _p, module, _d in conformance.HOSTED_TOOL_PROBE_SDKS}
+    monkeypatch.setattr(
+        conformance,
+        "_module_installed",
+        lambda name: real(name) if name not in sdk_modules else name == keep and real(name),
+    )
+    used: list = []
+    init = conformance.ProviderSdkProbeClient.__init__
+
+    def spy(self, probe, provider):  # type: ignore[no-untyped-def]
+        used.append(provider)
+        init(self, probe, provider)
+
+    monkeypatch.setattr(conformance.ProviderSdkProbeClient, "__init__", spy)
+    return used
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dist", SDK_PROBE_PLUGINS)
+@pytest.mark.parametrize(
+    "provider, module",
+    [("anthropic", "anthropic"), ("openai", "openai"), ("gemini", "google.genai")],
+)
+async def test_the_probe_passes_through_each_provider_sdk(
+    monkeypatch: pytest.MonkeyPatch, dist: str, provider: str, module: str
+) -> None:
+    if not _plugins_required():
+        pytest.skip("core-only venv: no required plugin installed")
+    used = _only(monkeypatch, module)
+    assert await check_required_hosted_tool_plugin(_module(dist)) == "ok"
+    # The allow and the deny pass each sent through that SDK alone.
+    assert used == [provider, provider]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dist", SDK_PROBE_PLUGINS)
+async def test_with_no_provider_sdk_the_probe_fails_never_skips(
+    monkeypatch: pytest.MonkeyPatch, dist: str
+) -> None:
+    from watchlight_core_testing.conformance import HOSTED_TOOL_PROBE_NO_SDK, ConformanceFailure
+
+    if not _plugins_required():
+        pytest.skip("core-only venv: no required plugin installed")
+    _only(monkeypatch, None)
+    with pytest.raises(ConformanceFailure) as failed:
+        await check_required_hosted_tool_plugin(_module(dist))
+    assert failed.value.args == (19, HOSTED_TOOL_PROBE_NO_SDK)
+    assert HOSTED_TOOL_PROBE_NO_SDK == (
+        "the hosted-tool conformance check needs one provider SDK installed "
+        "(anthropic, openai or google-genai)"
+    )
