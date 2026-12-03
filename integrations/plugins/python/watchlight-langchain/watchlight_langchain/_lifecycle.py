@@ -22,7 +22,8 @@ resource, so another LangChain-based plugin can build on it.
   refused.
 * **Closes.** A run leaves the registry and stops counting as live before
   any await; the close itself (refusal lineage, terminal event) runs in a
-  task of its own, shielded from a cancel of the caller.
+  task of its own, shielded from a cancel of the caller. A run that closes
+  cancels the spawns still running under it, so a tree ends as a whole.
 """
 
 from __future__ import annotations
@@ -73,6 +74,8 @@ class _RunEntry:
     #: Set while the run is paused: the clock reading it expires at.
     paused_until: Optional[float] = None
     timer: Optional[asyncio.TimerHandle] = None
+    #: A sub-agent's local time budget: the loop time it ends at.
+    deadline: Optional[float] = None
 
 
 #: Open runs by token.
@@ -237,6 +240,55 @@ class RunCutShort(GovernanceUnavailable):
     cooperative drain on shutdown); the run is closed as failed."""
 
 
+class SubagentTimedOut(GovernanceUnavailable):
+    """A sub-agent ran past its granted time budget and was stopped; its
+    run is closed as failed."""
+
+
+class SubagentInterrupted(GovernanceUnavailable):
+    """A sub-agent stopped for human input, which a sub-agent does not
+    support; its run is closed as failed."""
+
+
+#: The attribute a tree-ending exception raised in a sub-agent carries:
+#: the sub-agent's execution id, recorded as the origin when its parent
+#: closes.
+SUBAGENT_ORIGIN_ATTR = "_watchlight_subagent_origin"
+
+
+# ─── Spawns in flight ────────────────────────────────────────────────
+
+#: The tool-call tasks running a sub-agent, by the parent handle's id.
+_SPAWNS: Dict[int, "set[asyncio.Task[Any]]"] = {}
+
+
+def track_spawn(parent: Any, task: Optional["asyncio.Task[Any]"]) -> None:
+    if task is not None:
+        _SPAWNS.setdefault(id(parent), set()).add(task)
+
+
+def untrack_spawn(parent: Any, task: Optional["asyncio.Task[Any]"]) -> None:
+    tasks = _SPAWNS.get(id(parent))
+    if tasks is None or task is None:
+        return
+    tasks.discard(task)
+    if not tasks:
+        _SPAWNS.pop(id(parent), None)
+
+
+def _cancel_spawns(parent: Any) -> None:
+    """Cancel the sub-agent calls still running under ``parent``, which has
+    closed: nothing of its tree keeps running."""
+    current = None
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:  # no running loop
+        pass
+    for task in list(_SPAWNS.pop(id(parent), ())):
+        if task is not current and not task.done():
+            task.cancel()
+
+
 def pausing(exc: BaseException) -> bool:
     """Whether ``exc`` escaping a governance wrap pauses the run: an
     interrupt, or a cancel after an interrupt of this invocation. Any other
@@ -257,12 +309,18 @@ def pausing(exc: BaseException) -> bool:
 # ─── Registry ────────────────────────────────────────────────────────
 
 
-def register(handle: Any, *, is_root: bool, ttl_seconds: float) -> str:
+def register(
+    handle: Any, *, is_root: bool, ttl_seconds: float, deadline: Optional[float] = None
+) -> str:
     """Register an opened run; returns its token for graph state."""
     install_backstop()
     token = f"wlrun_{uuid.uuid4().hex}"
     _REGISTRY[token] = _RunEntry(
-        handle, root=is_root, ttl_seconds=float(ttl_seconds), thread_id=current_thread_id()
+        handle,
+        root=is_root,
+        ttl_seconds=float(ttl_seconds),
+        thread_id=current_thread_id(),
+        deadline=deadline,
     )
     invocation = _INVOCATION.get()
     if invocation is not None:
@@ -317,6 +375,7 @@ def detach(token: Optional[str]) -> Optional[_RunEntry]:
         return None
     _resume(entry)
     release_hosted_gate(entry.handle)
+    _cancel_spawns(entry.handle)
     return entry
 
 
@@ -379,11 +438,20 @@ async def finish(entry: _RunEntry, exc: Optional[BaseException]) -> None:
     elif exc is not None and ends_run(exc):
         # Cut short (a drain): failed, with a value-free reason.
         exc = RunCutShort(f"the graph stopped the run before it finished ({type(exc).__name__})")
+    elif isinstance(exc, asyncio.CancelledError) and _past_deadline(entry):
+        exc = SubagentTimedOut("the sub-agent ran past its time budget")
+    origin = getattr(exc, SUBAGENT_ORIGIN_ATTR, None) if exc is not None else None
     try:
         await publish_backstop_refusals(handle)
         if exc is not None and handle.state is RunHandleState.QUARANTINED:
             # The quarantined completion is its terminal event.
             await handle.complete()
+        if isinstance(origin, str) and origin and origin != getattr(handle, "execution_id", None):
+            # A decision in a sub-agent ended this tree: the record names
+            # the sub-agent it came from. The first close wins.
+            await handle.terminate(
+                reason=f"subagent_ended_run: {type(exc).__name__} in {origin}"[:240]
+            )
         if entry.root:
             if exc is None:
                 await handle.__aexit__(None, None, None)
@@ -397,6 +465,27 @@ async def finish(entry: _RunEntry, exc: Optional[BaseException]) -> None:
         logger.debug("run close failed", exc_info=True)
     finally:
         release_hosted_gate(handle)
+
+
+def _past_deadline(entry: _RunEntry) -> bool:
+    if entry.deadline is None:
+        return False
+    try:
+        return asyncio.get_running_loop().time() >= entry.deadline
+    except RuntimeError:  # pragma: no cover - always inside the loop here
+        return False
+
+
+def run_open(token: Optional[str]) -> bool:
+    return token is not None and token in _REGISTRY
+
+
+async def close_run(token: Optional[str], exc: Optional[BaseException]) -> None:
+    """Close the run ``token`` names, when it is still open: out of the
+    registry before any await, then its close shielded from a cancel."""
+    entry = detach(token)
+    if entry is not None:
+        await asyncio.shield(_spawn_close([entry], exc))
 
 
 async def close_on_escape(state: Any, exc: BaseException) -> None:
@@ -414,7 +503,7 @@ async def close_on_escape(state: Any, exc: BaseException) -> None:
     await finish(entry, exc)
 
 
-def _spawn_close(entries: List[_RunEntry], exc: BaseException) -> "asyncio.Task[None]":
+def _spawn_close(entries: List[_RunEntry], exc: Optional[BaseException]) -> "asyncio.Task[None]":
     async def _finish_all() -> None:
         for entry in entries:
             await finish(entry, exc)

@@ -304,8 +304,16 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
         governance: Optional[GovernanceBackend] = None,
         registered_mcp_servers: Optional[Dict[str, str]] = None,
         allowed_model_classes: Optional[List[str]] = None,
+        child_intent_category: Optional[str] = None,
     ) -> None:
         super().__init__()
+        if child_intent_category is not None and (
+            not isinstance(child_intent_category, str) or not child_intent_category.strip()
+        ):
+            raise ValueError("child_intent_category must be a non-empty string or None")
+        #: The intent category a spawned sub-agent declares when its
+        #: ``plugin.subagent`` names none.
+        self.child_intent_category = child_intent_category
         self.registered_mcp_servers: Optional[Dict[str, str]] = (
             dict(registered_mcp_servers) if registered_mcp_servers is not None else None
         )
@@ -346,6 +354,54 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
         from watchlight_core import default_kill_signal_registry
 
         self.kill_signal_registry = default_kill_signal_registry()
+
+    def subagent(
+        self,
+        agent: Any,
+        *,
+        name: str,
+        description: str,
+        agent_slug: str,
+        scope: Any,
+        child_intent: Optional[str] = None,
+    ) -> Any:
+        """A governed sub-agent tool: the governed form of a sub-agent
+        called as a tool.
+
+        Args:
+            agent: A graph built by
+                :func:`watchlight_langchain.create_governed_subagent` for
+                this plugin. Anything else is refused.
+            name: The tool name the model calls (letters, digits, ``_``,
+                ``-``).
+            description: What the sub-agent does. The model reads it, and it
+                is the sub-agent's declared objective (never the model's
+                request text).
+            agent_slug: The registered agent the sub-agent runs as.
+            scope: Required. A ``RequestedScope`` (or a mapping of its five
+                fields): what the sub-agent may do. ``RequestedScope()``
+                grants nothing. Refused at construction when it names a tool
+                the sub-agent does not have.
+            child_intent: The sub-agent's intent category. Defaults to the
+                plugin's ``child_intent_category``, then to the parent's.
+
+        Each call asks the server to spawn the sub-agent with this scope. A
+        refused spawn never runs it. The tool takes one string,
+        ``request`` (at most 32 KiB), the sub-agent's only message, and
+        returns the text of its last answer. Raises
+        :class:`GovernanceUnavailable` for a refused configuration.
+        """
+        from .subagents import build_subagent_tool
+
+        return build_subagent_tool(
+            self,
+            agent,
+            name=name,
+            description=description,
+            agent_slug=agent_slug,
+            scope=scope,
+            child_intent=child_intent,
+        )
 
     @classmethod
     def from_env(cls) -> "WatchlightLangChainPlugin":
