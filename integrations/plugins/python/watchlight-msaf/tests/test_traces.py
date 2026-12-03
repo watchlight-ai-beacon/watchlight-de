@@ -180,20 +180,33 @@ def test_workflow_start_truncates_long_intent():
         agent_id="agent-1",
     )
     assert result is not None
-    assert len(result["payload"]["intent_objective"]) == 120
+    # Cut to the server's 256-byte objective limit.
+    assert result["payload"]["intent_objective"] == "x" * 256
 
 
-def test_workflow_start_clamps_negative_depth_to_zero():
-    """Defense in depth — a faulty middleware shim providing a
-    negative depth should produce a valid event (depth=0), not a
-    payload that fails downstream validation."""
+def test_workflow_start_drops_negative_depth():
+    """A negative depth is not a u32. The translator does not replace
+    it with a depth it never saw: the event is dropped."""
     result = translate_msaf_event(
         capture={"hook": "workflow_run_start", "depth": -5},
         execution_id="exec",
         agent_id="agent-1",
     )
-    assert result is not None
-    assert result["payload"]["depth"] == 0
+    assert result is None
+
+
+def test_workflow_start_without_depth_is_the_root_or_a_first_level_child():
+    root = translate_msaf_event(
+        capture={"hook": "workflow_run_start"}, execution_id="exec", agent_id="agent-1"
+    )
+    child = translate_msaf_event(
+        capture={"hook": "agent_step_start"},
+        execution_id="exec_child",
+        agent_id="agent-1",
+        parent_execution_id="exec",
+    )
+    assert root["payload"]["depth"] == 0
+    assert child["payload"]["depth"] == 1
 
 
 # ─── ExecutionCompleted ────────────────────────────────────────────
@@ -232,8 +245,8 @@ def test_workflow_complete_coerces_string_int_fields():
 
 def test_workflow_complete_rejects_boolean_int():
     """bool is a subclass of int in Python — a boolean slip in the
-    capture must NOT become duration_ms=0/1 in the payload. The
-    coercion helper rejects bools explicitly."""
+    capture must NOT become duration_ms=0/1 in the payload. Both
+    fields are required by the event, so it is dropped."""
     result = translate_msaf_event(
         capture={
             "hook": "workflow_run_complete",
@@ -243,10 +256,7 @@ def test_workflow_complete_rejects_boolean_int():
         execution_id="exec",
         agent_id="agent-1",
     )
-    assert result is not None
-    # Defaults applied because bools rejected.
-    assert result["payload"]["duration_ms"] == 0
-    assert result["payload"]["actions_taken"] == 0
+    assert result is None
 
 
 # ─── ExecutionFailed ───────────────────────────────────────────────
@@ -371,9 +381,20 @@ def test_tool_invocation_complete_emits_tool_call_observed_with_duration():
 # ─── ApiRequestObserved (LLM call) ─────────────────────────────────
 
 
-def test_chat_completion_request_emits_api_request_observed():
+def test_chat_completion_request_emits_nothing():
+    """One LLM call is one api_request_observed, emitted on
+    completion; the request hook emits nothing."""
     result = translate_msaf_event(
         capture=_chat_request("gpt-4o"),
+        execution_id="exec",
+        agent_id="agent-1",
+    )
+    assert result is None
+
+
+def test_chat_completion_complete_emits_api_request_observed():
+    result = translate_msaf_event(
+        capture=_chat_complete("gpt-4o"),
         execution_id="exec",
         agent_id="agent-1",
     )
@@ -384,9 +405,10 @@ def test_chat_completion_request_emits_api_request_observed():
         "identifier": "gpt-4o",
         "endpoint": "msaf://llm/gpt-4o",
     }
-    assert result["payload"]["method"] == "POST"
-    assert result["payload"]["path"] == "/v1/chat/completions"
-    assert result["metadata"]["phase"] == "request"
+    # The hook sees no HTTP request: a method or path never seen is
+    # not recorded.
+    assert result["payload"]["method"] == ""
+    assert result["payload"]["path"] == ""
 
 
 def test_chat_completion_complete_carries_status_and_duration():
@@ -466,7 +488,6 @@ def test_translate_msaf_events_preserves_order():
         "execution_started",
         "plan_observed",
         "tool_call_observed",
-        "api_request_observed",
         "api_request_observed",
         "execution_completed",
     ]

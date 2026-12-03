@@ -133,10 +133,11 @@ def _is_user_authored(msg: Any) -> bool:
     else:
         role = getattr(msg, "role", None)
     # MSAF's ``Role`` enum stringifies as its name (``Role.USER`` →
-    # "Role.USER"). Tolerate both the enum-string + a plain lowercase
-    # "user" by lowercasing + matching the trailing identifier.
+    # "Role.USER"). Accept exactly that form or a plain "user",
+    # case-insensitively; a role that merely ends in "user"
+    # ("superuser") is not the user.
     if isinstance(role, str):
-        return role.lower().endswith("user")
+        return role.lower() in ("user", "role.user")
     # Enum value with a ``.name`` attribute.
     name = getattr(role, "name", None)
     if isinstance(name, str) and name.lower() == "user":

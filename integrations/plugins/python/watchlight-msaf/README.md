@@ -40,7 +40,25 @@ event = translate_msaf_event(
 # event["metadata"]["source"]        → "msaf.callback"
 ```
 
-For a batch of captures, use `translate_msaf_events(captures=[...])`. Order is preserved. A capture whose hook is not mapped, or whose fields cannot be translated, is dropped. Each capture must be a dict.
+For a batch of captures, use `translate_msaf_events(captures=[...])`. Order is preserved. A capture whose hook is not mapped, whose fields cannot be translated, or that is not a dict is dropped, and the rest are kept. `captures` must be a list or tuple, and `execution_id` and `agent_id` non-empty strings; anything else raises `TypeError` or `ValueError`.
+
+### What each hook records
+
+| Capture `hook` | Event |
+|---|---|
+| `workflow_run_start`, `agent_step_start` | `execution_started` |
+| `workflow_run_complete`, `agent_step_complete` | `execution_completed` |
+| `workflow_run_error` | `execution_failed` |
+| `tool_invocation_start` | `plan_observed` (one tool per event) |
+| `tool_invocation_complete` | `tool_call_observed` |
+| `chat_completion_request` | nothing: each model call is recorded once, on completion |
+| `chat_completion_complete` | `api_request_observed`, with an empty `method` and `path` (the hook sees no HTTP request) |
+
+Every event is one the server accepts. A value that does not fit its field (a negative or oversized number, a bool where a number belongs, a tool name outside the tool-name pattern) is left out, and an event that needs it is dropped; it is never replaced with a value the translator did not see. Free text is bounded: a model name that is a URL or carries credentials or a query string is recorded as `unknown`, and an error is recorded by its class name only.
+
+**Sub-agents.** The translator reads no parent pointer from a capture. An `agent_step_*` event belongs to a sub-agent only through the ids you pass: for each agent step, call the translator with that step's own `execution_id` and with `parent_execution_id` set to the run that started it. Called with the root run's ids, an agent step's events duplicate the root's.
+
+**What leaves the process.** The run's objective on `execution_started` is the capture's `intent_objective` string, or else the text of the latest user message in its `messages`, cut to 256 bytes. That text leaves your process with the event. No argument value, other prompt text or error message does.
 
 ### Wiring in authorization
 
