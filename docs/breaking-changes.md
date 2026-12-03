@@ -31,6 +31,13 @@ between the version you are on and the one you are moving to.
   records for each hosted tool a model call enables. A policy that allows
   the tool allows both.
 
+**`watchlight-langgraph` 0.5.5, `watchlight-deepagents` 0.2.1 and
+`watchlight-pydantic-ai` 0.5.1.**
+
+- *Versions move together.* Each requires
+  `watchlight-agent-sdk>=0.12.2,<0.13`. Upgrade the plugin and the SDK
+  together. Nothing else changes for your code.
+
 **`watchlight-agent-sdk` 0.12.1, `watchlight-langgraph` 0.5.4,
 `watchlight-deepagents` 0.2.0, `watchlight-pydantic-ai` 0.5.0,
 `watchlight-strands` 0.1.2, `watchlight-claude-agent` 0.3.2 and

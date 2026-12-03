@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight-deepagents"
-version = "0.2.0"
+version = "0.2.1"
 description = "Watchlight governance middleware for DeepAgents agents: authorize every tool and filesystem call and gate sub-agent spawns, fail-closed. Model turns are not authorized one by one. Independent plugin, not affiliated with or endorsed by LangChain."
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).
@@ -53,14 +53,16 @@ classifiers = [
 # (which caps the SDK below 0.12 and claims no owner) from installing next
 # to this release. Floor 0.12.1: a provider request that binds a tool
 # outside a governed model call is refused and recorded in the run's
-# lineage by the core backstop from 0.12.1.
+# lineage by the core backstop from 0.12.1. Floor 0.12.2: the provider SDK
+# gate decides provider-hosted tools on every request the provider SDK
+# sends, including options set on the client, from 0.12.2.
 dependencies = [
-    "watchlight-agent-sdk>=0.12.1,<0.13",
+    "watchlight-agent-sdk>=0.12.2,<0.13",
     "deepagents>=0.7,<0.8",
 ]
 
 [project.optional-dependencies]
-otlp = ["watchlight-agent-sdk[otlp]>=0.12.1,<0.13"]
+otlp = ["watchlight-agent-sdk[otlp]>=0.12.2,<0.13"]
 dev = ["pytest>=7", "pytest-asyncio>=0.21", "mypy>=1.8"]
 
 [project.urls]

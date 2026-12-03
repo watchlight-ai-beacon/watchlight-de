@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight-pydantic-ai"
-version = "0.5.0"
+version = "0.5.1"
 description = "Watchlight governance for Pydantic AI agents: authorize the tools you wrap with guarded_tool() and open every Agent.run as a governed run (nested runs as attenuated sub-agents), fail-closed. Undecorated tools and model turns are not authorized."
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).
@@ -39,8 +39,12 @@ classifiers = [
 # version range update + a security review of the change; the
 # instrumentation patch surface is the single load-bearing
 # external API contract we depend on.
+#
+# watchlight-agent-sdk 0.12.2 is the floor: the provider SDK gate decides
+# provider-hosted tools on every request the provider SDK sends, including
+# options set on the client.
 dependencies = [
-    "watchlight-agent-sdk>=0.12.1,<0.13",
+    "watchlight-agent-sdk>=0.12.2,<0.13",
     "pydantic-ai>=2.61,<3",
 ]
 
