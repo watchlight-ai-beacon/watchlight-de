@@ -1,4 +1,6 @@
-# Run the provider SDK gate's tests against the newest provider SDKs.
+# Run the provider SDK gate's tests against the newest provider SDKs, and
+# the framework plugins' suites against the newest framework releases each
+# plugin allows.
 #
 # The plugin jobs (plugins.yml) test the hash-pinned SDK releases of
 # python/ci/plugins.txt. Users install the newest anthropic, openai and
@@ -30,6 +32,9 @@ on:
       - "integrations/plugins/python/watchlight-core/tests/test_provider_sdk_marker.py"
       - "integrations/plugins/python/ci/plugins.txt"
       - "integrations/plugins/python/ci/engine.txt"
+      - "integrations/plugins/python/watchlight-*/pyproject.toml"
+      - "integrations/plugins/python/watchlight-pydantic-ai/watchlight_pydantic_ai/hosted_tool_gate.py"
+      - "integrations/plugins/python/watchlight-core/watchlight_core/langchain_backstop.py"
       - ".github/workflows/plugins-newest-sdks.yml"
 
 permissions:
@@ -83,3 +88,76 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pytest -q tests/test_provider_sdk_gate.py \
             tests/test_provider_sdk_gate_genai.py tests/test_provider_sdk_gate_sockets.py \
             tests/test_provider_sdk_marker.py
+
+  # The plugin jobs test the locked framework releases. A plugin allows a
+  # range (pydantic-ai>=2.61,<3 and so on), and a newer release inside it
+  # can move or rename what the plugin matches (a model class, a module).
+  # This job upgrades each framework to the newest wheel its plugin's
+  # pyproject.toml allows, read from the pyproject itself so the ranges
+  # cannot drift, and runs the plugin suites. A failure here means a release
+  # users can install today breaks a plugin.
+  #
+  # watchlight-claude-agent is not in this job: it refuses a Claude Code CLI
+  # its maintainers have not reviewed, and claude-agent-sdk bundles the CLI,
+  # so a newer SDK fails its review tests by design until the new CLI is
+  # reviewed. Its own job tests it on the locked, reviewed release.
+  newest-frameworks:
+    name: framework plugins (newest allowed framework releases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install the locks, then the newest allowed frameworks
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          pip=("$py" -m pip install --disable-pip-version-check --quiet)
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/plugins.txt"
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/engine.txt"
+          for dir in "$base"/watchlight-*/; do
+            "${pip[@]}" --no-deps --no-build-isolation -e "$dir"
+          done
+          # Every non-Watchlight requirement of the framework plugins, with
+          # the range its pyproject.toml states.
+          "$py" - "$base" > "$RUNNER_TEMP/frameworks.txt" <<'PY'
+          import pathlib, sys, tomllib
+          base = pathlib.Path(sys.argv[1])
+          seen = set()
+          for name in ("pydantic-ai", "langchain", "langgraph", "deepagents", "strands", "adk"):
+              project = tomllib.loads((base / f"watchlight-{name}" / "pyproject.toml").read_text())["project"]
+              for requirement in project["dependencies"]:
+                  if not requirement.startswith("watchlight-") and requirement not in seen:
+                      seen.add(requirement)
+                      print(requirement)
+          PY
+          cat "$RUNNER_TEMP/frameworks.txt"
+          "${pip[@]}" --upgrade --only-binary :all: -r "$RUNNER_TEMP/frameworks.txt"
+          "$py" -m pip check
+          "$py" -m pip list --disable-pip-version-check 2>/dev/null \
+            | grep -Ei '^(pydantic-ai|pydantic-ai-slim|langchain|langchain-core|langgraph|deepagents|strands-agents|google-adk) '
+
+      - name: Run the framework plugin suites
+        working-directory: integrations/plugins/python
+        env:
+          OTEL_SDK_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          for dir in watchlight-pydantic-ai watchlight-langchain watchlight-langgraph \
+                     watchlight-deepagents watchlight-strands watchlight-adk; do
+            echo "::group::$dir"
+            (cd "$dir" && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider)
+            echo "::endgroup::"
+          done
