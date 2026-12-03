@@ -96,7 +96,9 @@ def test_an_allowed_hosted_tool_on_a_model_built_in_a_tool_body_is_decided_first
     main = ScriptedModel([[tool_call("research", {"q": "x"})], [text("done")]])
     _lazy_agent(wire, [make_plugin("agent-root")], main)("hi")
     assert wire.with_hosted_tool()
-    assert wire.decided_before[0] == 1
+    # Decided before the request was sent: by the backstop on the model's
+    # configuration, and again by the provider SDK gate on the request.
+    assert wire.decided_before[0] == 2
 
 
 # ── a model a component's method reads from a module global ─────────
@@ -348,7 +350,20 @@ def test_asyncio_to_thread_keeps_the_governed_run(make_plugin, deny_web_search: 
     assert len(web_search_decisions(deny_web_search)) == 1 and wire.requests == []
 
 
-def test_direct_model_use_is_allowed_and_logged(make_plugin, mock_apdp: MockApdpClient, caplog):
+def _plain_openai_model(wire: Wire) -> Any:
+    import httpx
+    import openai
+    from strands.models.openai import OpenAIModel
+
+    client = openai.AsyncOpenAI(
+        api_key="stand-in", http_client=httpx.AsyncClient(transport=httpx.MockTransport(wire.handler))
+    )
+    return OpenAIModel(client=client, model_id="gpt-4o")
+
+
+def test_direct_model_use_of_a_plain_call_during_a_live_run_is_allowed_and_logged(
+    make_plugin, mock_apdp: MockApdpClient, caplog
+):
     import watchlight_strands
 
     wire = Wire(mock_apdp)
@@ -356,7 +371,7 @@ def test_direct_model_use_is_allowed_and_logged(make_plugin, mock_apdp: MockApdp
 
     def direct() -> None:
         with watchlight_strands.direct_model_use():
-            asyncio.run(_drain(openai_model(wire)))
+            asyncio.run(_drain(_plain_openai_model(wire)))
         outcome.append("ran")
 
     @tool
@@ -373,6 +388,39 @@ def test_direct_model_use_is_allowed_and_logged(make_plugin, mock_apdp: MockApdp
     assert web_search_decisions(mock_apdp) == []
     (record,) = [r for r in caplog.records if "direct model use declared" in r.getMessage()]
     assert "test_model_backstop.py:" in record.getMessage()
+
+
+def test_direct_model_use_of_a_hosted_tool_call_during_a_live_run_is_refused(
+    make_plugin, mock_apdp: MockApdpClient, caplog
+):
+    import watchlight_strands
+    from watchlight_core.provider_sdk_gate import UnmarkedToolBindingRefused
+
+    wire = Wire(mock_apdp)
+    outcome: List[Any] = []
+
+    def direct() -> None:
+        try:
+            with watchlight_strands.direct_model_use():
+                asyncio.run(_drain(openai_model(wire)))
+            outcome.append("ran")
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+            outcome.append(exc)
+
+    @tool
+    def work() -> str:
+        """Own direct model use, with a hosted tool, in a thread."""
+        _in_thread(direct)
+        return "done"
+
+    main = ScriptedModel([[tool_call("work", {})], [text("done")]])
+    agent = Agent(model=main, tools=[work], plugins=[make_plugin("agent-root")], callback_handler=None)
+    with caplog.at_level("WARNING"):
+        agent("hi")
+    assert len(outcome) == 1 and isinstance(outcome[0], UnmarkedToolBindingRefused)
+    assert wire.requests == [], "the request must not leave the process"
+    assert web_search_decisions(mock_apdp) == []
+    assert any("unmarked_tool_binding" in r.getMessage() for r in caplog.records)
 
 
 def test_direct_model_use_never_lifts_the_check_inside_a_live_run(make_plugin, deny_web_search: MockApdpClient):

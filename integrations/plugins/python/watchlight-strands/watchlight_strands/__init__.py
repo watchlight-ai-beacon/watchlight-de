@@ -60,4 +60,4 @@ __all__ = [
     "translate_strands_events",
 ]
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"

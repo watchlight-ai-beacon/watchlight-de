@@ -150,7 +150,12 @@ def direct_model_use() -> Iterator[None]:
     is always checked; this block never lifts that. Every entry logs a
     warning (with its call site, no values), so the escape is auditable.
     The block covers its own context only: a thread it starts needs its own
-    block."""
+    block.
+
+    direct_model_use() covers plain model calls only. While a governed run
+    is live in the process, a call that binds a tool, including a
+    provider-hosted tool, is refused. Run unrelated agents that need tools
+    in a separate process."""
     caller = sys._getframe(2) if hasattr(sys, "_getframe") else None
     where = (
         f"{os.path.basename(caller.f_code.co_filename)}:{caller.f_lineno}" if caller else "unknown"
@@ -260,9 +265,16 @@ def _wrap(method: Callable[..., Any]) -> Callable[..., Any]:
         check = _check_call
         if check is None:  # pragma: no cover - set before any wrap
             raise UngovernedModelCall("Watchlight refused the model call: no plugin is installed")
-        recheck = await check(self, kwargs.get("invocation_state"))
-        async for event in method(self, *args, **kwargs):
-            yield event
+        recheck, mark = await check(self, kwargs.get("invocation_state"))
+        # The provider SDK gate decides every request the call sends, under
+        # the call's run (``watchlight_core.provider_sdk_gate``).
+        release = mark() if mark is not None else None
+        try:
+            async for event in method(self, *args, **kwargs):
+                yield event
+        finally:
+            if release is not None:
+                release()
         if recheck is not None:
             # Before Strands dispatches any tool the response asked for.
             recheck()
