@@ -37,8 +37,7 @@ The authorization engine (`watchlight-engine` and `@watchlight/engine`) and the
 MCP runtime (`watchlight-mcp`) ship as compiled packages. Vulnerabilities in
 them are equally in scope; report them the same way.
 
-Reports about Watchlight Cloud or Watchlight AI Beacon are welcome at the same
-address.
+Reports about Watchlight AI Beacon are welcome at the same address.
 
 ## Supported versions
 
