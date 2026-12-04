@@ -10,6 +10,15 @@
 * The same with an explicit exporter, and with a real OTLP/HTTP receiver.
 * No prompt, tool argument, objective or plan rationale reaches the
   receiver.
+* End to end, a governed ReAct run (an allowed tool, a denied tool and a
+  sub-agent) is one trace per run rooted at ``agent.completed``, with the
+  allowed call's real duration, the denied call once as Deny, each call
+  counted once and the sub-agent's trace linked to the run's root.
+
+The "real receiver" test runs a local OTLP/HTTP server (Python's
+``ThreadingHTTPServer`` decoding the protobuf ``ExportTraceServiceRequest``)
+that the OpenTelemetry SDK's own OTLP/HTTP exporter sends to; the other
+tests route the SDK's exporters to its in-memory ones.
 """
 
 from __future__ import annotations
@@ -180,6 +189,15 @@ async def _governed_run(plugin: WatchlightLangGraphPlugin) -> None:
     assert ran == ["lookup", "search"]  # the denied tool never ran
 
 
+def _tool_records(backend: MockApdpClient) -> List[Dict[str, Any]]:
+    """The tool records that are a call's one record: unphased or
+    ``completed``."""
+    return [
+        e for e in _events(backend, "tool_call_observed")
+        if (e.get("metadata") or {}).get("phase") != "started"
+    ]
+
+
 def _spans(sink: Any) -> List[Dict[str, Any]]:
     return [
         {"name": s.name, "attrs": dict(s.attributes or {})} for s in sink.spans.get_finished_spans()
@@ -224,15 +242,17 @@ def _assert_run_exported(spans: List[Dict[str, Any]], backend: MockApdpClient) -
         (s["attrs"].get("wl.tool.resource", "").rsplit("/", 1)[-1], s["attrs"].get("wl.tool.decision"))
         for s in tools
     }
-    # The callback handler records a tool call when it starts and when it
-    # ends; the end carries ``completed``.
+    # An allowed call has two records (``started`` and ``completed``), both
+    # with the gate's decision; only the ``completed`` one is a span. The
+    # denied tool never starts: the gate records it once, unphased, Deny.
     assert decided == {
-        ("lookup", None), ("lookup", "completed"),
-        ("search", None), ("search", "completed"),  # the sub-agent's tool call
+        ("lookup", "Allow"),
+        ("search", "Allow"),  # the sub-agent's tool call
+        ("send_email", "Deny"),
     }
-    # A denied tool never starts, so the plugin publishes no tool event for
-    # it and none is exported (the server records the decision itself).
-    assert "send_email" not in json.dumps(tools)
+    assert sorted(s["attrs"].get("wl.tool.resource", "").rsplit("/", 1)[-1] for s in tools) == [
+        "lookup", "search", "send_email",
+    ]
     # A sub-agent's start carries the intent category the server derived
     # at the spawn; the root's start has none.
     categories = {
@@ -251,7 +271,8 @@ def _assert_run_exported(spans: List[Dict[str, Any]], backend: MockApdpClient) -
     assert by_name["agent.started"] == len(_events(backend, "execution_started"))
     assert by_name["agent.completed"] == len(_events(backend, "execution_completed"))
     assert by_name["agent.failed"] == len(_events(backend, "execution_failed"))
-    assert len(tools) == len(_events(backend, "tool_call_observed"))
+    # A ``started`` record makes no span; every other tool record makes one.
+    assert len(tools) == len(_tool_records(backend)) == 3
     assert by_name["api.request"] == len(_events(backend, "api_request_observed")) > 0
     assert _CANARY not in json.dumps(spans, default=str)
 
@@ -283,7 +304,13 @@ async def test_an_explicit_exporter_exports_the_whole_run(in_memory_otel):
 
 
 @pytest.mark.asyncio
-async def test_with_export_off_nothing_is_exported_and_the_run_is_unchanged(in_memory_otel):
+@pytest.mark.parametrize("profile", [None, "off"])
+async def test_with_export_off_nothing_is_exported_and_the_run_is_unchanged(
+    monkeypatch, in_memory_otel, profile
+):
+    if profile is not None:
+        monkeypatch.setenv("WL_OTLP_PROFILE", profile)
+        monkeypatch.setenv("WL_OTLP_ENDPOINT", "http://collector.invalid:4318")
     backend = _backend()
     await _governed_run(_plugin(backend))
     assert in_memory_otel.spans.get_finished_spans() == ()
@@ -292,16 +319,30 @@ async def test_with_export_off_nothing_is_exported_and_the_run_is_unchanged(in_m
 
 
 @pytest.mark.asyncio
-async def test_an_exporter_that_raises_changes_nothing():
+async def test_an_exporter_that_raises_changes_nothing(in_memory_otel):
     class _Broken(WatchlightOtlpExporter):
         def export_events(self, events: Any) -> int:
             raise RuntimeError("receiver exploded")
 
-    backend = _backend()
-    await _governed_run(_plugin(backend, otlp_exporter=_Broken(OtlpConfig())))
-    assert len({e["execution_id"] for e in _events(backend, "execution_started")}) == 2
-    assert len(_closed(backend)) == 2
-    assert _events(backend, "tool_call_observed")
+    class _BrokenEnabled(WatchlightOtlpExporter):
+        def export_events(self, events: Any) -> int:
+            raise RuntimeError("receiver exploded")
+
+    for exporter in (
+        _Broken(OtlpConfig()),
+        _BrokenEnabled(OtlpConfig(profile=OtlpProfile.STANDARD, endpoint="http://collector.invalid:4318")),
+    ):
+        backend = _backend()
+        # _governed_run asserts the allowed tools ran, the denied one did
+        # not, and the run still ends with ToolDenied.
+        await _governed_run(_plugin(backend, otlp_exporter=exporter))
+        assert len({e["execution_id"] for e in _events(backend, "execution_started")}) == 2
+        assert len(_closed(backend)) == 2
+        decisions = sorted(
+            (e["payload"]["tool"]["identifier"], e["payload"].get("decision"))
+            for e in _tool_records(backend)
+        )
+        assert decisions == [("lookup", "Allow"), ("search", "Allow"), ("send_email", "Deny")]
 
 
 @pytest.mark.asyncio
@@ -318,6 +359,16 @@ async def test_otel_sdk_disabled_turns_export_off_and_changes_nothing(monkeypatc
 def test_otlp_exporter_must_be_an_exporter():
     with pytest.raises(TypeError):
         _plugin(_backend(), otlp_exporter=object())
+    with pytest.raises(TypeError):
+        _plugin(_backend(), otlp_exporter="http://collector.invalid:4318")
+
+
+@pytest.mark.asyncio
+async def test_the_callback_handler_refuses_a_non_exporter():
+    backend = _backend()
+    async with await _plugin(backend).start_run(agent_slug="research-analyst") as handle:
+        with pytest.raises(TypeError):
+            handle.callback_handler(otlp_exporter=object())
 
 
 def test_a_profile_without_an_endpoint_fails_at_construction(monkeypatch):
@@ -464,3 +515,146 @@ async def test_a_tool_refused_outside_the_tool_node_is_exported_as_a_deny(monkey
         (s["attrs"].get("wl.tool.resource"), s["attrs"].get("wl.tool.decision")) for s in denied
     ] == [("langgraph://tool/lookup", "Deny")]
     assert _CANARY not in json.dumps(spans, default=str)
+
+
+# ─── End to end: one governed ReAct run ──────────────────────────────
+
+
+def _metric(sink: Any, name: str) -> Dict[str, float]:
+    """A counter's or histogram's points by their ``decision`` label."""
+    data = sink.metrics.get_metrics_data()
+    out: Dict[str, float] = {}
+    if data is None:
+        return out
+    for rm in data.resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                if metric.name != name:
+                    continue
+                for point in metric.data.data_points:
+                    label = dict(point.attributes or {}).get("decision", "")
+                    value = getattr(point, "value", None)
+                    if value is None:
+                        value = point.count
+                    out[label] = out.get(label, 0) + value
+    return out
+
+
+@pytest.mark.asyncio
+async def test_a_governed_react_run_exports_one_trace_with_real_tool_records(
+    monkeypatch, in_memory_otel
+):
+    """One allowed tool, one tool policy denies and one sub-agent: one trace
+    per run rooted at ``agent.completed``, the allowed call with a real
+    duration, the denied call once as Deny, each call counted once, and the
+    sub-agent's trace linked to the run's root."""
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.messages import ToolMessage
+
+    monkeypatch.setenv("WL_OTLP_PROFILE", "standard")
+    monkeypatch.setenv("WL_OTLP_ENDPOINT", "http://collector.invalid:4318")
+
+    @tool
+    def slow_lookup(q: str) -> str:
+        """Look something up, slowly."""
+        # A body that takes a measurable time.
+        threading.Event().wait(0.05)
+        return "found"
+
+    class RefusalAsMessage(AgentMiddleware):
+        """The application's own handling: a refused tool becomes an error
+        message to the model, so the run goes on."""
+
+        async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+            try:
+                return await handler(request)
+            except ToolDenied:
+                call = request.tool_call
+                return ToolMessage(
+                    content="refused", tool_call_id=call["id"], name=call["name"], status="error"
+                )
+
+    ran.clear()
+    model = ScriptedChat(
+        [
+            _call("slow_lookup", {"q": _CANARY}, "c1"),
+            _call("send_email", {"to": _CANARY}, "c2"),
+            AIMessage(content="done"),
+        ]
+    )
+    react = agents.create_agent(model, [slow_lookup, send_email], middleware=[RefusalAsMessage()])
+    child_agent = agents.create_agent(ScriptedChat([AIMessage(content="child done")]), [])
+
+    backend = _backend()
+    async with await _plugin(backend).start_run(agent_slug="research-analyst") as handle:
+        handle.callback_handler(async_handler=True)
+        await react.ainvoke({"messages": [HumanMessage(_CANARY)]})
+        child = await handle.spawn_subagent(
+            "child-agent",
+            child_intent={"category": "research", "objective": "Collect the Q3 filings"},
+            allowed_tools=["search"],
+        )
+        async with child:
+            child.callback_handler(async_handler=True)
+            await child_agent.ainvoke({"messages": [HumanMessage(_CANARY)]})
+        root_id, child_id = handle.execution_id, child.execution_id
+    assert "send_email" not in ran
+
+    spans = list(in_memory_otel.spans.get_finished_spans())
+    by_exec: Dict[str, List[Any]] = {}
+    for s in spans:
+        by_exec.setdefault((s.attributes or {}).get("wl.execution_id"), []).append(s)
+    assert set(by_exec) == {root_id, child_id}
+
+    roots = {}
+    for exec_id, run_spans in by_exec.items():
+        # One trace per run.
+        assert len({s.context.trace_id for s in run_spans}) == 1
+        (root,) = [s for s in run_spans if s.parent is None]
+        assert root.name == "agent.completed"
+        assert all(
+            s.parent.span_id == root.context.span_id for s in run_spans if s is not root
+        )
+        roots[exec_id] = root
+    assert roots[root_id].context.trace_id != roots[child_id].context.trace_id
+
+    # The sub-agent's trace links to the run's root.
+    child_links = {
+        (link.context.trace_id, link.context.span_id)
+        for s in by_exec[child_id]
+        if s.name in ("agent.completed", "agent.started")
+        for link in s.links
+    }
+    assert child_links == {(roots[root_id].context.trace_id, roots[root_id].context.span_id)}
+
+    tools = [s for s in by_exec[root_id] if s.name.startswith("tool.")]
+    by_tool = {
+        (s.attributes or {}).get("wl.tool.resource", "").rsplit("/", 1)[-1]: s for s in tools
+    }
+    assert sorted(by_tool) == ["send_email", "slow_lookup"] and len(tools) == 2
+    allowed, denied = by_tool["slow_lookup"], by_tool["send_email"]
+    assert allowed.attributes["wl.tool.decision"] == "Allow"
+    assert allowed.attributes["wl.tool.duration_ms"] >= 50
+    assert allowed.end_time - allowed.start_time >= 50_000_000  # a real span length
+    assert denied.attributes["wl.tool.decision"] == "Deny"
+    assert denied.end_time == denied.start_time
+
+    # The lineage behind it: two records for the allowed call, one for the
+    # denied one.
+    records = sorted(
+        (e["payload"]["tool"]["identifier"], (e.get("metadata") or {}).get("phase"), e["payload"].get("decision"))
+        for e in _events(backend, "tool_call_observed")
+    )
+    assert records == [
+        ("send_email", None, "Deny"),
+        ("slow_lookup", "completed", "Allow"),
+        ("slow_lookup", "started", "Allow"),
+    ]
+
+    assert _metric(in_memory_otel, "wl.authz.requests") == {"Allow": 1, "Deny": 1}
+    assert _metric(in_memory_otel, "wl.tool.calls") == {"Allow": 1, "Deny": 1}
+    # One duration point: the allowed call (the denied one has no body).
+    assert sum(_metric(in_memory_otel, "wl.tool.duration_ms").values()) == 1
+    assert _CANARY not in json.dumps(
+        [{"name": s.name, "attrs": dict(s.attributes or {})} for s in spans], default=str
+    )

@@ -339,7 +339,9 @@ def test_tool_start_emits_tool_call_observed():
     assert "Q3 revenue" not in repr(result)
 
 
-def test_tool_end_emits_completed_tool_call_with_duration():
+def test_tool_end_with_no_recorded_start_is_one_unphased_record():
+    """An end the handler did not pair with a start is a single record: no
+    phase, and no decision (never a default Allow)."""
     result = translate_langgraph_event(
         event=_tool_end("web_search", duration_ms=250),
         execution_id="exec",
@@ -347,9 +349,35 @@ def test_tool_end_emits_completed_tool_call_with_duration():
     )
     assert result is not None
     assert result["event_type"] == "tool_call_observed"
-    assert result["payload"]["decision"] == "completed"
+    assert "decision" not in result["payload"]
     assert result["payload"]["duration_ms"] == 250
-    assert result["metadata"]["phase"] == "completed"
+    assert "phase" not in result.get("metadata", {})
+
+
+def test_a_two_record_tool_call_carries_its_phase_and_decision_on_both_halves():
+    start = _tool_start("web_search", "q")
+    start.update({"_phase": "started", "_decision": "Allow"})
+    end = _tool_end("web_search", duration_ms=250)
+    end.update({"_phase": "completed", "_decision": "Allow"})
+    started = translate_langgraph_event(event=start, execution_id="exec", agent_id="agent-1")
+    completed = translate_langgraph_event(event=end, execution_id="exec", agent_id="agent-1")
+    assert started["metadata"]["phase"] == "started"
+    assert started["payload"]["decision"] == "Allow"
+    assert "duration_ms" not in started["payload"]
+    assert completed["metadata"]["phase"] == "completed"
+    assert completed["payload"]["decision"] == "Allow"
+    assert completed["payload"]["duration_ms"] == 250
+
+
+@pytest.mark.parametrize("phase,decision", [("done", "Allow"), ("completed", "completed"), ("started", "allow")])
+def test_tool_phase_and_decision_take_only_their_closed_sets(phase, decision):
+    event = _tool_end("web_search", duration_ms=1)
+    event.update({"_phase": phase, "_decision": decision})
+    result = translate_langgraph_event(event=event, execution_id="exec", agent_id="agent-1")
+    assert result["payload"].get("decision") in (None, "Allow", "Deny")
+    assert result.get("metadata", {}).get("phase") in (None, "completed")
+    if phase != "completed":
+        assert "decision" not in result["payload"]
 
 
 def test_tool_input_summary_is_value_free_and_bounded():
@@ -675,3 +703,16 @@ def test_a_caller_supplied_input_summary_is_treated_as_a_raw_value():
     assert result is not None
     assert "SENTINEL-raw-value-91c2" not in str(result)
     assert result["payload"]["input_summary"] == "1 arg: (str)"
+
+
+@pytest.mark.parametrize("completion,expected", [("returned", "returned"), ("raised", "raised"), ("ValueError: secret", None), (None, None)])
+def test_tool_completion_takes_only_its_closed_set(completion, expected):
+    event = _tool_end("web_search", duration_ms=1)
+    event.update({"_phase": "completed", "_decision": "Allow", "_completion": completion})
+    result = translate_langgraph_event(event=event, execution_id="exec", agent_id="agent-1")
+    assert result["metadata"].get("completion") == expected
+    assert "secret" not in json.dumps(result)
+    unphased = _tool_end("web_search", duration_ms=1)
+    unphased["_completion"] = "returned"
+    result = translate_langgraph_event(event=unphased, execution_id="exec", agent_id="agent-1")
+    assert "completion" not in result.get("metadata", {})

@@ -982,18 +982,13 @@ class RunHandle(BaseRunHandle):
                 else the one built from ``WL_OTLP_*`` (off unless they are
                 set). Anything else raises :class:`TypeError`. Events are
                 exported only once the server accepted them.
-            declared_intent_objective: Customer-declared intent
-                override. When set, the handler stamps the canonical
-                ``execution_started`` payload with this objective +
-                :attr:`IntentProvenance.DECLARED` — the highest-
-                authority lane in the intent precedence chain (declared
-                > plugin-derived > absent). When ``None`` (default),
-                the plugin-derived extractor reads from
-                ``on_chain_start.inputs`` and stamps
-                :attr:`IntentProvenance.PLUGIN_DERIVED` if anything
-                is recoverable, otherwise leaves the canonical
-                payload's intent fields unset (Cedar treats this
-                as :attr:`IntentProvenance.ABSENT`).
+            declared_intent_objective: The objective the operator
+                declares for this run. When set, the handler stamps the
+                canonical ``execution_started`` payload with it and
+                :attr:`IntentProvenance.DECLARED`. When ``None``
+                (default), the payload carries no intent fields: nothing
+                is derived from the graph's input, so prompt text never
+                becomes the run's objective.
             attach: ``True`` (default) installs the handler on the
                 current context via the configure hook, so every
                 callback manager built until this handle closes picks
