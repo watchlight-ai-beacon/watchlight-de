@@ -56,17 +56,20 @@ from watchlight_core import (
     WatchlightError,
     governance_mode,
     load_default_credential,
+    publish_and_export,
     require_manifest,
 )
 from watchlight_core import attribution
 from watchlight_core import langchain_backstop
 from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core.backend import RunRef, egress_binding_for
+from watchlight_core.otlp import WatchlightOtlpExporter, run_exporter_for
 from watchlight_core.scope import ResourceMatcher
 
 from .callbacks import (
     WatchlightAsyncCallbackHandler,
     WatchlightCallbackHandler,
+    _check_otlp_exporter,
     deliver_buffered_events,
     fresh_execution_id,
     reset_active_handler,
@@ -916,7 +919,7 @@ class RunHandle(BaseRunHandle):
         execution_id: Optional[str] = None,
         parent_execution_id: Optional[str] = None,
         async_handler: bool = False,
-        otlp_exporter: Optional[Any] = None,
+        otlp_exporter: Optional[WatchlightOtlpExporter] = None,
         declared_intent_objective: Optional[str] = None,
         attach: bool = True,
     ):
@@ -973,6 +976,12 @@ class RunHandle(BaseRunHandle):
                 :class:`WatchlightAsyncCallbackHandler` (use this
                 for ``ainvoke`` / ``astream``); ``False`` (default)
                 returns the synchronous handler.
+            otlp_exporter: A :class:`watchlight_core.WatchlightOtlpExporter`
+                for this handler's events only. ``None`` (default): the
+                run's exporter, which is the plugin's ``otlp_exporter``,
+                else the one built from ``WL_OTLP_*`` (off unless they are
+                set). Anything else raises :class:`TypeError`. Events are
+                exported only once the server accepted them.
             declared_intent_objective: Customer-declared intent
                 override. When set, the handler stamps the canonical
                 ``execution_started`` payload with this objective +
@@ -1180,6 +1189,12 @@ async def _emit_child_started(
 
     Failures are logged at debug and swallowed; observability is
     best-effort and must never break the governed call site.
+
+    Like every event the plugin publishes on its own path, it goes through
+    core's ``publish_and_export`` with the plugin's exporter or, with none,
+    the one built from ``WL_OTLP_*``: it is exported only once the backend
+    accepted it, and never twice (the exporter skips an ``event_id`` it
+    already exported).
     """
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -1224,7 +1239,9 @@ async def _emit_child_started(
 
     try:
         # Child-attributed execution start → CHILD credential.
-        await plugin.apdp.publish_events(child_run, [started_event])
+        await publish_and_export(
+            plugin.apdp, child_run, [started_event], run_exporter_for(plugin)
+        )
     except Exception:  # noqa: BLE001 — observability is best-effort
         logger.debug("spawn_subagent: event emission failed", exc_info=True)
 
@@ -1283,7 +1300,7 @@ async def _emit_spawn_execution_completed(
     }
     try:
         # Child-attributed completion → CHILD credential.
-        await plugin.apdp.publish_events(run, [event])
+        await publish_and_export(plugin.apdp, run, [event], run_exporter_for(plugin))
     except Exception:  # noqa: BLE001 — observability is best-effort
         logger.debug("spawn complete: event emission failed", exc_info=True)
 
@@ -1321,7 +1338,7 @@ async def _emit_spawn_execution_failed(
     }
     try:
         # Child-attributed failure → CHILD credential.
-        await plugin.apdp.publish_events(run, [event])
+        await publish_and_export(plugin.apdp, run, [event], run_exporter_for(plugin))
     except Exception:  # noqa: BLE001 — observability is best-effort
         logger.debug("spawn fail: event emission failed", exc_info=True)
 
@@ -1342,6 +1359,14 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
                 if result.is_modify():
                     state["plan"] = result.modified_plan
                 return state
+
+    ``otlp_exporter`` (a :class:`watchlight_core.WatchlightOtlpExporter`)
+    exports every event the plugin's runs publish, once the backend
+    accepted it, to an OTLP/HTTP receiver. With ``None`` (the default) the
+    process's exporter built from ``WL_OTLP_*`` is used, which is off unless
+    ``WL_OTLP_PROFILE`` and ``WL_OTLP_ENDPOINT`` are set. Anything else
+    raises :class:`TypeError`. Export never changes a decision, a tool
+    result or lineage.
     """
 
     #: Invariant 19: every provider-hosted tool a model call in a governed
@@ -1369,9 +1394,16 @@ class WatchlightLangGraphPlugin(GovernanceTelemetry):
         application_id: Optional[str] = None,
         registered_mcp_servers: Optional[Dict[str, str]] = None,
         allowed_model_classes: Optional[List[str]] = None,
+        otlp_exporter: Optional[WatchlightOtlpExporter] = None,
     ):
         # GovernanceTelemetry.__init__ initialises the seven last_* attrs.
         super().__init__()
+        _check_otlp_exporter(otlp_exporter)
+        #: The OpenTelemetry exporter every event of this plugin's runs goes
+        #: to once the backend accepted it. ``None``: the process's exporter
+        #: built from ``WL_OTLP_*`` (off unless ``WL_OTLP_PROFILE`` and
+        #: ``WL_OTLP_ENDPOINT`` are set).
+        self.otlp_exporter: Optional[WatchlightOtlpExporter] = otlp_exporter
         # Remote MCP servers a model call may enable: server URL -> the name
         # policy sees as ``Resource::"mcp://<name>/"``. A server not listed
         # refuses the model call before any decision.

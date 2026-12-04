@@ -84,7 +84,14 @@ except ImportError as exc:  # pragma: no cover — defensive only
         "with the langgraph extra (already a transitive dep)."
     ) from exc
 
-from watchlight_core import get_logger, redacted_input_summary, summarize_arg_keys
+from watchlight_core import (
+    BaseRunHandle,
+    get_logger,
+    publish_and_export,
+    redacted_input_summary,
+    summarize_arg_keys,
+)
+from watchlight_core.otlp import WatchlightOtlpExporter, run_exporter_for
 
 from .intent import extract_intent_from_langgraph_inputs
 from .traces import translate_langgraph_events
@@ -429,6 +436,33 @@ def take_translated_events(handler: Any) -> List[Dict[str, Any]]:
     )
 
 
+def _check_otlp_exporter(otlp_exporter: Any) -> None:
+    """Refuse an ``otlp_exporter`` that is neither ``None`` nor a
+    :class:`watchlight_core.WatchlightOtlpExporter`, when it is passed."""
+    if otlp_exporter is not None and not isinstance(otlp_exporter, WatchlightOtlpExporter):
+        raise TypeError("otlp_exporter must be a watchlight_core.WatchlightOtlpExporter or None")
+
+
+def _flush_exporter(handler: Any) -> Optional[WatchlightOtlpExporter]:
+    """The exporter a handler's flush exports to: the one passed to the
+    handler; else its run's (the plugin's ``otlp_exporter``, else the one
+    built from ``WL_OTLP_*``); else, for a handler with no run, the one
+    built from ``WL_OTLP_*``. Never raises: an exporter that cannot be
+    resolved exports nothing."""
+    explicit = handler._otlp  # noqa: SLF001 - the handler's own exporter
+    if explicit is not None:
+        return cast(WatchlightOtlpExporter, explicit)
+    try:
+        handle = handler._run_handle  # noqa: SLF001
+        if isinstance(handle, BaseRunHandle):
+            resolved = handle._otlp_exporter()  # noqa: SLF001 - the run's cached exporter
+        else:
+            resolved = run_exporter_for(None)
+    except Exception:  # noqa: BLE001 - export never affects governance
+        return None
+    return resolved if isinstance(resolved, WatchlightOtlpExporter) else None
+
+
 async def _flush_handler(handler: Any, flavour: str) -> int:
     """The body of both handlers' ``flush()``: drain, translate, publish.
 
@@ -445,8 +479,14 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
     # translated events to the run's session (it refuses events for
     # another run). ``None`` when no handle is wired.
     run = getattr(handler._run_handle, "run", None)  # noqa: SLF001
+    # The batch goes through core's ``publish_and_export``: it is exported
+    # to OpenTelemetry only once the backend accepted it, an exporter that
+    # fails never changes the publish result, and an event the exporter
+    # already exported is skipped.
     try:
-        ok = await handler._apdp.publish_events(run, events)  # noqa: SLF001
+        ok = await publish_and_export(
+            handler._apdp, run, events, _flush_exporter(handler)  # noqa: SLF001
+        )
     except asyncio.CancelledError:
         logger.warning(
             "flush()%s cancelled: %d callback event(s) not delivered; the "
@@ -481,14 +521,6 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
     # flush() racing the close could now send a terminal event twice; a
     # duplicate is visible, a missing one is not.)
     handler._mark_lifecycle_on_handle(events)  # noqa: SLF001
-    # Optional OTLP export — runs only if customer wired an exporter.
-    # OTLP failure does not affect the publish outcome we report back.
-    otlp = handler._otlp  # noqa: SLF001
-    if otlp is not None:
-        try:
-            otlp.export_events(events)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("flush()%s OTLP export failed: %s", flavour, exc)
     return len(events)
 
 
@@ -759,21 +791,24 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         session_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
         parent_execution_id: Optional[str] = None,
-        otlp_exporter: Optional[Any] = None,
+        otlp_exporter: Optional[WatchlightOtlpExporter] = None,
         declared_intent_objective: Optional[str] = None,
         run_handle: Optional[Any] = None,
     ):
         super().__init__()
+        _check_otlp_exporter(otlp_exporter)
         self._apdp = apdp_client
         self._execution_id = execution_id
         self._agent_id = agent_id
         self._session_id = session_id
         self._tenant_id = tenant_id
         self._parent_execution_id = parent_execution_id
-        # Optional `WatchlightOtlpExporter`; when present, flush() also
-        # routes the translated events through OTLP for customer-facing
-        # observability. Publishing to the server remains the source of truth for
-        # Watchlight lineage; OTLP is opt-in customer observability.
+        # Optional `WatchlightOtlpExporter` for this handler's events. With
+        # none, flush() exports to the run's exporter (the plugin's
+        # ``otlp_exporter``, else the one built from ``WL_OTLP_*``, off
+        # unless those are set). Either way only once the server accepted
+        # the batch. Publishing to the server remains the source of truth
+        # for Watchlight lineage; OTLP is opt-in customer observability.
         self._otlp = otlp_exporter
         # Customer-declared intent objective (precedence: highest).
         # If the caller passed ``start_run(intent_objective=…)`` (the
@@ -969,11 +1004,12 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
         session_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
         parent_execution_id: Optional[str] = None,
-        otlp_exporter: Optional[Any] = None,
+        otlp_exporter: Optional[WatchlightOtlpExporter] = None,
         declared_intent_objective: Optional[str] = None,
         run_handle: Optional[Any] = None,
     ):
         super().__init__()
+        _check_otlp_exporter(otlp_exporter)
         self._apdp = apdp_client
         self._execution_id = execution_id
         self._agent_id = agent_id

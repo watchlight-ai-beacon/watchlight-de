@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from watchlight_core import OtlpConfig, WatchlightOtlpExporter
 
 from watchlight_langgraph import (
     RunHandle,
@@ -422,11 +423,12 @@ async def test_published_events_have_required_envelope_fields():
 # ─── OTLP integration ────────────────────────────────────────────────
 
 
-class _RecordingOtlp:
-    """Stand-in for ``WatchlightOtlpExporter`` — records the
-    batches it would have exported."""
+class _RecordingOtlp(WatchlightOtlpExporter):
+    """A ``WatchlightOtlpExporter`` (profile off, so OpenTelemetry is
+    never imported) that records the batches it would have exported."""
 
     def __init__(self):
+        super().__init__(OtlpConfig())
         self.batches: List[List[Dict[str, Any]]] = []
 
     def export_events(self, events: List[Dict[str, Any]]) -> int:
@@ -463,7 +465,7 @@ async def test_otlp_failure_does_not_affect_publish_outcome():
     """OTLP is opt-in customer obs; its failure cannot regress the
     lineage publish result (the source of truth for Watchlight)."""
 
-    class _FailingOtlp:
+    class _FailingOtlp(WatchlightOtlpExporter):
         def export_events(self, events):
             raise RuntimeError("collector down")
 
@@ -474,7 +476,7 @@ async def test_otlp_failure_does_not_affect_publish_outcome():
         agent_id="agent-1",
         session_id="s",
         tenant_id="acme",
-        otlp_exporter=_FailingOtlp(),
+        otlp_exporter=_FailingOtlp(OtlpConfig()),
     )
     handler.on_chain_start(serialized={"name": "agent"}, inputs={}, run_id="r")
     handler.on_chain_end(outputs={}, run_id="r")
@@ -503,3 +505,39 @@ def test_run_handle_callback_handler_propagates_otlp_exporter():
     handler = handle.callback_handler(otlp_exporter=sentinel)
     # Reach into the private slot — sanity check the wiring
     assert handler._otlp is sentinel  # noqa: SLF001
+
+
+@pytest.mark.parametrize("async_handler", [False, True])
+def test_otlp_exporter_must_be_an_exporter(async_handler):
+    """Anything but a ``WatchlightOtlpExporter`` or ``None`` is refused
+    when the handler is built, not ignored at flush time."""
+
+    class _DuckTyped:
+        def export_events(self, events):
+            return len(events)
+
+    cls = WatchlightAsyncCallbackHandler if async_handler else WatchlightCallbackHandler
+    with pytest.raises(TypeError):
+        cls(apdp_client=_StubApdp(), execution_id="e", agent_id="a", otlp_exporter=_DuckTyped())
+    handle = _build_run_handle()
+    with pytest.raises(TypeError):
+        handle.callback_handler(otlp_exporter=object(), attach=False)
+
+
+@pytest.mark.asyncio
+async def test_a_batch_the_server_did_not_accept_is_not_exported():
+    """The handler's exporter gets a batch only once the publish was
+    accepted: a refused batch never reaches OpenTelemetry."""
+    apdp = _StubApdp(succeed=False)
+    otlp = _RecordingOtlp()
+    handler = WatchlightCallbackHandler(
+        apdp_client=apdp,
+        execution_id="exec_otlp_3",
+        agent_id="agent-1",
+        otlp_exporter=otlp,
+    )
+    handler.on_chain_start(serialized={"name": "agent"}, inputs={}, run_id="r")
+    handler.on_chain_end(outputs={}, run_id="r")
+    assert await handler.flush() == 0
+    assert len(apdp.published_batches) == 1
+    assert otlp.batches == []
