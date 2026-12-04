@@ -49,11 +49,12 @@ other Watchlight framework translators take.
 
 # Bounded per-event size
 
-All free-form text fields (tool input summaries, LLM prompts,
-error messages) are capped at the same limits every Watchlight
-translator uses: 120 chars for input summaries, 512 chars for error
-messages. Attacker-controlled (or framework-bug-controlled)
-payloads cannot inflate per-event audit log size.
+No event carries a tool argument value, prompt text or model output
+text. The plan event has no rationale; tool input summaries and the
+prompt summary are value-free (argument names and types, or counts), and an error is
+described by its class only. Summaries are capped at the same limits
+every Watchlight translator uses: 120 chars for input summaries, 512
+chars for error descriptions.
 """
 
 from __future__ import annotations
@@ -136,6 +137,9 @@ def translate_langgraph_event(
         event: A callback-event dict. Schema (produced by
             :class:`WatchlightCallbackHandler`):
             ``{"hook": "on_tool_start", ...hook-specific fields...}``.
+            Only the handler sets ``_value_free_input_summary``; a
+            plain ``input_summary`` from any other caller is treated
+            as a raw value and reduced to argument names and types.
         execution_id: Watchlight execution id to attribute the
             event to.
         agent_id: Watchlight agent UUID.
@@ -389,14 +393,19 @@ def _on_tool_start(
     value-free (argument names and value types, at most 120 chars): a
     truncated argument value can still hold a credential."""
     tool_name = str(event.get("name") or event.get("serialized", {}).get("name") or "unknown")
-    input_summary = event.get("input_summary")
-    if input_summary is None:
+    # Only the callback handler's own summary is trusted as value-free.
+    # Anything else, including a caller-supplied ``input_summary``, is
+    # treated as a raw value and reduced to names and types.
+    trusted = event.get("_value_free_input_summary")
+    if trusted is not None:
+        input_summary = _truncate_summary(str(trusted))
+    elif event.get("input_summary") is not None:
+        input_summary = redacted_input_summary(event.get("input_summary"))
+    else:
         raw = event.get("inputs")
         if not isinstance(raw, dict):
             raw = event.get("input_str") or event.get("input")
         input_summary = redacted_input_summary(raw)
-    else:
-        input_summary = _truncate_summary(str(input_summary))
     # Sorted, comma-joined argument KEYS (never values) — computed at
     # capture time from the structured `inputs` kwarg (see callbacks.py).
     # This is the behavioural feature Watchlight's drift detector's
@@ -507,19 +516,13 @@ def _on_agent_action(
     """
     tool_name = str(event.get("tool") or "unknown")
 
-    # Rationale is operator-legibility only; it is not part of the plan set.
-    tool_input = event.get("tool_input")
-    rationale: Optional[str] = None
-    if tool_input is not None:
-        summary = _truncate_summary(tool_input)
-        if summary:
-            rationale = summary
-
+    # No rationale: a plugin's plan event never carries one. The tool
+    # call's own event already records the argument names and types,
+    # and model or user text never goes into lineage.
     try:
         payload = build_plan_payload(
             intended_tools=[tool_name],
             plan_kind=PlanKind.INCREMENTAL,
-            rationale=rationale,
         )
     except PlanValidationError as exc:
         logger.debug("plan_observed dropped: %s", exc)
@@ -548,19 +551,16 @@ def _on_agent_finish(
     tenant_id: Optional[str],
     parent_execution_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """Agent reached a terminal state → ExecutionCompleted with
-    outcome summary. Distinct from on_chain_end so we capture
-    "agent decided to stop" vs "outer graph finished"."""
+    """Agent reached a terminal state → ExecutionCompleted. Distinct
+    from on_chain_end so we capture "agent decided to stop" vs "outer
+    graph finished". The agent's return values are model output text,
+    so no outcome summary is built from them."""
     duration_ms = int(event.get("duration_ms") or 0)
-    return_values = event.get("return_values")
-    outcome = _truncate_summary(return_values) if return_values is not None else None
 
     payload: Dict[str, Any] = {
         "duration_ms": duration_ms,
         "actions_taken": int(event.get("actions_taken") or 0),
     }
-    if outcome:
-        payload["outcome"] = outcome
 
     return _build_event(
         event_type=_EVENT_TYPE_COMPLETED,
@@ -585,18 +585,16 @@ def _on_llm_start(
     tenant_id: Optional[str],
     parent_execution_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """LLM call began → ApiRequestObserved. The LLM provider
-    (model name) goes into resource ref; prompt summary into
-    metadata (bounded). This is how we get LLM cost / model-
-    choice telemetry without storing full prompts."""
+    """LLM call began → ApiRequestObserved. The model name goes into
+    the resource ref; a value-free prompt summary (how many prompts or
+    messages the call carries, never their text) into metadata."""
     model_name = str(
         event.get("model")
         or event.get("invocation_params", {}).get("model")
         or event.get("name")
         or "unknown"
     )
-    prompts = event.get("prompts") or event.get("messages")
-    prompt_summary = _truncate_summary(prompts) if prompts is not None else None
+    prompt_summary = _value_free_prompt_summary(event)
 
     # ResourceRef shape from the canonical event schema — `resource_type`
     # + `identifier`, not flattened. ApiRequestObservedPayload's
@@ -609,12 +607,6 @@ def _on_llm_start(
         },
         **_NO_HTTP_REQUEST,
     }
-    if prompt_summary:
-        # Stash prompt summary in metadata; the canonical payload
-        # for ApiRequestObserved doesn't include a body field, by
-        # design (PII risk). Metadata is operator-facing.
-        pass
-
     return _build_event(
         event_type=_EVENT_TYPE_API_REQUEST,
         execution_id=execution_id,
@@ -670,6 +662,28 @@ def _on_error(
 
 
 # ─── Helpers ───────────────────────────────────────────────────────────
+
+
+def _value_free_prompt_summary(event: Dict[str, Any]) -> Optional[str]:
+    """How many prompts (``on_llm_start``) or messages
+    (``on_chat_model_start``) a model call carries: ``"2 messages"``.
+    Never their text, which can carry personal data or secrets. None
+    when the call carries neither."""
+    prompts = event.get("prompts")
+    if prompts is not None:
+        if isinstance(prompts, (list, tuple)):
+            return f"{len(prompts)} prompt" + ("" if len(prompts) == 1 else "s")
+        return f"1 prompt ({type(prompts).__name__})"
+    messages = event.get("messages")
+    if messages is not None:
+        if isinstance(messages, (list, tuple)):
+            # A batch of message lists: count the messages in all of them.
+            count = sum(
+                len(batch) if isinstance(batch, (list, tuple)) else 1 for batch in messages
+            )
+            return f"{count} messages"
+        return f"1 message ({type(messages).__name__})"
+    return None
 
 
 def _truncate_summary(value: Any) -> Optional[str]:

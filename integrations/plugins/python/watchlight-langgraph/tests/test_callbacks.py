@@ -121,7 +121,7 @@ def test_on_tool_start_buffers_no_argument_value():
     )
     captured = handler.snapshot()
     assert "sk-live-SECRET" not in repr(captured)
-    assert captured[0]["input_summary"] == "1 args: token(str)"
+    assert captured[0]["_value_free_input_summary"] == "1 args: token(str)"
 
 
 def test_error_hook_captures_error_object():

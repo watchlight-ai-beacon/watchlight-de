@@ -248,7 +248,9 @@ def test_agent_finish_emits_execution_completed():
     assert result["event_type"] == "execution_completed"
     assert result["payload"]["actions_taken"] == 3
     assert result["payload"]["duration_ms"] == 1500
-    assert result["payload"]["outcome"]  # truncated str of return_values dict
+    # The return values are model output text: no outcome is built from them.
+    assert "outcome" not in result["payload"]
+    assert "$2.4B" not in str(result)
 
 
 # ─── PlanObserved from on_agent_action ──────────────────────────────────
@@ -268,7 +270,9 @@ def test_agent_action_emits_plan_observed():
     assert result["event_type"] == "plan_observed"
     assert result["payload"]["intended_tools"] == ["bank_transfer"]
     assert result["payload"]["plan_kind"] == "incremental"
-    assert result["payload"]["rationale"] == "$10000"
+    # A plugin's plan event never carries a rationale.
+    assert "rationale" not in result["payload"]
+    assert "$10000" not in str(result)
     assert result["metadata"]["tool_name"] == "bank_transfer"
     # The legacy `decision` and `phase` fields are gone — the new
     # canonical shape is explicit about the plan signal.
@@ -388,6 +392,29 @@ def test_llm_start_emits_api_request_observed():
     assert result["payload"]["resource"]["identifier"] == "gpt-4-turbo"
     assert result["payload"]["resource"]["endpoint"] == "langgraph://llm/gpt-4-turbo"
     assert result["metadata"]["model"] == "gpt-4-turbo"
+    # Value-free: the number of prompts, never their text.
+    assert result["metadata"]["prompt_summary"] == "1 prompt"
+    assert "research analyst" not in str(result)
+
+
+def test_chat_model_prompt_summary_counts_messages_never_text():
+    result = translate_langgraph_event(
+        event={
+            "hook": "on_chat_model_start",
+            "model": "claude-3-5-sonnet",
+            "messages": [
+                [
+                    {"role": "system", "content": "secret system prompt"},
+                    {"role": "user", "content": "secret user prompt"},
+                ]
+            ],
+        },
+        execution_id="exec",
+        agent_id="agent-1",
+    )
+    assert result is not None
+    assert result["metadata"]["prompt_summary"] == "2 messages"
+    assert "secret" not in str(result)
 
 
 @pytest.mark.parametrize("hook", ["on_llm_start", "on_chat_model_start"])
@@ -634,3 +661,17 @@ def test_parent_execution_id_propagates():
     assert result is not None
     assert result["execution_id"] == "exec_child"
     assert result["parent_execution_id"] == "exec_parent"
+
+
+def test_a_caller_supplied_input_summary_is_treated_as_a_raw_value():
+    """``translate_langgraph_event`` is public. A hand-built tool-start
+    event whose ``input_summary`` holds a raw value publishes names and
+    types only, never the value."""
+    result = translate_langgraph_event(
+        event={"hook": "on_tool_start", "name": "lookup", "input_summary": "SENTINEL-raw-value-91c2"},
+        execution_id="exec",
+        agent_id="agent-1",
+    )
+    assert result is not None
+    assert "SENTINEL-raw-value-91c2" not in str(result)
+    assert result["payload"]["input_summary"] == "1 arg: (str)"
