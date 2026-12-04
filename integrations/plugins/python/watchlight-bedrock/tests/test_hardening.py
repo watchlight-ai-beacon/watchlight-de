@@ -25,7 +25,7 @@ from watchlight_core import _wire
 
 from watchlight_core_testing import register_test_run
 
-from .conftest import as_session
+from .conftest import as_session, wait_for_closes
 
 SECRET = "sk-live-do-not-leak-0123456789"
 
@@ -143,6 +143,7 @@ def test_fallback_session_is_completed_after_the_invocation():
 
         result = handler(_event({}), None)
     assert result == {"ok": True}
+    wait_for_closes()
     plugin.apdp.complete_session.assert_awaited_once()
     # The run that closes is the one this session's credential belongs to.
     assert plugin.apdp.complete_session.await_args.args == (
@@ -165,6 +166,7 @@ def test_fallback_session_is_completed_on_deny():
 
         result = handler(_event({}), None)
     assert result["response"]["httpStatusCode"] == 403
+    wait_for_closes()
     plugin.apdp.complete_session.assert_awaited_once()
 
 
