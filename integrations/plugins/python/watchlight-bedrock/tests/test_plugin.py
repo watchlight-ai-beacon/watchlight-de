@@ -326,7 +326,7 @@ def _rest_event(**overrides) -> dict:
     base = {
         "messageVersion": "1.0",
         "agent": {
-            "id": "AG12345",
+            "id": "AGENT12345",
             "name": "research-analyst",
             "alias": "PROD",
             "version": "1",
@@ -350,7 +350,7 @@ def _rest_event(**overrides) -> dict:
 
 def test_parse_rest_style_event():
     parsed = parse_bedrock_event(_rest_event())
-    assert parsed["agent_id"] == "AG12345"
+    assert parsed["agent_id"] == "AGENT12345"
     assert parsed["action_group"] == "research_tools"
     assert parsed["api_path"] == "/search"
     assert parsed["http_method"] == "POST"
@@ -417,7 +417,9 @@ def test_deny_response_preserves_action_group_and_path():
 def test_deny_response_handles_non_dict_event_gracefully():
     """Defensive: malformed events shouldn't crash the deny path."""
     resp = _bedrock_deny_response("not a dict", "unparseable", http_status=500)
-    assert resp["response"]["httpStatusCode"] == 500
+    # Not an API-schema event, so the refusal takes the function-schema
+    # shape and ends the Bedrock session.
+    assert resp["response"]["functionResponse"]["responseState"] == "FAILURE"
 
 
 # ─── @watchlight_bedrock_action decorator ──────────────────────────────
@@ -435,7 +437,10 @@ def test_decorator_allow_calls_wrapped_function():
 
     captured = {}
 
-    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
+    @watchlight_bedrock_action(
+        apdp_url="https://watchlight.test",
+        allowed_agent_ids=["AGENT12345"],
+    )
     def handler(event, context):
         captured["called"] = True
         return {"messageVersion": "1.0", "response": {"ok": True}}
@@ -453,7 +458,10 @@ def test_decorator_deny_short_circuits_with_bedrock_response():
 
     captured = {}
 
-    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
+    @watchlight_bedrock_action(
+        apdp_url="https://watchlight.test",
+        allowed_agent_ids=["AGENT12345"],
+    )
     def handler(event, context):
         captured["called"] = True
         return {"unreachable": True}
@@ -483,7 +491,10 @@ def test_decorator_fails_closed_on_enforcement_error():
     """If the enforcement layer itself raises, the decorator must
     fail-closed with a 500 — never silently allow the call."""
 
-    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
+    @watchlight_bedrock_action(
+        apdp_url="https://watchlight.test",
+        allowed_agent_ids=["AGENT12345"],
+    )
     def handler(event, context):
         return {"oops": "should-not-run"}
 
@@ -502,7 +513,10 @@ def test_decorator_missing_session_attrs_without_fallback_denies():
     the call must be refused — we will not silently mint a session
     behind the operator's back."""
 
-    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
+    @watchlight_bedrock_action(
+        apdp_url="https://watchlight.test",
+        allowed_agent_ids=["AGENT12345"],
+    )
     def handler(event, context):
         return {"unreachable": True}
 

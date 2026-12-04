@@ -44,6 +44,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -892,20 +893,41 @@ def watchlight_bedrock_action(
     apdp_api_key: Optional[str] = None,
     fallback_agent_slug: Optional[str] = None,
     fallback_allowed_actions: Optional[Sequence[str]] = None,
+    allowed_agent_ids: Optional[Sequence[str]] = None,
 ):
     """Decorator that puts a Watchlight authorization decision in
     front of a Bedrock action-group Lambda.
 
     Wrap your Lambda handler::
 
-        @watchlight_bedrock_action(apdp_url=os.environ["APDP_URL"])
+        @watchlight_bedrock_action(
+            apdp_url=os.environ["APDP_URL"],
+            allowed_agent_ids=["AGENT12345"],
+            fallback_agent_slug="research-agent",
+            fallback_allowed_actions=["research_tools/search"],
+        )
         def lambda_handler(event, context):
             return _do_real_work(event)
 
+    ``allowed_agent_ids`` is required: the explicit, non-empty list of
+    the ten-character Bedrock agent ids this Lambda serves. Anything
+    else (no list, an empty list, a string, an id that is not ten
+    letters and digits) raises :class:`ValueError` at decoration time.
+    The ``agent.id`` in a Bedrock event is not authenticated, so the
+    list bounds which agent an event can name; the Lambda resource
+    policy (only ``bedrock.amazonaws.com``, with an ``AWS:SourceArn``
+    condition naming the agent) controls who can deliver an event.
+
     Behavior on each invocation:
 
-    1. Parse Bedrock event for ``actionGroup``, ``apiPath``,
-       ``httpMethod``, ``sessionAttributes``, ``parameters``.
+    1. Check the event's shape and agent before anything else. An event
+       whose ``actionGroup`` is missing or not a valid name, that names
+       neither or both of ``apiPath`` and ``function``, or whose
+       ``agent.id`` is missing, malformed or not in
+       ``allowed_agent_ids`` is refused before any session opens.
+       Parse the event for ``actionGroup``, ``apiPath`` or
+       ``function``, ``httpMethod``, ``sessionAttributes``,
+       ``parameters``.
     2. Read the Watchlight attributes from ``sessionAttributes``.
        An orchestrator hand-off (``watchlight_session_id`` /
        ``watchlight_agent_id``, set by
@@ -920,9 +942,18 @@ def watchlight_bedrock_action(
        resource ``Resource::"bedrock://..."``, with a context carrying the
        names, count and types of the Bedrock parameters (never values).
     4. **Allow** → invoke the wrapped function, return its response.
-       **Deny** → return a Bedrock-shaped 403 response without
-       invoking the wrapped function. **Transport failure** →
-       fail-closed (deny).
+       **Deny** → return a Bedrock-shaped refusal without invoking the
+       wrapped function. **Transport failure** → fail-closed (refusal).
+
+    The refusal matches the event's style. An API-schema event (one with
+    ``apiPath``) gets an ``httpStatusCode`` response (403 for a refusal,
+    500 for an enforcement error, 400 for a malformed event) whose JSON
+    body says why. A function-schema event (one with ``function``) gets a
+    ``functionResponse`` whose text body is opaque: a policy refusal uses
+    ``responseState: "REPROMPT"``, so the agent continues knowing the
+    action did not run; an enforcement error, a run that cannot be
+    opened, a malformed event or an agent outside ``allowed_agent_ids``
+    uses ``"FAILURE"``, which ends the Bedrock session.
 
     ``fallback_agent_slug`` opens a fresh root run for the named agent
     for each invocation (no plan, no budget tracking across calls) and
@@ -959,6 +990,7 @@ def watchlight_bedrock_action(
     that run is still closing.
     """
     base_url = apdp_url or os.environ.get("APDP_URL", "http://localhost:8081")
+    agent_scope = _validated_agent_ids(allowed_agent_ids)
     fallback_scope: Optional[frozenset] = None
     if fallback_agent_slug:
         if isinstance(fallback_allowed_actions, str) or not fallback_allowed_actions:
@@ -972,6 +1004,21 @@ def watchlight_bedrock_action(
     def decorator(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def wrapper(event: dict, context: Any = None):
+            # The event's shape and its agent are checked first: a
+            # malformed event, or one from an agent this Lambda does not
+            # serve, opens no session and reaches no handler (the
+            # synthetic one included).
+            try:
+                screened = _screen_event(event, agent_scope)
+            except Exception as e:  # noqa: BLE001 — fail-closed wrapper
+                logger.exception("watchlight event check raised; failing closed: %s", e)
+                return _bedrock_deny_response(
+                    event,
+                    f"Watchlight enforcement error: {type(e).__name__}",
+                    http_status=500,
+                )
+            if screened is not None:
+                return screened
             # ─── synthetic ``watchlight.declare_intent`` short-circuit ──
             # Synthetic-tool carve-out: when the Bedrock invocation
             # targets the synthetic action group, process the call
@@ -1124,6 +1171,121 @@ def _get_cached_plugin(
 _WATCHLIGHT_ATTR_PREFIX = "watchlight_"
 
 
+#: A Bedrock agent id, as the bedrock-agent service model defines it
+#: (shape ``Id``, pattern ``[0-9a-zA-Z]{10}``).
+_BEDROCK_AGENT_ID_RE = re.compile(r"[0-9a-zA-Z]{10}")
+
+#: An action group or function name, as the bedrock-agent service model
+#: defines it (shape ``Name``, pattern ``([0-9a-zA-Z][_-]?){1,100}``).
+_BEDROCK_NAME_RE = re.compile(r"(?:[0-9a-zA-Z][_-]?){1,100}")
+
+#: The text a function-schema event gets when Watchlight refuses its
+#: action (``responseState: "REPROMPT"``). Opaque: the reason stays in
+#: the audit trail.
+FUNCTION_REFUSAL_TEXT = (
+    "Watchlight: this action was refused. It did not run. Do not retry it."
+)
+
+#: The text a function-schema event gets when the action could not be
+#: checked, or the event itself is refused (``responseState: "FAILURE"``,
+#: which ends the Bedrock session).
+FUNCTION_FAILURE_TEXT = "Watchlight: this action could not be checked. It did not run."
+
+
+def _validated_agent_ids(allowed_agent_ids: Any) -> frozenset:
+    """The decorator's ``allowed_agent_ids`` as a frozenset, or
+    :class:`ValueError` unless it is an explicit, non-empty list of
+    ten-character Bedrock agent ids."""
+    if (
+        allowed_agent_ids is None
+        or isinstance(allowed_agent_ids, (str, bytes))
+        or isinstance(allowed_agent_ids, dict)
+    ):
+        raise ValueError(
+            "watchlight_bedrock_action requires allowed_agent_ids: an explicit, "
+            "non-empty list of the Bedrock agent ids this Lambda serves."
+        )
+    try:
+        ids = list(allowed_agent_ids)
+    except TypeError:
+        raise ValueError(
+            "allowed_agent_ids must be a list of Bedrock agent ids."
+        ) from None
+    if not ids:
+        raise ValueError(
+            "allowed_agent_ids is empty: list the Bedrock agent ids this "
+            "Lambda serves."
+        )
+    for agent_id in ids:
+        if not isinstance(agent_id, str) or not _BEDROCK_AGENT_ID_RE.fullmatch(agent_id):
+            raise ValueError(
+                f"allowed_agent_ids holds {agent_id!r}, which is not a Bedrock "
+                "agent id (ten letters and digits)."
+            )
+    return frozenset(ids)
+
+
+def _event_shape_problem(event: Any) -> Optional[str]:
+    """Why a Bedrock action-group event is malformed, or ``None``.
+
+    The event must name a valid ``actionGroup`` and exactly one of
+    ``apiPath`` (a path starting with ``/``, with no quote, backslash or
+    control character) and ``function`` (a valid name). Nothing is
+    defaulted.
+    """
+    if not isinstance(event, dict):
+        return "The Bedrock event is not an object."
+    group = event.get("actionGroup")
+    if not isinstance(group, str) or not _BEDROCK_NAME_RE.fullmatch(group):
+        return "The Bedrock event names no valid action group."
+    api_path = event.get("apiPath")
+    function = event.get("function")
+    if (api_path is None) == (function is None):
+        return "The Bedrock event must name exactly one of apiPath and function."
+    if function is not None:
+        if not isinstance(function, str) or not _BEDROCK_NAME_RE.fullmatch(function):
+            return "The Bedrock event names no valid function."
+        return None
+    if (
+        not isinstance(api_path, str)
+        or len(api_path) < 2
+        or not api_path.startswith("/")
+        or any(c in '"\\' or ord(c) < 0x20 or ord(c) == 0x7F for c in api_path)
+    ):
+        return "The Bedrock event names no valid apiPath."
+    return None
+
+
+def _screen_event(event: Any, allowed_agent_ids: frozenset) -> Optional[dict]:
+    """The refusal for an event the decorator must not act on, or
+    ``None``. Runs before any session opens or any handler runs.
+
+    The event must be well formed (:func:`_event_shape_problem`), and its
+    ``agent.id`` must be a Bedrock agent id in ``allowed_agent_ids``.
+    Nothing is defaulted. Both refusals end the Bedrock session
+    (``FAILURE``) for a function-schema event.
+    """
+    problem = _event_shape_problem(event)
+    if problem is not None:
+        return _bedrock_deny_response(event, problem, http_status=400)
+    agent = event.get("agent")
+    agent_id = agent.get("id") if isinstance(agent, dict) else None
+    if not isinstance(agent_id, str) or not _BEDROCK_AGENT_ID_RE.fullmatch(agent_id):
+        return _bedrock_deny_response(
+            event,
+            "The Bedrock event carries no valid agent id; refusing tool call.",
+            failure=True,
+        )
+    if agent_id not in allowed_agent_ids:
+        return _bedrock_deny_response(
+            event,
+            "This Lambda does not serve the agent named in the Bedrock event "
+            "(allowed_agent_ids); refusing tool call.",
+            failure=True,
+        )
+    return None
+
+
 def _enforce_authz(
     event: dict,
     apdp_url: str,
@@ -1151,6 +1313,9 @@ def _enforce_authz(
       fallback root, and only for an action in the explicit
       ``fallback_allowed_actions`` scope.
     """
+    problem = _event_shape_problem(event)
+    if problem is not None:
+        return False, _bedrock_deny_response(event, problem, http_status=400), None
     parsed = parse_bedrock_event(event)
     session_attrs = parsed["session_attributes"]
     action_name = f"{parsed['action_group']}/{parsed['api_path'].lstrip('/')}"
@@ -1225,7 +1390,7 @@ def _enforce_authz(
     runner = _loop_runner()
     refusal = _admit_new_run(plugin, context)
     if refusal is not None:
-        return False, _bedrock_deny_response(event, refusal), None
+        return False, _bedrock_deny_response(event, refusal, failure=True), None
     handle = _run(
         _bootstrap(), context, runner=runner, on_abandoned=_close_unused, owner=plugin
     )
@@ -1233,6 +1398,7 @@ def _enforce_authz(
         return False, _bedrock_deny_response(
             event,
             "Fallback Watchlight session bootstrap failed; refusing tool call.",
+            failure=True,
         ), None
 
     def _finalize() -> None:
@@ -1330,7 +1496,12 @@ def _authorize_on_session(
                 "tenant_id": tenant_id,
                 "bedrock": {
                     "agent_id": parsed["agent_id"],
-                    "agent_alias": parsed["agent_alias"],
+                    # Sent only when the event carries one; never defaulted.
+                    **(
+                        {"agent_alias": parsed["agent_alias"]}
+                        if isinstance(parsed["agent_alias"], str)
+                        else {}
+                    ),
                     "action_group": parsed["action_group"],
                     "api_path": parsed["api_path"],
                     "http_method": parsed["http_method"],
@@ -1433,12 +1604,19 @@ def parse_bedrock_event(event: dict) -> dict:
     Bedrock action-group event format reference:
     https://docs.aws.amazon.com/bedrock/latest/userguide/agents-lambda.html
 
-    Tolerant of both REST-style (``apiPath`` + ``httpMethod``) and
+    Reads both REST-style (``apiPath`` + ``httpMethod``) and
     function-style (``function`` + ``parameters``) action groups; the
     function-style form is reported with apiPath ``/<function>`` and
     httpMethod ``POST`` to keep the authz call consistent.
+
+    Nothing identifying is defaulted: a missing agent id, name, alias or
+    action group reads as ``None``, and an event with neither ``apiPath``
+    nor ``function`` has ``api_path`` ``None``. The decorator refuses
+    such an event before it parses it (see :func:`_screen_event`).
     """
-    agent_block = event.get("agent") or {}
+    agent_block = event.get("agent")
+    if not isinstance(agent_block, dict):
+        agent_block = {}
     session_state = event.get("sessionState") or {}
     session_attrs = (
         session_state.get("sessionAttributes")
@@ -1450,8 +1628,8 @@ def parse_bedrock_event(event: dict) -> dict:
     http_method = event.get("httpMethod") or "POST"
     if not api_path:
         # function-style action group
-        function_name = event.get("function") or "invoke"
-        api_path = f"/{function_name}"
+        function_name = event.get("function")
+        api_path = f"/{function_name}" if function_name else None
 
     parameters: List[Dict[str, Any]] = event.get("parameters") or []
     if not parameters and isinstance(event.get("requestBody"), dict):
@@ -1463,10 +1641,10 @@ def parse_bedrock_event(event: dict) -> dict:
                 break
 
     return {
-        "agent_id": agent_block.get("id") or "unknown",
-        "agent_name": agent_block.get("name") or "unknown",
-        "agent_alias": agent_block.get("alias") or "TSTALIASID",
-        "action_group": event.get("actionGroup") or "default",
+        "agent_id": agent_block.get("id"),
+        "agent_name": agent_block.get("name"),
+        "agent_alias": agent_block.get("alias"),
+        "action_group": event.get("actionGroup"),
         "api_path": api_path,
         "http_method": http_method,
         "parameters": parameters,
@@ -1523,23 +1701,71 @@ def redacted_parameter_metadata(parameters: Any) -> Dict[str, Any]:
     return meta
 
 
-def _bedrock_deny_response(event: dict, reason: str, http_status: int = 403) -> dict:
-    """Bedrock-shaped refusal response.
+def _is_api_style(event: Any) -> bool:
+    """Whether a refusal for ``event`` takes the API-schema shape: the
+    event names an ``apiPath`` and no ``function``. Every other event,
+    malformed ones included, gets the function-schema shape."""
+    return (
+        isinstance(event, dict)
+        and isinstance(event.get("apiPath"), str)
+        and bool(event.get("apiPath"))
+        and event.get("function") is None
+    )
+
+
+def _bedrock_deny_response(
+    event: Any,
+    reason: str,
+    http_status: int = 403,
+    *,
+    failure: Optional[bool] = None,
+) -> dict:
+    """Bedrock-shaped refusal response, in the event's own style.
 
     Customer's Lambda returns this verbatim when authorization denies.
-    Bedrock surfaces the reason back into the agent's reasoning trace,
-    so the agent can explain *which* tool got refused and why.
+
+    * An API-schema event (``apiPath``) gets ``httpStatusCode``
+      ``http_status`` and a JSON body carrying ``reason``.
+    * A function-schema event (``function``), or a malformed event, gets
+      a ``functionResponse`` with an opaque text body.
+      ``responseState`` is ``"REPROMPT"`` for a refusal (``http_status``
+      403) and ``"FAILURE"`` for an error or a malformed event (any
+      other status), or as ``failure`` says when it is given.
     """
-    parsed = parse_bedrock_event(event) if isinstance(event, dict) else None
-    body_payload = json.dumps({"error": "watchlight_denied", "reason": reason})
+    ev = event if isinstance(event, dict) else {}
+    group = ev.get("actionGroup")
+    group = group if isinstance(group, str) else ""
+    if _is_api_style(ev):
+        method = ev.get("httpMethod")
+        body_payload = json.dumps({"error": "watchlight_denied", "reason": reason})
+        return {
+            "messageVersion": "1.0",
+            "response": {
+                "actionGroup": group,
+                "apiPath": ev["apiPath"],
+                "httpMethod": method if isinstance(method, str) and method else "POST",
+                "httpStatusCode": http_status,
+                "responseBody": {"application/json": {"body": body_payload}},
+            },
+        }
+    if failure is None:
+        failure = http_status != 403
+    # The agent sees only the opaque text; the reason stays in the log.
+    logger.info("watchlight refused a Bedrock function action: %s", reason)
+    function = ev.get("function")
     return {
         "messageVersion": "1.0",
         "response": {
-            "actionGroup": (parsed or {}).get("action_group", "default"),
-            "apiPath": (parsed or {}).get("api_path", "/"),
-            "httpMethod": (parsed or {}).get("http_method", "POST"),
-            "httpStatusCode": http_status,
-            "responseBody": {"application/json": {"body": body_payload}},
+            "actionGroup": group,
+            "function": function if isinstance(function, str) else "",
+            "functionResponse": {
+                "responseState": "FAILURE" if failure else "REPROMPT",
+                "responseBody": {
+                    "TEXT": {
+                        "body": FUNCTION_FAILURE_TEXT if failure else FUNCTION_REFUSAL_TEXT
+                    }
+                },
+            },
         },
     }
 

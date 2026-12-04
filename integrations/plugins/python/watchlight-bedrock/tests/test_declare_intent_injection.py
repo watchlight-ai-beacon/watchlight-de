@@ -94,7 +94,7 @@ def _synthetic_event(
     session_id: str = "ses_apdp_test",
     agent_uuid: str = "agent-uuid-x",
     objective: str = "audit Q3 invoices",
-    bedrock_agent_id: str = "AG12345",
+    bedrock_agent_id: str = "AGENT12345",
     category: Optional[str] = "financial_operation",
 ) -> Dict[str, Any]:
     """A Bedrock action-group event for the synthetic
@@ -131,7 +131,7 @@ def _synthetic_event(
 def _real_tool_event(
     session_id: str = "ses_apdp_test",
     agent_uuid: str = "agent-uuid-x",
-    bedrock_agent_id: str = "AG12345",
+    bedrock_agent_id: str = "AGENT12345",
 ) -> Dict[str, Any]:
     """A normal (non-synthetic) Bedrock action-group event — the kind
     that is sent for an authorization decision."""
@@ -300,7 +300,7 @@ def test_declare_intent_extracts_from_rest_style_request_body():
     parameters live under ``requestBody.content.application/json.properties``."""
     event = {
         "messageVersion": "1.0",
-        "agent": {"id": "AG2"},
+        "agent": {"id": "AGENT12345"},
         "actionGroup": SYNTHETIC_ACTION_GROUP_NAME,
         "apiPath": SYNTHETIC_API_PATH,
         "httpMethod": "POST",
@@ -361,7 +361,10 @@ def test_synthetic_tool_call_sends_no_authorization_request():
         # Wrap a customer Lambda body to prove it's never reached either.
         called = {"customer": False}
 
-        @watchlight_bedrock_action(apdp_url="https://watchlight.test")
+        @watchlight_bedrock_action(
+            apdp_url="https://watchlight.test",
+            allowed_agent_ids=["AGENT12345"],
+        )
         def my_lambda(event, context=None):
             called["customer"] = True
             return {"shouldnt-see-this": True}
@@ -512,7 +515,10 @@ def test_decorator_refuses_orchestrator_handoff_without_run_credential(
         lambda apdp_url, tenant_id, apdp_api_key: stub_plugin,
     )
 
-    @watchlight_bedrock_action(apdp_url="https://watchlight.test")
+    @watchlight_bedrock_action(
+        apdp_url="https://watchlight.test",
+        allowed_agent_ids=["AGENT12345"],
+    )
     def my_lambda(event, context=None):
         raise AssertionError("must not run")
 

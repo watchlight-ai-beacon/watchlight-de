@@ -68,7 +68,7 @@ def _bedrock_event(input_text: str | None = "search for X") -> dict:
     event: dict = {
         "messageVersion": "1.0",
         "agent": {
-            "id": "AG12345",
+            "id": "AGENT12345",
             "name": "research-analyst",
             "alias": "PROD",
             "version": "1",
@@ -304,6 +304,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
+                allowed_agent_ids=["AGENT12345"],
                 apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],
@@ -349,6 +350,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
+                allowed_agent_ids=["AGENT12345"],
                 apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],
@@ -377,6 +379,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
+                allowed_agent_ids=["AGENT12345"],
                 apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],
@@ -407,6 +410,7 @@ class TestLambdaDecoratorPath:
         ):
 
             @watchlight_bedrock_action(
+                allowed_agent_ids=["AGENT12345"],
                 apdp_url="https://watchlight.test",
                 fallback_agent_slug="research-analyst",
                 fallback_allowed_actions=["research_tools/search"],

@@ -24,7 +24,8 @@ CI tests the plugin at exactly boto3 1.35.74 and botocore 1.35.74, at the newest
 
 Read this section before you deploy. It says exactly what the plugin does and does not enforce.
 
-- **Action-group Lambdas (`@watchlight_bedrock_action`).** Every invocation is either authorized by Watchlight or refused. The decorator fails closed: a denial, an unreachable backend, or any error in the enforcement path returns a Bedrock-shaped refusal, and your Lambda body never runs.
+- **Action-group Lambdas (`@watchlight_bedrock_action`).** Every invocation is either authorized by Watchlight or refused. The decorator fails closed: a denial, an unreachable backend, or any error in the enforcement path returns a Bedrock-shaped refusal, and your Lambda body never runs. The refusal matches the event's style. A function-schema event (`function`) gets a `functionResponse` with an opaque text body: a policy refusal uses `responseState: "REPROMPT"` with the text "Watchlight: this action was refused. It did not run. Do not retry it.", and an enforcement error, a run that cannot be opened, a malformed event or an unlisted agent uses `"FAILURE"`, which ends the Bedrock session. An API-schema event (`apiPath`) gets an `httpStatusCode` response (403 for a refusal, 500 for an enforcement error, 400 for a malformed event) whose JSON body says why.
+- **The agent id comes from your configuration, not the event.** The `agent.id` in a Bedrock event is not authenticated. The decorator requires `allowed_agent_ids`, an explicit, non-empty list of the ten-character Bedrock agent ids the Lambda serves, and raises `ValueError` at decoration without one. An event whose `agent.id` is missing, malformed or not listed is refused before any session opens. An event with no valid `actionGroup`, or with neither or both of `apiPath` and `function`, is refused the same way. Nothing in the event is defaulted. The list bounds which agent, and so which resource URI, an event can name; who can deliver an event at all is controlled by the Lambda resource policy below, which you must set.
 - **Standalone root per invocation.** The decorator authorizes a call only under a root run it opens itself for that invocation (`fallback_agent_slug`). This root needs an explicit scope, `fallback_allowed_actions`: the list of `"{actionGroup}/{apiPath}"` names this Lambda may serve (the `apiPath` without its leading slash). A call outside that list is refused before any session opens. A call inside it is still decided by Watchlight policy. The run is closed when the invocation ends. `fallback_allowed_actions` is checked locally only. A grant that the server checks (the agent's registered `allowed_tools`, an application's tools, or a sub-agent's `allowed_tools`) names a Bedrock action by its full URI, `bedrock://agent/<agentId>/action/<actionGroup><apiPath>`, never by the `"{actionGroup}/{apiPath}"` name.
 - **Hosted capabilities of Bedrock Agents.** Calls through `RunHandle.bedrock_agent_runtime()` read the agent's definition and authorize every hosted capability it enables before `invoke_agent` is called. See [Bedrock Agents: hosted capabilities](#bedrock-agents-hosted-capabilities).
 - **The decided request is the request sent.** boto3 runs the client's event handlers after the plugin decides a call (`provide-client-params`, `before-parameter-build`, `before-endpoint-resolution`, `before-call`, `before-send`), and any of them can change the request. So wrapping a client with `bedrock_runtime()` or `bedrock_agent_runtime()` also checks every HTTP request that client sends, at its transport, against the request botocore builds from the decided parameters: the method; the host, path and query; the headers bound to request fields, every `X-Amzn-Bedrock-*` header, `Content-Type`, `Content-Encoding`, `X-Amz-Target` and any `Host` header; and the body, which must be exactly one JSON document with no duplicate key (compared by value and type), or the same bytes for a blob payload. Signing, user-agent, retry and trace headers are not compared. A request a handler changed (a tool or knowledge base added, another agent alias, another model, another host) is refused with `RequestChangedAfterDecision` (a `BedrockRequestRefused`, `reason="request_changed_after_decision"`) and nothing is sent. One decision covers one call: its retries share botocore's invocation id (`amz-sdk-invocation-id`) and are checked again, and a second call made under the same decision, even an identical one, is refused. A request sent on a wrapped client without a decision goes through only when its path, decoded once, has no further percent escape (double encoding), no `.` or `..` segment, no backslash (raw or encoded) and no control character, and the path as sent matches exactly one operation the client may make directly and no other operation (an encoded `/` inside an ARN stays part of its label, so `GetAsyncInvoke` and tag operations on an ARN still work); see below for those operations. Each call is checked against its own decision, so calls on one client from several threads or tasks are each checked correctly. A handler that answers a call itself, such as botocore's `Stubber`, sends nothing and is not refused. The check replaces only that client's own `_endpoint._send`; nothing else is patched. Before each governed call the wrapper verifies that the check is still the client's transport (the same `_endpoint`, `_send` and `http_session`); if not, the call is refused with `TransportCheckMissing` (`reason="transport_check_missing"`) and the check is not installed again: wrap a fresh client. A client whose botocore internals are not the ones the check reads (an asynchronous client such as aiobotocore's, a protocol other than rest-json, or no `_endpoint`, `_send`, `http_session` or `_serializer`) is refused when it is wrapped with `SdkInternalsUnsupported` (a `BedrockRequestRefused` and a `TypeError`, `reason="sdk_internals_unsupported"`). An `InvokeModel` body with a duplicate key is refused before the decision (`reason="unreadable_body"`). This catches a library or framework handler that changes a decided request; code in your process that deliberately replaces the client's transport between the check and the send is out of its reach, and the Watchlight proxy is the control for that.
@@ -200,6 +201,9 @@ from watchlight_bedrock import watchlight_bedrock_action
 
 @watchlight_bedrock_action(
     apdp_url=os.environ["APDP_URL"],
+    # The Bedrock agents (ten-character agent ids) this Lambda serves.
+    # Required: an event from any other agent is refused.
+    allowed_agent_ids=["<AGENT_ID>"],
     # The registered Watchlight agent this Lambda acts as.
     fallback_agent_slug="research-agent",
     # The only actions this Lambda may serve under that agent.
@@ -210,6 +214,29 @@ def lambda_handler(event, context):
     # returns a Bedrock-shaped refusal and this body never executes.
     return _do_real_work(event)
 ```
+
+Allow only Bedrock, acting for that agent, to invoke the Lambda. Its resource policy must grant `lambda:InvokeFunction` to the `bedrock.amazonaws.com` service principal alone, with an `AWS:SourceArn` condition naming the agent, and no other statement may grant it. For example (replace the placeholders):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowBedrockAgentOnly",
+      "Effect": "Allow",
+      "Principal": { "Service": "bedrock.amazonaws.com" },
+      "Action": "lambda:InvokeFunction",
+      "Resource": "arn:aws:lambda:<REGION>:<ACCOUNT_ID>:function:<FUNCTION_NAME>",
+      "Condition": {
+        "StringEquals": { "AWS:SourceAccount": "<ACCOUNT_ID>" },
+        "ArnLike": { "AWS:SourceArn": "arn:aws:bedrock:<REGION>:<ACCOUNT_ID>:agent/<AGENT_ID>" }
+      }
+    }
+  ]
+}
+```
+
+With the AWS CLI: `aws lambda add-permission --function-name <FUNCTION_NAME> --statement-id AllowBedrockAgentOnly --action lambda:InvokeFunction --principal bedrock.amazonaws.com --source-account <ACCOUNT_ID> --source-arn arn:aws:bedrock:<REGION>:<ACCOUNT_ID>:agent/<AGENT_ID>`.
 
 With no `apdp_api_key=`, the plugin loads the default Watchlight credential (`Credential.from_default()`): AWS Secrets Manager when `WATCHLIGHT_CREDENTIAL_AWS_SECRET_ID` is set, then `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`, then the credential file (`WATCHLIGHT_CREDENTIAL_FILE`, else `/etc/watchlight/plugin.cred`). A credential that is present but cannot be loaded (a malformed token, or a corrupt or unreadable credential file, including one at the default path) raises `CredentialNotFound` when the plugin is built, before any request; it never falls back to no credential. Only when no credential source exists at all does the plugin send no credential, and the server refuses the run. Never put a key in source.
 

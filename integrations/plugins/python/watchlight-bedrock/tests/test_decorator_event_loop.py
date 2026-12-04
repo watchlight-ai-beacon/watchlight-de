@@ -230,6 +230,7 @@ def server():
 
 def _handler(url: str, ran: list):
     @watchlight_bedrock_action(
+        allowed_agent_ids=["AGENT12345"],
         apdp_url=url,
         tenant_id="tenant-a",
         apdp_api_key="test-key-1f3e5d7c",
@@ -378,6 +379,7 @@ def test_a_body_that_leaves_no_time_still_closes_its_run(server):
     ran: list = []
 
     @watchlight_bedrock_action(
+        allowed_agent_ids=["AGENT12345"],
         apdp_url=server.url,
         tenant_id="tenant-a",
         apdp_api_key="test-key-1f3e5d7c",
