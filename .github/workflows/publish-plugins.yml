@@ -12,7 +12,8 @@
 #      watchlight-agent-sdk first, then the packages that require it, in
 #      this order: watchlight-adk, watchlight-langgraph, watchlight-agent-sdk-testing,
 #      watchlight-deepagents, watchlight-pydantic-ai, watchlight-strands,
-#      watchlight-claude-agent, watchlight-langchain, watchlight-msaf.
+#      watchlight-claude-agent, watchlight-langchain, watchlight-msaf,
+#      watchlight-bedrock.
 #   2. ci/check_dist.py --build --out dist: the wheel and the sdist are built
 #      offline from the package's tracked files, with the build tools from the
 #      hash-pinned ci/dist.txt, and scanned (allowlisted contents, no internal
@@ -50,6 +51,7 @@ on:
           - watchlight-pydantic-ai
           - watchlight-strands
           - watchlight-msaf
+          - watchlight-bedrock
           - watchlight-langchain
       dry_run:
         description: "Build + check dists but SKIP the upload"
@@ -90,6 +92,7 @@ jobs:
             watchlight-pydantic-ai) dir=watchlight-pydantic-ai ;;
             watchlight-strands) dir=watchlight-strands ;;
             watchlight-msaf) dir=watchlight-msaf ;;
+            watchlight-bedrock) dir=watchlight-bedrock ;;
             watchlight-langchain) dir=watchlight-langchain ;;
             *) echo "::error::$PACKAGE is not a reviewed package"; exit 1 ;;
           esac
