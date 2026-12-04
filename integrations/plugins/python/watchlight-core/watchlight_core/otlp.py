@@ -77,12 +77,17 @@ package for the observability win.
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import os
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from . import _wire
+from .errors import OtlpConfigurationError
 from .log import get_logger
 
 logger = get_logger(__name__)
@@ -153,13 +158,17 @@ class OtlpConfig:
     """Which preset to use. See the ladder above."""
 
     endpoint: Optional[str] = None
-    """gRPC or HTTP endpoint of the customer's OTel collector.
-    e.g. ``http://otel-collector:4318`` (HTTP) or
-    ``otel-collector:4317`` (gRPC). Required when profile != OFF."""
+    """Base URL of the customer's OTLP/HTTP receiver, e.g.
+    ``http://otel-collector:4318``. Each signal is sent to its standard
+    path under it (``/v1/traces``, ``/v1/metrics``, ``/v1/logs``). A URL
+    that already ends in one of those paths is accepted too. Required
+    when profile != OFF: construction raises
+    :class:`~watchlight_core.errors.OtlpConfigurationError` without it."""
 
-    headers: Dict[str, str] = field(default_factory=dict)
+    headers: Dict[str, str] = field(default_factory=dict, repr=False)
     """Headers attached to every OTLP export call (e.g. Datadog
-    API key, Honeycomb team token). Sensitive; never logged."""
+    API key, Honeycomb team token). Sensitive; never logged, and left
+    out of the config's ``repr``."""
 
     sample_rate: float = 1.0
     """Customer-side trace-sampling rate in [0.0, 1.0]. Affects
@@ -238,18 +247,44 @@ def _parse_kv_pairs(raw: Optional[str]) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for pair in raw.split(","):
         pair = pair.strip()
+        # The entry is never logged: in WL_OTLP_HEADERS it can carry a
+        # receiver key.
         if not pair or "=" not in pair:
             if pair:
-                logger.debug("OTLP kv-pair: dropping malformed entry %r", pair)
+                logger.debug("OTLP kv-pair: dropping a malformed entry")
             continue
         k, _, v = pair.partition("=")
         k = k.strip()
         v = v.strip()
         if not k:
-            logger.debug("OTLP kv-pair: dropping empty key in %r", pair)
+            logger.debug("OTLP kv-pair: dropping an entry with an empty key")
             continue
         out[k] = v
     return out
+
+
+#: The standard OTLP/HTTP path of each signal under the receiver's base URL.
+_SIGNAL_PATHS: Dict[str, str] = {
+    "traces": "/v1/traces",
+    "metrics": "/v1/metrics",
+    "logs": "/v1/logs",
+}
+
+
+def _signal_endpoint(endpoint: str, signal: str) -> str:
+    """The URL a signal is sent to. ``endpoint`` is the receiver's base
+    URL (``http://collector:4318``), to which the signal's standard path
+    is added, as for ``OTEL_EXPORTER_OTLP_ENDPOINT``. The OTLP/HTTP
+    exporters take the full signal URL, so a base URL passed to them as
+    is would send every signal to the receiver's root. A URL that already
+    ends in a signal path has that path replaced, so one endpoint serves
+    every signal."""
+    base = endpoint.strip().rstrip("/")
+    for path in _SIGNAL_PATHS.values():
+        if base.endswith(path):
+            base = base[: -len(path)]
+            break
+    return base + _SIGNAL_PATHS[signal]
 
 
 # ─── Redaction — the never-export boundary ────────────────────────────
@@ -430,28 +465,57 @@ class WatchlightOtlpExporter:
 
     Construction:
 
-        config = OtlpConfig.from_env()
-        exporter = WatchlightOtlpExporter(config)
-        # later, per execution:
-        exporter.export_events(canonical_events)
+        exporter = WatchlightOtlpExporter.from_env()   # one per process
+        # or explicitly:
+        exporter = WatchlightOtlpExporter(OtlpConfig(...))
+
+    A governed run publishes through :func:`publish_and_export`, which
+    exports a batch only once the backend accepted it.
 
     The OpenTelemetry SDK is an optional dependency. If it's not
-    installed (``pip install watchlight-core[otlp]`` to get it),
+    installed (``pip install 'watchlight-agent-sdk[otlp]'`` to get it),
     construction with a non-OFF profile raises a clear ImportError
-    at startup rather than silently failing later.
+    at startup rather than silently failing later. A non-OFF profile
+    with no endpoint raises
+    :class:`~watchlight_core.errors.OtlpConfigurationError`.
+
+    Each exporter remembers the ``event_id`` of the last
+    :data:`DEDUPE_CAPACITY` events it exported and skips an event it
+    has already seen, so a batch that reaches it twice (a plugin's own
+    export and the run handle's) is exported once. An event without an
+    ``event_id`` is always exported.
     """
+
+    #: How many recent ``event_id`` values each exporter remembers.
+    DEDUPE_CAPACITY: int = 4096
+
+    _from_env_lock = threading.Lock()
+    _from_env_instance: Optional["WatchlightOtlpExporter"] = None
 
     def __init__(self, config: OtlpConfig):
         self._config = config
         self._tracer = None
         self._meter = None
         self._logger = None
+        self._tracer_provider: Any = None
+        self._meter_provider: Any = None
+        self._logger_provider: Any = None
         self._counters: Dict[str, Any] = {}
         self._histograms: Dict[str, Any] = {}
+        self._seen: "OrderedDict[str, None]" = OrderedDict()
+        self._seen_lock = threading.Lock()
 
         if not config.is_enabled():
             logger.info("OTLP exporter disabled (profile=off)")
             return
+
+        if not (isinstance(config.endpoint, str) and config.endpoint.strip()):
+            raise OtlpConfigurationError(
+                f"OTLP export profile {config.profile.value!r} needs an endpoint: "
+                "set WL_OTLP_ENDPOINT (or OtlpConfig.endpoint) to your OTLP/HTTP "
+                "receiver's base URL, such as http://otel-collector:4318, or set "
+                "WL_OTLP_PROFILE=off."
+            )
 
         # Defer SDK import until we actually need it. Lets
         # watchlight-core install cleanly without the OTel SDK
@@ -461,8 +525,40 @@ class WatchlightOtlpExporter:
         except ImportError as exc:
             raise ImportError(
                 "Watchlight OTLP export requires the OpenTelemetry SDK. "
-                "Install with: pip install 'watchlight-core[otlp]'"
+                "Install with: pip install 'watchlight-agent-sdk[otlp]'"
             ) from exc
+
+    @property
+    def enabled(self) -> bool:
+        """True when the profile is not ``off``."""
+        return self._config.is_enabled()
+
+    @classmethod
+    def from_env(cls) -> "WatchlightOtlpExporter":
+        """The process's exporter for the ``WL_OTLP_*`` environment.
+
+        Built once per process (thread-safe) and returned on every later
+        call. With ``WL_OTLP_PROFILE`` unset or ``off`` it is a disabled
+        exporter, and OpenTelemetry is never imported.
+
+        Raises :class:`~watchlight_core.errors.OtlpConfigurationError` for
+        a profile with no ``WL_OTLP_ENDPOINT``, and :class:`ImportError`
+        for a profile without the ``[otlp]`` extra. Nothing is cached
+        after a raise, so every later call raises again.
+        """
+        instance = cls._from_env_instance
+        if instance is not None:
+            return instance
+        with cls._from_env_lock:
+            if cls._from_env_instance is None:
+                cls._from_env_instance = cls(OtlpConfig.from_env())
+            return cls._from_env_instance
+
+    @classmethod
+    def _reset_from_env(cls) -> None:
+        """Forget the process's environment exporter (for tests)."""
+        with cls._from_env_lock:
+            cls._from_env_instance = None
 
     def _init_otel_sdk(self) -> None:
         """Build the OTel TracerProvider, MeterProvider, and
@@ -488,6 +584,8 @@ class WatchlightOtlpExporter:
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
         from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
 
+        endpoint = str(self._config.endpoint)
+
         # Resource: identifies "this is Watchlight signal data" plus
         # any operator-supplied tags.
         resource_attrs = {
@@ -502,22 +600,24 @@ class WatchlightOtlpExporter:
             sampler = TraceIdRatioBased(self._config.sample_rate)
             tracer_provider = TracerProvider(resource=resource, sampler=sampler)
             span_exporter = OTLPSpanExporter(
-                endpoint=self._config.endpoint,
+                endpoint=_signal_endpoint(endpoint, "traces"),
                 headers=self._config.headers,
             )
             tracer_provider.add_span_processor(BatchSpanProcessor(span_exporter))
+            self._tracer_provider = tracer_provider
             self._tracer = tracer_provider.get_tracer("watchlight")
 
         # ── Metrics ──
         if self._config.profile.includes_metrics():
             metric_exporter = OTLPMetricExporter(
-                endpoint=self._config.endpoint,
+                endpoint=_signal_endpoint(endpoint, "metrics"),
                 headers=self._config.headers,
             )
             metric_reader = PeriodicExportingMetricReader(metric_exporter)
             meter_provider = MeterProvider(
                 resource=resource, metric_readers=[metric_reader]
             )
+            self._meter_provider = meter_provider
             self._meter = meter_provider.get_meter("watchlight")
             self._setup_metric_instruments()
 
@@ -531,13 +631,14 @@ class WatchlightOtlpExporter:
                 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
                 log_exporter = OTLPLogExporter(
-                    endpoint=self._config.endpoint,
+                    endpoint=_signal_endpoint(endpoint, "logs"),
                     headers=self._config.headers,
                 )
                 logger_provider = LoggerProvider(resource=resource)
                 logger_provider.add_log_record_processor(
                     BatchLogRecordProcessor(log_exporter)
                 )
+                self._logger_provider = logger_provider
                 self._logger = logger_provider.get_logger("watchlight.anomaly")
             except ImportError as exc:  # OTel log API not present in this SDK version
                 logger.warning(
@@ -592,12 +693,18 @@ class WatchlightOtlpExporter:
         (some events emit no signal under the active profile —
         e.g. an anomaly log under STANDARD profile). Used for
         observability / test assertions.
+
+        An event whose ``event_id`` this exporter already exported (one
+        of the last :data:`DEDUPE_CAPACITY`) is skipped. Every event is
+        redacted by :func:`_redact_event` before any signal is built.
         """
         if not self._config.is_enabled() or not events:
             return 0
         emitted = 0
         for raw_event in events:
             try:
+                if self._already_exported(raw_event):
+                    continue
                 redacted = _redact_event(raw_event)
                 if self._export_one(redacted):
                     emitted += 1
@@ -609,6 +716,70 @@ class WatchlightOtlpExporter:
                     exc,
                 )
         return emitted
+
+    def _already_exported(self, event: Any) -> bool:
+        """Record ``event``'s ``event_id``; True when it was already
+        recorded. An event without a string ``event_id`` is never a
+        duplicate."""
+        event_id = event.get("event_id") if isinstance(event, dict) else None
+        if not isinstance(event_id, str) or not event_id:
+            return False
+        with self._seen_lock:
+            if event_id in self._seen:
+                self._seen.move_to_end(event_id)
+                return True
+            self._seen[event_id] = None
+            while len(self._seen) > self.DEDUPE_CAPACITY:
+                self._seen.popitem(last=False)
+        return False
+
+    def flush(self, timeout_s: float = 2.0) -> bool:
+        """Push what the exporter has buffered to the receiver, waiting
+        at most ``timeout_s`` seconds. Never raises.
+
+        The flush runs on a daemon thread, so a receiver that does not
+        answer holds the caller for ``timeout_s`` at most and never holds
+        up the process's exit. True when every provider flushed in time.
+        """
+        if not self._config.is_enabled():
+            return True
+        try:
+            bound = max(0.0, float(timeout_s))
+        except (TypeError, ValueError):
+            bound = 2.0
+        providers = [
+            p
+            for p in (self._tracer_provider, self._meter_provider, self._logger_provider)
+            if p is not None
+        ]
+        if not providers:
+            return True
+        done = threading.Event()
+        outcome = {"ok": True}
+
+        def _run() -> None:
+            deadline = time.monotonic() + bound
+            for provider in providers:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                try:
+                    if provider.force_flush(timeout_millis=remaining_ms) is False:
+                        outcome["ok"] = False
+                except Exception as exc:  # noqa: BLE001 — best-effort
+                    outcome["ok"] = False
+                    logger.debug("OTLP flush failed: %s", type(exc).__name__)
+            done.set()
+
+        try:
+            threading.Thread(
+                target=_run, name="watchlight-otlp-flush", daemon=True
+            ).start()
+        except Exception as exc:  # noqa: BLE001 — best-effort
+            logger.debug("OTLP flush not started: %s", type(exc).__name__)
+            return False
+        if not done.wait(bound):
+            logger.debug("OTLP flush did not finish within %.1fs", bound)
+            return False
+        return outcome["ok"]
 
     def _export_one(self, event: Dict[str, Any]) -> bool:
         """Export one redacted event. Returns True if a signal
@@ -758,12 +929,17 @@ class WatchlightOtlpExporter:
             attrs["wl.policy.reason"] = str(payload["reason"])[:120]
 
         current = get_current_span()
-        # If there's no active span (no execution_started yet seen),
-        # we still record the metric but skip the span event.
         if current is not None and current.is_recording():
             current.add_event("wl.policy.decision", attributes=attrs)
             return True
-        return False
+        # No active span (a run handle exports each event as it is
+        # accepted, outside any span): the decision becomes a short span
+        # of its own, carrying the execution so it can be joined to the
+        # run's spans.
+        span_attrs = {**self._common_span_attrs(event), **attrs}
+        with self._tracer.start_as_current_span("policy.decision", attributes=span_attrs):
+            pass
+        return True
 
     # ── Log emission (anomalies) ──
 
@@ -790,9 +966,18 @@ class WatchlightOtlpExporter:
 
         try:
             from opentelemetry._logs import SeverityNumber  # noqa: F401
-            from opentelemetry.sdk._logs import LogRecord
         except ImportError:
             return False
+        try:
+            # The API's LogRecord: the SDK's own was removed in the 1.4x
+            # line (the [otlp] extra's floor), which left every anomaly log
+            # silently unexported.
+            from opentelemetry._logs import LogRecord
+        except ImportError:
+            try:
+                from opentelemetry.sdk._logs import LogRecord  # older SDKs
+            except ImportError:
+                return False
 
         otel_severity = _severity_to_otel(severity)
         attrs = self._common_span_attrs(event)
@@ -921,3 +1106,118 @@ def _severity_to_otel(severity: str):
     return mapping.get((severity or "info").lower(), SeverityNumber.INFO)
 
 
+# ─── Publish, then export ──────────────────────────────────────────────
+
+
+async def publish_and_export(
+    backend: Any,
+    run: Any,
+    events: List[Dict[str, Any]],
+    exporter: Optional["WatchlightOtlpExporter"],
+) -> Any:
+    """Publish ``events`` through ``backend``, then export them to OTLP.
+
+    Awaits ``backend.publish_events(run, events)`` and returns its result
+    unchanged. The batch is exported only when that result is ``True``
+    (every built-in backend returns ``True`` when the batch was delivered
+    or queued for delivery). ``False``, a raise, or any other result
+    (an unknown outcome) exports nothing, so an event the backend refused
+    is never exported. A policy deny is an accepted event and is exported.
+
+    The export runs after the publish result is known, in its own
+    ``try``: an exporter that raises is logged at debug and never changes
+    the result, the decision or lineage. A raise from the publish itself
+    propagates as before.
+    """
+    result = await backend.publish_events(run, events)
+    if result is True and exporter is not None:
+        try:
+            exporter.export_events(events)
+        except Exception as exc:  # noqa: BLE001 — export never affects governance
+            logger.debug("OTLP export after publish failed: %s", type(exc).__name__)
+    return result
+
+
+def run_exporter_for(plugin: Any) -> Optional[WatchlightOtlpExporter]:
+    """The exporter a run handle uses for ``plugin``.
+
+    The plugin's ``otlp_exporter`` attribute when it holds a
+    :class:`WatchlightOtlpExporter`; then its ``otlp`` attribute (where
+    some plugins keep the exporter passed to them), so the handle and the
+    plugin share one exporter and its ``event_id`` dedupe; otherwise
+    :meth:`WatchlightOtlpExporter.from_env`.
+
+    Never raises. The built-in backends check the environment when they
+    are built, so a misconfiguration raises there, before any run. Should
+    it only show here (a custom backend, or the environment changed), it is
+    logged at ERROR and the run exports nothing; governance is unchanged.
+    """
+    for attr in ("otlp_exporter", "otlp"):
+        try:
+            candidate = getattr(plugin, attr, None)
+        except Exception:  # noqa: BLE001 — a property that raises is no exporter
+            candidate = None
+        if isinstance(candidate, WatchlightOtlpExporter):
+            return candidate
+    try:
+        return WatchlightOtlpExporter.from_env()
+    except Exception as exc:  # noqa: BLE001 — export never affects governance
+        logger.error(
+            "OTLP export is off for this run: the WL_OTLP_* configuration "
+            "cannot be used (%s). Governance is not affected.",
+            type(exc).__name__,
+        )
+        return None
+
+
+def check_env_config() -> None:
+    """Build the process's environment exporter, raising on a
+    misconfiguration. The built-in backends call this when they are
+    built, so a bad ``WL_OTLP_*`` setting fails at startup rather than
+    in a run. With the profile unset or ``off`` it costs nothing and
+    imports no OpenTelemetry."""
+    WatchlightOtlpExporter.from_env()
+
+
+#: How long a run's close waits for the exporter's flush, in seconds.
+RUN_CLOSE_FLUSH_TIMEOUT_S: float = 2.0
+
+
+async def flush_at_run_close(
+    exporter: Optional[WatchlightOtlpExporter],
+    timeout_s: float = RUN_CLOSE_FLUSH_TIMEOUT_S,
+) -> None:
+    """Flush an enabled exporter when a run closes, off the event loop.
+
+    The close waits at most ``timeout_s`` (plus a small margin) and never
+    sees an error: the flush runs on a daemon thread, so a receiver that
+    does not answer neither blocks the loop nor holds up process exit.
+    """
+    if not isinstance(exporter, WatchlightOtlpExporter) or not exporter.enabled:
+        return
+    loop = asyncio.get_running_loop()
+    future: "asyncio.Future[bool]" = loop.create_future()
+
+    def _settle(ok: bool) -> None:
+        if not future.done():
+            future.set_result(ok)
+
+    def _run() -> None:
+        try:
+            ok = bool(exporter.flush(timeout_s=timeout_s))
+        except Exception:  # noqa: BLE001 — best-effort
+            ok = False
+        try:
+            loop.call_soon_threadsafe(_settle, ok)
+        except RuntimeError:  # the loop closed first
+            pass
+
+    try:
+        threading.Thread(target=_run, name="watchlight-otlp-close", daemon=True).start()
+        await asyncio.wait_for(asyncio.shield(future), timeout_s + 0.5)
+    except asyncio.TimeoutError:
+        logger.debug("OTLP flush at run close did not finish within %.1fs", timeout_s)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug("OTLP flush at run close failed: %s", type(exc).__name__)

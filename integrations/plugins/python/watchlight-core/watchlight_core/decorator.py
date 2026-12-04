@@ -38,8 +38,10 @@ events when they need them.
 
 The decorator always emits to **the server** (the Watchlight lineage stream,
 foundation for drift, ABR, audit). If an ``otlp_exporter`` is passed,
-the SAME three events are ALSO translated to OpenTelemetry signals
-for customer observability. The OTLP path is opt-in; the server is always-on.
+each event the server accepted is ALSO translated to OpenTelemetry
+signals for customer observability; an event the server refused is
+never exported (:func:`watchlight_core.otlp.publish_and_export`). The
+OTLP path is opt-in; the server is always-on.
 
 # Failure semantics
 
@@ -68,6 +70,7 @@ import uuid
 from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar, Union
 
 from .log import get_logger
+from .otlp import publish_and_export
 
 logger = get_logger("watchlight_core.decorator")
 
@@ -367,19 +370,12 @@ async def _emit(
     apdp_client: Any,
     otlp_exporter: Optional[Any],
 ) -> None:
-    """Push events to the server, and optionally to OTLP. Best-effort."""
-    # The server — always
+    """Push events to the server and, once it accepted them, to OTLP
+    (opt-in). Best-effort: a failure of either is logged at debug."""
     try:
-        await apdp_client.publish_events(None, events)
+        await publish_and_export(apdp_client, None, events, otlp_exporter)
     except Exception as exc:  # noqa: BLE001
         logger.debug("watchlight decorator publish failed: %s", type(exc).__name__)
-
-    # OTLP — opt-in
-    if otlp_exporter is not None:
-        try:
-            otlp_exporter.export_events(events)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("watchlight decorator OTLP export failed: %s", type(exc).__name__)
 
 
 def _emit_sync(coro: Awaitable[None]) -> None:

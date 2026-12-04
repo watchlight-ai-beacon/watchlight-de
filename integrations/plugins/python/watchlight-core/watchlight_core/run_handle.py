@@ -64,6 +64,7 @@ from .kill_signal import (
     InterceptorKillRegistry,
 )
 from .log import get_logger
+from .otlp import flush_at_run_close, publish_and_export, run_exporter_for
 from .plan import normalize_plan
 from .results import AuthorizeResult, PlanResult, PreflightResult, authorize_response_problem
 from .scope import (
@@ -74,6 +75,9 @@ from .scope import (
     coerce_child_intent,
     spawn_subagent_request_to_dict,
 )
+
+#: Marks a handle whose OTLP exporter is not yet resolved.
+_OTLP_UNRESOLVED: Any = object()
 
 logger = get_logger("watchlight_core.run_handle")
 
@@ -1363,9 +1367,9 @@ class BaseRunHandle:
         # or best-effort (``__aenter__`` startup hook → swallow).
         if direct:
             with lineage_direct_attempt():
-                ok = await self._plugin.apdp.publish_events(self.run, [event])
+                ok = await self._publish_events([event])
         else:
-            ok = await self._plugin.apdp.publish_events(self.run, [event])
+            ok = await self._publish_events([event])
         if not ok:
             raise WatchlightError(
                 f"the server rejected execution_started defensive emission "
@@ -2599,7 +2603,7 @@ class BaseRunHandle:
         if execution_id == self.execution_id:
             await self._ensure_execution_started_emitted(execution_id)
 
-        ok = await self._plugin.apdp.publish_events(self.run, [event])
+        ok = await self._publish_events([event])
         if not ok:
             # Translate the transport-level failure into a typed
             # error so workload code can distinguish "shape was
@@ -2680,7 +2684,7 @@ class BaseRunHandle:
             if decision_path:
                 await self._publish_on_decision_path(event)
             else:
-                await self._plugin.apdp.publish_events(self.run, [event])
+                await self._publish_events([event])
         except Exception:  # noqa: BLE001 — observability is best-effort
             logger.debug(
                 "execution_quarantined event emission failed", exc_info=True
@@ -2987,7 +2991,7 @@ class BaseRunHandle:
         try:
             with lineage_decision_path():
                 ok = await asyncio.wait_for(
-                    self._plugin.apdp.publish_events(self.run, events),
+                    self._publish_events(events),
                     timeout=HELD_EVENTS_DECISION_PATH_TIMEOUT_SECONDS,
                 )
         except asyncio.CancelledError as exc:
@@ -3355,6 +3359,32 @@ class BaseRunHandle:
             event["root_execution_id"] = self.root_execution_id
         return event
 
+    def _otlp_exporter(self) -> Any:
+        """The OTLP exporter for this run, resolved once (see
+        :func:`watchlight_core.otlp.run_exporter_for`). Never raises."""
+        exporter = getattr(self, "_otlp_exporter_cache", _OTLP_UNRESOLVED)
+        if exporter is _OTLP_UNRESOLVED:
+            exporter = run_exporter_for(self._plugin)
+            self._otlp_exporter_cache = exporter
+        return exporter
+
+    async def _publish_events(self, events: List[Dict[str, Any]]) -> Any:
+        """Every publish of this handle: the backend's result unchanged,
+        and the batch exported to OTLP only when that result is ``True``
+        (:func:`watchlight_core.otlp.publish_and_export`)."""
+        return await publish_and_export(
+            self._plugin.apdp, self.run, events, self._otlp_exporter()
+        )
+
+    async def _flush_otlp_at_close(self) -> None:
+        """Flush the run's exporter once, when the run closes. Bounded
+        (:data:`watchlight_core.otlp.RUN_CLOSE_FLUSH_TIMEOUT_S`), never
+        raises, and a no-op when the exporter is disabled."""
+        if getattr(self, "_otlp_flushed", False):
+            return
+        self._otlp_flushed = True
+        await flush_at_run_close(self._otlp_exporter())
+
     async def _publish_on_decision_path(self, event: Dict[str, Any]) -> bool:
         """Publish ``event`` from the governance decision path.
 
@@ -3366,7 +3396,7 @@ class BaseRunHandle:
         it was emitted. Backends without lanes make their single call.
         """
         with lineage_decision_path():
-            ok = await self._plugin.apdp.publish_events(self.run, [event])
+            ok = await self._publish_events([event])
         return bool(ok)
 
     async def _drain_client_lineage(self) -> None:
@@ -3405,7 +3435,7 @@ class BaseRunHandle:
             if decision_path:
                 ok = await self._publish_on_decision_path(event)
             else:
-                ok = await self._plugin.apdp.publish_events(self.run, [event])
+                ok = await self._publish_events([event])
         except Exception as e:  # noqa: BLE001 — observability is best-effort
             ok = False
             # Error class only: the client error text can carry the URL.
@@ -3447,6 +3477,7 @@ class BaseRunHandle:
         self._unbind_subagent_contextvar()
         await self._complete_impl()
         await self._drain_client_lineage()
+        await self._flush_otlp_at_close()
 
     async def _complete_impl(self) -> None:
         async with self._get_lifecycle_lock():
@@ -3530,6 +3561,7 @@ class BaseRunHandle:
         self._unbind_subagent_contextvar()
         await self._terminate_impl(reason)
         await self._drain_client_lineage()
+        await self._flush_otlp_at_close()
 
     def _unbind_subagent_contextvar(self) -> None:
         """Remove THIS handle from ``_current_subagent_handle`` when it is
@@ -3671,7 +3703,7 @@ class BaseRunHandle:
         if self.root_execution_id is not None:
             event["root_execution_id"] = self.root_execution_id
         try:
-            await self._plugin.apdp.publish_events(self.run, [event])
+            await self._publish_events([event])
         except Exception:  # noqa: BLE001 — observability is best-effort
             logger.debug(
                 "quarantined-completion event emission failed", exc_info=True

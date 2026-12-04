@@ -101,6 +101,18 @@ class GovernanceUnavailable(WatchlightError):
     """
 
 
+class OtlpConfigurationError(WatchlightError, ValueError):
+    """The OpenTelemetry export configuration cannot work.
+
+    Raised when the exporter is built, for example a profile other than
+    ``off`` with no endpoint (``WL_OTLP_ENDPOINT``). With the environment
+    configuration this is when the Watchlight backend is built, before any
+    run starts. A ``ValueError`` too, so a caller that checks
+    configuration values sees the usual type. The message never carries a
+    header value.
+    """
+
+
 class IntentRefused(WatchlightError, ValueError):
     """An intent the server could not parse or that this SDK will not send.
 

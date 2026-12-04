@@ -641,14 +641,124 @@ async def run_research(query: str) -> str:
     ...
 ```
 
-## Optional: OpenTelemetry export
+## OpenTelemetry export
 
-Install the `[otlp]` extra to export a subset of the lineage stream to your OTel
-collector (off by default):
+Core can export a subset of a governed run's lineage to any OTLP/HTTP receiver:
+an OpenTelemetry Collector, an observability backend, or a SIEM that accepts
+OTLP. Export is off by default. When it is off, core never imports
+OpenTelemetry.
+
+### Install
 
 ```bash
 pip install 'watchlight-agent-sdk[otlp]'
 ```
+
+The extra adds `opentelemetry-api`, `opentelemetry-sdk` and
+`opentelemetry-exporter-otlp-proto-http`.
+
+### Settings
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WL_OTLP_PROFILE` | `off` | `off`, `metrics`, `standard` or `governance` (any case). An unrecognised value is `off`, with a warning. |
+| `WL_OTLP_ENDPOINT` | none | Base URL of your OTLP/HTTP receiver, such as `http://otel-collector:4318`. Each signal goes to its standard path under it: `/v1/traces`, `/v1/metrics`, `/v1/logs`. Required when the profile is not `off`. |
+| `WL_OTLP_HEADERS` | none | Headers sent with every export, as `key=value,key2=value2`, for example the receiver's API key. A malformed entry is dropped. |
+| `WL_OTLP_SAMPLE_RATE` | `1.0` | Trace sampling rate, clamped to 0.0 to 1.0. An invalid number is `1.0`, with a warning. It applies to exported spans only, never to lineage. |
+| `WL_OTLP_RESOURCE_ATTRIBUTES` | none | OpenTelemetry resource attributes, as `key=value,key2=value2`, such as `deployment.environment=prod`. Signals carry `service.name=watchlight` unless you set it here. |
+| `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR` | `info` | Lowest anomaly severity exported as a log under `governance`: `debug`, `info`, `warn` or `error`. |
+
+A profile other than `off` with no endpoint raises `OtlpConfigurationError`. A
+profile other than `off` without the `[otlp]` extra raises `ImportError`. Both
+are raised when the Watchlight backend (`ApdpClient`, `InProcessClient` or
+`SidecarBackend`) is built, so your process fails at startup, before any run.
+
+### Profiles
+
+Each profile includes everything in the one before it.
+
+| Profile | Exports |
+|---|---|
+| `off` | Nothing. |
+| `metrics` | Counters `wl.authz.requests` (from policy decisions, labelled with the decision), `wl.tool.calls` and `wl.lineage.events_published` (run lifecycle), and the histogram `wl.tool.duration_ms`. Labels: `tenant_id`, `source`, `authority_class`. |
+| `standard` | Metrics, plus spans: `agent.started`, `agent.completed`, `agent.failed` for the run's lifecycle, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents and `policy.decision` for policy decisions, Allow and Deny. Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them; join a run's spans on `wl.execution_id`. |
+| `governance` | Standard, plus a log record for each customer-visible anomaly at or above `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, such as the use of a revoked or expired token, a tenant mismatch or a goal drift. |
+
+### What is never exported
+
+Whatever the profile, every event is redacted before any signal is built from
+it. These never leave the process by OTLP:
+
+- prompts, messages and tool arguments (`tool_args`, `tool_input`,
+  `input_summary`, `prompt_summary`, `prompts`, `messages`, `input_str`);
+- an intent's objective, a plan's rationale, an outcome and free-form logs;
+- drift and baseline statistics, and the numeric blast-radius score (only its
+  `authority_class` label is exported);
+- policy internals: the policies evaluated or matched, the determining policy
+  and the evaluation time;
+- credential internals, and the anomalies `token.failed_auth.repeated`,
+  `token.kind_mismatch` and `baseline.integrity_violation`.
+
+### Turn it on from the environment
+
+```bash
+export WL_OTLP_PROFILE=standard
+export WL_OTLP_ENDPOINT=https://otel-collector.internal:4318
+export WL_OTLP_HEADERS="x-api-key=<your receiver key>"
+```
+
+Nothing changes in your code. Each run handle uses one exporter per process,
+built from these variables, and exports what the handle publishes: the run's
+`execution_started`, `execution_completed` or `execution_failed`, the
+observations you publish with `publish_observation`, and quarantine events.
+A plugin that publishes events on its own path, such as LangGraph's callback
+handler or ADK's lineage emitter, exports those when you pass the exporter to
+it; see that plugin's README.
+
+### Pass an exporter explicitly
+
+```python
+from watchlight_core import OtlpConfig, OtlpProfile, WatchlightOtlpExporter
+
+exporter = WatchlightOtlpExporter(
+    OtlpConfig(
+        profile=OtlpProfile.STANDARD,
+        endpoint="https://otel-collector.internal:4318",
+        headers={"x-api-key": receiver_key},
+        resource_attributes={"deployment.environment": "prod"},
+    )
+)
+plugin.otlp_exporter = exporter  # or the plugin's otlp_exporter= argument
+```
+
+A plugin that takes `otlp_exporter=` hands it to core. With no exporter on the
+plugin, core uses `WatchlightOtlpExporter.from_env()`. One exporter remembers
+the `event_id` of the last 4,096 events it exported, so an event that reaches
+it by two paths (the plugin's and the run handle's) is exported once.
+
+### Sending to a SIEM or another receiver
+
+Any receiver that accepts OTLP over HTTP (protobuf) works: point
+`WL_OTLP_ENDPOINT` at it, or at a collector that forwards to it. Put the
+receiver's key or token in `WL_OTLP_HEADERS` (or `OtlpConfig.headers`). Header
+values are sent only to the endpoint. They are never logged and are left out of
+the config's `repr`. Use `https://` for any receiver that is not on the same
+host.
+
+### What export does and does not promise
+
+- **Self-reported.** These signals are telemetry the agent's own process
+  reports. The signed Watchlight lineage, delivered through the Watchlight
+  server, is the authoritative record of a run. Use OTLP for dashboards and
+  alerts, and the lineage for audit.
+- **Only what was accepted.** An event is exported only after the backend
+  accepted it (delivered or queued). An event the server refused is never
+  exported. A policy Deny is an accepted event, so it is exported.
+- **Best effort.** An export failure is logged at debug and dropped. It never
+  changes an authorization decision, a publish result or lineage, and a
+  receiver that is down never fails a run. When a run closes, core flushes the
+  exporter for at most two seconds; the close never waits longer and its
+  outcome does not change.
 
 ## Lineage delivery and retries
 

@@ -10,6 +10,21 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-agent-sdk` 0.12.3.** OpenTelemetry export is opt-in and off by
+default; with `WL_OTLP_PROFILE` unset or `off`, nothing changes.
+
+- *A half-set OTLP configuration stops startup.* With `WL_OTLP_PROFILE` set
+  to anything but `off`, building `ApdpClient`, `InProcessClient` or
+  `SidecarBackend` raises `OtlpConfigurationError` when `WL_OTLP_ENDPOINT` is
+  not set, and `ImportError` when the `[otlp]` extra is not installed. Before,
+  core ignored these variables unless you built an exporter. Set the endpoint
+  and install `watchlight-agent-sdk[otlp]`, or unset the profile. An explicit
+  `WatchlightOtlpExporter(OtlpConfig(...))` with a profile and no endpoint
+  raises `OtlpConfigurationError` too. Fails at startup, before any run.
+- *`WL_OTLP_ENDPOINT` is a base URL.* Each signal goes to `/v1/traces`,
+  `/v1/metrics` or `/v1/logs` under it. An endpoint that already ends in one
+  of those paths still works.
+
 **`watchlight-adk` 0.4.4 and `watchlight-strands` 0.1.3.**
 
 - *Versions move together.* Both require `watchlight-agent-sdk>=0.12.2,<0.13`.
