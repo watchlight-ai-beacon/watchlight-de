@@ -624,3 +624,31 @@ async def test_entering_the_run_records_its_start():
     (completed,) = [e for e in plugin.apdp.published_events
                     if e["event_type"] == "execution_completed"]
     assert completed["payload"]["duration_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_a_quarantined_completion_stamps_the_real_duration(otel):
+    from watchlight_core import AgentQuarantinedError
+
+    plugin = _Plugin(_exporter())
+    plugin.apdp.default_decision = "Quarantine"
+    plugin.apdp.quarantine_payload = {
+        "reason": "tool_diversity",
+        "anomaly_score": 0.91,
+        "contributing_features": [],
+        "model_version": "11111111-2222-3333-4444-555555555555",
+        "policy_id": "forbid-quarantine",
+    }
+    handle = _handle(plugin, execution_id="exec_shape_quarantined")
+    handle._mark_run_started()
+    handle._run_started_monotonic -= 0.75  # the run started 0.75 s ago
+    with pytest.raises(AgentQuarantinedError):
+        await handle.authorize_action("execute", "Tool::search")
+    await handle.complete()
+    (completed,) = [e for e in plugin.apdp.published_events
+                    if e["event_type"] == "execution_completed"]
+    assert completed["payload"]["outcome"] == "quarantined"
+    assert 750 <= completed["payload"]["duration_ms"] < 60_000
+    (root,) = _roots(_spans(otel))
+    assert root.name == "agent.completed"
+    assert root.end_time - root.start_time == completed["payload"]["duration_ms"] * _MS

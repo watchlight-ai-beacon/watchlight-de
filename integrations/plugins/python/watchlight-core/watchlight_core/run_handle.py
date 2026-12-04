@@ -3749,7 +3749,7 @@ class BaseRunHandle:
                 ),
             },
             "payload": {
-                "duration_ms": 0,
+                "duration_ms": self._run_duration_ms(),
                 "actions_taken": self._plugin.last_actions_allowed,
                 "actions_denied": self._plugin.last_actions_denied,
                 "outcome": "quarantined",
