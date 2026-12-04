@@ -41,6 +41,12 @@ The full partitioning table lives in the Watchlight documentation. Summary:
 - ``ToolCallObserved`` → child spans WITHOUT tool arguments (STANDARD+)
 - ``ApiRequestObserved`` → child spans with model identity, NO prompts (STANDARD+)
 - ``PolicyDecisionMade`` → span events on the parent span (STANDARD+)
+- Intent on ``ExecutionStarted`` → ``wl.intent.category`` (built-in or
+  ``custom``), ``wl.intent.provenance`` and ``wl.goal_id`` (STANDARD+)
+- ``PlanObserved`` → a ``wl.plan`` span event with the plan kind, the tool
+  count and at most 32 tool names (STANDARD+)
+- ``ExecutionQuarantined`` → an ``agent.quarantine`` span (STANDARD+) and a
+  log (GOVERNANCE), with the trigger and severity only
 - Customer-visible anomalies (revoked/expired/tenant-mismatch/cross-tenant) → OTel logs (GOVERNANCE)
 - Counters: authz requests, tool calls, lineage emissions — labeled by tenant + authority class (METRICS+)
 - Histograms: authz duration, tool duration (METRICS+)
@@ -48,6 +54,9 @@ The full partitioning table lives in the Watchlight documentation. Summary:
 **Never exported** (stays in Watchlight lineage):
 - Raw ``ExecutionEvent`` stream with all metadata
 - Tool arguments / LLM prompts (PII + customer IP)
+- An intent's objective, a custom intent category's name, a plan's
+  rationale, and a quarantine's reason, policy, score, threshold and
+  contributing features
 - Goal-baseline statistics, drift scores
 - ABR raw numeric score (operator-private; only ``authority_class`` label exports)
 - Failed-auth + kind-mismatch anomalies (security-internal)
@@ -80,6 +89,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -87,7 +97,9 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from . import _wire
+from .declare_intent import INTENT_CATEGORIES
 from .errors import OtlpConfigurationError
+from .events_schema import IntentProvenance, PlanKind
 from .log import get_logger
 
 logger = get_logger(__name__)
@@ -434,6 +446,9 @@ def _event_otel_kind(event: Dict[str, Any]) -> str:
       * ``"span_child"``    — tool_call_observed, api_request_observed,
                               and the sub-agent spawn event
       * ``"span_event"``    — policy_decision_made (attaches to parent)
+      * ``"plan"``          — plan_observed (a ``wl.plan`` span event)
+      * ``"span_and_log"``  — execution_quarantined (a span, plus a log
+                              under GOVERNANCE)
       * ``"log"``           — anomaly events (severity-gated)
       * ``"none"``          — emitted by lineage but NOT by OTLP
                               (e.g. internal drift signals)
@@ -445,9 +460,122 @@ def _event_otel_kind(event: Dict[str, Any]) -> str:
         return "span_child"
     if event_type == "policy_decision_made":
         return "span_event"
+    if event_type == "plan_observed":
+        return "plan"
+    if event_type == "execution_quarantined":
+        return "span_and_log"
     if event_type.startswith("token.") or event_type.startswith("agent.") or event_type.startswith("policy."):
         return "log"
     return "none"
+
+
+# ─── Allow-listed attributes: intent, plan, quarantine ─────────────────
+#
+# These read only the fields named here. Nothing else on the payload is
+# copied, so a field added to the wire later is never exported by accident.
+
+#: A plan tool name the exporter accepts (the plan_observed wire rule).
+_PLAN_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+#: At most this many plan tool names are exported, each at most
+#: :data:`PLAN_TOOL_EXPORT_MAX_CHARS` characters.
+PLAN_TOOLS_EXPORT_MAX: int = 32
+PLAN_TOOL_EXPORT_MAX_CHARS: int = 64
+#: ``goal_id`` is exported only when it looks like an identifier.
+_GOAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+_PLAN_KINDS = frozenset(k.value for k in PlanKind)
+_INTENT_PROVENANCES = frozenset(p.value for p in IntentProvenance)
+_BUILTIN_INTENT_CATEGORIES = frozenset(INTENT_CATEGORIES)
+
+#: Severity of the quarantine log, and its fixed body.
+_QUARANTINE_SEVERITY = "high"
+_QUARANTINE_BODY = "execution_quarantined"
+
+
+def _intent_attrs(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """``wl.intent.category`` (a built-in category, ``custom`` for a
+    custom one, else ``unknown``), ``wl.intent.provenance`` (the enum
+    value, else ``unknown``) and ``wl.goal_id`` when it is an identifier.
+    Never the objective, and never a custom category's name."""
+    category = payload.get("intent_category")
+    if isinstance(category, str) and category.strip() in _BUILTIN_INTENT_CATEGORIES:
+        category_attr = category.strip()
+    elif (isinstance(category, dict) and "custom" in category) or (
+        isinstance(category, str) and category.strip().startswith("custom:")
+    ):
+        category_attr = "custom"
+    else:
+        category_attr = "unknown"
+    provenance = payload.get("intent_provenance")
+    if isinstance(provenance, enum.Enum):
+        provenance = provenance.value
+    attrs: Dict[str, Any] = {
+        "wl.intent.category": category_attr,
+        "wl.intent.provenance": provenance if provenance in _INTENT_PROVENANCES else "unknown",
+    }
+    goal_id = payload.get("goal_id")
+    if isinstance(goal_id, str) and _GOAL_ID_RE.match(goal_id):
+        attrs["wl.goal_id"] = goal_id
+    return attrs
+
+
+def _plan_kind(payload: Dict[str, Any]) -> str:
+    kind = payload.get("plan_kind")
+    if isinstance(kind, enum.Enum):
+        kind = kind.value
+    return kind if kind in _PLAN_KINDS else "unknown"
+
+
+def _plan_attrs(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The plan's kind, its true tool count, and its tool names: valid
+    names only, duplicates removed in order, at most
+    :data:`PLAN_TOOLS_EXPORT_MAX`, each cut to
+    :data:`PLAN_TOOL_EXPORT_MAX_CHARS`. ``wl.plan.tools_truncated`` is
+    True when a name was dropped as invalid, the list was capped, or a
+    name was cut. Never the rationale."""
+    raw = payload.get("intended_tools")
+    names = list(raw) if isinstance(raw, (list, tuple)) else []
+    truncated = False
+    seen = set()
+    tools: List[str] = []
+    for name in names:
+        if not isinstance(name, str) or not _PLAN_TOOL_RE.match(name):
+            truncated = True
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        tools.append(name)
+    if len(tools) > PLAN_TOOLS_EXPORT_MAX:
+        tools = tools[:PLAN_TOOLS_EXPORT_MAX]
+        truncated = True
+    cut = []
+    for name in tools:
+        if len(name) > PLAN_TOOL_EXPORT_MAX_CHARS:
+            name = name[:PLAN_TOOL_EXPORT_MAX_CHARS]
+            truncated = True
+        cut.append(name)
+    return {
+        "wl.plan.kind": _plan_kind(payload),
+        "wl.plan.tool_count": len(names),
+        "wl.plan.tools": cut,
+        "wl.plan.tools_truncated": truncated,
+    }
+
+
+def _quarantine_trigger(payload: Dict[str, Any]) -> str:
+    model_version = payload.get("model_version")
+    return "anomaly_model" if isinstance(model_version, str) and model_version.strip() else "policy"
+
+
+def _quarantine_attrs(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """``wl.quarantine.trigger`` and ``wl.quarantine.severity`` only:
+    never the reason, the policy, the score, the threshold or the
+    contributing features."""
+    return {
+        "wl.quarantine.trigger": _quarantine_trigger(payload),
+        "wl.quarantine.severity": _QUARANTINE_SEVERITY,
+    }
 
 
 # ─── Exporter ──────────────────────────────────────────────────────────
@@ -672,6 +800,16 @@ class WatchlightOtlpExporter:
             description="Execution events published from plugins",
             unit="1",
         )
+        self._counters["quarantine_events"] = self._meter.create_counter(
+            name="wl.quarantine.events",
+            description="Runs quarantined, by trigger",
+            unit="1",
+        )
+        self._counters["plan_events"] = self._meter.create_counter(
+            name="wl.plan.events",
+            description="Plans observed, by plan kind",
+            unit="1",
+        )
         self._histograms["authz_duration_ms"] = self._meter.create_histogram(
             name="wl.authz.duration_ms",
             description="Authorization decision latency",
@@ -787,29 +925,28 @@ class WatchlightOtlpExporter:
         kind = _event_otel_kind(event)
         if kind == "none":
             return False
-        if kind in ("span_root", "span_child") and self._tracer is None:
-            return False
-        if kind == "span_event" and self._tracer is None:
-            return False
-        if kind == "log" and self._logger is None:
-            return False
 
-        # Always emit the corresponding metric (counter) regardless
-        # of span/log emission, IF metrics are enabled. Metrics work
-        # as long as profile != OFF (METRICS, STANDARD, GOVERNANCE
-        # all include them).
+        # The metric (counter) is recorded whether or not a span or log
+        # follows, so the METRICS profile gets its counters. Each emitter
+        # below checks its own provider.
+        recorded = False
         if self._meter is not None:
-            self._record_metrics(event)
+            recorded = self._record_metrics(event)
 
+        emitted = False
         if kind == "span_root":
-            return self._emit_root_span(event)
-        if kind == "span_child":
-            return self._emit_child_span(event)
-        if kind == "span_event":
-            return self._emit_span_event(event)
-        if kind == "log":
-            return self._emit_anomaly_log(event)
-        return False
+            emitted = self._emit_root_span(event)
+        elif kind == "span_child":
+            emitted = self._emit_child_span(event)
+        elif kind == "span_event":
+            emitted = self._emit_span_event(event)
+        elif kind == "plan":
+            emitted = self._emit_plan(event)
+        elif kind == "span_and_log":
+            emitted = self._emit_quarantine(event)
+        elif kind == "log":
+            emitted = self._emit_anomaly_log(event)
+        return emitted or recorded
 
     # ── Span emission ──
 
@@ -822,6 +959,8 @@ class WatchlightOtlpExporter:
         event_type = event.get("event_type", "")
         payload = event.get("payload", {})
 
+        if event_type == "execution_started" and isinstance(payload, dict):
+            attrs.update(_intent_attrs(payload))
         span_name = f"agent.{event_type.replace('execution_', '')}"
         with self._tracer.start_as_current_span(span_name, attributes=attrs) as span:
             if event_type == "execution_completed":
@@ -941,11 +1080,69 @@ class WatchlightOtlpExporter:
             pass
         return True
 
+    def _emit_plan(self, event: Dict[str, Any]) -> bool:
+        """plan_observed → a ``wl.plan`` span event on the current span,
+        or, with no recording span, a short ``plan.observed`` span."""
+        if self._tracer is None:
+            return False
+        from opentelemetry.trace import get_current_span
+
+        payload = event.get("payload")
+        attrs = {
+            **self._common_span_attrs(event),
+            **_plan_attrs(payload if isinstance(payload, dict) else {}),
+        }
+        current = get_current_span()
+        if current is not None and current.is_recording():
+            current.add_event("wl.plan", attributes=attrs)
+            return True
+        with self._tracer.start_as_current_span("plan.observed", attributes=attrs):
+            pass
+        return True
+
+    def _emit_quarantine(self, event: Dict[str, Any]) -> bool:
+        """execution_quarantined → an ``agent.quarantine`` span with status
+        ERROR (STANDARD+), and a log under GOVERNANCE at or above the
+        anomaly floor. Both carry only the allow-listed attributes."""
+        payload = event.get("payload")
+        attrs = {
+            **self._common_span_attrs(event),
+            **_quarantine_attrs(payload if isinstance(payload, dict) else {}),
+        }
+        emitted = False
+        if self._tracer is not None:
+            from opentelemetry.trace import Status, StatusCode
+
+            with self._tracer.start_as_current_span("agent.quarantine", attributes=attrs) as span:
+                span.set_status(Status(StatusCode.ERROR, description=_QUARANTINE_BODY))
+            emitted = True
+        if self._emit_anomaly_log(
+            event,
+            severity=_QUARANTINE_SEVERITY,
+            body=_QUARANTINE_BODY,
+            attrs=attrs,
+        ):
+            emitted = True
+        return emitted
+
     # ── Log emission (anomalies) ──
 
-    def _emit_anomaly_log(self, event: Dict[str, Any]) -> bool:
+    def _emit_anomaly_log(
+        self,
+        event: Dict[str, Any],
+        *,
+        severity: Optional[str] = None,
+        body: Optional[str] = None,
+        attrs: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Emit an anomaly log under GOVERNANCE, at or above the floor.
+
+        With ``severity``, ``body`` and ``attrs`` given (the quarantine
+        path), those are used as they are and nothing is read from the
+        payload."""
         if self._logger is None:
             return False
+        fixed = severity is not None
 
         event_type = event.get("event_type", "")
         # Hard never-export filter — checked even though the kind
@@ -956,11 +1153,12 @@ class WatchlightOtlpExporter:
         # Severity filter against the configured floor.
         metadata = event.get("metadata") or {}
         payload = event.get("payload") or {}
-        severity = (
-            payload.get("severity")
-            or metadata.get("severity")
-            or _default_severity_for_anomaly(event_type)
-        )
+        if severity is None:
+            severity = (
+                payload.get("severity")
+                or metadata.get("severity")
+                or _default_severity_for_anomaly(event_type)
+            )
         if not _anomaly_passes_floor(severity, self._config.governance_anomaly_floor):
             return False
 
@@ -980,16 +1178,19 @@ class WatchlightOtlpExporter:
                 return False
 
         otel_severity = _severity_to_otel(severity)
-        attrs = self._common_span_attrs(event)
+        if fixed:
+            attrs = dict(attrs or {})
+        else:
+            attrs = self._common_span_attrs(event)
         attrs["wl.anomaly.kind"] = event_type
         attrs["wl.anomaly.severity"] = severity
-        for k in ("client_ip", "credential_id", "credential_kind", "asn",
-                  "prior_asn", "failure_count"):
-            v = payload.get(k)
-            if v is not None:
-                attrs[f"wl.anomaly.{k}"] = str(v)
-
-        body = payload.get("description") or event_type
+        if not fixed:
+            for k in ("client_ip", "credential_id", "credential_kind", "asn",
+                      "prior_asn", "failure_count"):
+                v = payload.get(k)
+                if v is not None:
+                    attrs[f"wl.anomaly.{k}"] = str(v)
+            body = payload.get("description") or event_type
         record = LogRecord(
             body=str(body),
             severity_number=otel_severity,
@@ -1001,11 +1202,14 @@ class WatchlightOtlpExporter:
 
     # ── Metrics ──
 
-    def _record_metrics(self, event: Dict[str, Any]) -> None:
+    def _record_metrics(self, event: Dict[str, Any]) -> bool:
         """Increment counters and record histograms based on event
-        type. Always runs when METRICS profile (or higher) is on."""
+        type. Always runs when METRICS profile (or higher) is on.
+        True when a metric was recorded."""
         event_type = event.get("event_type", "")
         labels = self._common_metric_labels(event)
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
 
         if event_type == "policy_decision_made":
             payload = event.get("payload") or {}
@@ -1028,6 +1232,15 @@ class WatchlightOtlpExporter:
             "execution_failed",
         ):
             self._counters["lineage_events"].add(1, {**labels, "type": event_type})
+        elif event_type == "execution_quarantined":
+            self._counters["quarantine_events"].add(
+                1, {**labels, "trigger": _quarantine_trigger(payload)}
+            )
+        elif event_type == "plan_observed":
+            self._counters["plan_events"].add(1, {**labels, "plan_kind": _plan_kind(payload)})
+        else:
+            return False
+        return True
 
     # ── Attribute helpers ──
 

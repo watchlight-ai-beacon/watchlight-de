@@ -680,9 +680,17 @@ Each profile includes everything in the one before it.
 | Profile | Exports |
 |---|---|
 | `off` | Nothing. |
-| `metrics` | Counters `wl.authz.requests` (from policy decisions, labelled with the decision), `wl.tool.calls` and `wl.lineage.events_published` (run lifecycle), and the histogram `wl.tool.duration_ms`. Labels: `tenant_id`, `source`, `authority_class`. |
-| `standard` | Metrics, plus spans: `agent.started`, `agent.completed`, `agent.failed` for the run's lifecycle, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents and `policy.decision` for policy decisions, Allow and Deny. Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them; join a run's spans on `wl.execution_id`. |
-| `governance` | Standard, plus a log record for each customer-visible anomaly at or above `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, such as the use of a revoked or expired token, a tenant mismatch or a goal drift. |
+| `metrics` | Counters `wl.authz.requests` (from policy decisions, labelled with the decision), `wl.tool.calls`, `wl.lineage.events_published` (run lifecycle), `wl.plan.events` (labelled with `plan_kind`) and `wl.quarantine.events` (labelled with `trigger`), and the histogram `wl.tool.duration_ms`. Labels: `tenant_id`, `source`, `authority_class`. |
+| `standard` | Metrics, plus spans: `agent.started`, `agent.completed`, `agent.failed` for the run's lifecycle, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents, `policy.decision` for policy decisions, Allow and Deny, and `agent.quarantine` for a quarantined run. A plan and the run's intent are exported too (see below). Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them; join a run's spans on `wl.execution_id`. |
+| `governance` | Standard, plus a log record for each customer-visible anomaly at or above `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, such as the use of a revoked or expired token, a tenant mismatch, a goal drift or a quarantined run. |
+
+Plan, intent and quarantine carry only these attributes, plus the run attributes every span carries (`wl.execution_id`, `wl.parent_execution_id`, `wl.agent_id`, `wl.session_id`, `wl.tenant_id`, `wl.source`, `wl.authority_class`, where the event has them). `wl.goal_id` is exported only when it looks like an identifier (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters):
+
+| Event | Signal | Attributes | Profile |
+|---|---|---|---|
+| `plan_observed` | Span event `wl.plan` on the current span; with no open span, a short `plan.observed` span | `wl.plan.kind` (`upfront`, `incremental`, `inferred`, else `unknown`), `wl.plan.tool_count` (the plan's true count), `wl.plan.tools` (at most 32 valid names, each at most 64 characters, duplicates removed), `wl.plan.tools_truncated` | `standard` and up |
+| Intent on `execution_started` | Attributes on the `agent.started` span | `wl.intent.category` (a built-in category, `custom` for a custom one, else `unknown`), `wl.intent.provenance` (`declared`, `plugin_derived`, `proxy_inferred`, `absent`, else `unknown`), `wl.goal_id` | `standard` and up |
+| `execution_quarantined` | Span `agent.quarantine` with status ERROR, and a log under `governance` (body `execution_quarantined`, severity `high`, subject to the floor) | `wl.quarantine.trigger` (`anomaly_model` when a model flagged the run, else `policy`), `wl.quarantine.severity` (`high`) | span `standard` and up, log `governance` |
 
 ### What is never exported
 
@@ -691,7 +699,10 @@ it. These never leave the process by OTLP:
 
 - prompts, messages and tool arguments (`tool_args`, `tool_input`,
   `input_summary`, `prompt_summary`, `prompts`, `messages`, `input_str`);
-- an intent's objective, a plan's rationale, an outcome and free-form logs;
+- an intent's objective, a custom intent category's name, a plan's rationale,
+  an outcome and free-form logs;
+- a quarantine's reason, policy, anomaly score, threshold and contributing
+  features;
 - drift and baseline statistics, and the numeric blast-radius score (only its
   `authority_class` label is exported);
 - policy internals: the policies evaluated or matched, the determining policy
