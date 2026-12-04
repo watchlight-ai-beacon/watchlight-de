@@ -78,7 +78,7 @@ from watchlight_core.hosted_tools import (
     authorize_hosted_tools,
 )
 
-from .runtime import _TERMINAL_ERRORS, BedrockRequestRefused
+from .runtime import _TERMINAL_ERRORS, BedrockRequestRefused, _snapshot
 from .sdk_model import require_service_model
 
 logger = get_logger(__name__)
@@ -353,6 +353,11 @@ class GovernedBedrockAgentRuntime:
         # every response, and the check would pass: refuse the wrap instead.
         require_service_model(client, "bedrock-agent-runtime")
         require_service_model(agent_client, "bedrock-agent")
+        # The decided request must be the request sent: every send on this
+        # client is checked against the decision of its own call.
+        from .transport import bind_transport
+
+        self._transport = bind_transport(client, _DIRECT_OPERATIONS)
         self._client = client
         self._agents = agent_client
         self._handle = handle
@@ -379,13 +384,19 @@ class GovernedBedrockAgentRuntime:
         )
 
     async def _call(self, method: str, kwargs: Dict[str, Any]) -> Any:
+        """Make the decided call. The request botocore would build from
+        ``kwargs`` is computed now, and every HTTP send of this call must
+        match it (see :mod:`watchlight_bedrock.transport`)."""
         client_id = id(self._client)
+        expected, params = self._transport.expect(method, kwargs)
 
         def call() -> Any:
+            bound = self._transport.calling(expected)
             token = _THROUGH_WRAPPER.set(client_id)
             try:
-                return getattr(self._client, method)(**kwargs)
+                return getattr(self._client, method)(**params)
             finally:
+                self._transport.done(bound)
                 _THROUGH_WRAPPER.reset(token)
 
         return await asyncio.to_thread(call)
@@ -600,6 +611,7 @@ class GovernedBedrockAgentRuntime:
         adds the parent-run reference a collaborator's Lambda reads (see
         :mod:`watchlight_bedrock.collaborator`)."""
         self._refuse_if_halted()
+        kwargs = _snapshot(kwargs)
         state = self._session_state(kwargs.get("sessionState"), collaborator=collaborator)
         on_call = self._call_knowledge_bases(
             state.get("knowledgeBaseConfigurations"), "sessionState.knowledgeBaseConfigurations"
@@ -616,6 +628,7 @@ class GovernedBedrockAgentRuntime:
         """``InvokeInlineAgent``, made only after every hosted capability
         the request carries is allowed. Collaborators are refused."""
         self._refuse_if_halted()
+        kwargs = _snapshot(kwargs)
         if kwargs.get("collaborators") or kwargs.get("collaboratorConfigurations"):
             _refuse_supervisor("SUPERVISOR")
         _refuse_supervisor(kwargs.get("agentCollaboration"))

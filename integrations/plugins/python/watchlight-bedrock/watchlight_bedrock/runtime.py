@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import io
 import json
 import re
@@ -263,6 +264,47 @@ def _is_anthropic(model_id: Any, body: Mapping[str, Any]) -> bool:
     return "anthropic_version" in body or (isinstance(model_id, str) and "anthropic." in model_id)
 
 
+class _NotOneDocument(ValueError):
+    pass
+
+
+def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _NotOneDocument(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _no_constant(name: str) -> Any:
+    raise _NotOneDocument(f"non-standard constant {name}")
+
+
+def strict_json(raw: Any) -> Any:
+    """Parse ``raw`` as exactly one JSON document, or raise ``ValueError``.
+
+    Stricter than :func:`json.loads`, so a reader that keeps the first of
+    two equal keys cannot see a different request from the one decided:
+    a duplicate key at any depth, ``NaN`` / ``Infinity``, a byte-order
+    mark, bytes that are not UTF-8, and data after the document are all
+    refused."""
+    text = bytes(raw).decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    if not isinstance(text, str):
+        raise _NotOneDocument("not text")
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+
+
+def _snapshot(kwargs: Mapping[str, Any]) -> Dict[str, Any]:
+    """A deep copy of a call's parameters, taken before the decision: the
+    decision, the expected request and the call are all made from it, so
+    nothing the caller still holds can change what was decided."""
+    try:
+        return copy.deepcopy(dict(kwargs))
+    except Exception:  # noqa: BLE001 - what cannot be copied cannot be decided
+        raise BedrockRequestRefused("unreadable_request", "the request parameters could not be copied") from None
+
+
 def _refuse_prompt_arn(model_id: Any) -> None:
     if isinstance(model_id, str) and ":prompt/" in model_id:
         raise BedrockRequestRefused(
@@ -298,6 +340,11 @@ class GovernedBedrockRuntime:
         from .sdk_model import require_service_model
 
         require_service_model(client, "bedrock-runtime")
+        # The decided request must be the request sent: every send on this
+        # client is checked against the decision of its own call.
+        from .transport import bind_transport
+
+        self._transport = bind_transport(client, _DIRECT_OPERATIONS)
         self._client = client
         self._handle = handle
         self._timeout = authorize_timeout_seconds
@@ -323,13 +370,19 @@ class GovernedBedrockRuntime:
         )
 
     async def _call(self, method: str, kwargs: Dict[str, Any]) -> Any:
+        """Make the decided call. The request botocore would build from
+        ``kwargs`` is computed now, and every HTTP send of this call must
+        match it (see :mod:`watchlight_bedrock.transport`)."""
         client_id = id(self._client)
+        expected, params = self._transport.expect(method, kwargs)
 
         def call() -> Any:
+            bound = self._transport.calling(expected)
             token = _THROUGH_WRAPPER.set(client_id)
             try:
-                return getattr(self._client, method)(**kwargs)
+                return getattr(self._client, method)(**params)
             finally:
+                self._transport.done(bound)
                 _THROUGH_WRAPPER.reset(token)
 
         return await asyncio.to_thread(call)
@@ -419,6 +472,7 @@ class GovernedBedrockRuntime:
     async def converse(self, **kwargs: Any) -> Dict[str, Any]:
         """``bedrock-runtime.converse``, governed. Returns the response
         unchanged once every ``toolUse`` in it is allowed."""
+        kwargs = _snapshot(kwargs)
         _refuse_prompt_arn(kwargs.get("modelId"))
         turn = await self._gate_request(kwargs, "bedrock")
         try:
@@ -449,6 +503,7 @@ class GovernedBedrockRuntime:
         the turn), raises
         :class:`BedrockToolUseRefused` from the iterator and closes the
         stream."""
+        kwargs = _snapshot(kwargs)
         _refuse_prompt_arn(kwargs.get("modelId"))
         turn = await self._gate_request(kwargs, "bedrock")
         try:
@@ -586,6 +641,7 @@ class GovernedBedrockRuntime:
         model_id = kwargs.get("modelId")
         _refuse_prompt_arn(model_id)
         body = self._read_request_body(kwargs)
+        kwargs = _snapshot(kwargs)
         anthropic = _is_anthropic(model_id, body)
         if not anthropic and any(k in body for k in _TOOL_BODY_KEYS):
             raise BedrockRequestRefused(
@@ -625,6 +681,7 @@ class GovernedBedrockRuntime:
         ``converse_stream``). The response is returned as boto3 gives it."""
         _refuse_prompt_arn(kwargs.get("modelId"))
         body = self._read_request_body(kwargs)
+        kwargs = _snapshot(kwargs)
         if any(k in body for k in _TOOL_BODY_KEYS) or "mcp_servers" in body:
             raise BedrockRequestRefused(
                 "tool_use_not_covered",
@@ -635,14 +692,15 @@ class GovernedBedrockRuntime:
     @staticmethod
     def _read_request_body(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         """The request body as a mapping. A file-like body is read once and
-        replaced by its bytes; a body that is not a JSON object is refused,
-        since what it enables cannot be read."""
+        replaced by its bytes; a body that is not exactly one JSON object
+        (with no duplicate key) is refused, since what it enables cannot be
+        read."""
         body = kwargs.get("body")
         if hasattr(body, "read"):
             body = body.read()
             kwargs["body"] = body
         try:
-            parsed = json.loads(body) if isinstance(body, (bytes, bytearray, str)) else None
+            parsed = strict_json(body) if isinstance(body, (bytes, bytearray, str)) else None
         except ValueError:
             parsed = None
         if not isinstance(parsed, dict):
