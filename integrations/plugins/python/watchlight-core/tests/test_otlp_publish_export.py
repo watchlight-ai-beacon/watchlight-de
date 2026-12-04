@@ -608,8 +608,10 @@ async def test_sidecar_backend_exports_only_what_it_accepts():
 class _HangingProvider:
     def __init__(self) -> None:
         self.release = threading.Event()
+        self.calls = 0
 
     def force_flush(self, timeout_millis: int = 0) -> bool:
+        self.calls += 1
         self.release.wait(30)
         return True
 
@@ -624,6 +626,7 @@ def test_flush_is_bounded_and_never_raises():
             raise RuntimeError("receiver down")
 
     rec._meter_provider = _Boom()
+    rec._flush_dirty = True
     started = time.monotonic()
     try:
         assert rec.flush(timeout_s=0.2) is False
@@ -632,36 +635,39 @@ def test_flush_is_bounded_and_never_raises():
     assert time.monotonic() - started < 2.0
 
     rec._tracer_provider = None
+    rec._flush_retry_at = 0.0  # past the cool-down
+    rec._flush_dirty = True
+    deadline = time.monotonic() + 5
+    while rec._flush_inflight and time.monotonic() < deadline:
+        threading.Event().wait(0.01)
     assert rec.flush(timeout_s=0.2) is False  # the raising provider reports, never raises
+
+
+def test_flush_with_nothing_exported_does_nothing():
+    rec = _Recording()
+    hang = _HangingProvider()
+    rec._tracer_provider = hang
+    assert rec.flush(timeout_s=0.2) is True
+    assert hang.calls == 0
 
 
 @pytest.mark.asyncio
 async def test_run_close_flush_is_bounded_and_changes_nothing():
-    release = threading.Event()
-
-    class _HangingFlush(_Recording):
-        flushes = 0
-
-        def flush(self, timeout_s: float = 2.0) -> bool:
-            type(self).flushes += 1
-            release.wait(30)  # ignores its bound: the close must not wait
-            return True
-
-    rec = _HangingFlush()
+    rec = _Recording()
+    hang = _HangingProvider()
+    rec._tracer_provider = hang
     plugin = _Plugin(rec)
     handle = _handle(plugin)
     started = time.monotonic()
     try:
-        await asyncio.wait_for(flush_at_run_close(rec, timeout_s=0.2), 5)
-        assert time.monotonic() - started < 2.0
         await handle.complete()
         await handle.complete()  # idempotent: one flush per run close
+        assert time.monotonic() - started < 2.0 + 1.0
     finally:
-        release.set()
-    assert time.monotonic() - started < 5.0
+        hang.release.set()
     assert handle._completed is True
     assert rec.types() == ["execution_completed"]
-    assert _HangingFlush.flushes == 2  # once above, once for the run's close
+    assert hang.calls == 1
 
 
 @pytest.mark.asyncio
@@ -669,9 +675,9 @@ async def test_a_disabled_exporter_is_never_flushed():
     class _Off(WatchlightOtlpExporter):
         flushed = False
 
-        def flush(self, timeout_s: float = 2.0) -> bool:
+        def _begin_flush(self, timeout_s, on_done=None):
             type(self).flushed = True
-            return True
+            return None
 
     await flush_at_run_close(_Off(OtlpConfig()))
     assert _Off.flushed is False

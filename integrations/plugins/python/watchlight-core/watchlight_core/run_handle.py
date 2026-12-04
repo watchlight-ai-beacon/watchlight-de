@@ -64,7 +64,13 @@ from .kill_signal import (
     InterceptorKillRegistry,
 )
 from .log import get_logger
-from .otlp import flush_at_run_close, publish_and_export, run_exporter_for
+from .otlp import (
+    env_exporter_built as otlp_env_exporter_built,
+    flush_at_run_close,
+    plugin_has_exporter as plugin_has_otlp_exporter,
+    publish_and_export,
+    run_exporter_for,
+)
 from .plan import normalize_plan
 from .results import AuthorizeResult, PlanResult, PreflightResult, authorize_response_problem
 from .scope import (
@@ -3368,6 +3374,26 @@ class BaseRunHandle:
             self._otlp_exporter_cache = exporter
         return exporter
 
+    async def _prepare_otlp_exporter(self) -> None:
+        """Resolve the run's exporter when the run starts, before its
+        first publish. When the process's environment exporter is not yet
+        built (a backend that does not check the environment when it is
+        built), it is built on a worker thread, so the OpenTelemetry
+        import and setup never run on the event loop. Never raises."""
+        if getattr(self, "_otlp_exporter_cache", _OTLP_UNRESOLVED) is not _OTLP_UNRESOLVED:
+            return
+        try:
+            if otlp_env_exporter_built() or plugin_has_otlp_exporter(self._plugin):
+                exporter = run_exporter_for(self._plugin)
+            else:
+                exporter = await asyncio.to_thread(run_exporter_for, self._plugin)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — run_exporter_for never raises; defence in depth
+            exporter = None
+        if getattr(self, "_otlp_exporter_cache", _OTLP_UNRESOLVED) is _OTLP_UNRESOLVED:
+            self._otlp_exporter_cache = exporter
+
     async def _publish_events(self, events: List[Dict[str, Any]]) -> Any:
         """Every publish of this handle: the backend's result unchanged,
         and the batch exported to OTLP only when that result is ``True``
@@ -4236,6 +4262,9 @@ class BaseRunHandle:
         return child
 
     async def __aenter__(self) -> "BaseRunHandle":
+        # The run's OTLP exporter is resolved now, off the event loop when
+        # it has to be built, never on the first publish.
+        await self._prepare_otlp_exporter()
         # Flip the fail-closed flag so
         # :meth:`authorize_action_detailed` and
         # :meth:`publish_observation` accept subsequent calls without

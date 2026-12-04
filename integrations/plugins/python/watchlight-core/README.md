@@ -662,13 +662,15 @@ The extra adds `opentelemetry-api`, `opentelemetry-sdk` and
 | Variable | Default | Meaning |
 |---|---|---|
 | `WL_OTLP_PROFILE` | `off` | `off`, `metrics`, `standard` or `governance` (any case). An unrecognised value is `off`, with a warning. |
-| `WL_OTLP_ENDPOINT` | none | Base URL of your OTLP/HTTP receiver, such as `http://otel-collector:4318`. Each signal goes to its standard path under it: `/v1/traces`, `/v1/metrics`, `/v1/logs`. Required when the profile is not `off`. |
+| `WL_OTLP_ENDPOINT` | none | Base URL of your OTLP/HTTP receiver, such as `http://otel-collector:4318`. Each signal goes to its standard path under it: `/v1/traces`, `/v1/metrics`, `/v1/logs`. It must start with `http://` or `https://` and have no credentials, query or fragment; a path that ends in a signal path must use lower case. Required when the profile is not `off`. |
 | `WL_OTLP_HEADERS` | none | Headers sent with every export, as `key=value,key2=value2`, for example the receiver's API key. A malformed entry is dropped. |
 | `WL_OTLP_SAMPLE_RATE` | `1.0` | Trace sampling rate, clamped to 0.0 to 1.0. An invalid number is `1.0`, with a warning. It applies to exported spans only, never to lineage. |
 | `WL_OTLP_RESOURCE_ATTRIBUTES` | none | OpenTelemetry resource attributes, as `key=value,key2=value2`, such as `deployment.environment=prod`. Signals carry `service.name=watchlight` unless you set it here. |
 | `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR` | `info` | Lowest anomaly severity exported as a log under `governance`: `debug`, `info`, `warn` or `error`. |
+| `WL_OTLP_EXPORT_TIMEOUT_SECONDS` | `5` | Bound on one export to the receiver, retries included, clamped to 0.5 to 30. An invalid number is `5`, with a warning. |
 
-A profile other than `off` with no endpoint raises `OtlpConfigurationError`. A
+A profile other than `off` with no endpoint, or with an endpoint that breaks the
+rules above, raises `OtlpConfigurationError`. A
 profile other than `off` without the `[otlp]` extra raises `ImportError`. Both
 are raised when the Watchlight backend (`ApdpClient`, `InProcessClient` or
 `SidecarBackend`) is built, so your process fails at startup, before any run.
@@ -754,7 +756,9 @@ Any receiver that accepts OTLP over HTTP (protobuf) works: point
 receiver's key or token in `WL_OTLP_HEADERS` (or `OtlpConfig.headers`). Header
 values are sent only to the endpoint. They are never logged and are left out of
 the config's `repr`. Use `https://` for any receiver that is not on the same
-host.
+host. Never put a credential in the endpoint URL: OpenTelemetry's own warnings
+log that URL when an export fails, and core refuses a URL with a user name or
+password in it.
 
 ### What export does and does not promise
 
@@ -763,13 +767,25 @@ host.
   server, is the authoritative record of a run. Use OTLP for dashboards and
   alerts, and the lineage for audit.
 - **Only what was accepted.** An event is exported only after the backend
-  accepted it (delivered or queued). An event the server refused is never
-  exported. A policy Deny is an accepted event, so it is exported.
+  accepted it. An event the backend refuses when it is published is never
+  exported. An event that `ApdpClient` queued for background delivery is
+  exported when it is queued, even if the server later refuses it. With
+  `SidecarBackend`, a batch the connector accepted only in part exports
+  nothing. A policy Deny is an accepted event, so it is exported.
 - **Best effort.** An export failure is logged at debug and dropped. It never
   changes an authorization decision, a publish result or lineage, and a
   receiver that is down never fails a run. When a run closes, core flushes the
-  exporter for at most two seconds; the close never waits longer and its
-  outcome does not change.
+  exporter for at most two seconds, with at most one flush in flight. When
+  that flush fails or runs out of time (the receiver is down or does not
+  answer), later closes skip the flush for a cool-down of 30 seconds that
+  doubles up to 5 minutes, or until the flush in flight succeeds; so while
+  the receiver is down, the first close may wait up to two seconds and later
+  closes do not wait. A close's outcome never changes.
+- **Built when the run starts.** The exporter a run uses is resolved when
+  the run starts, before its first event. When the process's environment
+  exporter is not yet built (a backend other than the built-in three, which
+  build it when they are constructed), it is built on a worker thread, not on
+  the event loop.
 
 ## Lineage delivery and retries
 

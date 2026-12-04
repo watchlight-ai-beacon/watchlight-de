@@ -20,7 +20,9 @@ default; with `WL_OTLP_PROFILE` unset or `off`, nothing changes.
   core ignored these variables unless you built an exporter. Set the endpoint
   and install `watchlight-agent-sdk[otlp]`, or unset the profile. An explicit
   `WatchlightOtlpExporter(OtlpConfig(...))` with a profile and no endpoint
-  raises `OtlpConfigurationError` too. Fails at startup, before any run.
+  raises `OtlpConfigurationError` too, and so does an endpoint without an
+  `http://` or `https://` scheme, or with credentials, a query, a fragment or
+  a signal path in upper case. Fails at startup, before any run.
 - *`WL_OTLP_ENDPOINT` is a base URL.* Each signal goes to `/v1/traces`,
   `/v1/metrics` or `/v1/logs` under it. An endpoint that already ends in one
   of those paths still works.

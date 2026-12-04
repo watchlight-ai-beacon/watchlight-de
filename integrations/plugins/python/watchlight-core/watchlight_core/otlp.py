@@ -199,6 +199,11 @@ class OtlpConfig:
     visible anomaly classes; setting to ``error`` filters out the
     informational ones (expired-token-use). Operator decides."""
 
+    export_timeout_s: float = 5.0
+    """Bound, in seconds, on one export to the receiver, retries
+    included (the OTLP/HTTP exporters retry a transient failure within
+    it). Clamped to 0.5 to 30. The OpenTelemetry default is 10."""
+
     @classmethod
     def from_env(cls) -> "OtlpConfig":
         """Build config from canonical environment variables.
@@ -211,6 +216,7 @@ class OtlpConfig:
         | ``WL_OTLP_SAMPLE_RATE`` | ``sample_rate`` (float) |
         | ``WL_OTLP_RESOURCE_ATTRIBUTES`` | ``resource_attributes`` (parsed as ``k=v,k2=v2``) |
         | ``WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`` | ``governance_anomaly_floor`` |
+        | ``WL_OTLP_EXPORT_TIMEOUT_SECONDS`` | ``export_timeout_s`` (float) |
 
         Returns a config with profile=OFF if ``WL_OTLP_PROFILE``
         is unset. Headers / resource_attributes parsing is forgiving
@@ -229,6 +235,17 @@ class OtlpConfig:
             )
             sample_rate = 1.0
 
+        timeout_str = os.environ.get("WL_OTLP_EXPORT_TIMEOUT_SECONDS", "5").strip()
+        try:
+            export_timeout_s = float(timeout_str)
+        except ValueError:
+            logger.warning(
+                "WL_OTLP_EXPORT_TIMEOUT_SECONDS='%s' is not a valid number; "
+                "falling back to 5",
+                timeout_str,
+            )
+            export_timeout_s = 5.0
+
         return cls(
             profile=OtlpProfile.from_env(os.environ.get("WL_OTLP_PROFILE")),
             endpoint=os.environ.get("WL_OTLP_ENDPOINT") or None,
@@ -240,6 +257,7 @@ class OtlpConfig:
             governance_anomaly_floor=os.environ.get(
                 "WL_OTLP_GOVERNANCE_ANOMALY_FLOOR", "info"
             ).strip().lower(),
+            export_timeout_s=export_timeout_s,
         )
 
     def is_enabled(self) -> bool:
@@ -281,6 +299,48 @@ _SIGNAL_PATHS: Dict[str, str] = {
     "metrics": "/v1/metrics",
     "logs": "/v1/logs",
 }
+
+
+def _validate_endpoint(endpoint: Any, profile: "OtlpProfile") -> str:
+    """The endpoint, checked: an ``http://`` or ``https://`` URL with a
+    host, and no credentials, query or fragment. A path may end in one
+    signal path in lower case (``/v1/traces``); another case of it is
+    refused, as the receiver would not route it. Raises
+    :class:`~watchlight_core.errors.OtlpConfigurationError` without
+    echoing the URL (it may hold a secret)."""
+    from urllib.parse import urlsplit
+
+    def refuse(why: str) -> OtlpConfigurationError:
+        return OtlpConfigurationError(
+            f"OTLP export profile {profile.value!r}: WL_OTLP_ENDPOINT (or "
+            f"OtlpConfig.endpoint) {why}. Set it to your OTLP/HTTP receiver's "
+            "base URL, such as http://otel-collector:4318, or set "
+            "WL_OTLP_PROFILE=off."
+        )
+
+    if not (isinstance(endpoint, str) and endpoint.strip()):
+        raise refuse("is not set")
+    text = endpoint.strip()
+    try:
+        parts = urlsplit(text)
+        parts.port  # noqa: B018 — raises on a malformed port
+    except ValueError:
+        raise refuse("is not a valid URL") from None
+    if parts.scheme.lower() not in ("http", "https") or "://" not in text:
+        raise refuse("must start with http:// or https://")
+    if not parts.hostname:
+        raise refuse("has no host")
+    if "@" in parts.netloc:
+        raise refuse("must not carry credentials; put them in WL_OTLP_HEADERS")
+    if parts.query or "?" in text:
+        raise refuse("must not have a query")
+    if parts.fragment or "#" in text:
+        raise refuse("must not have a fragment")
+    path = parts.path.rstrip("/")
+    for signal_path in _SIGNAL_PATHS.values():
+        if path.lower().endswith(signal_path) and not path.endswith(signal_path):
+            raise refuse(f"ends in a signal path in the wrong case (use {signal_path})")
+    return text
 
 
 def _signal_endpoint(endpoint: str, signal: str) -> str:
@@ -632,18 +692,20 @@ class WatchlightOtlpExporter:
         self._histograms: Dict[str, Any] = {}
         self._seen: "OrderedDict[str, None]" = OrderedDict()
         self._seen_lock = threading.Lock()
+        # Flush state: one flush in flight at most, and a cool-down after
+        # one that failed or ran past its bound.
+        self._flush_lock = threading.Lock()
+        self._flush_inflight = False
+        self._flush_dirty = False
+        self._flush_retry_at = 0.0
+        self._flush_backoff_s = 0.0
+        self._clock = time.monotonic
 
         if not config.is_enabled():
             logger.info("OTLP exporter disabled (profile=off)")
             return
 
-        if not (isinstance(config.endpoint, str) and config.endpoint.strip()):
-            raise OtlpConfigurationError(
-                f"OTLP export profile {config.profile.value!r} needs an endpoint: "
-                "set WL_OTLP_ENDPOINT (or OtlpConfig.endpoint) to your OTLP/HTTP "
-                "receiver's base URL, such as http://otel-collector:4318, or set "
-                "WL_OTLP_PROFILE=off."
-            )
+        _validate_endpoint(config.endpoint, config.profile)
 
         # Defer SDK import until we actually need it. Lets
         # watchlight-core install cleanly without the OTel SDK
@@ -729,6 +791,7 @@ class WatchlightOtlpExporter:
             tracer_provider = TracerProvider(resource=resource, sampler=sampler)
             span_exporter = OTLPSpanExporter(
                 endpoint=_signal_endpoint(endpoint, "traces"),
+                timeout=self._export_timeout_s(),
                 headers=self._config.headers,
             )
             tracer_provider.add_span_processor(BatchSpanProcessor(span_exporter))
@@ -739,6 +802,7 @@ class WatchlightOtlpExporter:
         if self._config.profile.includes_metrics():
             metric_exporter = OTLPMetricExporter(
                 endpoint=_signal_endpoint(endpoint, "metrics"),
+                timeout=self._export_timeout_s(),
                 headers=self._config.headers,
             )
             metric_reader = PeriodicExportingMetricReader(metric_exporter)
@@ -760,6 +824,7 @@ class WatchlightOtlpExporter:
 
                 log_exporter = OTLPLogExporter(
                     endpoint=_signal_endpoint(endpoint, "logs"),
+                    timeout=self._export_timeout_s(),
                     headers=self._config.headers,
                 )
                 logger_provider = LoggerProvider(resource=resource)
@@ -846,6 +911,7 @@ class WatchlightOtlpExporter:
                 redacted = _redact_event(raw_event)
                 if self._export_one(redacted):
                     emitted += 1
+                    self._flush_dirty = True
             except Exception as exc:  # noqa: BLE001 — best-effort
                 logger.debug(
                     "OTLP export skipped event %s due to %s: %s",
@@ -871,53 +937,141 @@ class WatchlightOtlpExporter:
                 self._seen.popitem(last=False)
         return False
 
-    def flush(self, timeout_s: float = 2.0) -> bool:
-        """Push what the exporter has buffered to the receiver, waiting
-        at most ``timeout_s`` seconds. Never raises.
+    #: First cool-down after a flush fails or runs past its bound, in
+    #: seconds; it doubles on each further failure up to the cap. A flush
+    #: that succeeds clears it.
+    FLUSH_BACKOFF_INITIAL_S: float = 30.0
+    FLUSH_BACKOFF_MAX_S: float = 300.0
 
-        The flush runs on a daemon thread, so a receiver that does not
-        answer holds the caller for ``timeout_s`` at most and never holds
-        up the process's exit. True when every provider flushed in time.
-        """
-        if not self._config.is_enabled():
-            return True
+    def _export_timeout_s(self) -> float:
         try:
-            bound = max(0.0, float(timeout_s))
+            value = float(self._config.export_timeout_s)
         except (TypeError, ValueError):
-            bound = 2.0
+            value = 5.0
+        return max(0.5, min(30.0, value))
+
+    def _flush_failed_locked(self) -> None:
+        """Start or lengthen the cool-down. Hold ``_flush_lock``."""
+        if self._flush_backoff_s <= 0:
+            self._flush_backoff_s = self.FLUSH_BACKOFF_INITIAL_S
+        else:
+            self._flush_backoff_s = min(self._flush_backoff_s * 2, self.FLUSH_BACKOFF_MAX_S)
+        self._flush_retry_at = self._clock() + self._flush_backoff_s
+        self._flush_dirty = True  # what was buffered may still be there
+
+    def _begin_flush(
+        self, timeout_s: float, on_done: Optional[Any] = None
+    ) -> Optional[threading.Event]:
+        """Start a flush on a daemon thread and return an event set when
+        it ends, or ``None`` when no flush starts: the exporter is off,
+        nothing was exported since the last flush that succeeded, a flush
+        is still in flight, or the cool-down after a failed flush has not
+        passed. Never more than one flush thread per exporter.
+
+        ``on_done(ok)`` is called on the flush thread when it ends."""
+        if not self._config.is_enabled():
+            return None
         providers = [
             p
             for p in (self._tracer_provider, self._meter_provider, self._logger_provider)
             if p is not None
         ]
         if not providers:
-            return True
+            return None
+        try:
+            bound = max(0.0, float(timeout_s))
+        except (TypeError, ValueError):
+            bound = 2.0
+        with self._flush_lock:
+            if (
+                self._flush_inflight
+                or not self._flush_dirty
+                or self._clock() < self._flush_retry_at
+            ):
+                return None
+            self._flush_inflight = True
+            self._flush_dirty = False
+            attempt = {"penalised": False}
         done = threading.Event()
-        outcome = {"ok": True}
 
         def _run() -> None:
+            ok = True
             deadline = time.monotonic() + bound
             for provider in providers:
                 remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
                 try:
                     if provider.force_flush(timeout_millis=remaining_ms) is False:
-                        outcome["ok"] = False
+                        ok = False
                 except Exception as exc:  # noqa: BLE001 — best-effort
-                    outcome["ok"] = False
+                    ok = False
                     logger.debug("OTLP flush failed: %s", type(exc).__name__)
+            with self._flush_lock:
+                self._flush_inflight = False
+                if ok:
+                    self._flush_backoff_s = 0.0
+                    self._flush_retry_at = 0.0
+                elif not attempt["penalised"]:
+                    self._flush_failed_locked()
+            done.ok = ok  # type: ignore[attr-defined]
             done.set()
+            if on_done is not None:
+                try:
+                    on_done(ok)
+                except Exception:  # noqa: BLE001 — best-effort
+                    pass
 
+        def _timed_out() -> None:
+            """The caller stopped waiting: back off now, so later closes
+            skip at once rather than each waiting out the bound."""
+            with self._flush_lock:
+                if self._flush_inflight and not attempt["penalised"]:
+                    attempt["penalised"] = True
+                    self._flush_failed_locked()
+
+        done.timed_out = _timed_out  # type: ignore[attr-defined]
         try:
-            threading.Thread(
-                target=_run, name="watchlight-otlp-flush", daemon=True
-            ).start()
+            threading.Thread(target=_run, name="watchlight-otlp-flush", daemon=True).start()
         except Exception as exc:  # noqa: BLE001 — best-effort
+            with self._flush_lock:
+                self._flush_inflight = False
+                self._flush_failed_locked()
             logger.debug("OTLP flush not started: %s", type(exc).__name__)
+            return None
+        return done
+
+    def flush(self, timeout_s: float = 2.0) -> bool:
+        """Push what the exporter has buffered to the receiver, waiting
+        at most ``timeout_s`` seconds. Never raises.
+
+        The flush runs on a daemon thread, so a receiver that does not
+        answer holds the caller for ``timeout_s`` at most and never holds
+        up the process's exit. At most one flush is in flight per
+        exporter. After a flush that fails or runs past its bound, later
+        flushes are skipped for a cool-down (30 seconds, doubling to 5
+        minutes) or until the flush in flight succeeds, so a receiver
+        that is down costs one wait, not one per call.
+
+        True when there was nothing to flush or every provider flushed in
+        time; False when the flush was skipped, failed or timed out.
+        """
+        if not self._config.is_enabled():
+            return True
+        with self._flush_lock:
+            nothing_to_do = not self._flush_dirty and not self._flush_inflight
+        if nothing_to_do:
+            return True
+        try:
+            bound = max(0.0, float(timeout_s))
+        except (TypeError, ValueError):
+            bound = 2.0
+        done = self._begin_flush(bound)
+        if done is None:
             return False
         if not done.wait(bound):
+            done.timed_out()  # type: ignore[attr-defined]
             logger.debug("OTLP flush did not finish within %.1fs", bound)
             return False
-        return outcome["ok"]
+        return bool(getattr(done, "ok", False))
 
     def _export_one(self, event: Dict[str, Any]) -> bool:
         """Export one redacted event. Returns True if a signal
@@ -1351,6 +1505,24 @@ async def publish_and_export(
     return result
 
 
+def env_exporter_built() -> bool:
+    """True once :meth:`WatchlightOtlpExporter.from_env` has built the
+    process's exporter."""
+    return WatchlightOtlpExporter._from_env_instance is not None
+
+
+def plugin_has_exporter(plugin: Any) -> bool:
+    """True when ``plugin`` carries its own exporter (see
+    :func:`run_exporter_for`)."""
+    for attr in ("otlp_exporter", "otlp"):
+        try:
+            if isinstance(getattr(plugin, attr, None), WatchlightOtlpExporter):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
 def run_exporter_for(plugin: Any) -> Optional[WatchlightOtlpExporter]:
     """The exporter a run handle uses for ``plugin``.
 
@@ -1402,9 +1574,10 @@ async def flush_at_run_close(
 ) -> None:
     """Flush an enabled exporter when a run closes, off the event loop.
 
-    The close waits at most ``timeout_s`` (plus a small margin) and never
-    sees an error: the flush runs on a daemon thread, so a receiver that
-    does not answer neither blocks the loop nor holds up process exit.
+    The close waits at most ``timeout_s`` and never sees an error. It does
+    not wait at all when there is nothing to flush, a flush is already in
+    flight, or the exporter is cooling down after a flush that failed or
+    ran past its bound (see :meth:`WatchlightOtlpExporter.flush`).
     """
     if not isinstance(exporter, WatchlightOtlpExporter) or not exporter.enabled:
         return
@@ -1415,20 +1588,23 @@ async def flush_at_run_close(
         if not future.done():
             future.set_result(ok)
 
-    def _run() -> None:
-        try:
-            ok = bool(exporter.flush(timeout_s=timeout_s))
-        except Exception:  # noqa: BLE001 — best-effort
-            ok = False
+    def _on_done(ok: bool) -> None:
         try:
             loop.call_soon_threadsafe(_settle, ok)
         except RuntimeError:  # the loop closed first
             pass
 
     try:
-        threading.Thread(target=_run, name="watchlight-otlp-close", daemon=True).start()
-        await asyncio.wait_for(asyncio.shield(future), timeout_s + 0.5)
+        done = exporter._begin_flush(timeout_s, on_done=_on_done)
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.debug("OTLP flush at run close failed: %s", type(exc).__name__)
+        return
+    if done is None:
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(future), timeout_s)
     except asyncio.TimeoutError:
+        done.timed_out()  # type: ignore[attr-defined]
         logger.debug("OTLP flush at run close did not finish within %.1fs", timeout_s)
     except asyncio.CancelledError:
         raise
