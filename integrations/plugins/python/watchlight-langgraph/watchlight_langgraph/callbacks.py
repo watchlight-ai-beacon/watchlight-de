@@ -120,6 +120,9 @@ class _EventBuffer:
         self._lock = threading.Lock()
         # Tool calls started and not yet ended, by LangChain run id.
         self._open_tools: "OrderedDict[str, _OpenToolCall]" = OrderedDict()
+        # Model calls started and not yet ended, by LangChain run id: an
+        # error closes one with a ``completed`` record (``raised``).
+        self._open_models: "OrderedDict[str, _OpenToolCall]" = OrderedDict()
 
     def append(self, event: Dict[str, Any]) -> None:
         with self._lock:
@@ -149,6 +152,20 @@ class _EventBuffer:
             return None
         with self._lock:
             return self._open_tools.pop(run_id, None)
+
+    def open_model(self, run_id: str, call: "_OpenToolCall") -> None:
+        with self._lock:
+            self._open_models[run_id] = call
+            while len(self._open_models) > _MAX_OPEN_TOOL_CALLS:
+                self._open_models.popitem(last=False)
+
+    def close_model(self, run_id: Optional[str]) -> Optional["_OpenToolCall"]:
+        """The open model call ``run_id``, removed; ``None`` when it was
+        never opened or has already ended."""
+        if run_id is None:
+            return None
+        with self._lock:
+            return self._open_models.pop(run_id, None)
 
     def phase_start(self, call: "_OpenToolCall") -> bool:
         """Whether ``call`` has a two-record shape: its start record
@@ -404,18 +421,18 @@ def _capture_llm_start(
     invocation_params: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
 ) -> None:
-    buffer.append(
-        {
-            "hook": "on_llm_start",
-            "serialized": serialized or {},
-            "name": (serialized or {}).get("name"),
-            "model": (invocation_params or {}).get("model"),
-            "invocation_params": invocation_params or {},
-            "prompts": prompts,
-            "run_id": str(run_id) if run_id is not None else None,
-            "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
-        }
-    )
+    event: Dict[str, Any] = {
+        "hook": "on_llm_start",
+        "serialized": serialized or {},
+        "name": (serialized or {}).get("name"),
+        "model": (invocation_params or {}).get("model"),
+        "invocation_params": invocation_params or {},
+        "prompts": prompts,
+        "run_id": str(run_id) if run_id is not None else None,
+        "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
+    }
+    buffer.append(event)
+    _open_model_call(buffer, run_id, event)
 
 
 def _capture_chat_model_start(
@@ -428,18 +445,38 @@ def _capture_chat_model_start(
     invocation_params: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
 ) -> None:
-    buffer.append(
-        {
-            "hook": "on_chat_model_start",
-            "serialized": serialized or {},
-            "name": (serialized or {}).get("name"),
-            "model": (invocation_params or {}).get("model"),
-            "invocation_params": invocation_params or {},
-            "messages": messages,
-            "run_id": str(run_id) if run_id is not None else None,
-            "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
-        }
-    )
+    event: Dict[str, Any] = {
+        "hook": "on_chat_model_start",
+        "serialized": serialized or {},
+        "name": (serialized or {}).get("name"),
+        "model": (invocation_params or {}).get("model"),
+        "invocation_params": invocation_params or {},
+        "messages": messages,
+        "run_id": str(run_id) if run_id is not None else None,
+        "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
+    }
+    buffer.append(event)
+    _open_model_call(buffer, run_id, event)
+
+
+def _open_model_call(buffer: _EventBuffer, run_id: Any, event: Dict[str, Any]) -> None:
+    """Track the model call whose start record is ``event``, so an error
+    can close it with a ``completed`` record."""
+    if run_id is None:
+        return
+    buffer.open_model(str(run_id), _OpenToolCall("model", None, False, event))
+
+
+def _capture_llm_end(
+    buffer: _EventBuffer,
+    response: Any,
+    *,
+    run_id: Any = None,
+    **kwargs: Any,
+) -> None:
+    # A model call that returned keeps its single record: only an error
+    # closes it with a second one.
+    buffer.close_model(str(run_id) if run_id is not None else None)
 
 
 def _capture_llm_error(
@@ -450,14 +487,33 @@ def _capture_llm_error(
     parent_run_id: Any = None,
     **kwargs: Any,
 ) -> None:
-    buffer.append(
-        {
-            "hook": "on_llm_error",
-            "error": error,
-            "run_id": str(run_id) if run_id is not None else None,
-            "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
-        }
-    )
+    """A model call raised. Not the end of the run (the graph may retry,
+    fall back or recover): the call gets a ``completed`` record with
+    ``completion`` ``raised`` and the exception's class only, never its
+    text, and never a terminal event. A cancelled call keeps only its
+    start record."""
+    rid = str(run_id) if run_id is not None else None
+    call = buffer.close_model(rid)
+    if isinstance(error, asyncio.CancelledError):
+        return
+    start = call.event if call is not None else {}
+    event: Dict[str, Any] = {
+        "hook": "on_llm_error",
+        "name": start.get("name"),
+        "model": start.get("model"),
+        "invocation_params": start.get("invocation_params") or {},
+        # The class name only: the exception object, which can carry a
+        # response body or a credential, is not kept.
+        "_error_type": type(error).__name__,
+        "_completion": "raised",
+        "run_id": rid,
+        "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
+    }
+    if call is not None:
+        event["duration_ms"] = max(0, int((time.monotonic() - call.started) * 1000))
+        if buffer.phase_start(call):
+            event["_phase"] = "completed"
+    buffer.append(event)
 
 
 def _capture_agent_action(
@@ -514,14 +570,26 @@ def _summarize(value: Any) -> Optional[str]:
     return rendered or None
 
 
+#: The run's terminal lifecycle events.
+_TERMINAL_EVENT_TYPES = frozenset({"execution_completed", "execution_failed"})
+
+
 def take_translated_events(handler: Any) -> List[Dict[str, Any]]:
     """Drain ``handler``'s buffer and return its events translated to
     canonical event dicts. Synchronous: the SDK calls it (through the run
-    handle) when a decision ends the run, before anything awaits."""
+    handle) when a decision ends the run, before anything awaits.
+
+    A handler owned by a run handle returns no terminal event for that
+    run's execution: the run handle's close sends the run's one terminal
+    event when the run ends (``execution_completed`` when the ``async
+    with`` body returns, ``execution_failed`` when it raises or the run
+    is terminated). The graph's own end or error is not the run's end: a
+    run may invoke a graph more than once, and may catch an error that
+    escaped one invocation and go on."""
     raw = handler._buffer.drain()  # noqa: SLF001 - the handler's own buffer
     if not raw:
         return []
-    return translate_langgraph_events(
+    events = translate_langgraph_events(
         events=raw,
         execution_id=handler._execution_id,  # noqa: SLF001
         agent_id=handler._agent_id,  # noqa: SLF001
@@ -529,6 +597,36 @@ def take_translated_events(handler: Any) -> List[Dict[str, Any]]:
         tenant_id=handler._tenant_id,  # noqa: SLF001
         parent_execution_id=handler._parent_execution_id,  # noqa: SLF001
     )
+    handle = handler._run_handle  # noqa: SLF001
+    if isinstance(handle, BaseRunHandle):
+        own = handle.execution_id
+        events = [
+            e
+            for e in events
+            if not (e.get("event_type") in _TERMINAL_EVENT_TYPES and e.get("execution_id") == own)
+        ]
+    return events
+
+
+def _mark_terminal_on_handle(handle: Any, events: List[Dict[str, Any]]) -> None:
+    """Tell ``handle`` which of its terminal events ``events`` carried, so
+    its close does not send a second one. Only an event for the handle's
+    own execution counts: a terminal event for another execution never
+    suppresses this run's. No-op without a handle."""
+    if handle is None:
+        return
+    own = getattr(handle, "execution_id", None)
+    for event in events:
+        if own is not None and event.get("execution_id") != own:
+            continue
+        etype = event.get("event_type")
+        try:
+            if etype == "execution_completed":
+                handle.mark_execution_completed_emitted()
+            elif etype == "execution_failed":
+                handle.mark_execution_failed_emitted()
+        except Exception:  # noqa: BLE001 — defensive
+            logger.debug("mark_execution_*_emitted raised", exc_info=True)
 
 
 def _check_otlp_exporter(otlp_exporter: Any) -> None:
@@ -607,8 +705,9 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
             len(events),
         )
         return 0
-    # Tell the owning handle which terminal lifecycle events landed, only
-    # now that the publish was accepted, so its close skips its own
+    # Tell the owning handle which of its terminal lifecycle events landed
+    # (none for a run handle's own execution: its close sends that one),
+    # only now that the publish was accepted, so its close skips its own
     # execution_completed / execution_failed. A publish that failed,
     # raised or was cancelled marks nothing, and the close sends its own
     # terminal event: the run never stays "started". (The run's close
@@ -911,16 +1010,16 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         # input.
         self._declared_intent_objective = declared_intent_objective
         # Optional reference to the owning :class:`BaseRunHandle`.
-        # When supplied, the handler calls ``mark_execution_completed_emitted``
-        # / ``mark_execution_failed_emitted`` on the handle BEFORE
-        # publishing a translated ``execution_completed`` /
-        # ``execution_failed`` event so the SDK's defensive lifecycle
-        # emit (from :meth:`BaseRunHandle.complete` /
-        # :meth:`BaseRunHandle.terminate`) does NOT double-emit. Set
-        # automatically by :meth:`RunHandle.callback_handler`; callers
-        # constructing the handler by hand can pass ``run_handle=...``
-        # to opt in. ``None`` is supported for backwards compatibility
-        # and falls back to defensive SDK emission only.
+        # When supplied, the run's one terminal event
+        # (``execution_completed`` / ``execution_failed``) is sent by the
+        # handle's close (:meth:`BaseRunHandle.complete` /
+        # :meth:`BaseRunHandle.terminate`), when the run ends; the handler
+        # sends none for the run's execution (see
+        # :func:`take_translated_events`). Set automatically by
+        # :meth:`RunHandle.callback_handler`; callers constructing the
+        # handler by hand can pass ``run_handle=...`` to opt in. ``None``
+        # is supported for backwards compatibility: the top-level chain's
+        # end or error is then sent as the terminal event.
         self._run_handle = run_handle
         self._buffer = _EventBuffer()
         # The owning run flushes this handler when it closes, so buffered
@@ -993,6 +1092,12 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         except Exception as exc:  # noqa: BLE001
             logger.debug("on_chat_model_start capture failed: %s", exc)
 
+    def on_llm_end(self, response, **kwargs) -> None:  # noqa: ANN001
+        try:
+            _capture_llm_end(self._buffer, response, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("on_llm_end capture failed: %s", exc)
+
     def on_llm_error(self, error, **kwargs) -> None:  # noqa: ANN001
         try:
             _capture_llm_error(self._buffer, error, **kwargs)
@@ -1038,22 +1143,12 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         publish leaves the SDK's own terminal emit in place.
 
         No-op when no :attr:`_run_handle` is wired (e.g. callers that
-        constructed the handler by hand without this plumbing).
+        constructed the handler by hand without this plumbing). A
+        :class:`BaseRunHandle` never receives a terminal event for its own
+        execution from here: :func:`take_translated_events` leaves those to
+        the handle's close.
         """
-        handle = self._run_handle
-        if handle is None:
-            return
-        for event in events:
-            etype = event.get("event_type")
-            try:
-                if etype == "execution_completed":
-                    handle.mark_execution_completed_emitted()
-                elif etype == "execution_failed":
-                    handle.mark_execution_failed_emitted()
-            except Exception:  # noqa: BLE001 — defensive
-                logger.debug(
-                    "mark_execution_*_emitted raised", exc_info=True
-                )
+        _mark_terminal_on_handle(self._run_handle, events)
 
     async def flush(self) -> int:
         """Translate the captured events into canonical
@@ -1180,6 +1275,12 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
         except Exception as exc:  # noqa: BLE001
             logger.debug("on_chat_model_start (async) capture failed: %s", exc)
 
+    async def on_llm_end(self, response, **kwargs) -> None:  # noqa: ANN001
+        try:
+            _capture_llm_end(self._buffer, response, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("on_llm_end (async) capture failed: %s", exc)
+
     async def on_llm_error(self, error, **kwargs) -> None:  # noqa: ANN001
         try:
             _capture_llm_error(self._buffer, error, **kwargs)
@@ -1213,20 +1314,7 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
         self, events: List[Dict[str, Any]]
     ) -> None:
         """Mirrors the sync handler. See its docstring."""
-        handle = self._run_handle
-        if handle is None:
-            return
-        for event in events:
-            etype = event.get("event_type")
-            try:
-                if etype == "execution_completed":
-                    handle.mark_execution_completed_emitted()
-                elif etype == "execution_failed":
-                    handle.mark_execution_failed_emitted()
-            except Exception:  # noqa: BLE001 — defensive
-                logger.debug(
-                    "mark_execution_*_emitted raised", exc_info=True
-                )
+        _mark_terminal_on_handle(self._run_handle, events)
 
     async def flush(self) -> int:
         """Mirrors the sync handler. See its docstring."""

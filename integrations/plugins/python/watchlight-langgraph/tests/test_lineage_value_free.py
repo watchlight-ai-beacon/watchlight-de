@@ -6,7 +6,7 @@ model against a recording backend; nothing leaves the machine. A sentinel
 value sits in the tool call's argument, in the system prompt and in the
 model's final answer. The run's handler also receives the hooks a ReAct
 agent executor fires for the same turn: the plan-stage
-``on_agent_action`` and the terminal ``on_agent_finish``. Every event the
+``on_agent_action`` and ``on_agent_finish``. Every event the
 backend records, of every type, must be free of the sentinel: lineage
 carries argument names and types, and counts, only.
 """
@@ -90,7 +90,7 @@ async def test_no_argument_prompt_or_output_text_reaches_lineage() -> None:
             {"messages": [HumanMessage("look up the account")]},
             config={"callbacks": [handler]},
         )
-        # The terminal hook a ReAct agent executor fires with the answer.
+        # The hook a ReAct agent executor fires with the answer.
         await handler.on_agent_finish(
             finish=AgentFinish(
                 return_values={"output": f"the account is {SENTINEL}"},
@@ -119,10 +119,8 @@ async def test_no_argument_prompt_or_output_text_reaches_lineage() -> None:
     model_calls = _events_of(events, "api_request_observed")
     assert model_calls, "the model calls must be in lineage"
     assert model_calls[0]["metadata"]["prompt_summary"] == "2 messages"
-    finished = [
-        e
-        for e in _events_of(events, "execution_completed")
-        if (e.get("metadata") or {}).get("terminal") == "agent_finish"
-    ]
-    assert finished, "the agent's terminal event must be in lineage"
-    assert "outcome" not in finished[0]["payload"]
+    # The agent's finish does not end the run: the run's close sends its one
+    # terminal event, which carries no outcome text.
+    (finished,) = _events_of(events, "execution_completed")
+    assert finished["metadata"]["source"] == "langgraph.run_handle_close"
+    assert finished["payload"]["outcome"] == "completed"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Dict
 
@@ -510,30 +511,55 @@ def test_chain_error_emits_execution_failed():
     assert result["payload"]["error_type"] == "ValueError"
 
 
-def test_tool_error_emits_execution_failed():
-    result = translate_langgraph_event(
-        event=_tool_error(), execution_id="exec", agent_id="agent-1"
-    )
-    assert result is not None
-    assert result["event_type"] == "execution_failed"
-    assert result["payload"]["error"] == "RuntimeError"
-    assert "upstream API timeout" not in repr(result)
-    assert result["payload"]["error_type"] == "RuntimeError"
-
-
-def test_llm_error_emits_execution_failed():
-    result = translate_langgraph_event(
+def test_a_nested_error_is_never_a_terminal_event():
+    """A tool, model or inner chain error does not end the run: the run
+    may recover from it. A tool error is recorded by the call's
+    ``completed`` record, a model error by the model call's own end record
+    (``completion: raised``, the class only), and an inner chain error by
+    nothing."""
+    nested = [
+        _tool_error(),
+        {
+            "hook": "on_tool_error",
+            "error": asyncio.CancelledError(),
+            "run_id": "run_3",
+            "parent_run_id": "run_1",
+        },
+        {
+            "hook": "on_llm_error",
+            "error": asyncio.CancelledError(),
+            "run_id": "run_x",
+            "parent_run_id": "run_1",
+        },
+        {
+            "hook": "on_chain_error",
+            "error": ValueError("inner step"),
+            "run_id": "run_2",
+            "parent_run_id": "run_1",
+        },
+    ]
+    for event in nested:
+        assert (
+            translate_langgraph_event(event=event, execution_id="exec", agent_id="agent-1")
+            is None
+        ), event["hook"]
+    model_error = translate_langgraph_event(
         event={
             "hook": "on_llm_error",
             "error": Exception("rate limited"),
+            "model": "claude-x",
             "run_id": "run_x",
             "parent_run_id": "run_1",
         },
         execution_id="exec",
         agent_id="agent-1",
     )
-    assert result is not None
-    assert result["event_type"] == "execution_failed"
+    assert model_error is not None
+    assert model_error["event_type"] == "api_request_observed"
+    assert model_error["metadata"]["completion"] == "raised"
+    assert model_error["metadata"]["error_type"] == "Exception"
+    assert model_error["payload"]["resource"]["identifier"] == "claude-x"
+    assert "rate limited" not in json.dumps(model_error)
 
 
 def test_error_message_truncated_at_512_chars():

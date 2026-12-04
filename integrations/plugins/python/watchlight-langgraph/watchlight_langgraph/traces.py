@@ -20,10 +20,32 @@ LangChain callback hook     Agentic stage               Canonical Watchlight eve
 ``on_tool_end``             Observe                     ``ToolCallObserved`` (``phase: completed``, the same decision and the body's ``duration_ms``)
 ``on_chain_end``            Observe (top-level only)    ``ExecutionCompleted``
 ``on_agent_finish``         Observe (terminal)          ``ExecutionCompleted``
-``on_chain_error``          Observe (failure)           ``ExecutionFailed``
-``on_tool_error``           Observe (failure)           ``ExecutionFailed``
-``on_llm_error``            Observe (failure)           ``ExecutionFailed``
+``on_chain_error``          Observe (top-level only)    ``ExecutionFailed``
+``on_tool_error``           Observe                     none (the call's ``completed`` record, ``completion: raised``)
+``on_llm_error``            Observe                     ``ApiRequestObserved`` (``phase: completed``, ``completion: raised``, the class only)
 ==========================  ==========================  =================================
+
+# One terminal event per run
+
+A nested error (a tool, a model call or an inner chain) is never a
+terminal event: the run may recover from it, so it does not end the run.
+A tool or model error is recorded by the call's own ``completed`` record
+with ``completion: raised`` (a model call's record also names the
+exception's class, never its text); a cancelled call keeps only its
+start record. An inner chain error records nothing: the handler records
+no start for an inner chain or graph step, so there is no record to
+close. Only the top-level chain's end or error is translated to
+``ExecutionCompleted`` / ``ExecutionFailed``.
+
+For a handler owned by a run handle (every handler
+:meth:`RunHandle.callback_handler` makes), even those are not sent: the
+run handle's close sends the run's one terminal event, when the run ends
+(``execution_completed`` when the ``async with`` body returns,
+``execution_failed`` when it raises or the run is terminated). See
+:func:`watchlight_langgraph.callbacks.take_translated_events`. A graph
+may be invoked several times in one run, and an error that escapes one
+invocation may be caught by the application, so neither the graph's end
+nor its error is the run's end.
 
 Hooks deliberately NOT emitted (with reasoning):
 
@@ -260,7 +282,7 @@ def _translate_one(
             event, execution_id, agent_id, session_id, tenant_id, parent_execution_id
         )
     if hook == "on_chain_error":
-        return _on_error(
+        return _on_chain_error(
             event, execution_id, agent_id, session_id, tenant_id, parent_execution_id
         )
     if hook == "on_tool_start":
@@ -272,7 +294,13 @@ def _translate_one(
             event, execution_id, agent_id, session_id, tenant_id, parent_execution_id
         )
     if hook == "on_tool_error":
-        return _on_error(
+        # A nested error never ends the run (see "One terminal event per
+        # run"). A tool error is recorded by the call's ``completed``
+        # record (``completion: raised``); a cancel keeps only its
+        # ``started`` record.
+        return None
+    if hook == "on_llm_error":
+        return _on_llm_error(
             event, execution_id, agent_id, session_id, tenant_id, parent_execution_id
         )
     if hook == "on_agent_action":
@@ -285,10 +313,6 @@ def _translate_one(
         )
     if hook in ("on_llm_start", "on_chat_model_start"):
         return _on_llm_start(
-            event, execution_id, agent_id, session_id, tenant_id, parent_execution_id
-        )
-    if hook == "on_llm_error":
-        return _on_error(
             event, execution_id, agent_id, session_id, tenant_id, parent_execution_id
         )
 
@@ -605,12 +629,7 @@ def _on_llm_start(
     """LLM call began → ApiRequestObserved. The model name goes into
     the resource ref; a value-free prompt summary (how many prompts or
     messages the call carries, never their text) into metadata."""
-    model_name = str(
-        event.get("model")
-        or event.get("invocation_params", {}).get("model")
-        or event.get("name")
-        or "unknown"
-    )
+    model_name = _model_name(event)
     prompt_summary = _value_free_prompt_summary(event)
 
     # ResourceRef shape from the canonical event schema — `resource_type`
@@ -636,11 +655,23 @@ def _on_llm_start(
             "source": _PROVENANCE_TAG,
             "model": model_name,
             "prompt_summary": prompt_summary,
+            # ``started`` only when the call also has a ``completed``
+            # record (it raised); else unphased.
+            "phase": _tool_phase(event, "started"),
         },
     )
 
 
-def _on_error(
+def _model_name(event: Dict[str, Any]) -> str:
+    return str(
+        event.get("model")
+        or (event.get("invocation_params") or {}).get("model")
+        or event.get("name")
+        or "unknown"
+    )
+
+
+def _on_llm_error(
     event: Dict[str, Any],
     execution_id: str,
     agent_id: str,
@@ -648,10 +679,62 @@ def _on_error(
     tenant_id: Optional[str],
     parent_execution_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """Any callback error hook → ExecutionFailed with bounded
-    error message. Handles on_chain_error, on_tool_error,
-    on_llm_error uniformly because they all carry the same
-    interesting field shape (an `error` object)."""
+    """A model call raised → the call's end record, an ``ApiRequestObserved``
+    with ``completion`` ``raised`` and the exception's class only. Never a
+    terminal event: the run may retry, fall back or recover. A cancelled
+    call has no end record."""
+    error_obj = event.get("error")
+    if isinstance(error_obj, BaseException) and not isinstance(error_obj, Exception):
+        # CancelledError, KeyboardInterrupt: not an error of the call.
+        return None
+    error_type = event.get("_error_type")
+    if not isinstance(error_type, str) or not error_type:
+        error_type = type(error_obj).__name__ if error_obj is not None else None
+    model_name = _model_name(event)
+    payload: Dict[str, Any] = {
+        "resource": {
+            "resource_type": "llm_api",
+            "identifier": model_name,
+            "endpoint": f"{_RESOURCE_PREFIX_LLM}{model_name}",
+        },
+        **_NO_HTTP_REQUEST,
+    }
+    duration_ms = event.get("duration_ms")
+    if isinstance(duration_ms, int) and not isinstance(duration_ms, bool) and duration_ms >= 0:
+        payload["duration_ms"] = duration_ms
+    return _build_event(
+        event_type=_EVENT_TYPE_API_REQUEST,
+        execution_id=execution_id,
+        agent_id=agent_id,
+        session_id=session_id,
+        tenant_id=tenant_id,
+        parent_execution_id=parent_execution_id,
+        payload=payload,
+        metadata={
+            "source": _PROVENANCE_TAG,
+            "model": model_name,
+            "phase": _tool_phase(event, "completed"),
+            "completion": "raised",
+            # The class name only, never the message.
+            "error_type": error_type[:_MAX_INPUT_SUMMARY_LEN] if error_type else None,
+        },
+    )
+
+
+def _on_chain_error(
+    event: Dict[str, Any],
+    execution_id: str,
+    agent_id: str,
+    session_id: Optional[str],
+    tenant_id: Optional[str],
+    parent_execution_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Top-level chain raised → ExecutionFailed, with the exception's
+    class only. An inner chain's error is not translated: it is the same
+    error unwinding through the graph's steps, and the run may still
+    recover from it."""
+    if event.get("parent_run_id") is not None:
+        return None
     error_obj = event.get("error")
     # Value-free: the exception class only, never its message (which
     # can carry argument values, response bodies or credentials).

@@ -152,10 +152,19 @@ export WL_OTLP_HEADERS="x-api-key=<your receiver key>"   # if the receiver needs
 Nothing changes in your code. These two variables are enough: every event the
 plugin publishes for a run is exported once the backend accepted it. That is:
 
-- the run's start and end, and a quarantine;
-- each sub-agent's start and end;
+- the run's start and end, and a quarantine. The end is sent once, when the
+  run ends: `execution_failed` when the `async with` block raises or the run
+  is terminated, else `execution_completed`. Close the run with `async with`
+  (or call `complete()` or `terminate()`); its end is recorded only then. An
+  error inside the run (a tool, a model call or a graph that raises, or a
+  cancelled call) does not end it: a tool or model call that raises keeps a
+  `completed` record with `completion` `raised` (a model call's also names
+  the exception's class, never its text), and a cancelled call keeps only
+  its start;
+- each sub-agent's start and end, sent the same way. Complete or terminate
+  each sub-agent; its end is recorded only then;
 - with `handle.callback_handler()`, the events its handler records: the
-  graph's start and end, each model call, the start and end of each tool call,
+  graph's start, each model call, the start and end of each tool call,
   and a plan when your graph fires LangChain's agent-action callback;
 - a tool call the `ToolNode` gate refused (one `Deny` record);
 - a tool or a tool-binding model call the run refused because it started
@@ -236,11 +245,6 @@ What watchlight-langgraph 0.6.0 does not export, or exports with limits:
   for it at the spawn.
 - Plans of a `create_agent` or `create_react_agent` graph. They do not fire
   LangChain's agent-action callback, so the handler records no plan for them.
-- A run in which a tool or a model call raises. The handler records an
-  `execution_failed` when the error is reported, and again for each graph
-  step the error passes through, so the run's root span is a zero-length
-  `agent.failed` at the first error, and the later ones are zero-length
-  children of it.
 
 ### What is never exported
 

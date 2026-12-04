@@ -1,12 +1,13 @@
 """Integration — LangGraph callback handler dedup contract.
 
-Verifies the end-to-end behaviour: when a translated
-``execution_completed`` / ``execution_failed`` lands via the
-:meth:`WatchlightCallbackHandler.flush` → ``publish_events``
-path AND the customer's framework subsequently closes the handle via
-:meth:`BaseRunHandle.complete` / :meth:`BaseRunHandle.terminate`, the
-audit trail carries EXACTLY ONE terminal lifecycle event for the
-handle's :attr:`execution_id` — no double-emit.
+Verifies the end-to-end behaviour: a handler owned by a run handle
+sends no terminal event for the run's execution from its
+:meth:`WatchlightCallbackHandler.flush`, even when the graph's top-level
+chain ended or raised; the handle's close
+(:meth:`BaseRunHandle.complete` / :meth:`BaseRunHandle.terminate`) sends
+the run's one terminal event, when the run ends. The audit trail carries
+EXACTLY ONE terminal lifecycle event for the handle's
+:attr:`execution_id` — no double-emit.
 
 This is the LangGraph-specific lane of the lifecycle-dedup
 integration matrix; the cross-plugin invariant is exercised in the
@@ -58,11 +59,11 @@ def _failure_events(
 
 @pytest.mark.asyncio
 async def test_callback_flush_then_handle_complete_no_double() -> None:
-    """When the LangGraph callback handler's ``flush()`` emits the
-    translated ``execution_completed`` (the framework path), and the
-    customer's `async with` block exits cleanly (triggering
-    ``handle.complete()`` via ``__aexit__``), the audit trail carries
-    EXACTLY ONE ``execution_completed`` event."""
+    """The handler's ``flush()`` after the top-level chain ended sends no
+    terminal event; the customer's `async with` block exits cleanly
+    (triggering ``handle.complete()`` via ``__aexit__``) and the audit
+    trail carries EXACTLY ONE ``execution_completed`` event, the
+    handle's."""
     plugin = _Plugin()
     handle = _LangGraphLikeHandle(
         plugin=plugin,
@@ -102,7 +103,8 @@ async def test_callback_flush_then_handle_complete_no_double() -> None:
         }
     )
     flushed = await handler.flush()
-    assert flushed >= 2  # at least started + completed
+    assert flushed == 1  # started only: the graph's end is not the run's end
+    assert not _completion_events(plugin.apdp.published_events)
 
     # Now close the handle as the customer's `async with` would.
     await handle.complete()
@@ -112,25 +114,17 @@ async def test_callback_flush_then_handle_complete_no_double() -> None:
         f"expected exactly one execution_completed, got {len(events)}: "
         f"{[e.get('metadata', {}).get('source') for e in events]}"
     )
-    # The single emit is the framework's (the handler's flush set the
-    # ``mark_execution_completed_emitted`` before publishing). The
-    # exact framework-tag prefix is owned by the translator
-    # (``langgraph.callback``); the load-bearing assertion is that
-    # there's only ONE emit and it's from the framework lane, not the
-    # SDK fallback.
-    source = str(events[0]["metadata"]["source"])
-    assert source.startswith("langgraph."), source
-    assert "run_handle_close" not in source, (
-        "SDK defensive emit must be suppressed when callback fired first"
-    )
+    # The single emit is the run handle's close, which spans the run.
+    assert events[0]["metadata"]["source"] == "langgraph.run_handle_close"
+    assert not _failure_events(plugin.apdp.published_events)
 
 
 @pytest.mark.asyncio
 async def test_callback_flush_then_handle_terminate_no_double() -> None:
-    """When the callback's ``flush()`` emits a translated
-    ``execution_failed`` (from ``on_chain_error``) and the customer's
-    exception path calls ``handle.terminate()``, the audit trail
-    carries EXACTLY ONE ``execution_failed`` event.
+    """The callback's ``flush()`` after the top-level chain raised sends
+    no terminal event; the customer's exception path calls
+    ``handle.terminate()`` and the audit trail carries EXACTLY ONE
+    ``execution_failed`` event, the handle's.
     """
     plugin = _Plugin()
     handle = _LangGraphLikeHandle(
@@ -160,16 +154,15 @@ async def test_callback_flush_then_handle_terminate_no_double() -> None:
         }
     )
     await handler.flush()
+    assert not _failure_events(plugin.apdp.published_events)
 
     await handle.terminate(reason="run_failed: RuntimeError")
 
     events = _failure_events(plugin.apdp.published_events)
     assert len(events) == 1
-    source = str(events[0]["metadata"]["source"])
-    assert source.startswith("langgraph."), source
-    assert "run_handle_terminate" not in source, (
-        "SDK defensive emit must be suppressed when callback fired first"
-    )
+    assert events[0]["metadata"]["source"] == "langgraph.run_handle_terminate"
+    assert events[0]["payload"]["error"] == "run_failed: RuntimeError"
+    assert not _completion_events(plugin.apdp.published_events)
 
 
 @pytest.mark.asyncio
