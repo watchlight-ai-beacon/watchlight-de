@@ -30,7 +30,14 @@ Each ``invoke_agent``:
    (``draft_not_prepared``) unless the working draft that was read is that
    prepared draft: ``agentStatus`` is ``PREPARED`` and ``preparedAt`` is at
    or after the ``updatedAt`` of the agent, of every action group (enabled
-   or not) and of every knowledge-base association.
+   or not) and of every knowledge-base association. Known limit: an action
+   group deleted, or a knowledge base disassociated, after the agent was
+   prepared leaves no ``updatedAt`` to compare, so it may not be detected
+   until the next prepare (invoke a numbered version, or restrict
+   ``bedrock:DeleteAgentActionGroup`` and
+   ``bedrock:DisassociateAgentKnowledgeBase``). A prepare between the read
+   and the call is not seen either; the trace watch covers custom
+   orchestration in that window (restrict ``bedrock:PrepareAgent``).
 3. Authorizes every hosted capability through the shared hosted-tool gate
    (``Tool::"<kind>"``, ``builtin_tool: true``), and every knowledge base
    the call itself names in ``sessionState.knowledgeBaseConfigurations``.
