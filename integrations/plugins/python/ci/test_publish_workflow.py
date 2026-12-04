@@ -25,6 +25,7 @@ REVIEWED = [
     "watchlight-deepagents",
     "watchlight-pydantic-ai",
     "watchlight-strands",
+    "watchlight-msaf",
     "watchlight-langchain",
 ]
 
