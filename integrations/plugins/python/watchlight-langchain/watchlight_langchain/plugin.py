@@ -34,6 +34,7 @@ from watchlight_core import (
     application_id_from_env,
     get_logger,
     load_default_credential,
+    publish_and_export,
     require_manifest,
     resolve_application_id,
     resolve_intent_enforcement_mode,
@@ -42,6 +43,7 @@ from watchlight_core import langchain_backstop, provider_sdk_gate, root_admissio
 from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core.backend import RunRef, egress_binding_for
 from watchlight_core.errors import DECLARED_ROOT_UNSUPPORTED
+from watchlight_core.otlp import WatchlightOtlpExporter, run_exporter_for
 from watchlight_core.scope import ResourceMatcher
 
 from ._lifecycle import OWNER, track_explicit_run
@@ -247,7 +249,12 @@ async def _emit_child_lifecycle(
 ) -> None:
     """Publish a spawned child's lifecycle event with the child's own run
     credential. The plugin emits no spawn event: the server records the
-    spawn. Best-effort: a lost event never stops the run."""
+    spawn. Best-effort: a lost event never stops the run.
+
+    It goes through core's ``publish_and_export``, with the plugin's
+    exporter or, with none, the one built from ``WL_OTLP_*``: the event is
+    exported only once the backend accepted it, and never twice (the
+    exporter skips an ``event_id`` it already exported)."""
     event = {
         "event_id": f"evt_{uuid.uuid4()}",
         "event_type": event_type,
@@ -265,7 +272,7 @@ async def _emit_child_lifecycle(
         "payload": dict(payload),
     }
     try:
-        await plugin.apdp.publish_events(run, [event])
+        await publish_and_export(plugin.apdp, run, [event], run_exporter_for(plugin))
     except Exception:  # noqa: BLE001 - observability is best-effort
         logger.debug("child lifecycle emission failed", exc_info=True)
 
@@ -281,6 +288,13 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
     (``"module:ClassName"``) names chat model classes a governed run may use
     beyond the known provider classes; an allowed class is plain chat only
     and may not bind tools.
+
+    ``otlp_exporter`` (a :class:`watchlight_core.WatchlightOtlpExporter`)
+    exports every event the plugin's runs publish, once the backend
+    accepted it, to an OTLP/HTTP receiver. With ``None`` (the default) the
+    process's exporter built from ``WL_OTLP_*`` is used, which is off unless
+    ``WL_OTLP_PROFILE`` and ``WL_OTLP_ENDPOINT`` are set. Export never
+    changes a decision or lineage.
     """
 
     #: Invariant 19: every provider-hosted tool a model call in a governed
@@ -312,8 +326,16 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
         allowed_model_classes: Optional[List[str]] = None,
         child_intent_category: Optional[str] = None,
         subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+        otlp_exporter: Optional[WatchlightOtlpExporter] = None,
     ) -> None:
         super().__init__()
+        if otlp_exporter is not None and not isinstance(otlp_exporter, WatchlightOtlpExporter):
+            raise TypeError("otlp_exporter must be a watchlight_core.WatchlightOtlpExporter or None")
+        #: The OpenTelemetry exporter every event of this plugin's runs goes
+        #: to once the backend accepted it. ``None``: the process's exporter
+        #: built from ``WL_OTLP_*`` (off unless ``WL_OTLP_PROFILE`` and
+        #: ``WL_OTLP_ENDPOINT`` are set).
+        self.otlp_exporter: Optional[WatchlightOtlpExporter] = otlp_exporter
         if (
             isinstance(subagent_timeout_seconds, bool)
             or not isinstance(subagent_timeout_seconds, (int, float))

@@ -27,7 +27,7 @@ Watchlight authorization for LangChain `create_agent` tool calls and model calls
 pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"
 ```
 
-`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.10 or later, `langchain` 1.4.5 or later (below 2) and `watchlight-agent-sdk` 0.12.2 or later (below 0.13); `pip` installs both with it. The quickstart model needs `langchain-anthropic` and `ANTHROPIC_API_KEY`.
+`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.10 or later, `langchain` 1.4.5 or later (below 2) and `watchlight-agent-sdk` 0.12.3 or later (below 0.13); `pip` installs both with it. The quickstart model needs `langchain-anthropic` and `ANTHROPIC_API_KEY`.
 
 ## Quickstart
 
@@ -174,6 +174,7 @@ A provider can run a tool on its own servers inside a model call (web search, co
 | `application_id` | The AI application the runs belong to (Enterprise). |
 | `child_intent_category` | The intent category of a sub-agent whose `plugin.subagent` names none and whose scope pins none. |
 | `subagent_timeout_seconds` | The timer of a sub-agent whose grant names no budget and no deadline. Default 600; below 1 raises `ValueError`. Never sent to the server. |
+| `otlp_exporter` | A `WatchlightOtlpExporter` that exports the runs' events to OpenTelemetry. Default `None`: the exporter built from the `WL_OTLP_*` variables, off unless they are set. Anything else raises `TypeError`. See [OpenTelemetry export](#opentelemetry-export). |
 
 `plugin.subagent(agent, ...)` takes `name` (the tool name), `description` (what the model reads and the sub-agent's objective), `agent_slug` (the registered agent it runs as), `scope` (required) and `child_intent` (its intent category).
 
@@ -187,6 +188,129 @@ It reads these variables:
 | `WATCHLIGHT_PROXY_URL` | The Watchlight proxy that egress goes through. The same as `connect_proxy_url=`. |
 | `WATCHLIGHT_APPLICATION_ID` | The AI application the runs belong to. An explicit argument wins. |
 | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` or `greenfield`. |
+| `WL_OTLP_*` | OpenTelemetry export. See [OpenTelemetry export](#opentelemetry-export). |
+
+## OpenTelemetry export
+
+The plugin can export what its governed runs record to any OTLP/HTTP receiver:
+an OpenTelemetry Collector, an observability backend, or a SIEM that accepts
+OTLP. Export is off by default; while it is off, OpenTelemetry is never
+imported. It is telemetry the agent's process reports about itself: the signed
+lineage on the Watchlight server stays the authoritative record.
+
+```bash
+pip install "watchlight-langchain[otlp]"
+```
+
+### Turn it on from the environment
+
+```bash
+export WL_OTLP_PROFILE=standard
+export WL_OTLP_ENDPOINT=https://otel-collector.internal:4318
+export WL_OTLP_HEADERS="x-api-key=<your receiver key>"   # if the receiver needs one
+```
+
+Nothing changes in your code. These two variables are enough: every event the
+plugin publishes for a run (the run's start and end, each tool call, each model
+call, each sub-agent's start and end, a quarantine) is exported once the
+backend accepted it.
+
+- `WL_OTLP_PROFILE`: `off` (the default), `metrics`, `standard` or `governance`.
+- `WL_OTLP_ENDPOINT`: the receiver's base URL, `http://` or `https://`, with no
+  credentials, query or fragment. Each signal goes to its standard path under
+  it (`/v1/traces`, `/v1/metrics`, `/v1/logs`).
+- `WL_OTLP_HEADERS`: headers sent with every export, as `key=value,key2=value2`.
+  Put the receiver's key or token here, never in the URL: OpenTelemetry's own
+  warnings log the URL when an export fails. Header values are never logged.
+
+A profile other than `off` with no endpoint or a malformed one raises
+`OtlpConfigurationError`, and one without the `[otlp]` extra raises
+`ImportError`, when the plugin is built, before any run. The other variables
+(`WL_OTLP_SAMPLE_RATE`, `WL_OTLP_RESOURCE_ATTRIBUTES`,
+`WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, `WL_OTLP_EXPORT_TIMEOUT_SECONDS`) are
+described in the [SDK README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#opentelemetry-export).
+
+### Turn it on from code
+
+```python
+from watchlight_core import OtlpConfig, OtlpProfile, WatchlightOtlpExporter
+from watchlight_langchain import WatchlightLangChainPlugin
+
+exporter = WatchlightOtlpExporter(
+    OtlpConfig(
+        profile=OtlpProfile.STANDARD,
+        endpoint="https://otel-collector.internal:4318",
+        headers={"x-api-key": receiver_key},
+    )
+)
+plugin = WatchlightLangChainPlugin(governance=backend, otlp_exporter=exporter)
+```
+
+An exporter passed this way is used instead of the environment. One exporter
+remembers the last 4,096 events it exported, so no event is exported twice.
+
+### What each profile exports
+
+Each profile includes everything in the one before it.
+
+| Profile | Exports |
+|---|---|
+| `metrics` | Counters `wl.tool.calls` and `wl.lineage.events_published`, labelled with `tenant_id`, `source` and `authority_class`. |
+| `standard` | Metrics, plus spans: `agent.started` and `agent.completed` or `agent.failed` for each run and each sub-agent run; `tool.execute` for each tool call, with `wl.tool.resource` (`langchain://tool/<name>`) and `wl.tool.decision` (`Allow` or `Deny`, a denied call included); `tool.spawn_subagent` for each sub-agent call; `api.request` for each model call (the model name, no prompt); and `agent.quarantine` for a quarantined run. Every span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id`; join a run's spans, and its sub-agents', on `wl.execution_id`. |
+| `governance` | Standard, plus a log record for a quarantined run (body `execution_quarantined`, severity `high`). |
+
+`agent.started` carries `wl.goal_id` when the run has a `goal_id` set in code.
+watchlight-langchain 0.2.0 does not yet put the run's intent on its start
+event, so `wl.intent.category` and `wl.intent.provenance` read `unknown`, and
+it does not emit plan events, so no `wl.plan` data is exported. A later
+release adds both.
+
+### What is never exported
+
+Every event is redacted before a signal is built from it. These never leave
+the process by OTLP: prompts, messages and model output; tool argument values
+(the plugin does not record them at all); a sub-agent's request text; an
+intent's objective; a quarantine's reason, policy, score and contributing
+features; and policy internals. The full list is in the
+[SDK README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#what-is-never-exported).
+
+### When the receiver is down
+
+Export never changes a decision, a tool result or lineage, and a receiver that
+is down never fails a run. Each export is bounded by
+`WL_OTLP_EXPORT_TIMEOUT_SECONDS` (default 5, retries included). When a run
+closes, the plugin flushes the exporter for at most two seconds, with at most
+one flush in flight. While the receiver is down, the first close may wait up
+to two seconds; later closes skip the flush for a cool-down of 30 seconds that
+doubles up to 5 minutes, and flushing resumes once the receiver answers. Spans
+the receiver did not get are dropped, not sent later.
+
+### A minimal collector
+
+```yaml
+# otel-collector.yaml: receive OTLP over HTTP and print what arrives.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: detailed
+service:
+  pipelines:
+    traces:  { receivers: [otlp], exporters: [debug] }
+    metrics: { receivers: [otlp], exporters: [debug] }
+    logs:    { receivers: [otlp], exporters: [debug] }
+```
+
+```bash
+docker run --rm -p 4318:4318 -v "$PWD/otel-collector.yaml:/etc/otelcol/config.yaml" \
+  otel/opentelemetry-collector:0.116.0
+export WL_OTLP_PROFILE=standard WL_OTLP_ENDPOINT=http://localhost:4318
+```
+
+Use `https://` for any receiver that is not on the same host.
 
 ## Errors
 
