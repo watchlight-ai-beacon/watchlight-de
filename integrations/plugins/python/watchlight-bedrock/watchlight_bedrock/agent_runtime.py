@@ -50,15 +50,21 @@ Each ``invoke_agent``:
    grant.
 5. Adds the Watchlight session attributes the action-group Lambdas need,
    and makes the call with the trace on. A ``customOrchestrationTrace``
-   part in the stream ends the run (:class:`CustomOrchestrationObserved`).
+   part in the stream ends the run (:class:`CustomOrchestrationObserved`), and
+   so does a ``returnControl`` event (``return_control_unsupported``), for
+   ``invoke_agent`` and ``invoke_inline_agent``; the event is withheld.
 
 Refused before the call, never passed through: a definition that can't be
 read (a missing permission, an error, a timeout), a signature this plugin
 does not know, a knowledge base without a valid id, a supervisor agent
-(multi-agent collaboration), a custom orchestration Lambda or a prompt
+(multi-agent collaboration), an enabled action group that returns control
+(``return_control_unsupported``; inline, any group in the request), a custom
+orchestration Lambda or a prompt
 override Lambda (customer code Bedrock runs on every step, outside
-:func:`watchlight_bedrock_action`), and caller session attributes that use the
-``watchlight_`` prefix. ``invoke_inline_agent`` is gated from what the
+:func:`watchlight_bedrock_action`), an agent version with memory enabled or
+a call that passes ``memoryId`` (``memory_unsupported``: stored content
+crosses sessions and cannot be scoped to a run), and caller session
+attributes that use the ``watchlight_`` prefix. ``invoke_inline_agent`` is gated from what the
 request carries, with the same rules.
 
 Wrapping the client also registers a boto3 ``before-parameter-build`` hook
@@ -133,6 +139,9 @@ _DIRECT_OPERATIONS = frozenset(
 _SESSION_ATTR_PREFIX = "watchlight_"
 _DRAFT = "DRAFT"
 _DRAFT_NOT_PREPARED = "draft_not_prepared"
+#: Agent memory stores content across sessions, which this plugin cannot
+#: scope to a run, so it is refused.
+_MEMORY_UNSUPPORTED = "memory_unsupported"
 _PREPARED = "PREPARED"
 #: A Bedrock knowledge-base id: ten letters or digits.
 _KB_ID = re.compile(r"^[0-9A-Za-z]{10}$")
@@ -146,6 +155,17 @@ _VERSION_ACTION = "invoke_agent_version"
 #: The trace part Bedrock sends while a custom orchestration Lambda runs.
 _CUSTOM_ORCHESTRATION_TRACE = "customOrchestrationTrace"
 _CUSTOM_ORCHESTRATION_OBSERVED = "custom_orchestration_observed"
+#: Return of control (an action group whose executor is ``customControl``)
+#: is not governed yet, so it is refused.
+_RETURN_CONTROL_UNSUPPORTED = "return_control_unsupported"
+#: The ``completion`` stream event Bedrock sends when it returns control.
+_RETURN_CONTROL_EVENT = "returnControl"
+#: The only ``actionGroupInvocationInput.executionType`` a trace may show
+#: (the model's enum is ``LAMBDA`` and ``RETURN_CONTROL``).
+_LAMBDA_EXECUTION = "LAMBDA"
+#: Call members that answer or resume a return of control, on
+#: ``sessionState`` and ``inlineSessionState``.
+_RETURN_CONTROL_STATE_MEMBERS = ("returnControlInvocationResults", "invocationId")
 _SUPERVISOR_MODES = frozenset({"SUPERVISOR", "SUPERVISOR_ROUTER"})
 _COLLABORATION_OFF = "DISABLED"
 #: Pages read from one list operation before the definition counts as
@@ -298,6 +318,53 @@ def _refuse_customer_lambdas(source: Mapping[str, Any]) -> None:
         )
 
 
+def _refuse_memory(source: Mapping[str, Any]) -> None:
+    """Refuse an agent (or agent version) that has memory enabled.
+
+    ``memoryConfiguration`` is an optional member of the bedrock-agent
+    ``Agent`` and ``AgentVersion`` shapes (from the botocore floor to the
+    newest model), and Bedrock leaves it out when memory is not enabled,
+    so an absent member means no memory. When it is present, its
+    ``enabledMemoryTypes`` (a required member of ``MemoryConfiguration``)
+    must be a readable list; a non-empty list, or a configuration that
+    cannot be read, is refused."""
+    if "memoryConfiguration" not in source:
+        return
+    config = source.get("memoryConfiguration")
+    types = config.get("enabledMemoryTypes") if isinstance(config, Mapping) else None
+    if not isinstance(types, (list, tuple)):
+        raise BedrockRequestRefused(
+            _MEMORY_UNSUPPORTED, "the agent's memory configuration could not be read; the agent is refused"
+        )
+    if types:
+        logger.warning("[DENY-MEMORY] the agent has memory enabled; invoke_agent refused")
+        raise BedrockRequestRefused(
+            _MEMORY_UNSUPPORTED,
+            "an agent with memory enabled is not governed (stored content crosses sessions)",
+        )
+
+
+def _refuse_return_control(group: Mapping[str, Any]) -> None:
+    """Refuse an action group that returns control to the caller's code.
+
+    In the bedrock-agent and bedrock-agent-runtime models (from the
+    botocore floor to the newest), ``ActionGroupExecutor`` is a union of
+    ``lambda`` and ``customControl`` (enum ``RETURN_CONTROL``). Any
+    ``customControl`` member, whatever its value, is refused, and so is
+    an executor that is present but not a mapping."""
+    if "actionGroupExecutor" not in group or group.get("actionGroupExecutor") is None:
+        return
+    executor = group.get("actionGroupExecutor")
+    if not isinstance(executor, Mapping):
+        raise BedrockRequestRefused("malformed", "an action group's actionGroupExecutor must be a mapping")
+    if "customControl" in executor:
+        logger.warning("[DENY-RETURN-CONTROL] an action group returns control; the call is refused")
+        raise BedrockRequestRefused(
+            _RETURN_CONTROL_UNSUPPORTED,
+            "an action group that returns control to your code is not governed yet",
+        )
+
+
 def _enabled(state: Any) -> bool:
     return state != "DISABLED"
 
@@ -361,15 +428,68 @@ def _shows_custom_orchestration(event: Any) -> bool:
     return isinstance(inner, Mapping) and _CUSTOM_ORCHESTRATION_TRACE in inner
 
 
-def _watch_completion(stream: Any, stop: Callable[[], None]) -> Iterator[Any]:
-    """The events of ``stream``, until one shows custom orchestration: then
-    ``stop`` runs, the stream is closed, and :class:`CustomOrchestrationObserved`
-    is raised instead of that event."""
+def _returns_control(event: Any) -> bool:
+    """Whether ``event`` returns control, or a trace in it shows an
+    action-group invocation that does not run as a Lambda.
+
+    A ``returnControl`` event returns control. A trace part with an
+    ``invocationInput`` (in the model, ``orchestrationTrace`` and
+    ``routingClassifierTrace``; any other part that carries one is read
+    the same way) whose ``actionGroupInvocationInput.executionType`` is not
+    ``LAMBDA`` (``RETURN_CONTROL``, a value the model does not know, or
+    none) carries the tool request ahead of the ``returnControl`` event,
+    so it counts too. A part that cannot be read counts as well."""
+    if not isinstance(event, Mapping):
+        return False
+    if _RETURN_CONTROL_EVENT in event:
+        return True
+    trace = event.get("trace") if "trace" in event.keys() else None
+    inner = trace.get("trace") if isinstance(trace, Mapping) else None
+    if not isinstance(inner, Mapping):
+        return False
+    for part in inner.values():
+        if not isinstance(part, Mapping) or "invocationInput" not in part.keys():
+            continue
+        invocation = part["invocationInput"]
+        if not isinstance(invocation, Mapping):
+            return True
+        if "actionGroupInvocationInput" not in invocation:
+            continue
+        action = invocation["actionGroupInvocationInput"]
+        if not isinstance(action, Mapping) or action.get("executionType") != _LAMBDA_EXECUTION:
+            return True
+    return False
+
+
+def _refuse_return_control_state(state: Any) -> None:
+    """Refuse a call that answers or resumes a return of control
+    (``returnControlInvocationResults`` or ``invocationId`` on its session
+    state). Return of control is not governed yet."""
+    if isinstance(state, Mapping) and any(m in state for m in _RETURN_CONTROL_STATE_MEMBERS):
+        logger.warning("[DENY-RETURN-CONTROL] a call answers a return of control; refused")
+        raise BedrockRequestRefused(
+            _RETURN_CONTROL_UNSUPPORTED,
+            "answering a return of control is not governed yet; the call is refused",
+        )
+
+
+def _watch_completion(stream: Any, stop: Callable[[str], None]) -> Iterator[Any]:
+    """The events of ``stream``, until one shows custom orchestration or
+    returns control: then ``stop`` runs with the reason, the stream is
+    closed, and :class:`CustomOrchestrationObserved` (or a
+    ``return_control_unsupported`` :class:`BedrockRequestRefused`) is
+    raised instead of that event, which is withheld."""
     try:
         for event in stream:
             if _shows_custom_orchestration(event):
-                stop()
+                stop(_CUSTOM_ORCHESTRATION_OBSERVED)
                 raise CustomOrchestrationObserved()
+            if _returns_control(event):
+                stop(_RETURN_CONTROL_UNSUPPORTED)
+                raise BedrockRequestRefused(
+                    _RETURN_CONTROL_UNSUPPORTED,
+                    "the agent returned control, which is not governed yet; the run was ended",
+                )
             yield event
     finally:
         close = getattr(stream, "close", None)
@@ -418,6 +538,7 @@ class GovernedBedrockAgentRuntime:
         self._definitions: "OrderedDict[Tuple[str, str], Tuple[HostedTool, ...]]" = OrderedDict()
         #: Set once custom orchestration was observed: the run is over.
         self._halted = False
+        self._halted_reason = _CUSTOM_ORCHESTRATION_OBSERVED
         meta.events.register_first(
             "before-parameter-build.bedrock-agent-runtime",
             self._refuse_direct_call,
@@ -488,6 +609,9 @@ class GovernedBedrockAgentRuntime:
             )
         _refuse_supervisor(agent.get("agentCollaboration"))
         _refuse_customer_lambdas(agent)
+        # The version that runs: the working draft for DRAFT, else the
+        # numbered version's own configuration.
+        _refuse_memory(agent)
 
         found: List[HostedTool] = []
         draft_version = version == _DRAFT
@@ -510,6 +634,7 @@ class GovernedBedrockAgentRuntime:
                 updated.append(("action group", group.get("updatedAt")))
             if not _enabled(group.get("actionGroupState")):
                 continue
+            _refuse_return_control(group)
             capability = _signature_capability(group.get("parentActionSignature"))
             if capability is not None:
                 found.append(capability)
@@ -605,23 +730,28 @@ class GovernedBedrockAgentRuntime:
 
     def _refuse_if_halted(self) -> None:
         if self._halted:
+            if self._halted_reason == _RETURN_CONTROL_UNSUPPORTED:
+                raise BedrockRequestRefused(
+                    _RETURN_CONTROL_UNSUPPORTED, "the agent returned control on this run; it was ended"
+                )
             raise BedrockRequestRefused(
                 _CUSTOM_ORCHESTRATION_OBSERVED, "custom orchestration was observed on this run; it was ended"
             )
 
-    def _watched(self, response: Any, agent_id: str, alias_id: str, versions: List[str]) -> Any:
+    def _watched(self, response: Any, where: str) -> Any:
         """``response`` with its ``completion`` stream watched for custom
-        orchestration. Seeing it halts this wrapper and ends the run. It
-        does not stop the Lambda, which runs in AWS."""
+        orchestration and for return of control. Seeing either halts this
+        wrapper and ends the run. It does not stop a Lambda, which runs in
+        AWS."""
         if not isinstance(response, Mapping) or "completion" not in response:
             return response
         loop = asyncio.get_running_loop()
-        where = f"agent={agent_id} alias={alias_id} version={','.join(versions)}"
 
-        def stop() -> None:
+        def stop(reason: str) -> None:
             self._halted = True
-            logger.warning("[%s] %s: the stream is no longer read and the run is ended", _CUSTOM_ORCHESTRATION_OBSERVED, where)
-            ending = self._handle.terminate(reason=f"{_CUSTOM_ORCHESTRATION_OBSERVED}: {where}")
+            self._halted_reason = reason
+            logger.warning("[%s] %s: the stream is no longer read and the run is ended", reason, where)
+            ending = self._handle.terminate(reason=f"{reason}: {where}")
             try:
                 asyncio.run_coroutine_threadsafe(ending, loop)
             except RuntimeError:  # the run's loop is closed: the run already ended
@@ -676,6 +806,14 @@ class GovernedBedrockAgentRuntime:
         adds the parent-run reference a collaborator's Lambda reads (see
         :mod:`watchlight_bedrock.collaborator`)."""
         self._refuse_if_halted()
+        if "memoryId" in kwargs:
+            # Refused whatever its value, before any read or call.
+            logger.warning("[DENY-MEMORY] invoke_agent with memoryId refused")
+            raise BedrockRequestRefused(
+                _MEMORY_UNSUPPORTED, "agent memory (memoryId) is not governed; the call is refused"
+            )
+        # Before any read or send.
+        _refuse_return_control_state(kwargs.get("sessionState"))
         kwargs = _snapshot(kwargs)
         state = self._session_state(kwargs.get("sessionState"), collaborator=collaborator)
         on_call = self._call_knowledge_bases(
@@ -687,12 +825,14 @@ class GovernedBedrockAgentRuntime:
         await self._gate(capabilities + on_call)
         # The trace is how custom orchestration is seen, so it is always on.
         response = await self._call("invoke_agent", {**kwargs, "sessionState": state, "enableTrace": True})
-        return self._watched(response, agent_id, alias_id, versions)
+        return self._watched(response, f"agent={agent_id} alias={alias_id} version={','.join(versions)}")
 
     async def invoke_inline_agent(self, **kwargs: Any) -> Any:
         """``InvokeInlineAgent``, made only after every hosted capability
         the request carries is allowed. Collaborators are refused."""
         self._refuse_if_halted()
+        # Before any read or send.
+        _refuse_return_control_state(kwargs.get("inlineSessionState"))
         kwargs = _snapshot(kwargs)
         if kwargs.get("collaborators") or kwargs.get("collaboratorConfigurations"):
             _refuse_supervisor("SUPERVISOR")
@@ -705,6 +845,8 @@ class GovernedBedrockAgentRuntime:
         for group in groups:
             if not isinstance(group, Mapping):
                 raise BedrockRequestRefused("malformed", "an action group must be a mapping")
+            # Every group in the request counts, whatever its state.
+            _refuse_return_control(group)
             capability = _signature_capability(group.get("parentActionGroupSignature"))
             if capability is not None:
                 capabilities.append(capability)
@@ -715,7 +857,8 @@ class GovernedBedrockAgentRuntime:
         else:
             state = self._session_state({}, collaborator=False)
         await self._gate(capabilities)
-        return await self._call("invoke_inline_agent", {**kwargs, "inlineSessionState": state})
+        response = await self._call("invoke_inline_agent", {**kwargs, "inlineSessionState": state})
+        return self._watched(response, "inline agent")
 
 
 def _service(client: Any) -> Optional[str]:

@@ -26,6 +26,7 @@ REVIEWED = [
     "watchlight-pydantic-ai",
     "watchlight-strands",
     "watchlight-msaf",
+    "watchlight-bedrock",
     "watchlight-langchain",
 ]
 

@@ -547,7 +547,7 @@ async def test_inline_capabilities_and_knowledge_bases_are_each_decided(governed
         governed,
         actionGroups=[
             {"actionGroupName": "ci", "parentActionGroupSignature": "AMAZON.CodeInterpreter"},
-            {"actionGroupName": "plain", "actionGroupExecutor": {"customControl": "RETURN_CONTROL"},
+            {"actionGroupName": "plain", "actionGroupExecutor": {"lambda": "arn:aws:lambda:us-east-1:111122223333:function:f"},
              "functionSchema": {"functions": [{"name": "f"}]}},
         ],
         knowledgeBases=[{"knowledgeBaseId": KB, "description": "docs"}],
