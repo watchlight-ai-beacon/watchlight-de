@@ -483,6 +483,22 @@ def test_malformed_times_and_durations_never_raise(otel):
     assert (log.trace_id, log.span_id) == (h_trace(_EXEC), h_root(_EXEC))
 
 
+def test_a_log_without_a_run_never_takes_the_application_span(otel):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    app = TracerProvider().get_tracer("customer-app")
+    exporter = _exporter(OtlpProfile.GOVERNANCE)
+    anomaly = _event("token.revoked_use_attempt", "l-noexec", 10,
+                     execution_id=None, payload={"severity": "high"})
+    with app.start_as_current_span("customer.request") as current:
+        assert exporter.export_events([anomaly]) == 1
+    own = current.get_span_context()
+    (log,) = [getattr(i, "log_record", i) for i in otel.logs.get_finished_logs()]
+    assert log.trace_id != own.trace_id
+    assert log.span_id != own.span_id
+    assert (log.trace_id, log.span_id) == (0, 0)
+
+
 def test_the_quarantine_log_carries_the_quarantine_span(otel):
     exporter = _exporter(OtlpProfile.GOVERNANCE)
     exporter.export_events([_event("execution_quarantined", "q-1", 10, payload={})])

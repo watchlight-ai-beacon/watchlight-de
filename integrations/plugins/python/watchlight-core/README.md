@@ -715,6 +715,8 @@ Plan, intent and quarantine carry only these attributes, plus the run attributes
 - **One record per tool call.** A plugin that publishes a tool call in two
   halves marks them with `metadata.phase`: the `started` half makes no span,
   and the `completed` half (or an event with no phase) is the call's one span.
+  `watchlight-langgraph` 0.5.x does not mark its halves yet, so each of its
+  tool calls shows as two spans and counts twice in `wl.tool.calls`.
 - **Sub-agents.** A sub-agent's run is its own trace. Its root and its
   `agent.started` link to the parent run's root span.
 - **No made-up root.** A run whose terminal event never arrives (a crash, a

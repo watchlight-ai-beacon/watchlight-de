@@ -1659,7 +1659,10 @@ class WatchlightOtlpExporter:
             return otel_trace.set_span_in_context(span, otel_context.Context())
         execution_id = _id_field(event, "execution_id")
         if execution_id is None:
-            return otel_context.Context()
+            # An empty Context is falsy, and LogRecord replaces a falsy
+            # context with the current one; the invalid span keeps it
+            # non-empty and carries no trace.
+            return otel_trace.set_span_in_context(otel_trace.INVALID_SPAN, otel_context.Context())
         trace_id, root_span_id = _ids(execution_id)
         root = otel_trace.NonRecordingSpan(
             otel_trace.SpanContext(
