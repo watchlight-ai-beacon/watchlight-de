@@ -29,6 +29,7 @@ This module exposes:
 
 import asyncio
 import contextvars
+import time
 import uuid
 import weakref
 from dataclasses import dataclass
@@ -65,6 +66,7 @@ from .kill_signal import (
 )
 from .log import get_logger
 from .otlp import (
+    WatchlightOtlpExporter,
     env_exporter_built as otlp_env_exporter_built,
     flush_at_run_close,
     plugin_has_exporter as plugin_has_otlp_exporter,
@@ -599,6 +601,10 @@ class BaseRunHandle:
         # via complete() / terminate(). The state is observable via
         # :attr:`state` for tests and dashboard surfaces.
         self._state: RunHandleState = RunHandleState.ACTIVE
+        # ``time.monotonic()`` when the run was entered (or its own
+        # ``execution_started`` first built), for the real ``duration_ms``
+        # of the run's terminal event. ``None`` until then.
+        self._run_started_monotonic: Optional[float] = None
         # Stored quarantine payload — populated on the ACTIVE →
         # QUARANTINED transition so the short-circuit path can raise
         # AgentQuarantinedError with the same context the server
@@ -1259,6 +1265,8 @@ class BaseRunHandle:
         if cached is not None:
             await self._publish_started(execution_id, cached, direct)
             return
+        if execution_id == self.execution_id:
+            self._mark_run_started()
 
         tenant_id = getattr(self._plugin, "tenant_id", None)
         timestamp = datetime.now(timezone.utc).isoformat().replace(
@@ -3267,6 +3275,19 @@ class BaseRunHandle:
         )[0]
         return f"{prefix}.{suffix}"
 
+    def _mark_run_started(self) -> None:
+        """Record when the run started, once."""
+        if getattr(self, "_run_started_monotonic", None) is None:
+            self._run_started_monotonic = time.monotonic()
+
+    def _run_duration_ms(self) -> int:
+        """Milliseconds since the run started, 0 when the start was never
+        recorded."""
+        started = getattr(self, "_run_started_monotonic", None)
+        if started is None:
+            return 0
+        return max(0, int((time.monotonic() - started) * 1000))
+
     def _build_execution_completed_event(
         self,
         outcome: str = "completed",
@@ -3298,7 +3319,7 @@ class BaseRunHandle:
                 "kind": "sdk_lifecycle_emit",
             },
             "payload": {
-                "duration_ms": 0,
+                "duration_ms": self._run_duration_ms(),
                 "actions_taken": actions_allowed + actions_denied,
                 "actions_denied": actions_denied,
                 "outcome": outcome,
@@ -3354,7 +3375,7 @@ class BaseRunHandle:
             # terminal lineage record on any failing/terminating run.
             "payload": {
                 "error": bounded_reason,
-                "duration_ms": 0,
+                "duration_ms": self._run_duration_ms(),
             },
         }
         if tenant_id is not None:
@@ -3365,14 +3386,27 @@ class BaseRunHandle:
             event["root_execution_id"] = self.root_execution_id
         return event
 
-    def _otlp_exporter(self) -> Any:
-        """The OTLP exporter for this run, resolved once (see
-        :func:`watchlight_core.otlp.run_exporter_for`). Never raises."""
-        exporter = getattr(self, "_otlp_exporter_cache", _OTLP_UNRESOLVED)
-        if exporter is _OTLP_UNRESOLVED:
-            exporter = run_exporter_for(self._plugin)
-            self._otlp_exporter_cache = exporter
+    def otlp_exporter(self) -> Optional[WatchlightOtlpExporter]:
+        """The OTLP exporter this run exports through, or ``None``.
+
+        Resolved once per run (see
+        :func:`watchlight_core.otlp.run_exporter_for`): the plugin's own
+        exporter, else the process's ``WL_OTLP_*`` exporter. A plugin's
+        callback handler passes it on so the handle and the handler share
+        one exporter and its ``event_id`` dedupe. The exporter may be
+        disabled (profile ``off``). Never raises."""
+        try:
+            exporter = getattr(self, "_otlp_exporter_cache", _OTLP_UNRESOLVED)
+            if exporter is _OTLP_UNRESOLVED:
+                exporter = run_exporter_for(self._plugin)
+                self._otlp_exporter_cache = exporter
+        except Exception:  # noqa: BLE001 — telemetry never raises into the run
+            return None
         return exporter
+
+    def _otlp_exporter(self) -> Optional[WatchlightOtlpExporter]:
+        """Internal alias of :meth:`otlp_exporter`."""
+        return self.otlp_exporter()
 
     async def _prepare_otlp_exporter(self) -> None:
         """Resolve the run's exporter when the run starts, before its
@@ -3715,7 +3749,7 @@ class BaseRunHandle:
                 ),
             },
             "payload": {
-                "duration_ms": 0,
+                "duration_ms": self._run_duration_ms(),
                 "actions_taken": self._plugin.last_actions_allowed,
                 "actions_denied": self._plugin.last_actions_denied,
                 "outcome": "quarantined",
@@ -4231,6 +4265,7 @@ class BaseRunHandle:
         # :meth:`mark_execution_started_emitted` on the child to
         # suppress the SDK's defensive mint.
         child._aentered = True
+        child._mark_run_started()
         child.child_label = response.child_label
         child.child_identity = response.child_identity
 
@@ -4262,6 +4297,9 @@ class BaseRunHandle:
         return child
 
     async def __aenter__(self) -> "BaseRunHandle":
+        # The run's duration (``duration_ms`` on its terminal event) counts
+        # from here.
+        self._mark_run_started()
         # The run's OTLP exporter is resolved now, off the event loop when
         # it has to be built, never on the first publish.
         await self._prepare_otlp_exporter()

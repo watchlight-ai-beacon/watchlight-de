@@ -682,17 +682,79 @@ Each profile includes everything in the one before it.
 | Profile | Exports |
 |---|---|
 | `off` | Nothing. |
-| `metrics` | Counters `wl.authz.requests` (from policy decisions, labelled with the decision), `wl.tool.calls`, `wl.lineage.events_published` (run lifecycle), `wl.plan.events` (labelled with `plan_kind`) and `wl.quarantine.events` (labelled with `trigger`), and the histogram `wl.tool.duration_ms`. Labels: `tenant_id`, `source`, `authority_class`. |
-| `standard` | Metrics, plus spans: `agent.started`, `agent.completed`, `agent.failed` for the run's lifecycle, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents, `policy.decision` for policy decisions, Allow and Deny, and `agent.quarantine` for a quarantined run. A plan and the run's intent are exported too (see below). Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them; join a run's spans on `wl.execution_id`. |
-| `governance` | Standard, plus a log record for each customer-visible anomaly at or above `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, such as the use of a revoked or expired token, a tenant mismatch, a goal drift or a quarantined run. |
+| `metrics` | Counters `wl.authz.requests` (governance decisions on tool and model calls, counted from each call's decision record (an unphased or `started` event), labelled with the decision), `wl.tool.calls` (labelled with the decision), `wl.lineage.events_published` (run lifecycle), `wl.plan.events` (labelled with `plan_kind`) and `wl.quarantine.events` (labelled with `trigger`), and the histogram `wl.tool.duration_ms`. Labels: `tenant_id`, `source`, `authority_class`. See [Metrics](#metrics). |
+| `standard` | Metrics, plus spans: `agent.completed` or `agent.failed` as the run's root span and `agent.started` under it, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents, `policy.decision` for policy decisions, Allow and Deny (`wl.policy.action`, `wl.policy.resource`, `wl.policy.decision`; never the reason), and `agent.quarantine` for a quarantined run. An `agent.failed` span carries `wl.error.code` (the error type) and the fixed status description `execution_failed`, never the error text. A plan and the run's intent are exported too (see below). Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them. A run's spans form one trace (see [Trace shape](#trace-shape)). |
+| `governance` | Standard, plus a log record for each customer-visible anomaly at or above `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, such as the use of a revoked or expired token, a tenant mismatch, a goal drift or a quarantined run. A log's body is its event type (never a description), and its severity is one of `debug`, `info`, `low`, `warn`, `warning`, `high`, `error`, `critical` or `fatal`; any other value becomes the kind's default. |
 
-Plan, intent and quarantine carry only these attributes, plus the run attributes every span carries (`wl.execution_id`, `wl.parent_execution_id`, `wl.agent_id`, `wl.session_id`, `wl.tenant_id`, `wl.source`, `wl.authority_class`, where the event has them). `wl.goal_id` is exported only when it looks like an identifier (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters):
+Plan, intent, quarantine and anomaly logs carry only these attributes, plus the run attributes every span carries (`wl.execution_id`, `wl.parent_execution_id`, `wl.agent_id`, `wl.session_id`, `wl.tenant_id`, `wl.source`, `wl.authority_class`, where the event has them). `wl.goal_id` is exported only when it looks like an identifier (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters):
 
 | Event | Signal | Attributes | Profile |
 |---|---|---|---|
-| `plan_observed` (exported when it reaches the exporter: through the run handle, or through a plugin's handler or emitter that was passed `otlp_exporter=`) | Span event `wl.plan` on the current span; with no open span, a short `plan.observed` span | `wl.plan.kind` (`upfront`, `incremental`, `inferred`, else `unknown`), `wl.plan.tool_count` (the plan's true count), `wl.plan.tools` (at most 32 valid names, each at most 64 characters, duplicates removed), `wl.plan.tools_truncated` | `standard` and up |
+| `plan_observed` (exported when it reaches the exporter: through the run handle, or through a plugin's handler or emitter that was passed `otlp_exporter=`) | A zero-length `plan.observed` span under the run's root | `wl.plan.kind` (`upfront`, `incremental`, `inferred`, else `unknown`), `wl.plan.tool_count` (the plan's true count), `wl.plan.tools` (at most 32 valid names, each at most 64 characters, duplicates removed), `wl.plan.tools_truncated` | `standard` and up |
 | Intent on `execution_started` | Attributes on the `agent.started` span | `wl.intent.category` (a built-in category, `custom` for a custom one, else `unknown`), `wl.intent.provenance` (`declared`, `plugin_derived`, `proxy_inferred`, `absent`, else `unknown`), `wl.goal_id` | `standard` and up |
 | `execution_quarantined` | Span `agent.quarantine` with status ERROR, and a log under `governance` (body `execution_quarantined`, severity `high`, subject to the floor) | `wl.quarantine.trigger` (`anomaly_model` when a model flagged the run, else `policy`), `wl.quarantine.severity` (`high`); the log also carries the fixed `wl.anomaly.kind` (`execution_quarantined`) and `wl.anomaly.severity` (`high`) | span `standard` and up, log `governance` |
+| A customer-visible anomaly (such as `token.revoked_use_attempt`, `token.expired_use_attempt`, `token.tenant_mismatch`, `token.cross_tenant_session`, `token.geo_shift`) | A log under `governance` (body: the event type; severity: a known level, else the kind's default; subject to the floor) | `wl.anomaly.kind`, `wl.anomaly.severity`, and each only when well-formed: `wl.anomaly.credential_id` (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters), `wl.anomaly.credential_kind` (`plugin` or `service`), `wl.anomaly.asn` and `wl.anomaly.prior_asn` (an integer from 0 to 4294967295), `wl.anomaly.failure_count` (an integer of 0 or more). A value that fails its check is dropped. Never the client IP, the user agent, the ASN's organisation or a description | `governance` |
+
+### Trace shape
+
+- **One trace per run.** The trace id and the root span id are derived from the
+  run's `execution_id` (a SHA-256 hash), and every other span id from its
+  event's `event_id`. Any process, any batch and any export order gives the
+  same ids, so spans exported by two processes join one trace, and
+  `WL_OTLP_SAMPLE_RATE` keeps or drops a whole run.
+- **The root spans the run.** The run's terminal event is its root span:
+  `agent.completed` or `agent.failed`. It ends at the event's time and starts
+  the run's `duration_ms` before it (at most 7 days).
+- **Everything else is under the root.** `agent.started` (with the intent
+  attributes), `tool.<action>`, `api.request`, `agent.spawn`, `plan.observed`,
+  `policy.decision` and `agent.quarantine` are children of the root. Each ends
+  at its event's time. A tool or model span starts the event's
+  `payload.duration_ms` before that when the plugin sets it; the others have no
+  length. `watchlight-langchain` records its tool and model calls before they
+  run, with no duration, so its tool and model spans are under the root but
+  have no length for now.
+- **One record per tool call.** A plugin that publishes a tool call in two
+  halves marks them with `metadata.phase`: the `started` half makes no span,
+  and the `completed` half (or an event with no phase) is the call's one span.
+  `watchlight-langgraph` 0.5.x does not mark its halves yet, so each of its
+  tool calls shows as two spans and counts twice in `wl.tool.calls`.
+- **Sub-agents.** A sub-agent's run is its own trace. Its root and its
+  `agent.started` link to the parent run's root span.
+- **No made-up root.** A run whose terminal event never arrives (a crash, a
+  kill, a lost event) has no root span; its spans still share the trace id,
+  and your trace viewer shows the root as missing. A second terminal event of
+  a run is a zero-length child with its own name. Each exporter remembers the
+  last 4,096 runs whose root it exported; past that, a run can get a second
+  root.
+- **Never inside your spans.** No exported span is ever the current span, and
+  none is parented to a span your process has open or adds events to it.
+- **Logs.** A quarantine log carries the trace id and span id of its
+  `agent.quarantine` span, and an anomaly log those of its run's root.
+
+### Metrics
+
+- `wl.authz.requests`: governance decisions on tool and model calls,
+  counted from each call's decision record (an unphased or `started`
+  event). That is a tool call's `payload.decision` or a model call's
+  `metadata.decision`, when it is `Allow` or `Deny`. A `completed` record is
+  not counted. A `policy_decision_made` event is a `policy.decision` span,
+  not a count. Runs of `watchlight-langchain`, `watchlight-langgraph` 0.6.0
+  and later, `watchlight-strands`, `watchlight-claude-agent`,
+  `watchlight-pydantic-ai`, `watchlight-deepagents` and `watchlight-bedrock`
+  feed it.
+- Known limitation: `watchlight-adk` and `watchlight-msaf`, up to their
+  current versions, mark their only tool record `completed`, so their tool
+  decisions (including ADK's hosted-tool and provider-API refusals) are not
+  counted in `wl.authz.requests` until their next patch releases. Those
+  calls still appear in `wl.tool.calls` and `wl.tool.duration_ms`, and their
+  spans carry `wl.tool.decision`.
+- `wl.tool.calls` counts each tool call once (its `started` half is not
+  counted), and `wl.tool.duration_ms` records the call's duration when the
+  plugin sets one.
+- The `decision` label is `Allow`, `Deny` or `none`; any other value is
+  `none`, and a call with no decision is `none`.
+- `wl.authz.duration_ms` is registered but never recorded: no event carries
+  the decision's latency.
 
 ### What is never exported
 
@@ -705,6 +767,8 @@ it. These never leave the process by OTLP:
   an outcome and free-form logs;
 - a quarantine's reason, policy, anomaly score, threshold and contributing
   features;
+- a failed run's error text and a policy decision's reason;
+- an anomaly's client IP, user agent, ASN organisation and description;
 - drift and baseline statistics, and the numeric blast-radius score (only its
   `authority_class` label is exported);
 - policy internals: the policies evaluated or matched, the determining policy
@@ -754,7 +818,9 @@ plugin.otlp_exporter = exporter  # or the plugin's otlp_exporter= argument
 ```
 
 A plugin that takes `otlp_exporter=` hands it to core. With no exporter on the
-plugin, core uses `WatchlightOtlpExporter.from_env()`. One exporter remembers
+plugin, core uses `WatchlightOtlpExporter.from_env()`. A run handle's
+`otlp_exporter()` returns the exporter the run uses (or `None`) and never
+raises, so a plugin's callback handler can share it. One exporter remembers
 the `event_id` of the last 4,096 events it exported, so an event that reaches
 it by two paths (the plugin's and the run handle's) is exported once.
 

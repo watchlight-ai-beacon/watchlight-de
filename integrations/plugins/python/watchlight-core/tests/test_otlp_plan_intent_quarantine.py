@@ -137,7 +137,8 @@ def _keys(attributes: Any) -> Set[str]:
 def test_every_signal_exports_exactly_its_allow_list(in_memory_otel):
     exporter = _exporter(OtlpProfile.GOVERNANCE)
     exporter.export_events([_started(), _plan(["search", "fetch"]), _quarantine()])
-    # A plan seen inside a recording span becomes a span event.
+    # A plan seen while another span is current is still its own span: it
+    # never becomes an event on the current span.
     with exporter._tracer.start_as_current_span("outer"):
         exporter.export_events([_plan(["search"], kind="incremental", event_id="evt_piq_plan2")])
 
@@ -153,9 +154,11 @@ def test_every_signal_exports_exactly_its_allow_list(in_memory_otel):
         "wl.plan.tools",
         "wl.plan.tools_truncated",
     }
-    assert _keys(spans["plan.observed"].attributes) == plan_keys
-    (plan_event,) = [e for e in spans["outer"].events if e.name == "wl.plan"]
-    assert _keys(plan_event.attributes) == plan_keys
+    plans = [s for s in in_memory_otel.spans.get_finished_spans() if s.name == "plan.observed"]
+    assert len(plans) == 2
+    for plan_span in plans:
+        assert _keys(plan_span.attributes) == plan_keys
+    assert spans["outer"].events == ()
     quarantine_keys = _COMMON | {"wl.quarantine.trigger", "wl.quarantine.severity"}
     assert _keys(spans["agent.quarantine"].attributes) == quarantine_keys
 
@@ -271,7 +274,10 @@ def test_standard_profile_exports_spans_but_no_quarantine_log(in_memory_otel):
     spans = _spans(in_memory_otel)
     assert {"agent.started", "plan.observed", "agent.quarantine", "outer"} <= set(spans)
     assert "wl.intent.category" in spans["agent.started"].attributes
-    assert [e.name for e in spans["outer"].events] == ["wl.plan"]
+    # The plan is a span of its own, never an event on the current span.
+    assert spans["outer"].events == ()
+    plans = [s for s in in_memory_otel.spans.get_finished_spans() if s.name == "plan.observed"]
+    assert len(plans) == 2
     assert _logs(in_memory_otel) == []
     assert "wl.quarantine.events" in _metric_points(in_memory_otel)
 
@@ -368,3 +374,83 @@ async def test_the_helper_exports_a_plan_only_when_accepted(in_memory_otel):
     assert in_memory_otel.spans.get_finished_spans() == ()
     await publish_and_export(_Backend(True), None, [_plan(["search"])], exporter)
     assert set(_spans(in_memory_otel)) == {"plan.observed"}
+
+
+# ─── 6. Anomaly logs: only well-formed identifiers ───────────────────
+
+_ANOMALY_KINDS = [
+    "token.revoked_use_attempt",
+    "token.expired_use_attempt",
+    "token.tenant_mismatch",
+    "token.cross_tenant_session",
+    "token.geo_shift",
+]
+_ANOMALY_IDS = {
+    "wl.anomaly.credential_id",
+    "wl.anomaly.credential_kind",
+    "wl.anomaly.asn",
+    "wl.anomaly.prior_asn",
+    "wl.anomaly.failure_count",
+}
+
+
+def _record_text(record: Any) -> str:
+    to_json = getattr(record, "to_json", None)
+    parts = [str(record.body), repr(dict(record.attributes or {})), str(record.severity_text)]
+    if callable(to_json):
+        parts.append(to_json())
+    return "\n".join(parts)
+
+
+@pytest.mark.parametrize("kind", _ANOMALY_KINDS)
+def test_anomaly_log_exports_exactly_its_allow_list(in_memory_otel, kind):
+    exporter = _exporter(OtlpProfile.GOVERNANCE, floor="info")
+    well_formed = _envelope(
+        kind,
+        f"evt_anom_ok_{kind}",
+        {
+            "client_ip": "203.0.113.7",
+            "user_agent": _CANARY,
+            "credential_id": "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f",
+            "credential_kind": "plugin",
+            "asn": 64500,
+            "prior_asn": 64501,
+            "failure_count": 3,
+            "asn_organization": _CANARY,
+            "description": _CANARY,
+            "zz_unknown_key": _CANARY,
+        },
+    )
+    malformed = [
+        _envelope(kind, f"evt_anom_bad_{kind}_{i}", payload)
+        for i, payload in enumerate(
+            [
+                {"client_ip": "203.0.113.8", "credential_id": "a b", "credential_kind": "root",
+                 "asn": "AS64500", "prior_asn": -1, "failure_count": "3"},
+                {"credential_id": "x" * 129, "credential_kind": "Plugin",
+                 "asn": 2**32, "prior_asn": True, "failure_count": -1},
+            ]
+        )
+    ]
+    exporter.export_events([well_formed] + malformed)  # never raises
+
+    records = _logs(in_memory_otel)
+    assert len(records) == 3
+    ok, *bad = records
+    # (1) A well-formed payload: exactly the allow-list.
+    assert _keys(ok.attributes) == _COMMON | {"wl.anomaly.kind", "wl.anomaly.severity"} | _ANOMALY_IDS
+    assert str(ok.body) == kind
+    assert ok.attributes["wl.anomaly.credential_kind"] == "plugin"
+    assert ok.attributes["wl.anomaly.asn"] == "64500"
+    assert ok.attributes["wl.anomaly.prior_asn"] == "64501"
+    assert ok.attributes["wl.anomaly.failure_count"] == "3"
+    # (2) A malformed payload: those keys are dropped.
+    for record in bad:
+        assert str(record.body) == kind
+        assert _keys(record.attributes) == _COMMON | {"wl.anomaly.kind", "wl.anomaly.severity"}
+    # (3) The client IP never, and no canary anywhere.
+    for record in records:
+        assert "wl.anomaly.client_ip" not in _keys(record.attributes)
+        text = _record_text(record)
+        assert "203.0.113" not in text
+        assert _CANARY not in text

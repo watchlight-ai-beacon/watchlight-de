@@ -37,19 +37,68 @@ Four presets, monotonic inclusion: each is a strict superset of the prior.
 The full partitioning table lives in the Watchlight documentation. Summary:
 
 **Exported** (per profile):
-- ``ExecutionStarted/Completed/Failed`` → root spans (STANDARD+)
+- ``ExecutionCompleted/Failed`` → the run's root span, ``agent.completed``
+  or ``agent.failed``, spanning the run's ``duration_ms`` (STANDARD+)
+- ``ExecutionStarted`` → ``agent.started``, a zero-length child of the
+  root (STANDARD+)
 - ``ToolCallObserved`` → child spans WITHOUT tool arguments (STANDARD+)
 - ``ApiRequestObserved`` → child spans with model identity, NO prompts (STANDARD+)
-- ``PolicyDecisionMade`` → span events on the parent span (STANDARD+)
+- ``PolicyDecisionMade`` → a zero-length ``policy.decision`` child span (STANDARD+)
 - Intent on ``ExecutionStarted`` → ``wl.intent.category`` (built-in or
   ``custom``), ``wl.intent.provenance`` and ``wl.goal_id`` (STANDARD+)
-- ``PlanObserved`` → a ``wl.plan`` span event with the plan kind, the tool
-  count and at most 32 tool names (STANDARD+)
+- ``PlanObserved`` → a zero-length ``plan.observed`` child span with the
+  plan kind, the tool count and at most 32 tool names (STANDARD+)
 - ``ExecutionQuarantined`` → an ``agent.quarantine`` span (STANDARD+) and a
   log (GOVERNANCE), with the trigger and severity only
-- Customer-visible anomalies (revoked/expired/tenant-mismatch/cross-tenant) → OTel logs (GOVERNANCE)
-- Counters: authz requests, tool calls, lineage emissions — labeled by tenant + authority class (METRICS+)
-- Histograms: authz duration, tool duration (METRICS+)
+- Customer-visible anomalies (revoked/expired/tenant-mismatch/cross-tenant) → OTel logs (GOVERNANCE).
+  A log's body is its event type, and its severity one of the known levels
+  (any other value becomes the kind's default); a ``description`` is never
+  exported. It carries ``wl.anomaly.credential_id``,
+  ``wl.anomaly.credential_kind``, ``wl.anomaly.asn``,
+  ``wl.anomaly.prior_asn`` and ``wl.anomaly.failure_count``, each only
+  when well-formed; never the client IP, the user agent or the ASN's
+  organisation.
+- Counters: governance decisions on tool and model calls, tool calls,
+  lineage emissions — labeled by tenant + authority class (METRICS+)
+- Histograms: tool duration (METRICS+). ``wl.authz.duration_ms`` is
+  registered but never recorded: no event carries the decision's latency.
+
+# Trace shape
+
+- **One trace per run.** The trace id and the root span id are derived
+  from the event's own ``execution_id`` by SHA-256 (domain-separated), and
+  every other span id from its ``event_id`` (:func:`_ids`). No per-run
+  state: any process, batch or export order gives the same ids, and
+  ``TraceIdRatioBased`` samples a whole run alike.
+- **The terminal event is the root.** It ends at the event's
+  ``timestamp`` and starts ``payload.duration_ms`` before it (clamped to
+  7 days). Each exporter allows one root per run (a bounded LRU of
+  :attr:`WatchlightOtlpExporter.ROOT_CAPACITY` runs); a later terminal
+  event is a zero-length child. A run with no terminal event has no root:
+  one is never made up.
+- **Children.** Every other span is a child of the run's derived root,
+  ending at its event's ``timestamp``. Tool and API spans start
+  ``payload.duration_ms`` before that when it is an int of 0 or more;
+  the rest are zero-length. A malformed timestamp gives a zero-length span
+  at export time. A ``tool_call_observed`` whose ``metadata.phase`` is
+  ``started`` makes no span (the call's ``completed`` half does).
+  watchlight-langchain records its tool and model calls before they run,
+  with no duration, so its spans are parented but zero-length for now.
+- **Sub-agents.** A sub-agent's run is its own trace; its root and its
+  ``agent.started`` link to the parent run's root (from the envelope
+  ``parent_execution_id``).
+- **Never the current span.** Every span is started with an explicit
+  context and ended at once, so none becomes current, none is parented to
+  a span the process has open (the customer's own), and none adds events
+  to one. Logs carry the trace id and span id of their span or run root.
+- **Decision label.** ``decision`` is ``Allow``, ``Deny`` or ``none``.
+  ``wl.authz.requests``: governance decisions on tool and model calls,
+  counted from each call's decision record (an unphased or ``started``
+  event): tool (``payload.decision``) and model (``metadata.decision``).
+  A ``completed`` record is not counted, and ``policy_decision_made`` is
+  not counted.
+- **Failures.** An ``agent.failed`` span's status description is the fixed
+  text ``execution_failed``; ``wl.error.code`` carries the error type.
 
 **Never exported** (stays in Watchlight lineage):
 - Raw ``ExecutionEvent`` stream with all metadata
@@ -57,6 +106,8 @@ The full partitioning table lives in the Watchlight documentation. Summary:
 - An intent's objective, a custom intent category's name, a plan's
   rationale, and a quarantine's reason, policy, score, threshold and
   contributing features
+- A failed run's error text (``payload.error``) and a policy decision's
+  reason
 - Goal-baseline statistics, drift scores
 - ABR raw numeric score (operator-private; only ``authority_class`` label exports)
 - Failed-auth + kind-mismatch anomalies (security-internal)
@@ -88,6 +139,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import hashlib
 import os
 import re
 import threading
@@ -95,7 +147,8 @@ import time
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import _wire
 from .declare_intent import INTENT_CATEGORIES
@@ -487,6 +540,54 @@ _SEVERITY_ORDER: Dict[str, int] = {
 }
 
 
+#: A credential id the exporter accepts.
+_CREDENTIAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+#: The credential kinds (the server's ``CredentialKind`` wire values).
+_CREDENTIAL_KINDS = frozenset({"plugin", "service"})
+_ASN_MAX = 4_294_967_295
+
+
+def _plain_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _anomaly_identifier_attrs(payload: Dict[str, Any]) -> Dict[str, str]:
+    """The identifiers an anomaly log exports, each only when well-formed:
+    ``credential_id`` (an identifier of at most 128 characters),
+    ``credential_kind`` (a known kind), ``asn`` and ``prior_asn`` (an int
+    in 0..4294967295) and ``failure_count`` (an int of 0 or more). A value
+    that fails its check is dropped, never cut or replaced. The client IP,
+    the user agent, the ASN's organisation, the description and any other
+    key are never exported."""
+    attrs: Dict[str, str] = {}
+    credential_id = payload.get("credential_id")
+    if isinstance(credential_id, str) and _CREDENTIAL_ID_RE.match(credential_id):
+        attrs["wl.anomaly.credential_id"] = credential_id
+    credential_kind = payload.get("credential_kind")
+    if isinstance(credential_kind, str) and credential_kind in _CREDENTIAL_KINDS:
+        attrs["wl.anomaly.credential_kind"] = credential_kind
+    for key in ("asn", "prior_asn"):
+        asn = _plain_int(payload.get(key))
+        if asn is not None and 0 <= asn <= _ASN_MAX:
+            attrs[f"wl.anomaly.{key}"] = str(asn)
+    failure_count = _plain_int(payload.get("failure_count"))
+    if failure_count is not None and failure_count >= 0:
+        attrs["wl.anomaly.failure_count"] = str(failure_count)
+    return attrs
+
+
+def _known_severity(value: Any) -> Optional[str]:
+    """``value`` as one of the known levels (the keys of
+    :data:`_SEVERITY_ORDER`, any case), else None."""
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded in _SEVERITY_ORDER:
+            return folded
+    return None
+
+
 def _anomaly_passes_floor(anomaly_severity: str, floor: str) -> bool:
     """True iff the anomaly's severity is at or above the
     configured floor for the GOVERNANCE profile."""
@@ -503,11 +604,13 @@ def _event_otel_kind(event: Dict[str, Any]) -> str:
     kind it produces.
 
     Returns one of:
-      * ``"span_root"``     — execution_started / completed / failed
+      * ``"span_root"``     — execution_started / completed / failed (the
+                              run's lifecycle: the root span and
+                              ``agent.started`` under it)
       * ``"span_child"``    — tool_call_observed, api_request_observed,
                               and the sub-agent spawn event
-      * ``"span_event"``    — policy_decision_made (attaches to parent)
-      * ``"plan"``          — plan_observed (a ``wl.plan`` span event)
+      * ``"span_event"``    — policy_decision_made (a ``policy.decision`` span)
+      * ``"plan"``          — plan_observed (a ``plan.observed`` span)
       * ``"span_and_log"``  — execution_quarantined (a span, plus a log
                               under GOVERNANCE)
       * ``"log"``           — anomaly events (severity-gated)
@@ -547,6 +650,9 @@ _GOAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _PLAN_KINDS = frozenset(k.value for k in PlanKind)
 _INTENT_PROVENANCES = frozenset(p.value for p in IntentProvenance)
 _BUILTIN_INTENT_CATEGORIES = frozenset(INTENT_CATEGORIES)
+
+#: The fixed status description of an ``agent.failed`` span.
+_FAILED_STATUS_DESCRIPTION = "execution_failed"
 
 #: Severity of the quarantine log, and its fixed body.
 _QUARANTINE_SEVERITY = "high"
@@ -639,6 +745,156 @@ def _quarantine_attrs(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# ─── Trace shape: derived ids, times, labels ───────────────────────────
+#
+# Every id is derived from the event, so any process, any batch and any
+# export order computes the same trace for a run, with no per-run state.
+
+_TRACE_ID_DOMAIN = b"wl-otlp-trace-v1\x00"
+_ROOT_SPAN_ID_DOMAIN = b"wl-otlp-root-v1\x00"
+_SPAN_ID_DOMAIN = b"wl-otlp-span-v1\x00"
+
+#: A span's duration is clamped to this many milliseconds (7 days).
+MAX_SPAN_DURATION_MS: int = 7 * 24 * 60 * 60 * 1000
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _derived_id(domain: bytes, value: str, nbytes: int) -> int:
+    """The first ``nbytes`` of ``sha256(domain + value)`` as an integer;
+    1 when that is zero (zero is the invalid id in OpenTelemetry)."""
+    digest = hashlib.sha256(domain + value.encode("utf-8", "surrogatepass")).digest()
+    return int.from_bytes(digest[:nbytes], "big") or 1
+
+
+def _ids(execution_id: str) -> Tuple[int, int]:
+    """The trace id and the root span id of the run ``execution_id``."""
+    return (
+        _derived_id(_TRACE_ID_DOMAIN, execution_id, 16),
+        _derived_id(_ROOT_SPAN_ID_DOMAIN, execution_id, 8),
+    )
+
+
+def _span_id_for(event_id: str) -> int:
+    """The span id of the span built from the event ``event_id``."""
+    return _derived_id(_SPAN_ID_DOMAIN, event_id, 8)
+
+
+def _id_field(event: Dict[str, Any], key: str) -> Optional[str]:
+    value = event.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _timestamp_ns(value: Any) -> Optional[int]:
+    """The envelope ``timestamp`` in nanoseconds since the epoch, or None
+    when it is missing or malformed. A time with no offset is UTC."""
+    try:
+        if isinstance(value, datetime):
+            moment = value
+        elif isinstance(value, str) and value.strip():
+            moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        else:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        delta = moment - _EPOCH
+    except (ValueError, TypeError, OverflowError):
+        return None
+    ns = (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    return ns if ns > 0 else None
+
+
+def _duration_ms(value: Any) -> Optional[int]:
+    """``value`` when it is an int of 0 or more (not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _span_times(event: Dict[str, Any], duration_ms: Optional[int]) -> Tuple[int, int]:
+    """The (start, end) of a span, in nanoseconds. The end is the event's
+    ``timestamp``; the start is ``duration_ms`` (clamped to
+    :data:`MAX_SPAN_DURATION_MS`) before it, or the end itself without a
+    duration. A malformed timestamp gives a zero-length span at the time
+    of export: timing never comes from the order of export."""
+    end = _timestamp_ns(event.get("timestamp"))
+    if end is None:
+        now = time.time_ns()
+        return now, now
+    if not duration_ms:
+        return end, end
+    length = min(duration_ms, MAX_SPAN_DURATION_MS) * 1_000_000
+    return max(0, end - length), end
+
+
+#: The values the ``decision`` metric label takes.
+_DECISION_LABELS = ("Allow", "Deny")
+
+
+def _decision_label(value: Any) -> str:
+    """``Allow``, ``Deny`` or ``none``: the label's closed set."""
+    if isinstance(value, enum.Enum):
+        value = value.value
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded == "allow":
+            return "Allow"
+        if folded == "deny":
+            return "Deny"
+    return "none"
+
+
+def _phase(event: Dict[str, Any]) -> Optional[str]:
+    """``metadata.phase``, read as a classifier only (never exported)."""
+    metadata = event.get("metadata")
+    if isinstance(metadata, dict):
+        phase = metadata.get("phase")
+        if isinstance(phase, str):
+            return phase
+    return None
+
+
+def _make_id_generator() -> Any:
+    """An OpenTelemetry id generator that returns the ids the exporter
+    derived for the span being started, and random ids otherwise.
+
+    The exporter sets the pending ids on its own thread right before the
+    synchronous ``start_span`` call and clears them in a ``finally``."""
+    from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+
+    class _WlIdGenerator(RandomIdGenerator):
+        def __init__(self) -> None:
+            self._pending = threading.local()
+
+        def set_pending(self, trace_id: Optional[int], span_id: Optional[int]) -> None:
+            self._pending.trace_id = trace_id
+            self._pending.span_id = span_id
+
+        def clear_pending(self) -> None:
+            self._pending.trace_id = None
+            self._pending.span_id = None
+
+        def pending(self) -> Tuple[Optional[int], Optional[int]]:
+            return (
+                getattr(self._pending, "trace_id", None),
+                getattr(self._pending, "span_id", None),
+            )
+
+        def generate_trace_id(self) -> int:
+            trace_id = getattr(self._pending, "trace_id", None)
+            return trace_id if trace_id else super().generate_trace_id()
+
+        def generate_span_id(self) -> int:
+            span_id = getattr(self._pending, "span_id", None)
+            return span_id if span_id else super().generate_span_id()
+
+        def is_trace_id_random(self) -> bool:
+            # A derived trace id is a hash, not a random id.
+            return not getattr(self._pending, "trace_id", None)
+
+    return _WlIdGenerator()
+
+
 # ─── Exporter ──────────────────────────────────────────────────────────
 
 
@@ -678,6 +934,11 @@ class WatchlightOtlpExporter:
     #: How many recent ``event_id`` values each exporter remembers.
     DEDUPE_CAPACITY: int = 4096
 
+    #: How many recent runs each exporter remembers having emitted a root
+    #: span for. A terminal event of a run still remembered becomes a
+    #: zero-length child; past this bound a second root can appear.
+    ROOT_CAPACITY: int = 4096
+
     _from_env_lock = threading.Lock()
     _from_env_instance: Optional["WatchlightOtlpExporter"] = None
 
@@ -693,6 +954,10 @@ class WatchlightOtlpExporter:
         self._histograms: Dict[str, Any] = {}
         self._seen: "OrderedDict[str, None]" = OrderedDict()
         self._seen_lock = threading.Lock()
+        # Runs whose root span this exporter emitted (bounded LRU).
+        self._roots: "OrderedDict[str, None]" = OrderedDict()
+        self._roots_lock = threading.Lock()
+        self._id_generator: Any = None
         # Flush state: one flush in flight at most, and a cool-down after
         # one that failed or ran past its bound.
         self._flush_lock = threading.Lock()
@@ -757,10 +1022,11 @@ class WatchlightOtlpExporter:
 
     def _reset_flush_state_after_fork(self) -> None:
         """In a forked child, the parent's flush thread does not exist:
-        clear the in-flight flag and the cool-down, with a fresh lock (the
+        clear the in-flight flag and the cool-down, with fresh locks (the
         parent's may have been held when it forked)."""
         self._flush_lock = threading.Lock()
         self._seen_lock = threading.Lock()
+        self._roots_lock = threading.Lock()
         self._flush_inflight = False
         self._flush_retry_at = 0.0
         self._flush_backoff_s = 0.0
@@ -803,7 +1069,10 @@ class WatchlightOtlpExporter:
         # ── Spans ──
         if self._config.profile.includes_spans():
             sampler = TraceIdRatioBased(self._config.sample_rate)
-            tracer_provider = TracerProvider(resource=resource, sampler=sampler)
+            self._id_generator = _make_id_generator()
+            tracer_provider = TracerProvider(
+                resource=resource, sampler=sampler, id_generator=self._id_generator
+            )
             span_exporter = OTLPSpanExporter(
                 endpoint=_signal_endpoint(endpoint, "traces"),
                 timeout=self._export_timeout_s(),
@@ -867,7 +1136,10 @@ class WatchlightOtlpExporter:
             return
         self._counters["authz_requests"] = self._meter.create_counter(
             name="wl.authz.requests",
-            description="Authorization requests handled by Watchlight",
+            description=(
+                "Governance decisions on tool and model calls, counted from each "
+                "call's decision record (an unphased or `started` event)."
+            ),
             unit="1",
         )
         self._counters["tool_calls"] = self._meter.create_counter(
@@ -890,6 +1162,9 @@ class WatchlightOtlpExporter:
             description="Plans observed, by plan kind",
             unit="1",
         )
+        # Registered but never recorded: no event carries the decision's
+        # latency (``evaluation_ms`` is never exported), and a value is
+        # never made up.
         self._histograms["authz_duration_ms"] = self._meter.create_histogram(
             name="wl.authz.duration_ms",
             description="Authorization decision latency",
@@ -1118,44 +1393,189 @@ class WatchlightOtlpExporter:
         return emitted or recorded
 
     # ── Span emission ──
+    #
+    # Each span is started with ``start_span`` and an explicit context and
+    # ended at once with an explicit end time. None ever becomes the
+    # current span, and none is parented to a span the process has open
+    # (the customer's own, say): a run's root has an empty context, and
+    # every other span's parent is the run's derived root.
+
+    def _claim_root(self, execution_id: str) -> bool:
+        """True when this is the first root span for ``execution_id`` (of
+        the last :data:`ROOT_CAPACITY` runs), recording it."""
+        with self._roots_lock:
+            if execution_id in self._roots:
+                self._roots.move_to_end(execution_id)
+                return False
+            self._roots[execution_id] = None
+            while len(self._roots) > self.ROOT_CAPACITY:
+                self._roots.popitem(last=False)
+        return True
+
+    def _release_root(self, execution_id: str) -> None:
+        with self._roots_lock:
+            self._roots.pop(execution_id, None)
+
+    @staticmethod
+    def _parent_links(event: Dict[str, Any]) -> List[Any]:
+        """A link to the parent run's root span, from the envelope
+        ``parent_execution_id``. Links carry no attributes."""
+        parent = _id_field(event, "parent_execution_id")
+        if parent is None or parent == _id_field(event, "execution_id"):
+            return []
+        from opentelemetry.trace import Link, SpanContext, TraceFlags
+
+        trace_id, root_span_id = _ids(parent)
+        return [
+            Link(
+                SpanContext(
+                    trace_id,
+                    root_span_id,
+                    is_remote=True,
+                    trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                )
+            )
+        ]
+
+    def _emit_span(
+        self,
+        name: str,
+        event: Dict[str, Any],
+        attrs: Dict[str, Any],
+        *,
+        root: bool,
+        duration_ms: Optional[int] = None,
+        links: Sequence[Any] = (),
+        status: Any = None,
+    ) -> Any:
+        """Start and end one span for ``event``; returns the span.
+
+        ``root``: the run's root span, with the trace id and span id
+        derived from the event's ``execution_id``. Otherwise a child of
+        that root, with its span id derived from the event's ``event_id``.
+        An event with no ``execution_id`` gets a root span with random ids.
+        """
+        from opentelemetry import context as otel_context
+        from opentelemetry import trace as otel_trace
+
+        execution_id = _id_field(event, "execution_id")
+        event_id = _id_field(event, "event_id")
+        start_ns, end_ns = _span_times(event, duration_ms)
+        pending_trace: Optional[int] = None
+        pending_span: Optional[int] = None
+        context = otel_context.Context()  # empty: never the current span
+        if execution_id is None:
+            pending_span = _span_id_for(event_id) if event_id else None
+        elif root:
+            pending_trace, pending_span = _ids(execution_id)
+        else:
+            trace_id, root_span_id = _ids(execution_id)
+            parent = otel_trace.NonRecordingSpan(
+                otel_trace.SpanContext(
+                    trace_id,
+                    root_span_id,
+                    is_remote=True,
+                    trace_flags=otel_trace.TraceFlags(otel_trace.TraceFlags.SAMPLED),
+                )
+            )
+            context = otel_trace.set_span_in_context(parent, otel_context.Context())
+            pending_span = _span_id_for(event_id) if event_id else None
+
+        generator = self._id_generator
+        if generator is not None:
+            generator.set_pending(pending_trace, pending_span)
+        try:
+            span = self._tracer.start_span(  # type: ignore[union-attr]
+                name,
+                context=context,
+                attributes=attrs,
+                links=list(links) or None,
+                start_time=start_ns,
+            )
+        finally:
+            if generator is not None:
+                generator.clear_pending()
+        if status is not None:
+            span.set_status(status)
+        span.end(end_time=end_ns)
+        return span
 
     def _emit_root_span(self, event: Dict[str, Any]) -> bool:
+        """The run's lifecycle events.
+
+        * ``execution_completed`` / ``execution_failed``: the run's root
+          span (``agent.completed`` / ``agent.failed``), ending at the
+          event's timestamp and starting ``payload.duration_ms`` before
+          it. Only the first one per run is the root; a later one is a
+          zero-length child with its own name.
+        * ``execution_started``: ``agent.started``, a zero-length child
+          of the root carrying the intent attributes.
+
+        A sub-agent's root and its ``agent.started`` link to the parent
+        run's root. No root is ever made up: a run whose terminal event
+        never arrives has no root span.
+        """
         if self._tracer is None:
             return False
         from opentelemetry.trace import Status, StatusCode
 
         attrs = self._common_span_attrs(event)
         event_type = event.get("event_type", "")
-        payload = event.get("payload", {})
-
-        if event_type == "execution_started" and isinstance(payload, dict):
-            attrs.update(_intent_attrs(payload))
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
         span_name = f"agent.{event_type.replace('execution_', '')}"
-        with self._tracer.start_as_current_span(span_name, attributes=attrs) as span:
-            if event_type == "execution_completed":
-                span.set_attribute(
-                    "wl.execution.duration_ms",
-                    int(payload.get("duration_ms", 0) or 0),
+        execution_id = _id_field(event, "execution_id")
+
+        if event_type == "execution_started":
+            attrs.update(_intent_attrs(payload))
+            self._emit_span(
+                span_name,
+                event,
+                attrs,
+                root=execution_id is None,
+                links=self._parent_links(event),
+            )
+            return True
+
+        status = None
+        if event_type == "execution_completed":
+            attrs["wl.execution.duration_ms"] = int(payload.get("duration_ms", 0) or 0)
+            attrs["wl.execution.actions_taken"] = int(payload.get("actions_taken", 0) or 0)
+            attrs["wl.execution.actions_denied"] = int(payload.get("actions_denied", 0) or 0)
+            status = Status(StatusCode.OK)
+        elif event_type == "execution_failed":
+            # ``error_type`` is the canonical field; ``error_code`` is
+            # the legacy key some emitters used before the payload
+            # shape was pinned — read both so events already in
+            # flight from an older plugin still carry the category.
+            # The status description is fixed text: ``payload.error`` is
+            # free text (an exception message, say) and is never exported.
+            error_code = payload.get("error_type") or payload.get("error_code")
+            if error_code:
+                attrs["wl.error.code"] = str(error_code)
+            status = Status(StatusCode.ERROR, description=_FAILED_STATUS_DESCRIPTION)
+
+        duration = _duration_ms(payload.get("duration_ms"))
+        if execution_id is None:
+            self._emit_span(span_name, event, attrs, root=True, duration_ms=duration, status=status)
+        elif self._claim_root(execution_id):
+            try:
+                self._emit_span(
+                    span_name,
+                    event,
+                    attrs,
+                    root=True,
+                    duration_ms=duration,
+                    links=self._parent_links(event),
+                    status=status,
                 )
-                span.set_attribute(
-                    "wl.execution.actions_taken",
-                    int(payload.get("actions_taken", 0) or 0),
-                )
-                span.set_attribute(
-                    "wl.execution.actions_denied",
-                    int(payload.get("actions_denied", 0) or 0),
-                )
-                span.set_status(Status(StatusCode.OK))
-            elif event_type == "execution_failed":
-                # ``error_type`` is the canonical field; ``error_code`` is
-                # the legacy key some emitters used before the payload
-                # shape was pinned — read both so events already in
-                # flight from an older plugin still carry the category.
-                error_code = payload.get("error_type") or payload.get("error_code")
-                error_msg = payload.get("error") or "unknown_error"
-                if error_code:
-                    span.set_attribute("wl.error.code", str(error_code))
-                span.set_status(Status(StatusCode.ERROR, description=str(error_msg)))
+            except BaseException:
+                self._release_root(execution_id)
+                raise
+        else:
+            # The run already has its root: a later terminal event is a
+            # zero-length child.
+            self._emit_span(span_name, event, attrs, root=False, status=status)
         return True
 
     def _emit_child_span(self, event: Dict[str, Any]) -> bool:
@@ -1164,9 +1584,15 @@ class WatchlightOtlpExporter:
 
         attrs = self._common_span_attrs(event)
         event_type = event.get("event_type", "")
-        payload = event.get("payload", {})
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        duration: Optional[int] = None
 
         if event_type == "tool_call_observed":
+            # The pre-call half of a two-phase tool call: its decision is
+            # counted, but the call's one span is the completed event's.
+            if _phase(event) == "started":
+                return False
             tool = payload.get("tool", {})
             # Canonical ``ResourceRef`` carries the namespaced URI on
             # ``endpoint``; ``resource`` is the legacy flattened key some
@@ -1187,6 +1613,7 @@ class WatchlightOtlpExporter:
                 attrs["wl.tool.decision"] = str(payload["decision"])
             if isinstance(payload.get("duration_ms"), (int, float)):
                 attrs["wl.tool.duration_ms"] = int(payload["duration_ms"])
+            duration = _duration_ms(payload.get("duration_ms"))
             span_name = f"tool.{action.get('action', 'invoke') if isinstance(action, dict) else 'invoke'}"
         elif event_type == "api_request_observed":
             resource_obj = payload.get("resource", {})
@@ -1203,6 +1630,7 @@ class WatchlightOtlpExporter:
             if isinstance(metadata, dict) and metadata.get("model"):
                 attrs["gen_ai.request.model"] = str(metadata["model"])
                 attrs["gen_ai.system"] = "watchlight"
+            duration = _duration_ms(payload.get("duration_ms"))
             span_name = "api.request"
         elif event_type == _wire.EVENT_SPAWN_OBSERVED:
             attrs["wl.spawn.agent_id"] = str(payload.get("spawned_agent_id", ""))
@@ -1214,87 +1642,102 @@ class WatchlightOtlpExporter:
         else:
             return False
 
-        with self._tracer.start_as_current_span(span_name, attributes=attrs):
-            pass  # Child span has no body for now; the attributes ARE the signal
+        self._emit_span(span_name, event, attrs, root=False, duration_ms=duration)
         return True
 
     def _emit_span_event(self, event: Dict[str, Any]) -> bool:
-        """policy_decision_made → attach as a span event on the
-        current span (the running execution_started's span)."""
+        """policy_decision_made → a zero-length ``policy.decision`` span,
+        a child of the run's root."""
         if self._tracer is None:
             return False
-        from opentelemetry.trace import get_current_span
 
-        payload = event.get("payload", {})
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
         attrs = {
             "wl.policy.action": str(payload.get("action", "")),
             "wl.policy.resource": str(payload.get("resource", "")),
             "wl.policy.decision": str(payload.get("decision", "")),
         }
-        # Reason is bounded (already truncated upstream); safe to
-        # include in attrs.
-        if payload.get("reason"):
-            attrs["wl.policy.reason"] = str(payload["reason"])[:120]
-
-        current = get_current_span()
-        if current is not None and current.is_recording():
-            current.add_event("wl.policy.decision", attributes=attrs)
-            return True
-        # No active span (a run handle exports each event as it is
-        # accepted, outside any span): the decision becomes a short span
-        # of its own, carrying the execution so it can be joined to the
-        # run's spans.
+        # The decision's reason is free text and is never exported.
         span_attrs = {**self._common_span_attrs(event), **attrs}
-        with self._tracer.start_as_current_span("policy.decision", attributes=span_attrs):
-            pass
+        self._emit_span("policy.decision", event, span_attrs, root=False)
         return True
 
     def _emit_plan(self, event: Dict[str, Any]) -> bool:
-        """plan_observed → a ``wl.plan`` span event on the current span,
-        or, with no recording span, a short ``plan.observed`` span."""
+        """plan_observed → a zero-length ``plan.observed`` span, a child
+        of the run's root."""
         if self._tracer is None:
             return False
-        from opentelemetry.trace import get_current_span
 
         payload = event.get("payload")
         attrs = {
             **self._common_span_attrs(event),
             **_plan_attrs(payload if isinstance(payload, dict) else {}),
         }
-        current = get_current_span()
-        if current is not None and current.is_recording():
-            current.add_event("wl.plan", attributes=attrs)
-            return True
-        with self._tracer.start_as_current_span("plan.observed", attributes=attrs):
-            pass
+        self._emit_span("plan.observed", event, attrs, root=False)
         return True
 
     def _emit_quarantine(self, event: Dict[str, Any]) -> bool:
-        """execution_quarantined → an ``agent.quarantine`` span with status
-        ERROR (STANDARD+), and a log under GOVERNANCE at or above the
-        anomaly floor. Both carry only the allow-listed attributes."""
+        """execution_quarantined → a zero-length ``agent.quarantine`` span
+        with status ERROR (STANDARD+), and a log under GOVERNANCE at or
+        above the anomaly floor, correlated with that span. Both carry
+        only the allow-listed attributes."""
         payload = event.get("payload")
         attrs = {
             **self._common_span_attrs(event),
             **_quarantine_attrs(payload if isinstance(payload, dict) else {}),
         }
         emitted = False
+        span = None
         if self._tracer is not None:
             from opentelemetry.trace import Status, StatusCode
 
-            with self._tracer.start_as_current_span("agent.quarantine", attributes=attrs) as span:
-                span.set_status(Status(StatusCode.ERROR, description=_QUARANTINE_BODY))
+            span = self._emit_span(
+                "agent.quarantine",
+                event,
+                attrs,
+                root=False,
+                status=Status(StatusCode.ERROR, description=_QUARANTINE_BODY),
+            )
             emitted = True
         if self._emit_anomaly_log(
             event,
             severity=_QUARANTINE_SEVERITY,
             body=_QUARANTINE_BODY,
             attrs=attrs,
+            span=span,
         ):
             emitted = True
         return emitted
 
     # ── Log emission (anomalies) ──
+
+    @staticmethod
+    def _log_context(event: Dict[str, Any], span: Any = None) -> Any:
+        """The trace context a log carries: ``span``'s, else the run's
+        root (from the event's ``execution_id``), else none. Never the
+        span the process has open."""
+        from opentelemetry import context as otel_context
+        from opentelemetry import trace as otel_trace
+
+        if span is not None:
+            return otel_trace.set_span_in_context(span, otel_context.Context())
+        execution_id = _id_field(event, "execution_id")
+        if execution_id is None:
+            # An empty Context is falsy, and LogRecord replaces a falsy
+            # context with the current one; the invalid span keeps it
+            # non-empty and carries no trace.
+            return otel_trace.set_span_in_context(otel_trace.INVALID_SPAN, otel_context.Context())
+        trace_id, root_span_id = _ids(execution_id)
+        root = otel_trace.NonRecordingSpan(
+            otel_trace.SpanContext(
+                trace_id,
+                root_span_id,
+                is_remote=True,
+                trace_flags=otel_trace.TraceFlags(otel_trace.TraceFlags.SAMPLED),
+            )
+        )
+        return otel_trace.set_span_in_context(root, otel_context.Context())
 
     def _emit_anomaly_log(
         self,
@@ -1303,12 +1746,14 @@ class WatchlightOtlpExporter:
         severity: Optional[str] = None,
         body: Optional[str] = None,
         attrs: Optional[Dict[str, Any]] = None,
+        span: Any = None,
     ) -> bool:
         """Emit an anomaly log under GOVERNANCE, at or above the floor.
 
         With ``severity``, ``body`` and ``attrs`` given (the quarantine
         path), those are used as they are and nothing is read from the
-        payload."""
+        payload. The log carries the trace id and span id of ``span``, or
+        of the run's root span."""
         if self._logger is None:
             return False
         fixed = severity is not None
@@ -1323,10 +1768,13 @@ class WatchlightOtlpExporter:
         metadata = event.get("metadata") or {}
         payload = event.get("payload") or {}
         if severity is None:
+            # Only a known level is used (and exported); any other value,
+            # which could be free text, becomes the kind's default.
+            default = _default_severity_for_anomaly(event_type)
             severity = (
-                payload.get("severity")
-                or metadata.get("severity")
-                or _default_severity_for_anomaly(event_type)
+                _known_severity(payload.get("severity"))
+                or _known_severity(metadata.get("severity"))
+                or default
             )
         if not _anomaly_passes_floor(severity, self._config.governance_anomaly_floor):
             return False
@@ -1354,18 +1802,20 @@ class WatchlightOtlpExporter:
         attrs["wl.anomaly.kind"] = event_type
         attrs["wl.anomaly.severity"] = severity
         if not fixed:
-            for k in ("client_ip", "credential_id", "credential_kind", "asn",
-                      "prior_asn", "failure_count"):
-                v = payload.get(k)
-                if v is not None:
-                    attrs[f"wl.anomaly.{k}"] = str(v)
-            body = payload.get("description") or event_type
-        record = LogRecord(
-            body=str(body),
-            severity_number=otel_severity,
-            severity_text=severity,
-            attributes=attrs,
-        )
+            attrs.update(_anomaly_identifier_attrs(payload))
+            # The body is the event type: ``description`` is free text and
+            # is never exported.
+            body = event_type
+        fields: Dict[str, Any] = {
+            "body": str(body),
+            "severity_number": otel_severity,
+            "severity_text": severity,
+            "attributes": attrs,
+        }
+        try:
+            record = LogRecord(context=self._log_context(event, span), **fields)
+        except TypeError:  # a LogRecord that takes no context
+            record = LogRecord(**fields)
         self._logger.emit(record)
         return True
 
@@ -1374,27 +1824,47 @@ class WatchlightOtlpExporter:
     def _record_metrics(self, event: Dict[str, Any]) -> bool:
         """Increment counters and record histograms based on event
         type. Always runs when METRICS profile (or higher) is on.
-        True when a metric was recorded."""
+        True when a metric was recorded.
+
+        * ``wl.authz.requests``: governance decisions on tool and model
+          calls, counted from each call's decision record (an unphased or
+          ``started`` event): a tool call (``payload.decision``) or a model
+          call (``metadata.decision``) that carries ``Allow`` or ``Deny``.
+          A ``completed`` record is not counted.
+        * ``wl.tool.calls`` and ``wl.tool.duration_ms``: a tool call whose
+          ``metadata.phase`` is not ``started`` (one record per call); the
+          duration only when ``payload.duration_ms`` is an int of 0 or
+          more.
+        * The ``decision`` label is ``Allow``, ``Deny`` or ``none``.
+        * ``policy_decision_made`` records no metric: plugins cannot
+          publish it, and counting it as well would count a decision twice.
+        * ``wl.authz.duration_ms`` is never recorded.
+        """
         event_type = event.get("event_type", "")
         labels = self._common_metric_labels(event)
         payload = event.get("payload")
         payload = payload if isinstance(payload, dict) else {}
 
-        if event_type == "policy_decision_made":
-            payload = event.get("payload") or {}
-            self._counters["authz_requests"].add(
-                1,
-                {**labels, "decision": str(payload.get("decision", ""))},
-            )
-        elif event_type == "tool_call_observed":
-            payload = event.get("payload") or {}
-            self._counters["tool_calls"].add(
-                1,
-                {**labels, "decision": str(payload.get("decision", "Allow"))},
-            )
-            duration = payload.get("duration_ms")
-            if isinstance(duration, (int, float)):
-                self._histograms["tool_duration_ms"].record(float(duration), labels)
+        if event_type in ("tool_call_observed", "api_request_observed"):
+            phase = _phase(event)
+            recorded = False
+            if event_type == "tool_call_observed":
+                decision = _decision_label(payload.get("decision"))
+            else:
+                metadata = event.get("metadata")
+                decision = _decision_label(
+                    metadata.get("decision") if isinstance(metadata, dict) else None
+                )
+            if decision in _DECISION_LABELS and phase != "completed":
+                self._counters["authz_requests"].add(1, {**labels, "decision": decision})
+                recorded = True
+            if event_type == "tool_call_observed" and phase != "started":
+                self._counters["tool_calls"].add(1, {**labels, "decision": decision})
+                duration = _duration_ms(payload.get("duration_ms"))
+                if duration is not None:
+                    self._histograms["tool_duration_ms"].record(float(duration), labels)
+                recorded = True
+            return recorded
         elif event_type in (
             "execution_started",
             "execution_completed",

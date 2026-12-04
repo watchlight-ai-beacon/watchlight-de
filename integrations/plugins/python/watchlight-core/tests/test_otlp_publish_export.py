@@ -878,7 +878,11 @@ async def test_lifecycle_and_a_deny_become_spans_and_metrics(in_memory_otel):
     assert decision.attributes["wl.policy.decision"] == "Deny"
     assert decision.attributes["wl.execution_id"] == "exec_deny"
     metrics = _dump(in_memory_otel)["metrics"]
-    assert '"decision": "Deny"' in metrics
+    # A policy_decision_made is a span, not a count: wl.authz.requests is
+    # fed by the tool and model calls that carry the decision.
+    assert '"decision": "Deny"' not in metrics
+    assert "wl.authz.requests" not in metrics
+    assert '"type": "execution_failed"' in metrics
     # Every signal went to its own path under the one endpoint.
     assert in_memory_otel.endpoints == {
         "traces": "http://collector.invalid:4318/v1/traces",
