@@ -17,6 +17,7 @@ collect_ignore = (
         "test_agent_version_grant.py",
         "test_runtime.py",
         "test_sdk_model.py",
+        "test_draft_prepared.py",
         "test_transport_bound.py",
     ]
     if NO_BOTO3

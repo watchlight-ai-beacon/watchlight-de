@@ -9,6 +9,7 @@ knowledge-base retrieval) is authorized before the call is made.
 
 from __future__ import annotations
 
+import datetime
 import uuid
 
 import boto3
@@ -31,6 +32,9 @@ from watchlight_bedrock import (
 AGENT = "AGENT12345"
 ALIAS = "ALIAS12345"
 KB = "KB12345678"
+#: The time every stubbed definition was last changed and prepared at
+#: (botocore parses the model's timestamps into timezone-aware datetimes).
+T0 = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
 
 
 @pytest.fixture
@@ -127,8 +131,8 @@ def _alias(ag: Stubber, version: str) -> None:
                 "agentAliasName": "live",
                 "agentAliasArn": f"arn:aws:bedrock:us-east-1:111122223333:agent-alias/{AGENT}/{ALIAS}",
                 "routingConfiguration": [{"agentVersion": version}],
-                "createdAt": "2026-10-01T00:00:00Z",
-                "updatedAt": "2026-10-01T00:00:00Z",
+                "createdAt": T0,
+                "updatedAt": T0,
                 "agentAliasStatus": "PREPARED",
             }
         },
@@ -146,15 +150,18 @@ def _agent(ag: Stubber, version: str, collaboration: str = "DISABLED", **extra) 
         "foundationModel": "anthropic.claude-sonnet-4-5-20250929-v1:0",
         "idleSessionTTLInSeconds": 600,
         "agentResourceRoleArn": "arn:aws:iam::111122223333:role/agent",
-        "createdAt": "2026-10-01T00:00:00Z",
-        "updatedAt": "2026-10-01T00:00:00Z",
+        "createdAt": T0,
+        "updatedAt": T0,
+        "preparedAt": T0,
         "agentCollaboration": collaboration,
         **extra,
     }
+    # A key given as None is left out of the answer.
+    body = {k: v for k, v in body.items() if v is not None}
     ag.add_response("get_agent", {"agent": {**body, "agentVersion": "DRAFT"}}, {"agentId": AGENT})
     if version != "DRAFT":
-        # A version does not report its orchestration type.
-        snapshot = {k: v for k, v in body.items() if k not in ("orchestrationType", "customOrchestration")}
+        # A version does not report its orchestration type or preparedAt.
+        snapshot = {k: v for k, v in body.items() if k not in ("orchestrationType", "customOrchestration", "preparedAt")}
         ag.add_response(
             "get_agent_version",
             {"agentVersion": {**snapshot, "version": version}},
@@ -163,19 +170,21 @@ def _agent(ag: Stubber, version: str, collaboration: str = "DISABLED", **extra) 
 
 
 def _groups(ag: Stubber, version: str, groups: list) -> None:
-    """``groups``: (id, signature or None, state)."""
+    """``groups``: (id, signature or None, state), or (id, signature or
+    None, state, updatedAt)."""
+    groups = [g if len(g) == 4 else (*g, T0) for g in groups]
     ag.add_response(
         "list_agent_action_groups",
         {
             "actionGroupSummaries": [
                 {"actionGroupId": gid, "actionGroupName": gid.lower(), "actionGroupState": state,
-                 "updatedAt": "2026-10-01T00:00:00Z"}
-                for gid, _sig, state in groups
+                 "updatedAt": updated}
+                for gid, _sig, state, updated in groups
             ]
         },
         {"agentId": AGENT, "agentVersion": version},
     )
-    for gid, sig, state in groups:
+    for gid, sig, state, updated in groups:
         if state != "ENABLED":
             continue
         group = {
@@ -183,8 +192,8 @@ def _groups(ag: Stubber, version: str, groups: list) -> None:
             "agentVersion": version,
             "actionGroupId": gid,
             "actionGroupName": gid.lower(),
-            "createdAt": "2026-10-01T00:00:00Z",
-            "updatedAt": "2026-10-01T00:00:00Z",
+            "createdAt": T0,
+            "updatedAt": updated,
             "actionGroupState": state,
         }
         if sig is not None:
@@ -197,20 +206,24 @@ def _groups(ag: Stubber, version: str, groups: list) -> None:
 
 
 def _kbs(ag: Stubber, version: str, kbs: list) -> None:
+    """``kbs``: (id, state), or (id, state, updatedAt)."""
+    kbs = [k if len(k) == 3 else (*k, T0) for k in kbs]
     ag.add_response(
         "list_agent_knowledge_bases",
         {
             "agentKnowledgeBaseSummaries": [
-                {"knowledgeBaseId": kb, "knowledgeBaseState": state, "updatedAt": "2026-10-01T00:00:00Z"}
-                for kb, state in kbs
+                {"knowledgeBaseId": kb, "knowledgeBaseState": state, "updatedAt": updated}
+                for kb, state, updated in kbs
             ]
         },
         {"agentId": AGENT, "agentVersion": version},
     )
 
 
-def _definition(ag: Stubber, version: str, groups: list = (), kbs: list = (), collaboration: str = "DISABLED"):
-    _agent(ag, version, collaboration)
+def _definition(
+    ag: Stubber, version: str, groups: list = (), kbs: list = (), collaboration: str = "DISABLED", **agent: object
+):
+    _agent(ag, version, collaboration, **agent)
     _groups(ag, version, list(groups))
     _kbs(ag, version, list(kbs))
 

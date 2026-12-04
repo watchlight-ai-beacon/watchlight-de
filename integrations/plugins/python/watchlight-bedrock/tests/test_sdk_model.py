@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import datetime
 import io
 import json
 import re
@@ -265,6 +266,9 @@ _READ_BUT_NOT_MODELLED = {
 }
 
 
+_T0 = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
+
+
 class _Agents:
     """A ``bedrock-agent`` client whose answers record what is read."""
 
@@ -282,6 +286,9 @@ class _Agents:
             "GetAgent",
             {
                 "agent": {
+                    "agentStatus": "PREPARED",
+                    "preparedAt": _T0,
+                    "updatedAt": _T0,
                     "orchestrationType": "DEFAULT",
                     "agentCollaboration": "DISABLED",
                     "promptOverrideConfiguration": {"promptConfigurations": []},
@@ -298,19 +305,29 @@ class _Agents:
     def list_agent_action_groups(self, **_: Any) -> _Rec:
         return self._answer(
             "ListAgentActionGroups",
-            {"actionGroupSummaries": [{"actionGroupId": "G1", "actionGroupState": "ENABLED"}]},
+            {"actionGroupSummaries": [{"actionGroupId": "G1", "actionGroupState": "ENABLED", "updatedAt": _T0}]},
         )
 
     def get_agent_action_group(self, **_: Any) -> _Rec:
         return self._answer(
             "GetAgentActionGroup",
-            {"agentActionGroup": {"actionGroupState": "ENABLED", "parentActionSignature": "AMAZON.CodeInterpreter"}},
+            {
+                "agentActionGroup": {
+                    "actionGroupState": "ENABLED",
+                    "parentActionSignature": "AMAZON.CodeInterpreter",
+                    "updatedAt": _T0,
+                }
+            },
         )
 
     def list_agent_knowledge_bases(self, **_: Any) -> _Rec:
         return self._answer(
             "ListAgentKnowledgeBases",
-            {"agentKnowledgeBaseSummaries": [{"knowledgeBaseId": "KB12345678", "knowledgeBaseState": "ENABLED"}]},
+            {
+                "agentKnowledgeBaseSummaries": [
+                    {"knowledgeBaseId": "KB12345678", "knowledgeBaseState": "ENABLED", "updatedAt": _T0}
+                ]
+            },
         )
 
 

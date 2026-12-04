@@ -25,7 +25,19 @@ Each ``invoke_agent``:
    ``DRAFT``), ``ListAgentActionGroups`` plus ``GetAgentActionGroup`` for
    each enabled group, and ``ListAgentKnowledgeBases``. The definition is
    cached per agent and version; ``DRAFT`` is never cached, because it
-   changes without a new version.
+   changes without a new version. ``DRAFT`` (what the test alias
+   ``TSTALIASID`` runs) runs the last *prepared* draft, so it is refused
+   (``draft_not_prepared``) unless the working draft that was read is that
+   prepared draft: ``agentStatus`` is ``PREPARED`` and ``preparedAt`` is at
+   or after the ``updatedAt`` of the agent, of every action group (enabled
+   or not) and of every knowledge-base association. Known limit: an action
+   group deleted, or a knowledge base disassociated, after the agent was
+   prepared leaves no ``updatedAt`` to compare, so it may not be detected
+   until the next prepare (invoke a numbered version, or restrict
+   ``bedrock:DeleteAgentActionGroup`` and
+   ``bedrock:DisassociateAgentKnowledgeBase``). A prepare between the read
+   and the call is not seen either; the trace watch covers custom
+   orchestration in that window (restrict ``bedrock:PrepareAgent``).
 3. Authorizes every hosted capability through the shared hosted-tool gate
    (``Tool::"<kind>"``, ``builtin_tool: true``), and every knowledge base
    the call itself names in ``sessionState.knowledgeBaseConfigurations``.
@@ -65,6 +77,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import datetime
 import re
 import threading
 from collections import OrderedDict
@@ -119,6 +132,8 @@ _DIRECT_OPERATIONS = frozenset(
 
 _SESSION_ATTR_PREFIX = "watchlight_"
 _DRAFT = "DRAFT"
+_DRAFT_NOT_PREPARED = "draft_not_prepared"
+_PREPARED = "PREPARED"
 #: A Bedrock knowledge-base id: ten letters or digits.
 _KB_ID = re.compile(r"^[0-9A-Za-z]{10}$")
 #: A Bedrock agent id: ten letters or digits.
@@ -287,6 +302,43 @@ def _enabled(state: Any) -> bool:
     return state != "DISABLED"
 
 
+def _aware(value: Any) -> Optional[datetime.datetime]:
+    """``value`` when it is a timezone-aware datetime (botocore parses the
+    model's timestamps into those), else ``None``."""
+    if isinstance(value, datetime.datetime) and value.utcoffset() is not None:
+        return value
+    return None
+
+
+def _require_prepared_draft(agent: Mapping[str, Any], updated: List[Tuple[str, Any]]) -> None:
+    """Refuse ``DRAFT`` unless the working draft that was read is the draft
+    Bedrock last prepared, which is what ``DRAFT`` runs: the agent is
+    ``PREPARED`` and its ``preparedAt`` is at or after every ``updatedAt``
+    in ``updated`` (the agent's, every action group's, every knowledge-base
+    association's). A missing timestamp, or one that is not a
+    timezone-aware datetime, refuses."""
+
+    def refuse(why: str) -> BedrockRequestRefused:
+        logger.warning("[DENY-DRAFT] %s; DRAFT refused", why)
+        return BedrockRequestRefused(
+            _DRAFT_NOT_PREPARED,
+            f"the agent's working draft is not the prepared draft DRAFT runs ({why}); prepare the agent "
+            "or invoke a numbered version",
+        )
+
+    if agent.get("agentStatus") != _PREPARED:
+        raise refuse("agentStatus is not PREPARED")
+    prepared = _aware(agent.get("preparedAt"))
+    if prepared is None:
+        raise refuse("preparedAt is missing or unreadable")
+    for what, value in updated:
+        when = _aware(value)
+        if when is None:
+            raise refuse(f"the {what} has no readable updatedAt")
+        if when > prepared:
+            raise refuse(f"the {what} changed after the agent was prepared")
+
+
 class CustomOrchestrationObserved(BedrockRequestRefused):
     """The agent's trace showed a custom orchestration Lambda running.
     The Lambda runs in AWS and was not stopped; the stream is no
@@ -438,15 +490,24 @@ class GovernedBedrockAgentRuntime:
         _refuse_customer_lambdas(agent)
 
         found: List[HostedTool] = []
+        draft_version = version == _DRAFT
+        #: Each ``updatedAt`` the DRAFT rule compares, with what it belongs to.
+        updated: List[Tuple[str, Any]] = [("agent", agent.get("updatedAt"))] if draft_version else []
         groups = self._pages(
             "list_agent_action_groups", "actionGroupSummaries", agentId=agent_id, agentVersion=version
         )
         for summary in groups:
+            if draft_version:
+                # Every group, enabled or not: the prepared draft may still
+                # have a group enabled that the working draft disabled.
+                updated.append(("action group", summary.get("updatedAt")))
             if not _enabled(summary.get("actionGroupState")):
                 continue
             group = self._agents.get_agent_action_group(
                 agentId=agent_id, agentVersion=version, actionGroupId=summary["actionGroupId"]
             )["agentActionGroup"]
+            if draft_version:
+                updated.append(("action group", group.get("updatedAt")))
             if not _enabled(group.get("actionGroupState")):
                 continue
             capability = _signature_capability(group.get("parentActionSignature"))
@@ -456,8 +517,12 @@ class GovernedBedrockAgentRuntime:
             "list_agent_knowledge_bases", "agentKnowledgeBaseSummaries", agentId=agent_id, agentVersion=version
         )
         for kb in kbs:
+            if draft_version:
+                updated.append(("knowledge-base association", kb.get("updatedAt")))
             if _enabled(kb.get("knowledgeBaseState")):
                 found.append(_knowledge_base(kb.get("knowledgeBaseId")))
+        if draft_version:
+            _require_prepared_draft(agent, updated)
         return tuple(found)
 
     def _definition_capabilities(self, agent_id: str, alias_id: str) -> Tuple[List[HostedTool], List[str]]:
