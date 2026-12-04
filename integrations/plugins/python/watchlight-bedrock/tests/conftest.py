@@ -13,6 +13,7 @@ NO_BOTO3 = os.environ.get("WATCHLIGHT_BEDROCK_NO_BOTO3") == "1"
 
 collect_ignore = (
     [
+        "test_agent_memory.py",
         "test_agent_runtime.py",
         "test_agent_version_grant.py",
         "test_runtime.py",

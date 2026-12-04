@@ -57,8 +57,10 @@ read (a missing permission, an error, a timeout), a signature this plugin
 does not know, a knowledge base without a valid id, a supervisor agent
 (multi-agent collaboration), a custom orchestration Lambda or a prompt
 override Lambda (customer code Bedrock runs on every step, outside
-:func:`watchlight_bedrock_action`), and caller session attributes that use the
-``watchlight_`` prefix. ``invoke_inline_agent`` is gated from what the
+:func:`watchlight_bedrock_action`), an agent version with memory enabled or
+a call that passes ``memoryId`` (``memory_unsupported``: stored content
+crosses sessions and cannot be scoped to a run), and caller session
+attributes that use the ``watchlight_`` prefix. ``invoke_inline_agent`` is gated from what the
 request carries, with the same rules.
 
 Wrapping the client also registers a boto3 ``before-parameter-build`` hook
@@ -133,6 +135,9 @@ _DIRECT_OPERATIONS = frozenset(
 _SESSION_ATTR_PREFIX = "watchlight_"
 _DRAFT = "DRAFT"
 _DRAFT_NOT_PREPARED = "draft_not_prepared"
+#: Agent memory stores content across sessions, which this plugin cannot
+#: scope to a run, so it is refused.
+_MEMORY_UNSUPPORTED = "memory_unsupported"
 _PREPARED = "PREPARED"
 #: A Bedrock knowledge-base id: ten letters or digits.
 _KB_ID = re.compile(r"^[0-9A-Za-z]{10}$")
@@ -295,6 +300,32 @@ def _refuse_customer_lambdas(source: Mapping[str, Any]) -> None:
         raise BedrockRequestRefused(
             "prompt_override_lambda_unsupported",
             "an agent with a prompt override Lambda is not governed",
+        )
+
+
+def _refuse_memory(source: Mapping[str, Any]) -> None:
+    """Refuse an agent (or agent version) that has memory enabled.
+
+    ``memoryConfiguration`` is an optional member of the bedrock-agent
+    ``Agent`` and ``AgentVersion`` shapes (from the botocore floor to the
+    newest model), and Bedrock leaves it out when memory is not enabled,
+    so an absent member means no memory. When it is present, its
+    ``enabledMemoryTypes`` (a required member of ``MemoryConfiguration``)
+    must be a readable list; a non-empty list, or a configuration that
+    cannot be read, is refused."""
+    if "memoryConfiguration" not in source:
+        return
+    config = source.get("memoryConfiguration")
+    types = config.get("enabledMemoryTypes") if isinstance(config, Mapping) else None
+    if not isinstance(types, (list, tuple)):
+        raise BedrockRequestRefused(
+            _MEMORY_UNSUPPORTED, "the agent's memory configuration could not be read; the agent is refused"
+        )
+    if types:
+        logger.warning("[DENY-MEMORY] the agent has memory enabled; invoke_agent refused")
+        raise BedrockRequestRefused(
+            _MEMORY_UNSUPPORTED,
+            "an agent with memory enabled is not governed (stored content crosses sessions)",
         )
 
 
@@ -488,6 +519,9 @@ class GovernedBedrockAgentRuntime:
             )
         _refuse_supervisor(agent.get("agentCollaboration"))
         _refuse_customer_lambdas(agent)
+        # The version that runs: the working draft for DRAFT, else the
+        # numbered version's own configuration.
+        _refuse_memory(agent)
 
         found: List[HostedTool] = []
         draft_version = version == _DRAFT
@@ -676,6 +710,12 @@ class GovernedBedrockAgentRuntime:
         adds the parent-run reference a collaborator's Lambda reads (see
         :mod:`watchlight_bedrock.collaborator`)."""
         self._refuse_if_halted()
+        if "memoryId" in kwargs:
+            # Refused whatever its value, before any read or call.
+            logger.warning("[DENY-MEMORY] invoke_agent with memoryId refused")
+            raise BedrockRequestRefused(
+                _MEMORY_UNSUPPORTED, "agent memory (memoryId) is not governed; the call is refused"
+            )
         kwargs = _snapshot(kwargs)
         state = self._session_state(kwargs.get("sessionState"), collaborator=collaborator)
         on_call = self._call_knowledge_bases(
