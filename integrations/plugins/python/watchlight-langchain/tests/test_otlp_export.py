@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -285,13 +286,13 @@ async def test_a_real_receiver_gets_the_run_from_the_environment(monkeypatch, mo
         monkeypatch.setenv("WL_OTLP_ENDPOINT", receiver.url)
         plugin = _plugin(mock_apdp)
         await _governed_run(plugin, mock_apdp)
-        WatchlightOtlpExporter.from_env().flush(timeout_s=5)
+        await asyncio.to_thread(WatchlightOtlpExporter.from_env().flush, 5)
         deadline = time.monotonic() + 10
         want = len(events(mock_apdp, "execution_completed"))
         while time.monotonic() < deadline:
             if sum(s["name"] == "agent.completed" for s in receiver.spans) >= want:
                 break
-            time.sleep(0.05)
+            await asyncio.sleep(0.05)
         _assert_run_exported(list(receiver.spans), mock_apdp)
     finally:
         receiver.close()
