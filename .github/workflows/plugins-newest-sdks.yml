@@ -15,6 +15,9 @@
 # or its tests. Only the three SDKs are unpinned (wheels only, so nothing
 # from PyPI runs at install time); everything else comes from the locks.
 #
+# watchlight-bedrock is tested with the newest boto3 and botocore at the last
+# refresh of their own hash-pinned lock (the newest-boto3 job).
+#
 # The same rules as plugins.yml apply: `pull_request`, never
 # `pull_request_target`; the token is read-only and not persisted into the
 # checkout; every action is pinned to a full commit SHA.
@@ -37,6 +40,8 @@ on:
       - "integrations/plugins/python/ci/test_newest_frameworks.py"
       - "integrations/plugins/python/watchlight-pydantic-ai/watchlight_pydantic_ai/hosted_tool_gate.py"
       - "integrations/plugins/python/watchlight-core/watchlight_core/langchain_backstop.py"
+      - "integrations/plugins/python/ci/bedrock-newest.txt"
+      - "integrations/plugins/python/watchlight-bedrock/watchlight_bedrock/sdk_model.py"
       - ".github/workflows/plugins-newest-sdks.yml"
 
 permissions:
@@ -91,6 +96,45 @@ jobs:
             tests/test_provider_sdk_gate_genai.py tests/test_provider_sdk_gate_sockets.py \
             tests/test_provider_sdk_marker.py
 
+  # watchlight-bedrock declares no boto3 range (users install boto3
+  # themselves), so this job tests the newest boto3 and botocore on PyPI at
+  # the last refresh of their own hash-pinned lock (python/ci/bedrock-newest.txt;
+  # the .in says how to refresh it). The plugin checks each wrapped client's
+  # service model, so a newer model that renames or drops a member the
+  # plugin reads fails here.
+  newest-boto3:
+    name: watchlight-bedrock (newest boto3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install watchlight-bedrock with the newest boto3
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          pip=("$py" -m pip install --disable-pip-version-check --quiet)
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/bedrock-newest.txt"
+          for dir in watchlight-core watchlight-agent-sdk-testing watchlight-bedrock; do
+            "${pip[@]}" --no-deps --no-build-isolation -e "$base/$dir"
+          done
+          "$py" -m pip check --disable-pip-version-check
+          "$py" -m pip list --disable-pip-version-check 2>/dev/null | grep -Ei '^(boto3|botocore) '
+
+      - name: Run the watchlight-bedrock suite
+        working-directory: integrations/plugins/python/watchlight-bedrock
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider
+
   # The plugin jobs test the locked framework releases. A plugin allows a
   # range (pydantic-ai>=2.61,<3 and so on), and a newer release inside it
   # can move or rename what the plugin matches (a model class, a module).
@@ -99,9 +143,9 @@ jobs:
   # cannot drift, and runs the plugin suites. A failure here means a release
   # users can install today breaks a plugin.
   #
-  # watchlight-msaf and watchlight-bedrock are not in this job: neither
-  # requires an agent framework, so neither has a framework range for it
-  # to upgrade.
+  # watchlight-msaf and watchlight-bedrock are not in this job: msaf
+  # declares no framework range for it to upgrade, and bedrock declares no
+  # provider SDK (its newest boto3 is tested in the newest-boto3 job).
   #
   # watchlight-claude-agent is not in this job: it refuses a Claude Code CLI
   # its maintainers have not reviewed, and claude-agent-sdk bundles the CLI,

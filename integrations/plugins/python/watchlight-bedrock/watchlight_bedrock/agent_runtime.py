@@ -79,6 +79,7 @@ from watchlight_core.hosted_tools import (
 )
 
 from .runtime import _TERMINAL_ERRORS, BedrockRequestRefused
+from .sdk_model import require_service_model
 
 logger = get_logger(__name__)
 
@@ -345,6 +346,10 @@ class GovernedBedrockAgentRuntime:
             raise TypeError("GovernedBedrockAgentRuntime needs a boto3 'bedrock-agent-runtime' client")
         if _service(agent_client) != "bedrock-agent":
             raise TypeError("GovernedBedrockAgentRuntime needs a boto3 'bedrock-agent' client as agent_client")
+        # A model that lacks a field the checks read would drop it from
+        # every response, and the check would pass: refuse the wrap instead.
+        require_service_model(client, "bedrock-agent-runtime")
+        require_service_model(agent_client, "bedrock-agent")
         self._client = client
         self._agents = agent_client
         self._handle = handle

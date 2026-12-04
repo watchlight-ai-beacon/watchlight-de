@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+#: Set by the CI lane that installs no boto3 or botocore
+#: (ci/bedrock-no-boto3.txt). The modules that drive real boto3 clients are
+#: left out there; test_no_boto3.py checks that the lane really has neither.
+NO_BOTO3 = os.environ.get("WATCHLIGHT_BEDROCK_NO_BOTO3") == "1"
+
+collect_ignore = (
+    [
+        "test_agent_runtime.py",
+        "test_agent_version_grant.py",
+        "test_runtime.py",
+        "test_sdk_model.py",
+    ]
+    if NO_BOTO3
+    else []
+)
 
 
 @pytest.fixture(autouse=True)

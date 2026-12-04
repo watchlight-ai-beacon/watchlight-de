@@ -1,0 +1,13 @@
+# An input of ci/regen.sh. The -e lines are this directory's packages, installed
+# editable without their dependencies; everything else comes from the hash-pinned
+# lock next to this file. Paths are relative to this file.
+# watchlight-bedrock with the newest boto3 and botocore on PyPI when this lock
+# was last refreshed. Refresh it with
+#   UV_EXTRA="--upgrade-package boto3 --upgrade-package botocore" ci/regen.sh bedrock-newest
+setuptools>=77.0
+wheel
+-e ../watchlight-core
+-e ../watchlight-agent-sdk-testing[dev]
+-e ../watchlight-bedrock[dev]
+boto3
+botocore

@@ -1,0 +1,15 @@
+# An input of ci/regen.sh. The -e lines are this directory's packages, installed
+# editable without their dependencies; everything else comes from the hash-pinned
+# lock next to this file. Paths are relative to this file.
+# watchlight-bedrock at its documented minimum boto3 and botocore: the oldest
+# releases whose service models have every member the plugin checks when it
+# wraps a client (MIN_BOTO3 and MIN_BOTOCORE in watchlight_bedrock/sdk_model.py;
+# tests/test_sdk_model.py keeps these pins equal to them). A floor the suite
+# only passes above is a wrong floor.
+setuptools>=77.0
+wheel
+-e ../watchlight-core
+-e ../watchlight-agent-sdk-testing[dev]
+-e ../watchlight-bedrock[dev]
+boto3==1.35.74
+botocore==1.35.74

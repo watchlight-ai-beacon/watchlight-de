@@ -12,6 +12,7 @@ from __future__ import annotations
 import uuid
 
 import boto3
+import botocore
 import pytest
 from botocore import UNSIGNED
 from botocore.awsrequest import AWSResponse
@@ -622,6 +623,14 @@ def _unwrapped(session: "boto3.Session | None" = None):
     return make("bedrock-agent-runtime", region_name="us-east-1", config=Config(signature_version=UNSIGNED))
 
 
+def _skip_unless_modelled(client, operation: str) -> None:
+    """An operation the installed botocore's model does not have (an older
+    botocore, as in the floor lane) cannot be called at all, so there is
+    nothing to refuse."""
+    if not hasattr(client, operation):
+        pytest.skip(f"botocore {botocore.__version__} has no {operation}")
+
+
 @pytest.mark.parametrize("operation,params", _RUNS, ids=[op for op, _ in _RUNS])
 @pytest.mark.parametrize("where", ["new_session", "default_session"])
 def test_an_unwrapped_client_created_after_the_plugin_is_refused(operation, params, where):
@@ -643,6 +652,7 @@ def test_an_unwrapped_client_created_after_the_plugin_is_refused(operation, para
 def test_bookkeeping_on_an_unwrapped_client_is_not_refused():
     WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     client = _unwrapped(boto3.Session())
+    _skip_unless_modelled(client, "get_session")
     with Stubber(client) as stub:
         stub.add_response(
             "get_session",
@@ -735,6 +745,7 @@ _STORED_OR_DESTRUCTIVE = [
 def test_stored_content_reads_deletes_and_flow_control_are_refused(operation, params):
     WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     client = _without_event_guard(_unwrapped(boto3.Session()))
+    _skip_unless_modelled(client, operation)
     sent = _no_send(client)
     with pytest.raises(BedrockRequestRefused):
         getattr(client, operation)(**params)
