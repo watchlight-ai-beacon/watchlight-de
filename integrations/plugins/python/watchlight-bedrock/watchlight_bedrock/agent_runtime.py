@@ -50,12 +50,16 @@ Each ``invoke_agent``:
    grant.
 5. Adds the Watchlight session attributes the action-group Lambdas need,
    and makes the call with the trace on. A ``customOrchestrationTrace``
-   part in the stream ends the run (:class:`CustomOrchestrationObserved`).
+   part in the stream ends the run (:class:`CustomOrchestrationObserved`), and
+   so does a ``returnControl`` event (``return_control_unsupported``), for
+   ``invoke_agent`` and ``invoke_inline_agent``; the event is withheld.
 
 Refused before the call, never passed through: a definition that can't be
 read (a missing permission, an error, a timeout), a signature this plugin
 does not know, a knowledge base without a valid id, a supervisor agent
-(multi-agent collaboration), a custom orchestration Lambda or a prompt
+(multi-agent collaboration), an enabled action group that returns control
+(``return_control_unsupported``; inline, any group in the request), a custom
+orchestration Lambda or a prompt
 override Lambda (customer code Bedrock runs on every step, outside
 :func:`watchlight_bedrock_action`), an agent version with memory enabled or
 a call that passes ``memoryId`` (``memory_unsupported``: stored content
@@ -151,6 +155,11 @@ _VERSION_ACTION = "invoke_agent_version"
 #: The trace part Bedrock sends while a custom orchestration Lambda runs.
 _CUSTOM_ORCHESTRATION_TRACE = "customOrchestrationTrace"
 _CUSTOM_ORCHESTRATION_OBSERVED = "custom_orchestration_observed"
+#: Return of control (an action group whose executor is ``customControl``)
+#: is not governed yet, so it is refused.
+_RETURN_CONTROL_UNSUPPORTED = "return_control_unsupported"
+#: The ``completion`` stream event Bedrock sends when it returns control.
+_RETURN_CONTROL_EVENT = "returnControl"
 _SUPERVISOR_MODES = frozenset({"SUPERVISOR", "SUPERVISOR_ROUTER"})
 _COLLABORATION_OFF = "DISABLED"
 #: Pages read from one list operation before the definition counts as
@@ -329,6 +338,27 @@ def _refuse_memory(source: Mapping[str, Any]) -> None:
         )
 
 
+def _refuse_return_control(group: Mapping[str, Any]) -> None:
+    """Refuse an action group that returns control to the caller's code.
+
+    In the bedrock-agent and bedrock-agent-runtime models (from the
+    botocore floor to the newest), ``ActionGroupExecutor`` is a union of
+    ``lambda`` and ``customControl`` (enum ``RETURN_CONTROL``). Any
+    ``customControl`` member, whatever its value, is refused, and so is
+    an executor that is present but not a mapping."""
+    if "actionGroupExecutor" not in group or group.get("actionGroupExecutor") is None:
+        return
+    executor = group.get("actionGroupExecutor")
+    if not isinstance(executor, Mapping):
+        raise BedrockRequestRefused("malformed", "an action group's actionGroupExecutor must be a mapping")
+    if "customControl" in executor:
+        logger.warning("[DENY-RETURN-CONTROL] an action group returns control; the call is refused")
+        raise BedrockRequestRefused(
+            _RETURN_CONTROL_UNSUPPORTED,
+            "an action group that returns control to your code is not governed yet",
+        )
+
+
 def _enabled(state: Any) -> bool:
     return state != "DISABLED"
 
@@ -392,15 +422,27 @@ def _shows_custom_orchestration(event: Any) -> bool:
     return isinstance(inner, Mapping) and _CUSTOM_ORCHESTRATION_TRACE in inner
 
 
-def _watch_completion(stream: Any, stop: Callable[[], None]) -> Iterator[Any]:
-    """The events of ``stream``, until one shows custom orchestration: then
-    ``stop`` runs, the stream is closed, and :class:`CustomOrchestrationObserved`
-    is raised instead of that event."""
+def _returns_control(event: Any) -> bool:
+    return isinstance(event, Mapping) and _RETURN_CONTROL_EVENT in event
+
+
+def _watch_completion(stream: Any, stop: Callable[[str], None]) -> Iterator[Any]:
+    """The events of ``stream``, until one shows custom orchestration or
+    returns control: then ``stop`` runs with the reason, the stream is
+    closed, and :class:`CustomOrchestrationObserved` (or a
+    ``return_control_unsupported`` :class:`BedrockRequestRefused`) is
+    raised instead of that event, which is withheld."""
     try:
         for event in stream:
             if _shows_custom_orchestration(event):
-                stop()
+                stop(_CUSTOM_ORCHESTRATION_OBSERVED)
                 raise CustomOrchestrationObserved()
+            if _returns_control(event):
+                stop(_RETURN_CONTROL_UNSUPPORTED)
+                raise BedrockRequestRefused(
+                    _RETURN_CONTROL_UNSUPPORTED,
+                    "the agent returned control, which is not governed yet; the run was ended",
+                )
             yield event
     finally:
         close = getattr(stream, "close", None)
@@ -449,6 +491,7 @@ class GovernedBedrockAgentRuntime:
         self._definitions: "OrderedDict[Tuple[str, str], Tuple[HostedTool, ...]]" = OrderedDict()
         #: Set once custom orchestration was observed: the run is over.
         self._halted = False
+        self._halted_reason = _CUSTOM_ORCHESTRATION_OBSERVED
         meta.events.register_first(
             "before-parameter-build.bedrock-agent-runtime",
             self._refuse_direct_call,
@@ -544,6 +587,7 @@ class GovernedBedrockAgentRuntime:
                 updated.append(("action group", group.get("updatedAt")))
             if not _enabled(group.get("actionGroupState")):
                 continue
+            _refuse_return_control(group)
             capability = _signature_capability(group.get("parentActionSignature"))
             if capability is not None:
                 found.append(capability)
@@ -639,23 +683,28 @@ class GovernedBedrockAgentRuntime:
 
     def _refuse_if_halted(self) -> None:
         if self._halted:
+            if self._halted_reason == _RETURN_CONTROL_UNSUPPORTED:
+                raise BedrockRequestRefused(
+                    _RETURN_CONTROL_UNSUPPORTED, "the agent returned control on this run; it was ended"
+                )
             raise BedrockRequestRefused(
                 _CUSTOM_ORCHESTRATION_OBSERVED, "custom orchestration was observed on this run; it was ended"
             )
 
-    def _watched(self, response: Any, agent_id: str, alias_id: str, versions: List[str]) -> Any:
+    def _watched(self, response: Any, where: str) -> Any:
         """``response`` with its ``completion`` stream watched for custom
-        orchestration. Seeing it halts this wrapper and ends the run. It
-        does not stop the Lambda, which runs in AWS."""
+        orchestration and for return of control. Seeing either halts this
+        wrapper and ends the run. It does not stop a Lambda, which runs in
+        AWS."""
         if not isinstance(response, Mapping) or "completion" not in response:
             return response
         loop = asyncio.get_running_loop()
-        where = f"agent={agent_id} alias={alias_id} version={','.join(versions)}"
 
-        def stop() -> None:
+        def stop(reason: str) -> None:
             self._halted = True
-            logger.warning("[%s] %s: the stream is no longer read and the run is ended", _CUSTOM_ORCHESTRATION_OBSERVED, where)
-            ending = self._handle.terminate(reason=f"{_CUSTOM_ORCHESTRATION_OBSERVED}: {where}")
+            self._halted_reason = reason
+            logger.warning("[%s] %s: the stream is no longer read and the run is ended", reason, where)
+            ending = self._handle.terminate(reason=f"{reason}: {where}")
             try:
                 asyncio.run_coroutine_threadsafe(ending, loop)
             except RuntimeError:  # the run's loop is closed: the run already ended
@@ -727,7 +776,7 @@ class GovernedBedrockAgentRuntime:
         await self._gate(capabilities + on_call)
         # The trace is how custom orchestration is seen, so it is always on.
         response = await self._call("invoke_agent", {**kwargs, "sessionState": state, "enableTrace": True})
-        return self._watched(response, agent_id, alias_id, versions)
+        return self._watched(response, f"agent={agent_id} alias={alias_id} version={','.join(versions)}")
 
     async def invoke_inline_agent(self, **kwargs: Any) -> Any:
         """``InvokeInlineAgent``, made only after every hosted capability
@@ -745,6 +794,8 @@ class GovernedBedrockAgentRuntime:
         for group in groups:
             if not isinstance(group, Mapping):
                 raise BedrockRequestRefused("malformed", "an action group must be a mapping")
+            # Every group in the request counts, whatever its state.
+            _refuse_return_control(group)
             capability = _signature_capability(group.get("parentActionGroupSignature"))
             if capability is not None:
                 capabilities.append(capability)
@@ -755,7 +806,8 @@ class GovernedBedrockAgentRuntime:
         else:
             state = self._session_state({}, collaborator=False)
         await self._gate(capabilities)
-        return await self._call("invoke_inline_agent", {**kwargs, "inlineSessionState": state})
+        response = await self._call("invoke_inline_agent", {**kwargs, "inlineSessionState": state})
+        return self._watched(response, "inline agent")
 
 
 def _service(client: Any) -> Optional[str]:

@@ -64,10 +64,10 @@ On every `invoke_agent` call, the plugin goes through these steps:
 
 1. It resolves the alias to the agent version it points at. It does this on every call, because an alias can be pointed at a new version at any time.
 2. It reads that version's definition (its collaboration, orchestration and memory settings), action groups and knowledge bases. A numbered version is read once and cached, because a version never changes; a definition that was refused is not cached. The `DRAFT` version is read on every call, because it can change at any time, and runs only when the working draft is the prepared draft (see "What it enforces today").
-3. It asks Watchlight for a decision on every hosted capability the version enables, and on every knowledge base the call names in `sessionState.knowledgeBaseConfigurations`. Each one is authorized as `Tool::"<kind>"` with `builtin_tool: true`. The kinds are `code_interpreter`, `user_input`, `computer_use`, `bash`, `text_editor` and `knowledge_base_retrieval`. Disabled action groups and knowledge bases are skipped. Action groups that call your Lambda or return control are governed by `@watchlight_bedrock_action`, not here.
+3. It asks Watchlight for a decision on every hosted capability the version enables, and on every knowledge base the call names in `sessionState.knowledgeBaseConfigurations`. Each one is authorized as `Tool::"<kind>"` with `builtin_tool: true`. The kinds are `code_interpreter`, `user_input`, `computer_use`, `bash`, `text_editor` and `knowledge_base_retrieval`. Disabled action groups and knowledge bases are skipped. Action groups that call your Lambda are governed by `@watchlight_bedrock_action`. Action groups that return control to your code (`customControl: RETURN_CONTROL`) are not governed yet, so an agent version or inline request with an enabled one is refused (`reason="return_control_unsupported"`).
 4. For a numbered version, it asks Watchlight for a decision on action `invoke_agent_version` with resource `bedrock://agent/<agent id>/version/<n>`, on every call. Nothing grants a version by default (see "Granting an agent version" below). `DRAFT` needs no grant; it is checked from its definition, as in step 2.
 5. Only when the version and every capability are allowed does it call `invoke_agent`, with the trace on and the Watchlight session attributes your action-group Lambdas read.
-6. While you read the response stream, a trace part that shows custom orchestration (`customOrchestrationTrace`) ends the run. See "Custom orchestration seen in the trace" below.
+6. While you read the response stream, a trace part that shows custom orchestration (`customOrchestrationTrace`) ends the run. So does a `returnControl` event, on `invoke_agent` and `invoke_inline_agent`: it is withheld, the stream is closed, and `BedrockRequestRefused` (`reason="return_control_unsupported"`) is raised. See "Custom orchestration seen in the trace" below.
 
 The call is refused, and `invoke_agent` is never made, in these cases:
 
@@ -79,6 +79,7 @@ The call is refused, and `invoke_agent` is never made, in these cases:
 - the agent is a supervisor (multi-agent collaboration is not governed yet);
 - the agent runs a custom orchestration Lambda or a prompt override Lambda, which Bedrock calls on every step outside `@watchlight_bedrock_action`;
 - the agent version has memory enabled, or the call passes `memoryId` (`reason="memory_unsupported"`);
+- an enabled action group returns control to your code (`customControl`, any value), or, for `invoke_inline_agent`, any action group in the request does (`reason="return_control_unsupported"`); an `actionGroupExecutor` that is not an object is refused as malformed;
 - the call resolves to `DRAFT` and the working draft is not the prepared draft (`reason="draft_not_prepared"`);
 - the call sets session attributes that start with `watchlight_`.
 
@@ -196,6 +197,7 @@ The lock covers calls made on the wrapped client through its normal boto3 method
 | `invoke_model_with_bidirectional_stream`, `start_async_invoke` | **Refused** on a governed client |
 | Frameworks that call Bedrock for you (Strands, LangGraph and others) | Use that framework's Watchlight plugin |
 | Bedrock agent memory (`memoryConfiguration`, `memoryId`) | **Refused** |
+| Return of control (`customControl: RETURN_CONTROL`) | **Refused** (planned) |
 | Amazon Bedrock AgentCore | Not covered by this plugin. Code you deploy to AgentCore Runtime with a framework Watchlight supports can use that framework's plugin; the AgentCore harness, Gateway and Memory are not covered. |
 | Tool calls your code parses out of free text | Not visible at this layer; not governed |
 | A boto3 client you never wrapped | Not governed: wrap every `bedrock-runtime` client your agent uses |
