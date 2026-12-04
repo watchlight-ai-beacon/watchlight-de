@@ -12,9 +12,11 @@ one per run close, and never piles up flush threads.
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import threading
 import time
+import warnings
 from typing import Any, List
 
 import pytest
@@ -317,3 +319,66 @@ async def test_the_run_builds_its_exporter_off_the_loop_when_it_starts(monkeypat
     assert published >= 1
     assert len(calls) == 1  # resolved once, at the start
     await asyncio.sleep(0)
+
+
+# ─── A forked child does not inherit a flush in flight ───────────────
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_can_flush_while_the_parent_is_flushing():
+    provider = _Provider(ok=True, block=True)
+    rec = _exporter_with(provider)
+    rec._flush_dirty = True
+    assert rec._begin_flush(5) is not None
+    assert rec._flush_inflight
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # fork with threads running
+            pid = os.fork()
+        if pid == 0:  # the child
+            code = 1
+            try:
+                ok = not rec._flush_inflight and rec._flush_retry_at == 0
+                rec._tracer_provider = _Provider(ok=True)
+                rec._flush_dirty = True
+                done = rec._begin_flush(5)
+                if ok and done is not None and done.wait(5) and done.ok:
+                    code = 0
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        assert rec._flush_inflight  # the parent's flush is untouched
+    finally:
+        provider.release.set()
+    _wait_idle(rec)
+
+
+# ─── An unusable configuration is recorded once per process ──────────
+
+
+def test_an_unusable_environment_is_tried_once_per_process(monkeypatch, caplog):
+    import logging
+
+    from watchlight_core import otlp as otlp_module
+
+    monkeypatch.setenv("WL_OTLP_PROFILE", "standard")  # and no endpoint
+    builds: List[int] = []
+    original = WatchlightOtlpExporter.from_env.__func__
+
+    def counting(cls):
+        builds.append(1)
+        return original(cls)
+
+    monkeypatch.setattr(WatchlightOtlpExporter, "from_env", classmethod(counting))
+    caplog.set_level(logging.DEBUG, logger=otlp_module.logger.name)
+    for _ in range(5):
+        assert otlp_module.run_exporter_for(object()) is None
+    assert len(builds) == 1
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    debugs = [r for r in caplog.records if "earlier in this process" in r.getMessage()]
+    assert len(errors) == 1
+    assert len(debugs) == 4 and all(r.levelno == logging.DEBUG for r in debugs)
+    assert otlp_module.env_exporter_built()  # the run start skips the worker thread
+    WatchlightOtlpExporter._reset_from_env()
+    assert not otlp_module.env_exporter_built()

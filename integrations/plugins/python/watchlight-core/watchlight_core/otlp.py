@@ -92,6 +92,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -700,6 +701,7 @@ class WatchlightOtlpExporter:
         self._flush_retry_at = 0.0
         self._flush_backoff_s = 0.0
         self._clock = time.monotonic
+        _LIVE_EXPORTERS.add(self)
 
         if not config.is_enabled():
             logger.info("OTLP exporter disabled (profile=off)")
@@ -746,9 +748,22 @@ class WatchlightOtlpExporter:
 
     @classmethod
     def _reset_from_env(cls) -> None:
-        """Forget the process's environment exporter (for tests)."""
+        """Forget the process's environment exporter, and a failed build
+        of it (for tests)."""
+        global _env_build_failed
         with cls._from_env_lock:
             cls._from_env_instance = None
+            _env_build_failed = None
+
+    def _reset_flush_state_after_fork(self) -> None:
+        """In a forked child, the parent's flush thread does not exist:
+        clear the in-flight flag and the cool-down, with a fresh lock (the
+        parent's may have been held when it forked)."""
+        self._flush_lock = threading.Lock()
+        self._seen_lock = threading.Lock()
+        self._flush_inflight = False
+        self._flush_retry_at = 0.0
+        self._flush_backoff_s = 0.0
 
     def _init_otel_sdk(self) -> None:
         """Build the OTel TracerProvider, MeterProvider, and
@@ -1506,9 +1521,13 @@ async def publish_and_export(
 
 
 def env_exporter_built() -> bool:
-    """True once :meth:`WatchlightOtlpExporter.from_env` has built the
-    process's exporter."""
-    return WatchlightOtlpExporter._from_env_instance is not None
+    """True once the process's environment exporter is resolved: built by
+    :meth:`WatchlightOtlpExporter.from_env`, or its build failed in a run
+    (see :func:`run_exporter_for`)."""
+    return (
+        WatchlightOtlpExporter._from_env_instance is not None
+        or _env_build_failed is not None
+    )
 
 
 def plugin_has_exporter(plugin: Any) -> bool:
@@ -1535,7 +1554,9 @@ def run_exporter_for(plugin: Any) -> Optional[WatchlightOtlpExporter]:
     Never raises. The built-in backends check the environment when they
     are built, so a misconfiguration raises there, before any run. Should
     it only show here (a custom backend, or the environment changed), it is
-    logged at ERROR and the run exports nothing; governance is unchanged.
+    logged at ERROR once and recorded for the process: this run and later
+    ones export nothing, and later ones skip the build and log at DEBUG.
+    Governance is unchanged.
     """
     for attr in ("otlp_exporter", "otlp"):
         try:
@@ -1544,11 +1565,22 @@ def run_exporter_for(plugin: Any) -> Optional[WatchlightOtlpExporter]:
             candidate = None
         if isinstance(candidate, WatchlightOtlpExporter):
             return candidate
+    global _env_build_failed
+    if _env_build_failed is not None:
+        logger.debug(
+            "OTLP export is off for this run: the WL_OTLP_* configuration "
+            "could not be used earlier in this process (%s).",
+            _env_build_failed,
+        )
+        return None
     try:
         return WatchlightOtlpExporter.from_env()
     except Exception as exc:  # noqa: BLE001 — export never affects governance
+        # Recorded once per process: later runs skip the build and log at
+        # debug, rather than retry it and log an error on every start.
+        _env_build_failed = type(exc).__name__
         logger.error(
-            "OTLP export is off for this run: the WL_OTLP_* configuration "
+            "OTLP export is off for this process: the WL_OTLP_* configuration "
             "cannot be used (%s). Governance is not affected.",
             type(exc).__name__,
         )
@@ -1562,6 +1594,26 @@ def check_env_config() -> None:
     in a run. With the profile unset or ``off`` it costs nothing and
     imports no OpenTelemetry."""
     WatchlightOtlpExporter.from_env()
+
+
+#: Every exporter built in this process, so a forked child can reset
+#: their flush state.
+_LIVE_EXPORTERS: "weakref.WeakSet[WatchlightOtlpExporter]" = weakref.WeakSet()
+
+#: The error type of a failed environment build in a run, once recorded.
+_env_build_failed: Optional[str] = None
+
+
+def _after_fork_in_child() -> None:
+    for exporter in list(_LIVE_EXPORTERS):
+        try:
+            exporter._reset_flush_state_after_fork()
+        except Exception:  # noqa: BLE001 — best-effort
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 #: How long a run's close waits for the exporter's flush, in seconds.

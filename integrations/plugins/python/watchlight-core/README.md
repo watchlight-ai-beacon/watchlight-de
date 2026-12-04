@@ -690,9 +690,9 @@ Plan, intent and quarantine carry only these attributes, plus the run attributes
 
 | Event | Signal | Attributes | Profile |
 |---|---|---|---|
-| `plan_observed` | Span event `wl.plan` on the current span; with no open span, a short `plan.observed` span | `wl.plan.kind` (`upfront`, `incremental`, `inferred`, else `unknown`), `wl.plan.tool_count` (the plan's true count), `wl.plan.tools` (at most 32 valid names, each at most 64 characters, duplicates removed), `wl.plan.tools_truncated` | `standard` and up |
+| `plan_observed` (exported when it reaches the exporter: through the run handle, or through a plugin's handler or emitter that was passed `otlp_exporter=`) | Span event `wl.plan` on the current span; with no open span, a short `plan.observed` span | `wl.plan.kind` (`upfront`, `incremental`, `inferred`, else `unknown`), `wl.plan.tool_count` (the plan's true count), `wl.plan.tools` (at most 32 valid names, each at most 64 characters, duplicates removed), `wl.plan.tools_truncated` | `standard` and up |
 | Intent on `execution_started` | Attributes on the `agent.started` span | `wl.intent.category` (a built-in category, `custom` for a custom one, else `unknown`), `wl.intent.provenance` (`declared`, `plugin_derived`, `proxy_inferred`, `absent`, else `unknown`), `wl.goal_id` | `standard` and up |
-| `execution_quarantined` | Span `agent.quarantine` with status ERROR, and a log under `governance` (body `execution_quarantined`, severity `high`, subject to the floor) | `wl.quarantine.trigger` (`anomaly_model` when a model flagged the run, else `policy`), `wl.quarantine.severity` (`high`) | span `standard` and up, log `governance` |
+| `execution_quarantined` | Span `agent.quarantine` with status ERROR, and a log under `governance` (body `execution_quarantined`, severity `high`, subject to the floor) | `wl.quarantine.trigger` (`anomaly_model` when a model flagged the run, else `policy`), `wl.quarantine.severity` (`high`); the log also carries the fixed `wl.anomaly.kind` (`execution_quarantined`) and `wl.anomaly.severity` (`high`) | span `standard` and up, log `governance` |
 
 ### What is never exported
 
@@ -724,9 +724,18 @@ Nothing changes in your code. Each run handle uses one exporter per process,
 built from these variables, and exports what the handle publishes: the run's
 `execution_started`, `execution_completed` or `execution_failed`, the
 observations you publish with `publish_observation`, and quarantine events.
-A plugin that publishes events on its own path, such as LangGraph's callback
-handler or ADK's lineage emitter, exports those when you pass the exporter to
-it; see that plugin's README.
+
+With these variables alone, core exports only the events the run handle
+publishes. Events that a plugin publishes through its own callback handler or
+emitter, such as plans and the plugin's tool spans (LangGraph's
+`callback_handler`, ADK's `LineageEmitter`), are exported only when you pass
+that plugin `otlp_exporter=`. A later release of each plugin takes its exporter
+from the environment when none is passed; until then, pass it explicitly (see
+below and the plugin's README).
+
+When the variables cannot be used and the backend did not check them when it
+was built (a custom backend), the first run logs an error and the process
+exports nothing; later runs skip the build and log at debug.
 
 ### Pass an exporter explicitly
 
@@ -761,6 +770,9 @@ log that URL when an export fails, and core refuses a URL with a user name or
 password in it.
 
 ### What export does and does not promise
+
+- **Forks.** A process forked while a flush is in flight starts with no flush
+  in flight and no cool-down; it flushes its own copy of the buffers.
 
 - **Self-reported.** These signals are telemetry the agent's own process
   reports. The signed Watchlight lineage, delivered through the Watchlight
