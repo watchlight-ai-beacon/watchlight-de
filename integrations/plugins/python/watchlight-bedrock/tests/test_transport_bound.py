@@ -670,18 +670,28 @@ def test_a_direct_session_operation_on_a_wrapped_agent_client_is_sent(handle, ag
     assert len(_sent(agents_client)) == 1
 
 
-def test_a_direct_operation_whose_path_carries_an_encoded_slash_is_refused(handle, agents_client, definitions):
-    """An ARN in a path label is sent with its '/' encoded as %2F. A send
-    nobody decided may not carry an encoded dot, slash or backslash, so a
-    tag operation on an ARN is refused on a wrapped client."""
+def test_a_direct_tag_operation_on_a_wrapped_agent_client_is_sent(handle, agents_client, definitions):
     if not hasattr(agents_client, "list_tags_for_resource"):
         pytest.skip("this botocore has no bedrock-agent-runtime ListTagsForResource")
     handle.bedrock_agent_runtime(agents_client, agent_client=definitions.client)
+    agents_client._endpoint.http_session.answers.append((200, json.dumps({"tags": {}}).encode()))
 
-    with pytest.raises(RequestChangedAfterDecision) as refused:
-        agents_client.list_tags_for_resource(resourceArn="arn:aws:bedrock:us-east-1:111122223333:session/s1")
-    assert refused.value.part == "operation"
-    assert _sent(agents_client) == []
+    agents_client.list_tags_for_resource(resourceArn="arn:aws:bedrock:us-east-1:111122223333:session/s1")
+    assert len(_sent(agents_client)) == 1
+    assert "%2Fs1" in _sent(agents_client)[0]["url"]  # the ARN's '/' stays encoded in its label
+
+
+def test_get_async_invoke_with_an_arn_is_sent_on_a_wrapped_client(handle, runtime_client):
+    arn = "arn:aws:bedrock:us-east-1:111122223333:async-invoke/abcd1234efgh"
+    handle.bedrock_runtime(runtime_client, authorize_timeout_seconds=0.5)
+    answer = {"invocationArn": arn, "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/m", "status": "Completed"}
+    runtime_client._endpoint.http_session.answers.append((200, json.dumps(answer).encode()))
+
+    runtime_client.get_async_invoke(invocationArn=arn)
+    sent = _sent(runtime_client)
+    assert len(sent) == 1
+    assert sent[0]["method"] == "GET"
+    assert "async-invoke%2Fabcd1234efgh" in sent[0]["url"]
 
 
 # ── idempotency tokens ──────────────────────────────────────────────
@@ -994,9 +1004,16 @@ def test_a_client_of_another_json_protocol_is_refused_at_wrap(handle):
 @pytest.mark.parametrize(
     "path",
     [
-        "/guardrail/..%2Fmodel%2Fm%2Fconverse/version/1/apply",
+        "/guardrail/..%2Fmodel%2FX%2Fconverse/version/1/apply",  # decodes to a '..' segment
+        "/guardrail/%2E%2E/version/1/apply",
         "/guardrail/%2e%2E/version/1/apply",
+        "/guardrail/x%252Fy/version/1/apply",  # double-encoded '/'
+        "/guardrail/x%252Ey/version/1/apply",  # double-encoded '.'
+        "/guardrail/x\\y/version/1/apply",
         "/guardrail/x%5Cy/version/1/apply",
+        "/guardrail/x%5cy/version/1/apply",
+        "/guardrail/x%00y/version/1/apply",
+        "/guardrail/x%0Ay/version/1/apply",
         "/guardrail/../version/1/apply",
         "/guardrail/./version/1/apply",
     ],

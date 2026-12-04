@@ -50,7 +50,7 @@ import inspect
 import re
 import threading
 from typing import Any, Dict, FrozenSet, List, NoReturn, Optional, Tuple
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .runtime import BedrockRequestRefused, strict_json
 
@@ -75,9 +75,29 @@ _EXACT_HEADERS = ("content-type", "content-encoding", "x-amz-target")
 _BEDROCK_PREFIX = "x-amzn-bedrock-"
 #: The id botocore gives one call; every attempt of that call shares it.
 _INVOCATION_ID = "amz-sdk-invocation-id"
-#: A path a send nobody decided may not contain (any case): an encoded
-#: dot, slash or backslash, which a server could resolve into another path.
-_ENCODED_PATH = re.compile(r"%(2e|2f|5c)", re.IGNORECASE)
+#: A percent-encoded byte. Left in a path after it is decoded once, it
+#: means the path was encoded twice.
+_PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
+#: A NUL or other control character.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _path_is_plain(path: str) -> bool:
+    """Whether a path a send nobody decided may carry. It is decoded once;
+    then it must hold no further escape (double encoding), no ``.`` or
+    ``..`` segment, no backslash (raw or decoded) and no control
+    character. An encoded ``/`` inside a label (an ARN) is allowed: the
+    route is matched on the path as sent, where it stays one segment."""
+    if "\\" in path:
+        return False
+    try:
+        decoded = unquote(path, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    if _PERCENT_ESCAPE.search(decoded) or "\\" in decoded or _CONTROL.search(decoded):
+        return False
+    segments = decoded.split("/")
+    return "." not in segments and ".." not in segments
 
 
 class RequestChangedAfterDecision(BedrockRequestRefused):
@@ -433,17 +453,13 @@ class TransportCheck:
         directly, on this client's own endpoint."""
         (scheme, netloc, path), _ = _url_parts(str(getattr(request, "url", "")))
         method = str(getattr(request, "method", "")).upper()
-        segments = path.split("/")
-        plain = (
-            not _ENCODED_PATH.search(path)
-            and "\\" not in path
-            and "." not in segments
-            and ".." not in segments
-        )
-        if plain and (scheme, netloc) == self._origin and (not self._base_path or path.startswith(self._base_path + "/")):
+        on_origin = (scheme, netloc) == self._origin
+        if on_origin and _path_is_plain(path) and (not self._base_path or path.startswith(self._base_path + "/")):
             relative = path[len(self._base_path):] if self._base_path else path
+            # Matched on the path as sent: exactly one operation, and a
+            # direct one.
             matches = [direct for m, regex, direct in self._routes if m == method and regex.match(relative)]
-            if matches and all(matches):
+            if matches == [True]:
                 return
         raise RequestChangedAfterDecision(
             "operation", "a request no Watchlight decision covers was refused before it was sent"
