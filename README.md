@@ -92,7 +92,8 @@ watchlight denied intent 'transfer' on tool/transfer_funds: not authorized
 
 The `transfer_funds` body never ran, and the decision is already in
 `.watchlight/audit.jsonl`. Node names the tools `tool/webSearch` and
-`tool/transferFunds`.
+`tool/transferFunds`. Both lanes also print a one-time note that no audit sink
+is configured.
 
 ## Govern an MCP server you didn't write
 
@@ -120,20 +121,22 @@ watchlight_mcp.serve(
 A denied call never reaches the server. The client names itself with a
 `Watchlight-Agent-Id` header, and a call without one is refused. Keep the
 listener on loopback (see [identity](#identity)). `serve_stdio(...)` does the
-same for a local stdio server. The runnable example is
+same for a local stdio server, which takes its identity from `agent_id=` at
+start-up. The runnable example is
 [`examples/governed_mcp_server.py`](examples/governed_mcp_server.py).
 
 ## Framework plugins
 
 Each plugin governs an agent built on one framework from inside the agent
-process. Except where noted, each call is decided by policy before it runs,
-and anything unclear is refused. Every plugin runs on the in-process Developer
-Edition engine, and the same code runs against Watchlight Enterprise.
+process. Each enforcing plugin decides every call it covers by policy before
+the call runs, and refuses anything unclear. Every enforcing plugin runs on the
+in-process Developer Edition engine, and the same code runs against Watchlight
+Enterprise.
 
 | Framework | Package | Notes |
 |---|---|---|
 | LangChain v1 (`create_agent`) | [`watchlight-langchain`](integrations/plugins/python/watchlight-langchain/) | Tool calls and model calls |
-| LangGraph | [`watchlight-langgraph`](integrations/plugins/python/watchlight-langgraph/) | Every `ToolNode` tool |
+| LangGraph | [`watchlight-langgraph`](integrations/plugins/python/watchlight-langgraph/) | Every `ToolNode` tool while a governed run is open |
 | DeepAgents | [`watchlight-deepagents`](integrations/plugins/python/watchlight-deepagents/) | Tool calls, filesystem calls, sub-agent spawns |
 | Pydantic AI | [`watchlight-pydantic-ai`](integrations/plugins/python/watchlight-pydantic-ai/) | Wrapped tools, runs and nested runs |
 | Claude Agent SDK | [`watchlight-claude-agent`](integrations/plugins/python/watchlight-claude-agent/) | Tool calls and sub-agent spawns |
@@ -157,7 +160,8 @@ and `governTool()` for LangChain and LangGraph.js.
 | **A tool you wrote** | `watchlight` → `@govern.tool(intent=…)` | `@watchlight/sdk` → `govern.tool(fn, { intent })` |
 | **Your own app** | `govern.authorize(…)`, or `watchlight-agent-sdk` (imports as `watchlight_core`) for sessions, preflight and local lineage | `await govern.authorize({…})` |
 
-`pip install "watchlight[all]"` installs the whole Python lane used in the docs.
+`pip install "watchlight[all]"` installs what the docs examples use. It pins an
+older SDK, so install the plugins above on their own, not alongside it.
 Both lanes write `.watchlight/audit.jsonl`, and `watchlight dev` shows it at
 `http://localhost:7000`.
 
@@ -180,7 +184,9 @@ when { context.actor == "flight-booker" };
 | Under what narrowed authority? | `govern.scope(tools=[...])` |
 
 The SDK sets `context.actor` itself and refuses a caller-supplied value that
-disagrees, so a policy can rely on it.
+disagrees, so a policy can rely on it. A scope token that carries a narrowed
+scope to another process is HMAC-signed, so it holds integrity only within one
+trust domain (see [the signing secret](docs/signing-secret.md)).
 
 ## Identity
 
@@ -209,7 +215,10 @@ include fail-closed decisions, strict-subset sub-agent attenuation, explicit
 scopes and a value-free audit trail. **Watchlight Enterprise** points the same
 code at a control plane. It adds what needs state outside your process: fleet-wide
 revocation, quarantine and drift detection, signed lineage, attested identity
-and discovery. **Watchlight Cloud** (early access) manages policy, decision
+and discovery. In the Developer Edition a containment policy (quarantine,
+terminate, sever, revoke) denies the call, but the containment action itself
+does not fire; see [enforcement effects](docs/enforcement-effects.md).
+**Watchlight Cloud** (early access) manages policy, decision
 history and agent inventory across your Developer Edition deployments.
 
 → [watchlight.ai/platform](https://www.watchlight.ai/platform) ·
@@ -220,8 +229,8 @@ history and agent inventory across your Developer Edition deployments.
 
 The SDKs, CLI, `watchlight dev` dashboard, framework plugins, the MCP PEP's
 transport layer and the examples are Apache-2.0. Policies are standard
-[Cedar](https://www.cedarpolicy.com/). The decision engine (`watchlight-engine`
-and the `watchlight-mcp` runtime) ships compiled under the Watchlight Developer
+[Cedar](https://www.cedarpolicy.com/). The decision engine (`watchlight-engine`,
+`@watchlight/engine` and the `watchlight-mcp` runtime) ships compiled under the Watchlight Developer
 Edition license. It is free to use, including in production and commercially.
-A commercial license is needed only to offer the engine itself as a hosted
+A commercial license is needed only to re-offer the engine itself as a hosted
 authorization service.
