@@ -447,13 +447,12 @@ def test_all_emitters_share_input_summary_truncation_limit():
     """All emitters cap argument summaries at 120 chars and carry no
     argument value (a truncated value can still hold a credential).
 
-    The summary lives at different keys per event type:
-    ``tool_call_observed`` uses ``input_summary``;
-    ``plan_observed`` uses ``rationale``.
+    The summary lives on ``tool_call_observed`` as ``input_summary``. A
+    plugin's ``plan_observed`` carries no ``rationale`` at all.
     """
     long = "x" * 500
 
-    # ADK before_tool_callback → plan_observed with bounded rationale.
+    # ADK before_tool_callback → plan_observed with no rationale.
     adk_events = translate_adk_events(
         captures=[
             {
@@ -467,8 +466,8 @@ def test_all_emitters_share_input_summary_truncation_limit():
         agent_id="agent-1",
     )
     adk_plan = next(e for e in adk_events if e["event_type"] == "plan_observed")
-    assert len(adk_plan["payload"]["rationale"]) <= 120
-    assert "xxxx" not in adk_plan["payload"]["rationale"]
+    assert "rationale" not in adk_plan["payload"]
+    assert "xxxx" not in str(adk_plan)
 
     # LangGraph on_tool_start → tool_call_observed with input_summary.
     lang_events = translate_langgraph_events(
