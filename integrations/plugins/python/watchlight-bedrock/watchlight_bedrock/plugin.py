@@ -48,6 +48,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -946,14 +947,21 @@ def watchlight_bedrock_action(
        wrapped function. **Transport failure** → fail-closed (refusal).
 
     The refusal matches the event's style. An API-schema event (one with
-    ``apiPath``) gets an ``httpStatusCode`` response (403 for a refusal,
-    500 for an enforcement error, 400 for a malformed event) whose JSON
-    body says why. A function-schema event (one with ``function``) gets a
-    ``functionResponse`` whose text body is opaque: a policy refusal uses
+    ``apiPath``) gets an ``httpStatusCode`` response whose JSON body says
+    why: 400 for a malformed event (a missing or malformed ``agent.id``
+    included), 403 for any refusal of a well-formed event (a policy
+    deny, a run-ending decision such as quarantine, an agent id that is
+    well formed but not listed), 500 for an enforcement error. A
+    function-schema event (one with ``function``) gets a
+    ``functionResponse`` whose text body is opaque. A plain policy deny,
+    or an action outside ``fallback_allowed_actions``, uses
     ``responseState: "REPROMPT"``, so the agent continues knowing the
-    action did not run; an enforcement error, a run that cannot be
-    opened, a malformed event or an agent outside ``allowed_agent_ids``
-    uses ``"FAILURE"``, which ends the Bedrock session.
+    action did not run. Everything else uses ``"FAILURE"``, which ends
+    the Bedrock session: a decision that ends the run (quarantine,
+    terminate, sever_subtree, revoke, or one the plugin does not know),
+    an enforcement error, a run that cannot be opened, a Watchlight
+    hand-off, no fallback root configured, a malformed event, or an
+    agent outside ``allowed_agent_ids``.
 
     ``fallback_agent_slug`` opens a fresh root run for the named agent
     for each invocation (no plan, no budget tracking across calls) and
@@ -1229,31 +1237,58 @@ def _event_shape_problem(event: Any) -> Optional[str]:
     """Why a Bedrock action-group event is malformed, or ``None``.
 
     The event must name a valid ``actionGroup`` and exactly one of
-    ``apiPath`` (a path starting with ``/``, with no quote, backslash or
-    control character) and ``function`` (a valid name). Nothing is
-    defaulted.
+    ``apiPath`` and ``function`` (a valid name). Nothing is defaulted.
+    ``apiPath`` must be a normal schema path: it starts with ``/``; every
+    segment after it is non-empty and is not ``.`` or ``..`` (so no
+    ``//``, no trailing ``/``); and it has no ``%`` (no percent
+    encoding), no quote, no backslash, and no character of Unicode
+    category Cc, Cf, Zl or Zp (controls, format characters such as
+    U+202E, line and paragraph separators). ``/pets/{petId}`` and
+    ``/v1.2/get-item`` are allowed.
     """
     if not isinstance(event, dict):
         return "The Bedrock event is not an object."
     group = event.get("actionGroup")
-    if not isinstance(group, str) or not _BEDROCK_NAME_RE.fullmatch(group):
+    if (
+        not isinstance(group, str)
+        or any(_is_forbidden_char(c) for c in group)
+        or not _BEDROCK_NAME_RE.fullmatch(group)
+    ):
         return "The Bedrock event names no valid action group."
     api_path = event.get("apiPath")
     function = event.get("function")
     if (api_path is None) == (function is None):
         return "The Bedrock event must name exactly one of apiPath and function."
     if function is not None:
-        if not isinstance(function, str) or not _BEDROCK_NAME_RE.fullmatch(function):
+        if (
+            not isinstance(function, str)
+            or any(_is_forbidden_char(c) for c in function)
+            or not _BEDROCK_NAME_RE.fullmatch(function)
+        ):
             return "The Bedrock event names no valid function."
         return None
-    if (
-        not isinstance(api_path, str)
-        or len(api_path) < 2
-        or not api_path.startswith("/")
-        or any(c in '"\\' or ord(c) < 0x20 or ord(c) == 0x7F for c in api_path)
-    ):
+    if not isinstance(api_path, str) or not api_path.startswith("/"):
+        return "The Bedrock event names no valid apiPath."
+    if any(c in '%"\\' or _is_forbidden_char(c) for c in api_path):
+        return "The Bedrock event names no valid apiPath."
+    if any(seg in ("", ".", "..") for seg in api_path[1:].split("/")):
         return "The Bedrock event names no valid apiPath."
     return None
+
+
+#: Unicode categories never accepted in an event's names or path:
+#: controls, format characters (such as U+202E), line and paragraph
+#: separators.
+_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _is_forbidden_char(c: str) -> bool:
+    return unicodedata.category(c) in _FORBIDDEN_CATEGORIES
+
+
+def _action_path(api_path: str) -> str:
+    """``api_path`` without exactly one leading ``/``."""
+    return api_path[1:] if api_path.startswith("/") else api_path
 
 
 def _screen_event(event: Any, allowed_agent_ids: frozenset) -> Optional[dict]:
@@ -1262,8 +1297,10 @@ def _screen_event(event: Any, allowed_agent_ids: frozenset) -> Optional[dict]:
 
     The event must be well formed (:func:`_event_shape_problem`), and its
     ``agent.id`` must be a Bedrock agent id in ``allowed_agent_ids``.
-    Nothing is defaulted. Both refusals end the Bedrock session
-    (``FAILURE``) for a function-schema event.
+    Nothing is defaulted. Every refusal here ends the Bedrock session
+    (``FAILURE``) for a function-schema event. For an API-schema event a
+    malformed event or agent id gets 400, and a well-formed agent id
+    that is not listed gets 403.
     """
     problem = _event_shape_problem(event)
     if problem is not None:
@@ -1274,7 +1311,7 @@ def _screen_event(event: Any, allowed_agent_ids: frozenset) -> Optional[dict]:
         return _bedrock_deny_response(
             event,
             "The Bedrock event carries no valid agent id; refusing tool call.",
-            failure=True,
+            http_status=400,
         )
     if agent_id not in allowed_agent_ids:
         return _bedrock_deny_response(
@@ -1318,7 +1355,7 @@ def _enforce_authz(
         return False, _bedrock_deny_response(event, problem, http_status=400), None
     parsed = parse_bedrock_event(event)
     session_attrs = parsed["session_attributes"]
-    action_name = f"{parsed['action_group']}/{parsed['api_path'].lstrip('/')}"
+    action_name = f"{parsed['action_group']}/{_action_path(parsed['api_path'])}"
     finalize: Optional[Callable[[], None]] = None
 
     handoff_keys = sorted(
@@ -1343,7 +1380,9 @@ def _enforce_authz(
                 "credential crosses the Bedrock boundary, so it cannot act "
                 "under that run. Refusing the tool call."
             )
-        return False, _bedrock_deny_response(event, reason), None
+        # Deterministic: the same event is refused every time, so the
+        # Bedrock session ends (FAILURE) instead of re-prompting.
+        return False, _bedrock_deny_response(event, reason, failure=True), None
 
     if not fallback_agent_slug:
         return False, _bedrock_deny_response(
@@ -1351,6 +1390,7 @@ def _enforce_authz(
             "Watchlight session attributes missing and no fallback root is "
             "configured (fallback_agent_slug + fallback_allowed_actions); "
             "refusing tool call.",
+            failure=True,
         ), None
     if not fallback_allowed_actions or action_name not in fallback_allowed_actions:
         return False, _bedrock_deny_response(
@@ -1539,7 +1579,13 @@ def _authorize_on_session(
     # call inside the Lambda) is aborted on Quarantine.
     if decision == "quarantine":
         _fire_kill_signal_best_effort(plugin, context)
-    return False, _bedrock_deny_response(event, reason)
+    # Only a plain deny lets the agent continue (REPROMPT). A decision
+    # that ends the run (quarantine, terminate, sever_subtree, revoke) or
+    # any decision this plugin does not know ends the Bedrock session
+    # (FAILURE). An API-schema event gets 403 for all of them.
+    return False, _bedrock_deny_response(
+        event, reason, failure=decision != "deny"
+    )
 
 
 def _clean_decision(payload: Any) -> str:

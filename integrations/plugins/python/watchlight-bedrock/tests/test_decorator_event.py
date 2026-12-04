@@ -29,6 +29,7 @@ from watchlight_bedrock.plugin import (
     FUNCTION_FAILURE_TEXT,
     FUNCTION_REFUSAL_TEXT,
     WatchlightBedrockPlugin,
+    _action_path,
     _bedrock_deny_response,
     _enforce_authz,
     parse_bedrock_event,
@@ -100,7 +101,12 @@ def _handler(plugin: Any, *, agents=(AGENT,), ran: Optional[dict] = None):
         apdp_url="https://watchlight.test",
         allowed_agent_ids=list(agents),
         fallback_agent_slug="research-agent",
-        fallback_allowed_actions=["research_tools/lookup", "research_tools/search"],
+        fallback_allowed_actions=[
+            "research_tools/lookup",
+            "research_tools/search",
+            "research_tools/pets/{petId}",
+            "research_tools/v1.2/get-item",
+        ],
     )
     def handler(event, context):
         if ran is not None:
@@ -250,6 +256,23 @@ def test_an_api_style_enforcement_error_keeps_its_shape():
         pytest.param(_api_event(apiPath='/se"arch'), id="api-path-with-quote"),
         pytest.param(_api_event(apiPath="/se\\arch"), id="api-path-with-backslash"),
         pytest.param(_api_event(apiPath="/se\narch"), id="api-path-with-control"),
+        pytest.param(_api_event(apiPath="//x"), id="api-path-empty-segment"),
+        pytest.param(_api_event(apiPath="/./x"), id="api-path-dot-segment"),
+        pytest.param(_api_event(apiPath="/a/../b"), id="api-path-dot-dot-segment"),
+        pytest.param(_api_event(apiPath="/.."), id="api-path-only-dot-dot"),
+        pytest.param(_api_event(apiPath="/a%2Fb"), id="api-path-percent-encoded"),
+        pytest.param(_api_event(apiPath="/a%"), id="api-path-bare-percent"),
+        pytest.param(_api_event(apiPath="/x/"), id="api-path-trailing-slash"),
+        pytest.param(_api_event(apiPath="/se\x85arch"), id="api-path-next-line"),
+        pytest.param(_api_event(apiPath="/se\u2028arch"), id="api-path-line-separator"),
+        pytest.param(_api_event(apiPath="/se\u2029arch"), id="api-path-paragraph-separator"),
+        pytest.param(_api_event(apiPath="/se\u202earch"), id="api-path-bidi-override"),
+        pytest.param(_api_event(apiPath="/se\u200barch"), id="api-path-zero-width-space"),
+        pytest.param(_function_event(function="look\u202eup"), id="function-bidi-override"),
+        pytest.param(_function_event(actionGroup="research\u2028tools"),
+                     id="action-group-line-separator"),
+        pytest.param(_function_event(actionGroup="research\x85tools"),
+                     id="action-group-next-line"),
         pytest.param("not a dict", id="not-an-object"),
         pytest.param(None, id="none"),
     ],
@@ -347,6 +370,9 @@ def _with_agent_id(value: Any):
     return mutate
 
 
+_UNLISTED = _with_agent_id(OTHER)
+
+
 def _without_agent_id(event: dict) -> dict:
     return {**event, "agent": {k: v for k, v in event["agent"].items() if k != "id"}}
 
@@ -363,7 +389,7 @@ def _agent_not_an_object(event: dict) -> dict:
 @pytest.mark.parametrize(
     "mutate",
     [
-        pytest.param(_with_agent_id(OTHER), id="unlisted"),
+        pytest.param(_UNLISTED, id="unlisted"),
         pytest.param(_without_agent_id, id="missing-id"),
         pytest.param(_without_agent, id="no-agent"),
         pytest.param(_agent_not_an_object, id="agent-not-an-object"),
@@ -389,8 +415,12 @@ def test_an_unlisted_malformed_or_missing_agent_id_is_refused_before_any_session
         _assert_function_shape(
             result, "FAILURE", FUNCTION_FAILURE_TEXT, "research_tools", "lookup"
         )
-    else:
+    elif mutate is _UNLISTED:
+        # Well formed but not served by this Lambda: a refusal (403).
         assert response["httpStatusCode"] == 403
+    else:
+        # Missing or malformed: a malformed event (400).
+        assert response["httpStatusCode"] == 400
 
 
 def test_a_synthetic_event_from_an_unlisted_agent_is_refused_and_records_nothing():
@@ -433,3 +463,117 @@ def test_a_missing_alias_is_not_defaulted():
     bedrock = plugin.apdp.authorize.await_args.kwargs["context"]["bedrock"]
     assert "agent_alias" not in bedrock
     assert "TSTALIASID" not in json.dumps(bedrock)
+
+
+# ─── run-ending decisions end the Bedrock session ───────────────────
+
+
+@pytest.mark.parametrize(
+    "decision", ["Quarantine", "Terminate", "SeverSubtree", "Revoke", "Something-new"]
+)
+def test_a_run_ending_or_unknown_decision_is_a_failure_with_the_exact_key_set(decision):
+    plugin = _plugin()
+    plugin.apdp.authorize = AsyncMock(return_value={"decision": decision})
+    ran: dict = {}
+    result, _, _ = _call(_function_event(), plugin=plugin, ran=ran)
+    assert "yes" not in ran
+    _assert_function_shape(
+        result, "FAILURE", FUNCTION_FAILURE_TEXT, "research_tools", "lookup"
+    )
+
+
+@pytest.mark.parametrize("decision", ["Deny", "deny", "DENY"])
+def test_a_plain_deny_stays_a_reprompt(decision):
+    plugin = _plugin()
+    plugin.apdp.authorize = AsyncMock(return_value={"decision": decision})
+    result, _, _ = _call(_function_event(), plugin=plugin)
+    _assert_function_shape(result, "REPROMPT", REFUSAL_TEXT, "research_tools", "lookup")
+
+
+def test_an_api_style_quarantine_keeps_its_403_shape():
+    """An API-schema event gets the same 403 response for a quarantine as
+    for a deny (unchanged from before)."""
+    plugin = _plugin()
+    plugin.apdp.authorize = AsyncMock(return_value={"decision": "Quarantine"})
+    result, _, _ = _call(_api_event(), plugin=plugin)
+    assert result == {
+        "messageVersion": "1.0",
+        "response": {
+            "actionGroup": "research_tools",
+            "apiPath": "/search",
+            "httpMethod": "POST",
+            "httpStatusCode": 403,
+            "responseBody": {
+                "application/json": {
+                    "body": json.dumps(
+                        {"error": "watchlight_denied", "reason": "Denied by Watchlight policy."}
+                    )
+                }
+            },
+        },
+    }
+
+
+# ─── deterministic configuration refusals end the session ───────────
+
+
+def test_a_handoff_is_a_failure():
+    event = _function_event(
+        sessionState={
+            "sessionAttributes": {
+                "watchlight_session_id": "ses_parent",
+                "watchlight_agent_id": "parent-uuid",
+            }
+        }
+    )
+    result, plugin, _ = _call(event)
+    _assert_function_shape(
+        result, "FAILURE", FUNCTION_FAILURE_TEXT, "research_tools", "lookup"
+    )
+    plugin.apdp.authorize.assert_not_awaited()
+
+
+def test_no_fallback_configured_is_a_failure():
+    @watchlight_bedrock_action(
+        apdp_url="https://watchlight.test", allowed_agent_ids=[AGENT]
+    )
+    def handler(event, context):
+        raise AssertionError("must not run")
+
+    result = handler(_function_event(), None)
+    _assert_function_shape(
+        result, "FAILURE", FUNCTION_FAILURE_TEXT, "research_tools", "lookup"
+    )
+
+
+def test_an_action_outside_the_fallback_scope_stays_a_reprompt():
+    result, plugin, _ = _call(_function_event(function="other"))
+    _assert_function_shape(result, "REPROMPT", REFUSAL_TEXT, "research_tools", "other")
+    plugin.apdp.authorize.assert_not_awaited()
+
+
+# ─── apiPath: real schema paths stay allowed ────────────────────────
+
+
+@pytest.mark.parametrize(
+    "api_path, action",
+    [
+        ("/pets/{petId}", "research_tools/pets/{petId}"),
+        ("/v1.2/get-item", "research_tools/v1.2/get-item"),
+    ],
+)
+def test_real_schema_paths_are_decided(api_path, action):
+    ran: dict = {}
+    result, plugin, _ = _call(_api_event(apiPath=api_path), ran=ran)
+    assert result == {"ok": True}
+    kwargs = plugin.apdp.authorize.await_args.kwargs
+    assert kwargs["action"] == f'Action::"{action}"'
+    assert kwargs["resource"] == (
+        f'Resource::"bedrock://agent/{AGENT}/action/research_tools{api_path}"'
+    )
+
+
+def test_the_action_name_drops_exactly_one_leading_slash():
+    assert _action_path("/search") == "search"
+    assert _action_path("//search") == "/search"
+    assert _action_path("search") == "search"
