@@ -85,6 +85,7 @@ def server():
 
 def _handler(url: str, **kwargs):
     @watchlight_bedrock_action(
+        allowed_agent_ids=["AGENT12345"],
         apdp_url=url,
         fallback_agent_slug="research-agent",
         fallback_allowed_actions=["research_tools/search"],

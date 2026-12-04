@@ -41,6 +41,7 @@ watchlight_bedrock.WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
 
 
 @watchlight_bedrock.watchlight_bedrock_action(
+    allowed_agent_ids=["AGENT12345"],
     apdp_url="https://watchlight.test",
     fallback_agent_slug="research",
     fallback_allowed_actions=["research_tools/other"],
@@ -51,7 +52,7 @@ def handler(event, context):
 
 event = {
     "messageVersion": "1.0",
-    "agent": {"id": "AG12345", "name": "research", "alias": "PROD", "version": "1"},
+    "agent": {"id": "AGENT12345", "name": "research", "alias": "PROD", "version": "1"},
     "actionGroup": "research_tools",
     "apiPath": "/search",
     "httpMethod": "POST",

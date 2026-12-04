@@ -89,7 +89,7 @@ async def test_failed_connect_install_refuses_the_run():
 def _event(attrs: dict, *, value: str = SECRET) -> dict:
     return {
         "messageVersion": "1.0",
-        "agent": {"id": "AG1", "name": "collab", "alias": "PROD", "version": "1"},
+        "agent": {"id": "AGENT12345", "name": "collab", "alias": "PROD", "version": "1"},
         "actionGroup": "research_tools",
         "apiPath": "/search",
         "httpMethod": "POST",
@@ -103,6 +103,7 @@ def _event(attrs: dict, *, value: str = SECRET) -> dict:
 def test_fallback_without_explicit_scope_is_rejected_at_decoration():
     with pytest.raises(ValueError, match="fallback_allowed_actions"):
         watchlight_bedrock_action(
+            allowed_agent_ids=["AGENT12345"],
             apdp_url="https://watchlight.test", fallback_agent_slug="collab"
         )
 
@@ -113,6 +114,7 @@ def test_fallback_refuses_actions_outside_its_scope_without_opening_a_root():
     with patch("watchlight_bedrock.plugin._get_cached_plugin", return_value=plugin):
 
         @watchlight_bedrock_action(
+            allowed_agent_ids=["AGENT12345"],
             apdp_url="https://watchlight.test",
             fallback_agent_slug="collab",
             fallback_allowed_actions=["research_tools/other"],
@@ -132,6 +134,7 @@ def test_fallback_session_is_completed_after_the_invocation():
     with patch("watchlight_bedrock.plugin._get_cached_plugin", return_value=plugin):
 
         @watchlight_bedrock_action(
+            allowed_agent_ids=["AGENT12345"],
             apdp_url="https://watchlight.test",
             fallback_agent_slug="collab",
             fallback_allowed_actions=["research_tools/search"],
@@ -157,6 +160,7 @@ def test_fallback_session_is_completed_on_deny():
     with patch("watchlight_bedrock.plugin._get_cached_plugin", return_value=plugin):
 
         @watchlight_bedrock_action(
+            allowed_agent_ids=["AGENT12345"],
             apdp_url="https://watchlight.test",
             fallback_agent_slug="collab",
             fallback_allowed_actions=["research_tools/search"],
@@ -190,6 +194,7 @@ def test_parent_reference_never_falls_back_to_a_fresh_root(attrs):
     with patch("watchlight_bedrock.plugin._get_cached_plugin", return_value=plugin):
 
         @watchlight_bedrock_action(
+            allowed_agent_ids=["AGENT12345"],
             apdp_url="https://watchlight.test",
             fallback_agent_slug="collab",
             fallback_allowed_actions=["research_tools/search"],
@@ -210,7 +215,10 @@ def test_orchestrator_handoff_without_run_credential_is_refused():
     plugin = _mocked_plugin({"session": {"id": "ses_f"}})
     with patch("watchlight_bedrock.plugin._get_cached_plugin", return_value=plugin):
 
-        @watchlight_bedrock_action(apdp_url="https://watchlight.test")
+        @watchlight_bedrock_action(
+            apdp_url="https://watchlight.test",
+            allowed_agent_ids=["AGENT12345"],
+        )
         def handler(event, context):
             raise AssertionError("must not run")
 
@@ -235,6 +243,7 @@ def test_authorize_context_carries_no_argument_values():
     with patch("watchlight_bedrock.plugin._get_cached_plugin", return_value=plugin):
 
         @watchlight_bedrock_action(
+            allowed_agent_ids=["AGENT12345"],
             apdp_url="https://watchlight.test",
             fallback_agent_slug="collab",
             fallback_allowed_actions=["research_tools/search"],
@@ -262,6 +271,7 @@ def test_deny_response_carries_no_server_reason():
     with patch("watchlight_bedrock.plugin._get_cached_plugin", return_value=plugin):
 
         @watchlight_bedrock_action(
+            allowed_agent_ids=["AGENT12345"],
             apdp_url="https://watchlight.test",
             fallback_agent_slug="collab",
             fallback_allowed_actions=["research_tools/search"],
