@@ -27,5 +27,5 @@ Releases before 0.6.0 are in the repository's
 
 ### Known limits
 
-- A run in which a tool or a model call raises records an `execution_failed` when the error is reported and again for each graph step the error passes through, so its root span is a zero-length `agent.failed` at the first error.
+- A run in which a tool or a model call raises (or, with newer langchain-core, a tool is cancelled) records an `execution_failed` when the error is reported and again for each graph step the error passes through, so its root span is a zero-length `agent.failed` at the first error.
 - A root run's intent category reads `unknown` in OTLP.

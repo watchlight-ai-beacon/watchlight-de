@@ -375,11 +375,15 @@ def _capture_tool_error(
     parent_run_id: Any = None,
     **kwargs: Any,
 ) -> None:
-    # The tool call's own end record first (a started call always gets
-    # one), then the error as before.
-    _record_tool_end(
-        buffer, str(run_id) if run_id is not None else None, completion="raised"
-    )
+    rid = str(run_id) if run_id is not None else None
+    if isinstance(error, asyncio.CancelledError):
+        # A cancelled call returned nothing to the agent: it keeps only its
+        # ``started`` record. Newer langchain-core reports a cancel through
+        # this hook, so discard the open call instead of completing it.
+        buffer.close_tool(rid)
+    else:
+        # The tool call's own end record first, then the error as before.
+        _record_tool_end(buffer, rid, completion="raised")
     buffer.append(
         {
             "hook": "on_tool_error",
