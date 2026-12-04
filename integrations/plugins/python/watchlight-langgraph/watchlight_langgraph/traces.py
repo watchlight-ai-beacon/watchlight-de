@@ -49,11 +49,12 @@ other Watchlight framework translators take.
 
 # Bounded per-event size
 
-All free-form text fields (tool input summaries, LLM prompts,
-error messages) are capped at the same limits every Watchlight
-translator uses: 120 chars for input summaries, 512 chars for error
-messages. Attacker-controlled (or framework-bug-controlled)
-payloads cannot inflate per-event audit log size.
+No event carries a tool argument value, prompt text or model output
+text. Tool input summaries, the plan rationale and the prompt summary
+are value-free (argument names and types, or counts), and an error is
+described by its class only. Summaries are capped at the same limits
+every Watchlight translator uses: 120 chars for input summaries, 512
+chars for error descriptions.
 """
 
 from __future__ import annotations
@@ -551,19 +552,16 @@ def _on_agent_finish(
     tenant_id: Optional[str],
     parent_execution_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """Agent reached a terminal state → ExecutionCompleted with
-    outcome summary. Distinct from on_chain_end so we capture
-    "agent decided to stop" vs "outer graph finished"."""
+    """Agent reached a terminal state → ExecutionCompleted. Distinct
+    from on_chain_end so we capture "agent decided to stop" vs "outer
+    graph finished". The agent's return values are model output text,
+    so no outcome summary is built from them."""
     duration_ms = int(event.get("duration_ms") or 0)
-    return_values = event.get("return_values")
-    outcome = _truncate_summary(return_values) if return_values is not None else None
 
     payload: Dict[str, Any] = {
         "duration_ms": duration_ms,
         "actions_taken": int(event.get("actions_taken") or 0),
     }
-    if outcome:
-        payload["outcome"] = outcome
 
     return _build_event(
         event_type=_EVENT_TYPE_COMPLETED,
@@ -588,18 +586,16 @@ def _on_llm_start(
     tenant_id: Optional[str],
     parent_execution_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """LLM call began → ApiRequestObserved. The LLM provider
-    (model name) goes into resource ref; prompt summary into
-    metadata (bounded). This is how we get LLM cost / model-
-    choice telemetry without storing full prompts."""
+    """LLM call began → ApiRequestObserved. The model name goes into
+    the resource ref; a value-free prompt summary (how many prompts or
+    messages the call carries, never their text) into metadata."""
     model_name = str(
         event.get("model")
         or event.get("invocation_params", {}).get("model")
         or event.get("name")
         or "unknown"
     )
-    prompts = event.get("prompts") or event.get("messages")
-    prompt_summary = _truncate_summary(prompts) if prompts is not None else None
+    prompt_summary = _value_free_prompt_summary(event)
 
     # ResourceRef shape from the canonical event schema — `resource_type`
     # + `identifier`, not flattened. ApiRequestObservedPayload's
@@ -612,12 +608,6 @@ def _on_llm_start(
         },
         **_NO_HTTP_REQUEST,
     }
-    if prompt_summary:
-        # Stash prompt summary in metadata; the canonical payload
-        # for ApiRequestObserved doesn't include a body field, by
-        # design (PII risk). Metadata is operator-facing.
-        pass
-
     return _build_event(
         event_type=_EVENT_TYPE_API_REQUEST,
         execution_id=execution_id,
@@ -673,6 +663,28 @@ def _on_error(
 
 
 # ─── Helpers ───────────────────────────────────────────────────────────
+
+
+def _value_free_prompt_summary(event: Dict[str, Any]) -> Optional[str]:
+    """How many prompts (``on_llm_start``) or messages
+    (``on_chat_model_start``) a model call carries: ``"2 messages"``.
+    Never their text, which can carry personal data or secrets. None
+    when the call carries neither."""
+    prompts = event.get("prompts")
+    if prompts is not None:
+        if isinstance(prompts, (list, tuple)):
+            return f"{len(prompts)} prompts"
+        return f"1 prompt ({type(prompts).__name__})"
+    messages = event.get("messages")
+    if messages is not None:
+        if isinstance(messages, (list, tuple)):
+            # A batch of message lists: count the messages in all of them.
+            count = sum(
+                len(batch) if isinstance(batch, (list, tuple)) else 1 for batch in messages
+            )
+            return f"{count} messages"
+        return f"1 message ({type(messages).__name__})"
+    return None
 
 
 def _truncate_summary(value: Any) -> Optional[str]:

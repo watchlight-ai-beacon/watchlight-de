@@ -248,7 +248,9 @@ def test_agent_finish_emits_execution_completed():
     assert result["event_type"] == "execution_completed"
     assert result["payload"]["actions_taken"] == 3
     assert result["payload"]["duration_ms"] == 1500
-    assert result["payload"]["outcome"]  # truncated str of return_values dict
+    # The return values are model output text: no outcome is built from them.
+    assert "outcome" not in result["payload"]
+    assert "$2.4B" not in str(result)
 
 
 # ─── PlanObserved from on_agent_action ──────────────────────────────────
@@ -390,6 +392,29 @@ def test_llm_start_emits_api_request_observed():
     assert result["payload"]["resource"]["identifier"] == "gpt-4-turbo"
     assert result["payload"]["resource"]["endpoint"] == "langgraph://llm/gpt-4-turbo"
     assert result["metadata"]["model"] == "gpt-4-turbo"
+    # Value-free: the number of prompts, never their text.
+    assert result["metadata"]["prompt_summary"] == "1 prompts"
+    assert "research analyst" not in str(result)
+
+
+def test_chat_model_prompt_summary_counts_messages_never_text():
+    result = translate_langgraph_event(
+        event={
+            "hook": "on_chat_model_start",
+            "model": "claude-3-5-sonnet",
+            "messages": [
+                [
+                    {"role": "system", "content": "secret system prompt"},
+                    {"role": "user", "content": "secret user prompt"},
+                ]
+            ],
+        },
+        execution_id="exec",
+        agent_id="agent-1",
+    )
+    assert result is not None
+    assert result["metadata"]["prompt_summary"] == "2 messages"
+    assert "secret" not in str(result)
 
 
 @pytest.mark.parametrize("hook", ["on_llm_start", "on_chat_model_start"])

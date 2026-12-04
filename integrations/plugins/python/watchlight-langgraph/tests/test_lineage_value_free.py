@@ -1,11 +1,14 @@
-"""No tool argument value leaves the process in a lineage event.
+"""No tool argument value, prompt text or model output text leaves the
+process in a lineage event.
 
 A governed ReAct turn runs a real ``create_agent`` graph with a scripted
-model against a recording backend; nothing leaves the machine. The tool
-call's argument holds a sentinel value. The run's handler also receives
-the plan-stage ``on_agent_action`` hook a ReAct agent executor fires for
-the same call. Every event the backend records, of every type, must be
-free of the sentinel: lineage carries argument names and types only.
+model against a recording backend; nothing leaves the machine. A sentinel
+value sits in the tool call's argument, in the system prompt and in the
+model's final answer. The run's handler also receives the hooks a ReAct
+agent executor fires for the same turn: the plan-stage
+``on_agent_action`` and the terminal ``on_agent_finish``. Every event the
+backend records, of every type, must be free of the sentinel: lineage
+carries argument names and types, and counts, only.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import json
 from typing import Any, Dict, List
 
 import pytest
-from langchain_core.agents import AgentAction
+from langchain_core.agents import AgentAction, AgentFinish
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from watchlight_core_testing import MockApdpClient
@@ -54,7 +57,7 @@ def _events_of(events: List[Dict[str, Any]], event_type: str) -> List[Dict[str, 
 
 
 @pytest.mark.asyncio
-async def test_a_tool_argument_value_never_reaches_lineage() -> None:
+async def test_no_argument_prompt_or_output_text_reaches_lineage() -> None:
     backend = _Backend()
     model = ScriptedChat(
         [
@@ -64,10 +67,12 @@ async def test_a_tool_argument_value_never_reaches_lineage() -> None:
                     {"name": "lookup_account", "args": {"account": SENTINEL}, "id": "call_1"}
                 ],
             ),
-            AIMessage(content="done"),
+            AIMessage(content=f"the account is {SENTINEL}"),
         ]
     )
-    agent = agents.create_agent(model, [lookup_account])
+    agent = agents.create_agent(
+        model, [lookup_account], system_prompt=f"{SENTINEL} You look up accounts."
+    )
 
     async with await _plugin(backend).start_run(agent_slug="research-analyst") as handle:
         handler = handle.callback_handler(async_handler=True)
@@ -85,12 +90,22 @@ async def test_a_tool_argument_value_never_reaches_lineage() -> None:
             {"messages": [HumanMessage("look up the account")]},
             config={"callbacks": [handler]},
         )
+        # The terminal hook a ReAct agent executor fires with the answer.
+        await handler.on_agent_finish(
+            finish=AgentFinish(
+                return_values={"output": f"the account is {SENTINEL}"},
+                log=f"Final answer: {SENTINEL}",
+            ),
+            run_id="run_finish",
+            parent_run_id="run_root",
+        )
 
     events = backend.published_events
     for event in events:
         rendered = json.dumps(event, default=str)
         assert SENTINEL not in rendered, (
-            f"a {event.get('event_type')} event carried a tool argument value"
+            f"a {event.get('event_type')} event carried an argument value, "
+            "prompt text or model output text"
         )
 
     # Not vacuous: the plan, the tool call and the model calls are in lineage.
@@ -99,4 +114,13 @@ async def test_a_tool_argument_value_never_reaches_lineage() -> None:
     assert plans[0]["payload"]["intended_tools"] == ["lookup_account"]
     assert plans[0]["payload"]["rationale"] == "1 args: account(str)"
     assert _events_of(events, "tool_call_observed"), "the tool call must be in lineage"
-    assert _events_of(events, "api_request_observed"), "the model calls must be in lineage"
+    model_calls = _events_of(events, "api_request_observed")
+    assert model_calls, "the model calls must be in lineage"
+    assert model_calls[0]["metadata"]["prompt_summary"] == "2 messages"
+    finished = [
+        e
+        for e in _events_of(events, "execution_completed")
+        if (e.get("metadata") or {}).get("terminal") == "agent_finish"
+    ]
+    assert finished, "the agent's terminal event must be in lineage"
+    assert "outcome" not in finished[0]["payload"]
