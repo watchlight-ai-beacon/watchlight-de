@@ -53,7 +53,11 @@ The full partitioning table lives in the Watchlight documentation. Summary:
 - Customer-visible anomalies (revoked/expired/tenant-mismatch/cross-tenant) → OTel logs (GOVERNANCE).
   A log's body is its event type, and its severity one of the known levels
   (any other value becomes the kind's default); a ``description`` is never
-  exported.
+  exported. It carries ``wl.anomaly.credential_id``,
+  ``wl.anomaly.credential_kind``, ``wl.anomaly.asn``,
+  ``wl.anomaly.prior_asn`` and ``wl.anomaly.failure_count``, each only
+  when well-formed; never the client IP, the user agent or the ASN's
+  organisation.
 - Counters: governance decisions on tool and model calls, tool calls,
   lineage emissions — labeled by tenant + authority class (METRICS+)
 - Histograms: tool duration (METRICS+). ``wl.authz.duration_ms`` is
@@ -534,6 +538,44 @@ _SEVERITY_ORDER: Dict[str, int] = {
     "critical": 4,
     "fatal": 4,
 }
+
+
+#: A credential id the exporter accepts.
+_CREDENTIAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+#: The credential kinds (the server's ``CredentialKind`` wire values).
+_CREDENTIAL_KINDS = frozenset({"plugin", "service"})
+_ASN_MAX = 4_294_967_295
+
+
+def _plain_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _anomaly_identifier_attrs(payload: Dict[str, Any]) -> Dict[str, str]:
+    """The identifiers an anomaly log exports, each only when well-formed:
+    ``credential_id`` (an identifier of at most 128 characters),
+    ``credential_kind`` (a known kind), ``asn`` and ``prior_asn`` (an int
+    in 0..4294967295) and ``failure_count`` (an int of 0 or more). A value
+    that fails its check is dropped, never cut or replaced. The client IP,
+    the user agent, the ASN's organisation, the description and any other
+    key are never exported."""
+    attrs: Dict[str, str] = {}
+    credential_id = payload.get("credential_id")
+    if isinstance(credential_id, str) and _CREDENTIAL_ID_RE.match(credential_id):
+        attrs["wl.anomaly.credential_id"] = credential_id
+    credential_kind = payload.get("credential_kind")
+    if isinstance(credential_kind, str) and credential_kind in _CREDENTIAL_KINDS:
+        attrs["wl.anomaly.credential_kind"] = credential_kind
+    for key in ("asn", "prior_asn"):
+        asn = _plain_int(payload.get(key))
+        if asn is not None and 0 <= asn <= _ASN_MAX:
+            attrs[f"wl.anomaly.{key}"] = str(asn)
+    failure_count = _plain_int(payload.get("failure_count"))
+    if failure_count is not None and failure_count >= 0:
+        attrs["wl.anomaly.failure_count"] = str(failure_count)
+    return attrs
 
 
 def _known_severity(value: Any) -> Optional[str]:
@@ -1760,11 +1802,7 @@ class WatchlightOtlpExporter:
         attrs["wl.anomaly.kind"] = event_type
         attrs["wl.anomaly.severity"] = severity
         if not fixed:
-            for k in ("client_ip", "credential_id", "credential_kind", "asn",
-                      "prior_asn", "failure_count"):
-                v = payload.get(k)
-                if v is not None:
-                    attrs[f"wl.anomaly.{k}"] = str(v)
+            attrs.update(_anomaly_identifier_attrs(payload))
             # The body is the event type: ``description`` is free text and
             # is never exported.
             body = event_type

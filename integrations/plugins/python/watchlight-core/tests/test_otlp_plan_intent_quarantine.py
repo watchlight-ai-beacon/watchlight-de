@@ -374,3 +374,83 @@ async def test_the_helper_exports_a_plan_only_when_accepted(in_memory_otel):
     assert in_memory_otel.spans.get_finished_spans() == ()
     await publish_and_export(_Backend(True), None, [_plan(["search"])], exporter)
     assert set(_spans(in_memory_otel)) == {"plan.observed"}
+
+
+# ─── 6. Anomaly logs: only well-formed identifiers ───────────────────
+
+_ANOMALY_KINDS = [
+    "token.revoked_use_attempt",
+    "token.expired_use_attempt",
+    "token.tenant_mismatch",
+    "token.cross_tenant_session",
+    "token.geo_shift",
+]
+_ANOMALY_IDS = {
+    "wl.anomaly.credential_id",
+    "wl.anomaly.credential_kind",
+    "wl.anomaly.asn",
+    "wl.anomaly.prior_asn",
+    "wl.anomaly.failure_count",
+}
+
+
+def _record_text(record: Any) -> str:
+    to_json = getattr(record, "to_json", None)
+    parts = [str(record.body), repr(dict(record.attributes or {})), str(record.severity_text)]
+    if callable(to_json):
+        parts.append(to_json())
+    return "\n".join(parts)
+
+
+@pytest.mark.parametrize("kind", _ANOMALY_KINDS)
+def test_anomaly_log_exports_exactly_its_allow_list(in_memory_otel, kind):
+    exporter = _exporter(OtlpProfile.GOVERNANCE, floor="info")
+    well_formed = _envelope(
+        kind,
+        f"evt_anom_ok_{kind}",
+        {
+            "client_ip": "203.0.113.7",
+            "user_agent": _CANARY,
+            "credential_id": "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f",
+            "credential_kind": "plugin",
+            "asn": 64500,
+            "prior_asn": 64501,
+            "failure_count": 3,
+            "asn_organization": _CANARY,
+            "description": _CANARY,
+            "zz_unknown_key": _CANARY,
+        },
+    )
+    malformed = [
+        _envelope(kind, f"evt_anom_bad_{kind}_{i}", payload)
+        for i, payload in enumerate(
+            [
+                {"client_ip": "203.0.113.8", "credential_id": "a b", "credential_kind": "root",
+                 "asn": "AS64500", "prior_asn": -1, "failure_count": "3"},
+                {"credential_id": "x" * 129, "credential_kind": "Plugin",
+                 "asn": 2**32, "prior_asn": True, "failure_count": -1},
+            ]
+        )
+    ]
+    exporter.export_events([well_formed] + malformed)  # never raises
+
+    records = _logs(in_memory_otel)
+    assert len(records) == 3
+    ok, *bad = records
+    # (1) A well-formed payload: exactly the allow-list.
+    assert _keys(ok.attributes) == _COMMON | {"wl.anomaly.kind", "wl.anomaly.severity"} | _ANOMALY_IDS
+    assert str(ok.body) == kind
+    assert ok.attributes["wl.anomaly.credential_kind"] == "plugin"
+    assert ok.attributes["wl.anomaly.asn"] == "64500"
+    assert ok.attributes["wl.anomaly.prior_asn"] == "64501"
+    assert ok.attributes["wl.anomaly.failure_count"] == "3"
+    # (2) A malformed payload: those keys are dropped.
+    for record in bad:
+        assert str(record.body) == kind
+        assert _keys(record.attributes) == _COMMON | {"wl.anomaly.kind", "wl.anomaly.severity"}
+    # (3) The client IP never, and no canary anywhere.
+    for record in records:
+        assert "wl.anomaly.client_ip" not in _keys(record.attributes)
+        text = _record_text(record)
+        assert "203.0.113" not in text
+        assert _CANARY not in text

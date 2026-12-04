@@ -686,13 +686,14 @@ Each profile includes everything in the one before it.
 | `standard` | Metrics, plus spans: `agent.completed` or `agent.failed` as the run's root span and `agent.started` under it, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents, `policy.decision` for policy decisions, Allow and Deny (`wl.policy.action`, `wl.policy.resource`, `wl.policy.decision`; never the reason), and `agent.quarantine` for a quarantined run. An `agent.failed` span carries `wl.error.code` (the error type) and the fixed status description `execution_failed`, never the error text. A plan and the run's intent are exported too (see below). Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them. A run's spans form one trace (see [Trace shape](#trace-shape)). |
 | `governance` | Standard, plus a log record for each customer-visible anomaly at or above `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, such as the use of a revoked or expired token, a tenant mismatch, a goal drift or a quarantined run. A log's body is its event type (never a description), and its severity is one of `debug`, `info`, `low`, `warn`, `warning`, `high`, `error`, `critical` or `fatal`; any other value becomes the kind's default. |
 
-Plan, intent and quarantine carry only these attributes, plus the run attributes every span carries (`wl.execution_id`, `wl.parent_execution_id`, `wl.agent_id`, `wl.session_id`, `wl.tenant_id`, `wl.source`, `wl.authority_class`, where the event has them). `wl.goal_id` is exported only when it looks like an identifier (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters):
+Plan, intent, quarantine and anomaly logs carry only these attributes, plus the run attributes every span carries (`wl.execution_id`, `wl.parent_execution_id`, `wl.agent_id`, `wl.session_id`, `wl.tenant_id`, `wl.source`, `wl.authority_class`, where the event has them). `wl.goal_id` is exported only when it looks like an identifier (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters):
 
 | Event | Signal | Attributes | Profile |
 |---|---|---|---|
 | `plan_observed` (exported when it reaches the exporter: through the run handle, or through a plugin's handler or emitter that was passed `otlp_exporter=`) | A zero-length `plan.observed` span under the run's root | `wl.plan.kind` (`upfront`, `incremental`, `inferred`, else `unknown`), `wl.plan.tool_count` (the plan's true count), `wl.plan.tools` (at most 32 valid names, each at most 64 characters, duplicates removed), `wl.plan.tools_truncated` | `standard` and up |
 | Intent on `execution_started` | Attributes on the `agent.started` span | `wl.intent.category` (a built-in category, `custom` for a custom one, else `unknown`), `wl.intent.provenance` (`declared`, `plugin_derived`, `proxy_inferred`, `absent`, else `unknown`), `wl.goal_id` | `standard` and up |
 | `execution_quarantined` | Span `agent.quarantine` with status ERROR, and a log under `governance` (body `execution_quarantined`, severity `high`, subject to the floor) | `wl.quarantine.trigger` (`anomaly_model` when a model flagged the run, else `policy`), `wl.quarantine.severity` (`high`); the log also carries the fixed `wl.anomaly.kind` (`execution_quarantined`) and `wl.anomaly.severity` (`high`) | span `standard` and up, log `governance` |
+| A customer-visible anomaly (such as `token.revoked_use_attempt`, `token.expired_use_attempt`, `token.tenant_mismatch`, `token.cross_tenant_session`, `token.geo_shift`) | A log under `governance` (body: the event type; severity: a known level, else the kind's default; subject to the floor) | `wl.anomaly.kind`, `wl.anomaly.severity`, and each only when well-formed: `wl.anomaly.credential_id` (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters), `wl.anomaly.credential_kind` (`plugin` or `service`), `wl.anomaly.asn` and `wl.anomaly.prior_asn` (an integer from 0 to 4294967295), `wl.anomaly.failure_count` (an integer of 0 or more). A value that fails its check is dropped. Never the client IP, the user agent, the ASN's organisation or a description | `governance` |
 
 ### Trace shape
 
@@ -767,6 +768,7 @@ it. These never leave the process by OTLP:
 - a quarantine's reason, policy, anomaly score, threshold and contributing
   features;
 - a failed run's error text and a policy decision's reason;
+- an anomaly's client IP, user agent, ASN organisation and description;
 - drift and baseline statistics, and the numeric blast-radius score (only its
   `authority_class` label is exported);
 - policy internals: the policies evaluated or matched, the determining policy
