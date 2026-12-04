@@ -106,6 +106,9 @@ def _handler(plugin: Any, *, agents=(AGENT,), ran: Optional[dict] = None):
             "research_tools/search",
             "research_tools/pets/{petId}",
             "research_tools/v1.2/get-item",
+            "research_tools/getWeather/{location}/",
+            "research_tools/x/",
+            "research_tools/",
         ],
     )
     def handler(event, context):
@@ -252,7 +255,6 @@ def test_an_api_style_enforcement_error_keeps_its_shape():
         pytest.param(_function_event(function=["lookup"]), id="function-not-a-string"),
         pytest.param(_function_event(function="look up"), id="function-with-space"),
         pytest.param(_api_event(apiPath="search"), id="api-path-without-slash"),
-        pytest.param(_api_event(apiPath="/"), id="api-path-only-slash"),
         pytest.param(_api_event(apiPath='/se"arch'), id="api-path-with-quote"),
         pytest.param(_api_event(apiPath="/se\\arch"), id="api-path-with-backslash"),
         pytest.param(_api_event(apiPath="/se\narch"), id="api-path-with-control"),
@@ -262,7 +264,9 @@ def test_an_api_style_enforcement_error_keeps_its_shape():
         pytest.param(_api_event(apiPath="/.."), id="api-path-only-dot-dot"),
         pytest.param(_api_event(apiPath="/a%2Fb"), id="api-path-percent-encoded"),
         pytest.param(_api_event(apiPath="/a%"), id="api-path-bare-percent"),
-        pytest.param(_api_event(apiPath="/x/"), id="api-path-trailing-slash"),
+        pytest.param(_api_event(apiPath="/a//"), id="api-path-two-trailing-slashes"),
+        pytest.param(_api_event(apiPath="//"), id="api-path-double-slash"),
+        pytest.param(_api_event(apiPath="/a/./"), id="api-path-dot-then-trailing-slash"),
         pytest.param(_api_event(apiPath="/se\x85arch"), id="api-path-next-line"),
         pytest.param(_api_event(apiPath="/se\u2028arch"), id="api-path-line-separator"),
         pytest.param(_api_event(apiPath="/se\u2029arch"), id="api-path-paragraph-separator"),
@@ -560,6 +564,12 @@ def test_an_action_outside_the_fallback_scope_stays_a_reprompt():
     [
         ("/pets/{petId}", "research_tools/pets/{petId}"),
         ("/v1.2/get-item", "research_tools/v1.2/get-item"),
+        # One trailing slash is part of the schema path and is kept.
+        ("/x/", "research_tools/x/"),
+        # AWS's own OpenAPI example for action groups.
+        ("/getWeather/{location}/", "research_tools/getWeather/{location}/"),
+        # "/" alone is a valid OpenAPI path.
+        ("/", "research_tools/"),
     ],
 )
 def test_real_schema_paths_are_decided(api_path, action):
@@ -577,3 +587,61 @@ def test_the_action_name_drops_exactly_one_leading_slash():
     assert _action_path("/search") == "search"
     assert _action_path("//search") == "/search"
     assert _action_path("search") == "search"
+
+
+def test_a_trailing_slash_is_a_different_action():
+    """``/getWeather/{location}/`` is listed; the form without the slash
+    is not, so it is refused before any session opens."""
+    result, plugin, getter = _call(_api_event(apiPath="/getWeather/{location}"))
+    assert result["response"]["httpStatusCode"] == 403
+    getter.assert_not_called()
+    plugin.apdp.authorize.assert_not_awaited()
+
+
+def test_distinct_schema_paths_give_distinct_action_names():
+    paths = ["/", "/x", "/x/", "/getWeather/{location}", "/getWeather/{location}/"]
+    names = {_action_path(path) for path in paths}
+    assert len(names) == len(paths)
+    assert _action_path("/") == ""
+
+
+# ─── an unreadable authorize answer is an enforcement error ─────────
+
+
+UNREADABLE_ANSWERS = [
+    pytest.param({"decision": "allow", "error": "x"}, id="allow-with-error"),
+    pytest.param(["allow"], id="not-an-object"),
+    pytest.param({"decision": "deny", "reason": 5}, id="deny-with-non-string-reason"),
+]
+
+
+@pytest.mark.parametrize("answer", UNREADABLE_ANSWERS)
+def test_an_unreadable_answer_is_a_failure_with_the_exact_key_set(answer):
+    plugin = _plugin()
+    plugin.apdp.authorize = AsyncMock(return_value=answer)
+    ran: dict = {}
+    result, _, _ = _call(_function_event(), plugin=plugin, ran=ran)
+    assert "yes" not in ran
+    _assert_function_shape(
+        result, "FAILURE", FUNCTION_FAILURE_TEXT, "research_tools", "lookup"
+    )
+
+
+@pytest.mark.parametrize("answer", UNREADABLE_ANSWERS)
+def test_an_unreadable_answer_keeps_the_api_403(answer):
+    """An API-schema event gets the same 403 refusal as before."""
+    plugin = _plugin()
+    plugin.apdp.authorize = AsyncMock(return_value=answer)
+    ran: dict = {}
+    result, _, _ = _call(_api_event(), plugin=plugin, ran=ran)
+    assert "yes" not in ran
+    assert result["response"]["httpStatusCode"] == 403
+
+
+def test_a_well_formed_deny_with_a_reason_stays_a_reprompt():
+    plugin = _plugin()
+    plugin.apdp.authorize = AsyncMock(
+        return_value={"decision": "Deny", "reason": "no", "details": {}}
+    )
+    result, _, _ = _call(_function_event(), plugin=plugin)
+    _assert_function_shape(result, "REPROMPT", REFUSAL_TEXT, "research_tools", "lookup")

@@ -959,7 +959,7 @@ def watchlight_bedrock_action(
     action did not run. Everything else uses ``"FAILURE"``, which ends
     the Bedrock session: a decision that ends the run (quarantine,
     terminate, sever_subtree, revoke, or one the plugin does not know),
-    an enforcement error, a run that cannot be opened, a Watchlight
+    an authorization answer that cannot be read, an enforcement error, a run that cannot be opened, a Watchlight
     hand-off, no fallback root configured, a malformed event, or an
     agent outside ``allowed_agent_ids``.
 
@@ -968,7 +968,10 @@ def watchlight_bedrock_action(
     closes it when the invocation ends. It requires an explicit
     ``fallback_allowed_actions`` scope — the ``"{actionGroup}/{apiPath}"``
     names this Lambda may serve under that root (``apiPath`` without its
-    leading slash). An action outside that scope is refused before any
+    leading slash, otherwise exactly as the schema writes it: a trailing
+    ``/`` is kept, so ``"weather/getWeather/{location}/"`` and
+    ``"weather/getWeather/{location}"`` are different actions, and the
+    schema path ``/`` is the action ``"weather/"``). An action outside that scope is refused before any
     session opens; an action inside it is still decided by Watchlight
     policy.
     Passing ``fallback_agent_slug`` without a non-empty scope raises
@@ -1238,13 +1241,15 @@ def _event_shape_problem(event: Any) -> Optional[str]:
 
     The event must name a valid ``actionGroup`` and exactly one of
     ``apiPath`` and ``function`` (a valid name). Nothing is defaulted.
-    ``apiPath`` must be a normal schema path: it starts with ``/``; every
-    segment after it is non-empty and is not ``.`` or ``..`` (so no
-    ``//``, no trailing ``/``); and it has no ``%`` (no percent
-    encoding), no quote, no backslash, and no character of Unicode
-    category Cc, Cf, Zl or Zp (controls, format characters such as
-    U+202E, line and paragraph separators). ``/pets/{petId}`` and
-    ``/v1.2/get-item`` are allowed.
+    ``apiPath`` must be a normal schema path, which Bedrock passes as
+    written in the schema: it is ``/`` alone, or it starts with ``/`` and
+    every segment after it is non-empty and is not ``.`` or ``..``, except
+    that one trailing ``/`` is allowed (so ``//x``, ``/a//`` and ``//``
+    are refused, and ``/getWeather/{location}/`` is accepted); and it has
+    no ``%`` (no percent encoding), no quote, no backslash, and no
+    character of Unicode category Cc, Cf, Zl or Zp (controls, format
+    characters such as U+202E, line and paragraph separators).
+    ``/pets/{petId}`` and ``/v1.2/get-item`` are allowed.
     """
     if not isinstance(event, dict):
         return "The Bedrock event is not an object."
@@ -1271,8 +1276,15 @@ def _event_shape_problem(event: Any) -> Optional[str]:
         return "The Bedrock event names no valid apiPath."
     if any(c in '%"\\' or _is_forbidden_char(c) for c in api_path):
         return "The Bedrock event names no valid apiPath."
-    if any(seg in ("", ".", "..") for seg in api_path[1:].split("/")):
-        return "The Bedrock event names no valid apiPath."
+    if api_path != "/":
+        segments = api_path[1:].split("/")
+        if len(segments) > 1 and segments[-1] == "":
+            # One trailing "/" is part of the schema path as written
+            # (AWS's own examples use one); it is kept in the action name
+            # and the resource URI.
+            segments.pop()
+        if any(seg in ("", ".", "..") for seg in segments):
+            return "The Bedrock event names no valid apiPath."
     return None
 
 
@@ -1287,7 +1299,14 @@ def _is_forbidden_char(c: str) -> bool:
 
 
 def _action_path(api_path: str) -> str:
-    """``api_path`` without exactly one leading ``/``."""
+    """``api_path`` without exactly one leading ``/``.
+
+    Removing exactly one ``/`` from paths that all start with one is
+    one-to-one, so distinct schema paths give distinct action names:
+    ``/`` gives ``""`` (the action ``"<group>/"``), and
+    ``/getWeather/{location}/`` keeps its trailing ``/``, distinct from
+    ``/getWeather/{location}``.
+    """
     return api_path[1:] if api_path.startswith("/") else api_path
 
 
@@ -1579,18 +1598,27 @@ def _authorize_on_session(
     # call inside the Lambda) is aborted on Quarantine.
     if decision == "quarantine":
         _fire_kill_signal_best_effort(plugin, context)
-    # Only a plain deny lets the agent continue (REPROMPT). A decision
-    # that ends the run (quarantine, terminate, sever_subtree, revoke) or
-    # any decision this plugin does not know ends the Bedrock session
-    # (FAILURE). An API-schema event gets 403 for all of them.
+    # Only a plain, well-formed deny lets the agent continue (REPROMPT). A
+    # decision that ends the run (quarantine, terminate, sever_subtree,
+    # revoke), an answer that cannot be read (_MALFORMED_DECISION), or any
+    # decision this plugin does not know ends the Bedrock session
+    # (FAILURE). An API-schema event gets 403 for all of them, as before.
     return False, _bedrock_deny_response(
         event, reason, failure=decision != "deny"
     )
 
 
+#: What :func:`_clean_decision` returns for an answer it cannot read. It
+#: is never ``"allow"`` or ``"deny"``, so the call is refused as an
+#: enforcement error (``FAILURE`` for a function-schema event; 403 for an
+#: API-schema event, as before), never as a policy deny.
+_MALFORMED_DECISION = "<malformed-answer>"
+
+
 def _clean_decision(payload: Any) -> str:
-    """The lower-cased decision of an authorization answer, or ``"deny"``
-    when the answer is not a well-formed decision.
+    """The lower-cased decision of an authorization answer, or
+    :data:`_MALFORMED_DECISION` when the answer is not a well-formed
+    decision.
 
     The Lambda path reads the backend's answer itself (it bypasses
     :class:`BaseRunHandle`), so it checks the shape itself and fails
@@ -1598,19 +1626,19 @@ def _clean_decision(payload: Any) -> str:
     whose ``reason`` (when present) is a string, whose ``details`` (when
     present) is an object, and which carries no ``error``. An answer
     that carries an ``error`` alongside a decision contradicts itself
-    and is treated as a deny.
+    and is unreadable too.
     """
     if not isinstance(payload, dict):
-        return "deny"
+        return _MALFORMED_DECISION
     decision = payload.get("decision")
     if not isinstance(decision, str):
-        return "deny"
+        return _MALFORMED_DECISION
     if payload.get("error") is not None:
-        return "deny"
+        return _MALFORMED_DECISION
     if payload.get("reason") is not None and not isinstance(payload.get("reason"), str):
-        return "deny"
+        return _MALFORMED_DECISION
     if payload.get("details") is not None and not isinstance(payload.get("details"), dict):
-        return "deny"
+        return _MALFORMED_DECISION
     return decision.lower()
 
 
