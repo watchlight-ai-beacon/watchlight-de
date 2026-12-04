@@ -206,7 +206,7 @@ pip install "watchlight-langchain[otlp]"
 
 ```bash
 export WL_OTLP_PROFILE=standard
-export WL_OTLP_ENDPOINT=https://otel-collector.internal:4318
+export WL_OTLP_ENDPOINT=https://otel-collector.example.com:4318
 export WL_OTLP_HEADERS="x-api-key=<your receiver key>"   # if the receiver needs one
 ```
 
@@ -243,7 +243,7 @@ from watchlight_langchain import WatchlightLangChainPlugin
 exporter = WatchlightOtlpExporter(
     OtlpConfig(
         profile=OtlpProfile.STANDARD,
-        endpoint="https://otel-collector.internal:4318",
+        endpoint="https://otel-collector.example.com:4318",
         headers={"x-api-key": receiver_key},
     )
 )
