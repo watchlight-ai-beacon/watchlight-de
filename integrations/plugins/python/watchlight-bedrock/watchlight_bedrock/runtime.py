@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import io
 import json
 import re
@@ -263,6 +264,16 @@ def _is_anthropic(model_id: Any, body: Mapping[str, Any]) -> bool:
     return "anthropic_version" in body or (isinstance(model_id, str) and "anthropic." in model_id)
 
 
+def _snapshot(kwargs: Mapping[str, Any]) -> Dict[str, Any]:
+    """A deep copy of a call's parameters, taken before the decision: the
+    decision, the expected request and the call are all made from it, so
+    nothing the caller still holds can change what was decided."""
+    try:
+        return copy.deepcopy(dict(kwargs))
+    except Exception:  # noqa: BLE001 - what cannot be copied cannot be decided
+        raise BedrockRequestRefused("unreadable_request", "the request parameters could not be copied") from None
+
+
 def _refuse_prompt_arn(model_id: Any) -> None:
     if isinstance(model_id, str) and ":prompt/" in model_id:
         raise BedrockRequestRefused(
@@ -298,6 +309,11 @@ class GovernedBedrockRuntime:
         from .sdk_model import require_service_model
 
         require_service_model(client, "bedrock-runtime")
+        # The decided request must be the request sent: every send on this
+        # client is checked against the decision of its own call.
+        from .transport import bind_transport
+
+        self._transport = bind_transport(client, _DIRECT_OPERATIONS)
         self._client = client
         self._handle = handle
         self._timeout = authorize_timeout_seconds
@@ -323,13 +339,19 @@ class GovernedBedrockRuntime:
         )
 
     async def _call(self, method: str, kwargs: Dict[str, Any]) -> Any:
+        """Make the decided call. The request botocore would build from
+        ``kwargs`` is computed now, and every HTTP send of this call must
+        match it (see :mod:`watchlight_bedrock.transport`)."""
         client_id = id(self._client)
+        expected, params = self._transport.expect(method, kwargs)
 
         def call() -> Any:
             token = _THROUGH_WRAPPER.set(client_id)
+            bound = self._transport.calling(expected)
             try:
-                return getattr(self._client, method)(**kwargs)
+                return getattr(self._client, method)(**params)
             finally:
+                self._transport.done(bound)
                 _THROUGH_WRAPPER.reset(token)
 
         return await asyncio.to_thread(call)
@@ -419,6 +441,7 @@ class GovernedBedrockRuntime:
     async def converse(self, **kwargs: Any) -> Dict[str, Any]:
         """``bedrock-runtime.converse``, governed. Returns the response
         unchanged once every ``toolUse`` in it is allowed."""
+        kwargs = _snapshot(kwargs)
         _refuse_prompt_arn(kwargs.get("modelId"))
         turn = await self._gate_request(kwargs, "bedrock")
         try:
@@ -449,6 +472,7 @@ class GovernedBedrockRuntime:
         the turn), raises
         :class:`BedrockToolUseRefused` from the iterator and closes the
         stream."""
+        kwargs = _snapshot(kwargs)
         _refuse_prompt_arn(kwargs.get("modelId"))
         turn = await self._gate_request(kwargs, "bedrock")
         try:
@@ -586,6 +610,7 @@ class GovernedBedrockRuntime:
         model_id = kwargs.get("modelId")
         _refuse_prompt_arn(model_id)
         body = self._read_request_body(kwargs)
+        kwargs = _snapshot(kwargs)
         anthropic = _is_anthropic(model_id, body)
         if not anthropic and any(k in body for k in _TOOL_BODY_KEYS):
             raise BedrockRequestRefused(
@@ -625,6 +650,7 @@ class GovernedBedrockRuntime:
         ``converse_stream``). The response is returned as boto3 gives it."""
         _refuse_prompt_arn(kwargs.get("modelId"))
         body = self._read_request_body(kwargs)
+        kwargs = _snapshot(kwargs)
         if any(k in body for k in _TOOL_BODY_KEYS) or "mcp_servers" in body:
             raise BedrockRequestRefused(
                 "tool_use_not_covered",
