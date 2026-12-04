@@ -82,6 +82,12 @@ from .errors import (
     WatchlightContractError,
 )
 from .log import get_logger
+from .results import (
+    invalid_request_deny,
+    policy_deny,
+    unknown_cause_deny,
+    unreachable_deny,
+)
 from .otlp import check_env_config as check_otlp_env
 
 logger = get_logger("watchlight_core.sidecar_backend")
@@ -91,6 +97,24 @@ logger = get_logger("watchlight_core.sidecar_backend")
 _TRUST_REASONS = frozenset(
     {"agent_trust_revoked", "agent_quarantined", "agent_unverified", "delegation_chain_not_trusted"}
 )
+
+#: The connector refusal codes whose cause core knows: run-state codes are
+#: ``invalid_request``, a governance or trust refusal (``denied``, whose
+#: reason is from the closed list) is ``policy``. Any other code
+#: (``unauthenticated``, ``unsupported_version``, ``invalid``,
+#: ``internal``) is a refusal whose cause core cannot state.
+_CONNECTOR_REFUSALS = {
+    "unknown_run": invalid_request_deny,
+    "run_ended": invalid_request_deny,
+    "denied": policy_deny,
+}
+
+
+def _connector_refusal_deny(code: str, reason: str) -> Dict[str, Any]:
+    """The Deny for a connector refusal, marked by its code (never its
+    text) through :data:`_CONNECTOR_REFUSALS`."""
+    return _CONNECTOR_REFUSALS.get(code, unknown_cause_deny)(reason)
+
 
 __all__ = [
     "SidecarBackend",
@@ -1548,45 +1572,45 @@ class SidecarBackend:
         }
         if run is not None:
             if self._live(run) is None:
-                return {"decision": "Deny", "reason": "unknown or ended run"}
+                return invalid_request_deny("unknown or ended run")
             params["run"] = run
         if intent:
             params["intent"] = intent
         if execution_id:
             if not wire.is_execution_id(execution_id):
                 logger.warning("authorize refused locally: the execution id is not exec_<uuid>")
-                return {"decision": "Deny", "reason": "invalid execution id"}
+                return invalid_request_deny("invalid execution id")
             params["execution_id"] = execution_id
         try:
             return await self._on_io(self._io_authorize(params, run))
         except _Unavailable:
-            return {"decision": "Deny", "reason": "governance connector unavailable"}
+            return unreachable_deny("governance connector unavailable")
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a decision never fails open
             logger.error("authorize failed (%s); failing closed to Deny", type(exc).__name__)
-            return {"decision": "Deny", "reason": "governance connector failure"}
+            return unreachable_deny("governance connector failure")
 
     async def _io_authorize(self, params: Dict[str, Any], run: Optional[str]) -> Dict[str, Any]:
         try:
             response, _o, _c = await self._call("authorize", params)
         except wire.InvalidRequest:
             logger.warning("authorize refused locally: a parameter is not allowed by the protocol")
-            return {"decision": "Deny", "reason": "invalid authorization request"}
+            return invalid_request_deny("invalid authorization request")
         if response.error is not None:
             err = self._refused("authorize", response, run)
             if not err.valid:
-                return {"decision": "Deny", "reason": "malformed connector answer"}
+                return unreachable_deny("malformed connector answer")
             if err.code == "unavailable":
-                return {"decision": "Deny", "reason": "governance unavailable"}
-            return {"decision": "Deny", "reason": err.reason or err.code}
+                return unreachable_deny("governance unavailable")
+            return _connector_refusal_deny(err.code, err.reason or err.code)
         decision = response.ok["decision"]
         if _carries_credential(decision):
             logger.error("the connector's decision carries a credential-shaped value; failing closed to Deny")
-            return {"decision": "Deny", "reason": "malformed connector answer"}
+            return unreachable_deny("malformed connector answer")
         if not isinstance(decision.get("decision"), str):
             logger.error("the connector's decision carries no decision; failing closed to Deny")
-            return {"decision": "Deny", "reason": "unrecognised decision"}
+            return unreachable_deny("unrecognised decision")
         return decision
 
     async def preflight_step(

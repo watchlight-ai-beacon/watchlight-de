@@ -420,6 +420,70 @@ def test_model_decisions_and_labels(otel):
     assert _counts(reader, "wl.tool.calls") == {"none": 2}
 
 
+
+def _label_values(reader) -> List[Any]:
+    """Every ``decision`` label value any metric point carries."""
+    data = reader.get_metrics_data()
+    out: List[Any] = []
+    if data is None:
+        return out
+    for rm in data.resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                for point in metric.data.data_points:
+                    attrs = dict(point.attributes or {})
+                    if "decision" in attrs:
+                        out.append(attrs["decision"])
+    return out
+
+
+def _all_strings(reader, spans: List[Any]) -> str:
+    data = reader.get_metrics_data()
+    parts = [data.to_json() if data is not None else ""]
+    for span in spans:
+        parts.append(span.to_json())
+    return "\n".join(parts)
+
+
+def test_needs_approval_is_its_own_decision_label(otel):
+    """``needs_approval`` is its own ``decision`` value (it used to be
+    ``none``), matched ignoring case and ``_``; counted from unphased or
+    started records only. Anything else is ``none`` and is not counted."""
+    _DECISIONS = {"Allow", "Deny", "needs_approval", "none"}
+    exporter = _exporter()
+    exporter.export_events(
+        [
+            _tool("na-1", 10, decision="needs_approval"),
+            _tool("na-2", 20, decision="NeedsApproval"),
+        ]
+    )
+    (reader,) = otel.readers
+    assert _counts(reader, "wl.authz.requests") == {"needs_approval": 2}
+    assert _counts(reader, "wl.tool.calls") == {"needs_approval": 2}
+    spans = _spans(otel)
+    assert [s.attributes["wl.tool.decision"] for s in spans] == ["needs_approval"] * 2
+
+    # A completed needs_approval record adds nothing to authz.
+    exporter.export_events([_tool("na-done", 30, decision="needs_approval", phase="completed")])
+    assert _counts(reader, "wl.authz.requests") == {"needs_approval": 2}
+
+    canary = ("wl-canary-decision-" * 20)[:300]
+    fuzz = ["Pending", "", None, 7, "allow ", "DENY", canary]
+    for i, value in enumerate(fuzz):
+        payload: Dict[str, Any] = {"tool": {"endpoint": "tool://search"},
+                                   "action": {"action": "search"}, "decision": value}
+        exporter.export_events([_event("tool_call_observed", f"fz-{i}", 40 + i, payload=payload)])
+    authz = _counts(reader, "wl.authz.requests")
+    # The non-decisions ("Pending", "", None, 7, the canary) count 0.
+    assert authz == {"needs_approval": 2, "Allow": 1, "Deny": 1}
+    labels = _label_values(reader)
+    assert labels and set(labels) <= _DECISIONS
+    spans = _spans(otel)
+    for span in spans:
+        if "wl.tool.decision" in span.attributes:
+            assert span.attributes["wl.tool.decision"] in _DECISIONS
+    assert "wl-canary-decision" not in _all_strings(reader, spans)
+
 # ─── 7. The customer's own span ──────────────────────────────────────
 
 

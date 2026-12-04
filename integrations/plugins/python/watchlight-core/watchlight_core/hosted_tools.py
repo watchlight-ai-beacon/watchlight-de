@@ -64,7 +64,7 @@ from pydantic_core import SchemaSerializer
 
 from .actions import resolve_action
 from .errors import WatchlightError
-from .results import AuthorizeResult
+from .results import REFUSAL_UNREACHABLE, AuthorizeResult
 
 __all__ = [
     "ALLOWED_TOOLS_INVALID",
@@ -1461,11 +1461,17 @@ async def _gate(
         except run_ending:
             raise
         except asyncio.TimeoutError:
-            result = AuthorizeResult("deny", reason=HOSTED_TOOL_REFUSED_TIMEOUT)
+            result = AuthorizeResult(
+                "deny", reason=HOSTED_TOOL_REFUSED_TIMEOUT, refusal=REFUSAL_UNREACHABLE
+            )
         except Exception:  # noqa: BLE001 - fail closed: an error refuses the call
-            result = AuthorizeResult("deny", reason=HOSTED_TOOL_REFUSED_UNAVAILABLE)
+            result = AuthorizeResult(
+                "deny", reason=HOSTED_TOOL_REFUSED_UNAVAILABLE, refusal=REFUSAL_UNREACHABLE
+            )
         if not isinstance(result, AuthorizeResult):
-            result = AuthorizeResult("deny", reason=HOSTED_TOOL_REFUSED_UNAVAILABLE)
+            result = AuthorizeResult(
+                "deny", reason=HOSTED_TOOL_REFUSED_UNAVAILABLE, refusal=REFUSAL_UNREACHABLE
+            )
         if not result.is_allow():
             return HostedToolGateResult(result, tool, hosted)
         turn._allowed.add(key)

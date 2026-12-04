@@ -454,3 +454,75 @@ def test_anomaly_log_exports_exactly_its_allow_list(in_memory_otel, kind):
         text = _record_text(record)
         assert "203.0.113" not in text
         assert _CANARY not in text
+
+
+# ─── Anomaly log kinds are a closed set ──────────────────────────────
+
+_AGENT_ANOMALY_KINDS = [
+    "agent.goal_drift",
+    "agent.behavior_outlier",
+    "agent.subagent_intent_drift",
+    "agent.plan_act_mismatch",
+]
+
+_AGENT_PADDING = {
+    "anomaly_score": 0.9,
+    "threshold": 0.5,
+    "raw_path_length": 7,
+    "contributing_features": [{"name": _CANARY, "value": 1.0, "contribution": 0.9}],
+    "goal_hash_hex": _CANARY,
+    "model_version": _CANARY,
+    "planned_tools_at_time": [_CANARY],
+    "description": _CANARY,
+}
+
+
+def test_anomaly_log_kinds_are_a_closed_set(in_memory_otel):
+    import watchlight_core.otlp as otlp
+
+    # The exportable kinds: the 11 anomaly kinds less the two that are
+    # never exported (token.failed_auth.repeated, token.kind_mismatch).
+    assert getattr(otlp, "_ANOMALY_LOG_KINDS", None) == frozenset(
+        {
+            "token.geo_shift",
+            "token.revoked_use_attempt",
+            "token.expired_use_attempt",
+            "token.tenant_mismatch",
+            "token.cross_tenant_session",
+            "agent.goal_drift",
+            "agent.behavior_outlier",
+            "agent.subagent_intent_drift",
+            "agent.plan_act_mismatch",
+        }
+    )
+
+    exporter = _exporter(OtlpProfile.GOVERNANCE, floor="info")
+    # Each agent kind: one log, body == kind, exactly the allow-list.
+    for kind in _AGENT_ANOMALY_KINDS:
+        for given, expected in ((None, "warn"), ("high", "high"), ("bogus", "warn")):
+            in_memory_otel.logs.clear()
+            payload = dict(_AGENT_PADDING)
+            if given is not None:
+                payload["severity"] = given
+            exporter.export_events([_envelope(kind, f"evt_{kind}_{given}", payload)])
+            (record,) = _logs(in_memory_otel)
+            assert str(record.body) == kind
+            assert _keys(record.attributes) == _COMMON | {"wl.anomaly.kind", "wl.anomaly.severity"}
+            assert record.attributes["wl.anomaly.kind"] == kind
+            assert record.attributes["wl.anomaly.severity"] == expected, (kind, given)
+            assert _CANARY not in _record_text(record)
+
+    # These make no log.
+    in_memory_otel.logs.clear()
+    for i, kind in enumerate(
+        [
+            "agent.unknown_kind",
+            "policy.violation",
+            "token.made_up",
+            "baseline.integrity_violation",
+            "token.failed_auth.repeated",
+            "token.kind_mismatch",
+        ]
+    ):
+        exporter.export_events([_envelope(kind, f"evt_none_{i}", dict(_AGENT_PADDING))])
+    assert _logs(in_memory_otel) == []
