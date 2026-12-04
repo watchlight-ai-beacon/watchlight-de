@@ -448,3 +448,23 @@ def test_a_nested_start_cannot_claim_the_outer_calls_allow() -> None:
     outer, nested = buffer.drain()
     assert (outer["_phase"], outer["_decision"]) == ("started", "Allow")
     assert (nested["_phase"], nested["_decision"]) == (None, None)
+
+
+def test_a_cancel_reported_through_on_tool_error_publishes_no_completed() -> None:
+    """Newer langchain-core reports a cancelled tool through ``on_tool_error``
+    with :class:`asyncio.CancelledError`. That is a cancel, not a raise: the
+    open call is discarded and no ``completed`` record is written."""
+    import asyncio as _asyncio
+
+    from watchlight_langgraph.callbacks import (
+        _capture_tool_error,
+        _capture_tool_start,
+        _EventBuffer,
+    )
+
+    buffer = _EventBuffer()
+    _capture_tool_start(buffer, {"name": "hang"}, "x", run_id="r1", inputs={"q": "x"})
+    _capture_tool_error(buffer, _asyncio.CancelledError(), run_id="r1")
+    ends = [e for e in buffer.drain() if e.get("hook") == "on_tool_end" or e.get("_completion")]
+    assert ends == []
+    assert buffer.close_tool("r1") is None  # nothing left open
