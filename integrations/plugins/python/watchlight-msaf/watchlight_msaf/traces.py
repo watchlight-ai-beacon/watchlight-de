@@ -93,8 +93,8 @@ verb ``invoke``, and ``unknown`` for a tool or model name. Other values
 are normalized:
 
 - Every free-text value (objective, outcome, intent category,
-  decision, action verb, tool and model names, plan rationale, the
-  argument summaries) loses surrogates, NUL and other C0 and C1
+  decision, action verb, tool and model names, the argument
+  summaries) loses surrogates, NUL and other C0 and C1
   control characters (tab, newline and carriage return are kept in
   text, not in names), so every event encodes as UTF-8 and the store
   accepts it. Tool and model names also lose Unicode format characters
@@ -124,7 +124,7 @@ Free text is capped: 120 characters for input summaries, outcomes,
 intent categories, action verbs and decisions; 256 bytes (UTF-8) for
 the intent objective; 512 characters for error summaries; 120
 characters for a model or error-type name; 128 characters for a tool
-name; 1024 bytes for plan rationale; at most 64 tool names in
+name; at most 64 tool names in
 ``tools_used``, each matching the tool-name pattern. Tool arguments
 reach an event only as a summary (argument names and value types), so
 their size does not set the size of the event.
@@ -706,17 +706,12 @@ def _on_tool_start(
     if not PLAN_TOOL_NAME_RE.fullmatch(tool_name):
         logger.debug("msaf plan_observed dropped: tool name outside the tool-name pattern")
         return None
-    tool_args = capture.get("tool_args")
-    rationale: Optional[str] = None
-    if tool_args is not None:
-        # Value-free: argument names and value types only, cleaned.
-        rationale = clean_text(redacted_input_summary(tool_args)) or None
-
+    # No rationale: a plugin's plan event never carries one. The tool
+    # call's own event records the argument names and value types.
     try:
         payload = build_plan_payload(
             intended_tools=[tool_name],
             plan_kind=PlanKind.INCREMENTAL,
-            rationale=rationale,
         )
     except PlanValidationError as exc:
         logger.debug("msaf plan_observed dropped: %s", exc)
@@ -748,6 +743,11 @@ def _on_tool_complete(
     root_execution_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
     """tool_invocation_complete → ToolCallObserved with duration.
+
+    This is the call's only tool record, so it carries no
+    ``metadata.phase``: a phase is set only on a two-record call (a
+    ``started`` record, then a ``completed`` one). An unphased record is
+    the call's decision record, counted once in ``wl.authz.requests``.
 
     Always emitted: the record that a tool ran is kept. The tool name
     is cleaned and cut to 128 characters; a missing name, one that is
@@ -802,7 +802,6 @@ def _on_tool_complete(
         metadata={
             "source": _PROVENANCE_TAG,
             "tool_name": tool_name,
-            "phase": "completed",
             **({"tool_name_cleaned": True} if tool_name_cleaned else {}),
         },
     )
@@ -861,7 +860,6 @@ def _on_chat_complete(
         metadata={
             "source": _PROVENANCE_TAG,
             "model": model,
-            "phase": "completed",
             **({"model_name_cleaned": True} if model_name_cleaned else {}),
         },
     )

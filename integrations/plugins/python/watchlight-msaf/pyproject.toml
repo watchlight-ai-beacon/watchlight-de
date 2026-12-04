@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight-msaf"
-version = "0.1.1"
+version = "0.1.2"
 description = "Translate Microsoft Agent Framework lifecycle events into Watchlight lineage events (no enforcement)"
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).
@@ -38,7 +38,10 @@ classifiers = [
 # depends on no framework or model provider SDK and has no optional
 # extras besides `dev` (test tools).
 dependencies = [
-    "watchlight-agent-sdk>=0.12.1,<0.13",
+    # Floor 0.12.4: OTLP export counts a tool decision in
+    # wl.authz.requests from an unphased record, the one record this
+    # translator writes per tool call.
+    "watchlight-agent-sdk>=0.12.4,<0.13",
 ]
 
 [project.optional-dependencies]

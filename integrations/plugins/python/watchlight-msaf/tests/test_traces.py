@@ -337,28 +337,19 @@ def test_tool_invocation_start_invalid_name_returns_none():
         assert result is None, f"expected None for invalid tool name {bad!r}"
 
 
-def test_tool_invocation_start_summarises_args_as_rationale():
-    """The plan's rationale describes the tool args by name and type
-    only (bounded); no argument value reaches the event."""
+def test_tool_invocation_start_plan_has_no_rationale():
+    """A plugin's plan event never carries a rationale: the tool args
+    reach neither the plan nor any summary on it."""
     result = translate_msaf_event(
         capture=_tool_start("fetch_news", args={"q": "Q3 revenue", "limit": 5}),
         execution_id="exec",
         agent_id="agent-1",
     )
     assert result is not None
-    rationale = result["payload"].get("rationale", "")
-    assert rationale == "2 args: q(str), limit(int)"
+    assert result["payload"]["intended_tools"] == ["fetch_news"]
+    assert "rationale" not in result["payload"]
     assert "Q3 revenue" not in repr(result)
-
-
-def test_tool_invocation_start_truncates_rationale_at_120():
-    result = translate_msaf_event(
-        capture=_tool_start("fetch_news", args={"q": "x" * 500}),
-        execution_id="exec",
-        agent_id="agent-1",
-    )
-    assert result is not None
-    assert len(result["payload"]["rationale"]) <= 120
+    assert "limit" not in repr(result)
 
 
 # ─── ToolCallObserved ──────────────────────────────────────────────
@@ -380,7 +371,8 @@ def test_tool_invocation_complete_emits_tool_call_observed_with_duration():
     assert result["payload"]["action"]["action"] == "query"
     assert result["payload"]["decision"] == "Allow"
     assert result["payload"]["duration_ms"] == 42
-    assert result["metadata"]["phase"] == "completed"
+    # The call's only record: no phase, so its decision is counted.
+    assert "phase" not in result["metadata"]
 
 
 # ─── ApiRequestObserved (LLM call) ─────────────────────────────────
@@ -425,7 +417,7 @@ def test_chat_completion_complete_carries_status_and_duration():
     assert result is not None
     assert result["payload"]["response_status"] == 200
     assert result["payload"]["duration_ms"] == 350
-    assert result["metadata"]["phase"] == "completed"
+    assert "phase" not in result["metadata"]
 
 
 # ─── Unmapped + malformed ───────────────────────────────────────────
