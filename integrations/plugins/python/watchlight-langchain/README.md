@@ -225,7 +225,11 @@ backend accepted it.
 
 A profile other than `off` with no endpoint or a malformed one raises
 `OtlpConfigurationError`, and one without the `[otlp]` extra raises
-`ImportError`, when the plugin is built, before any run. The other variables
+`ImportError`, when the plugin is built, before any run. This applies to the
+built-in backends (`ApdpClient`, `InProcessClient`, `SidecarBackend`). With a
+custom `governance=` backend that does not check the variables when it is
+built, the misconfiguration is logged at run time instead: the first run logs
+an error, and the process exports nothing. The other variables
 (`WL_OTLP_SAMPLE_RATE`, `WL_OTLP_RESOURCE_ATTRIBUTES`,
 `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, `WL_OTLP_EXPORT_TIMEOUT_SECONDS`) are
 described in the [SDK README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#opentelemetry-export).
@@ -255,11 +259,13 @@ Each profile includes everything in the one before it.
 
 | Profile | Exports |
 |---|---|
-| `metrics` | Counters `wl.tool.calls` and `wl.lineage.events_published`, labelled with `tenant_id`, `source` and `authority_class`. |
+| `metrics` | Counters `wl.tool.calls`, `wl.lineage.events_published` and, for a quarantined run, `wl.quarantine.events` (labelled with `trigger`), labelled with `tenant_id`, `source` and `authority_class`. |
 | `standard` | Metrics, plus spans: `agent.started` and `agent.completed` or `agent.failed` for each run and each sub-agent run; `tool.execute` for each tool call, with `wl.tool.resource` (`langchain://tool/<name>`) and `wl.tool.decision` (`Allow` or `Deny`, a denied call included); `tool.spawn_subagent` for each sub-agent call; `api.request` for each model call (the model name, no prompt); and `agent.quarantine` for a quarantined run. Every span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id`; join a run's spans, and its sub-agents', on `wl.execution_id`. |
 | `governance` | Standard, plus a log record for a quarantined run (body `execution_quarantined`, severity `high`). |
 
-`agent.started` carries `wl.goal_id` when the run has a `goal_id` set in code.
+`agent.started` carries `wl.goal_id` when the run has a `goal_id` set in code
+and it is an identifier matching `^[A-Za-z0-9_.:-]{1,128}$`; any other goal id
+is left out.
 watchlight-langchain 0.2.0 does not yet put the run's intent on its start
 event, so `wl.intent.category` and `wl.intent.provenance` read `unknown`, and
 it does not emit plan events, so no `wl.plan` data is exported. A later
