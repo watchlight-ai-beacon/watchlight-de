@@ -94,6 +94,7 @@ from .errors import (
     GovernanceRefused,
     WatchlightContractError,
 )
+from .otlp import check_env_config as check_otlp_env
 from .root_identity import (
     CHILD_IDENTITY_ANONYMOUS,
     CHILD_IDENTITY_MAPPED,
@@ -265,6 +266,8 @@ class InProcessClient:
         agent: Optional[str] = None,
         subagent_agents: Optional[Mapping[str, str]] = None,
     ) -> None:
+        # A bad WL_OTLP_* setting fails here, at startup, not in a run.
+        check_otlp_env()
         if agent is None:
             agent = os.environ.get(ENV_AGENT) or None
         if agent is not None and (not isinstance(agent, str) or not agent.strip()):

@@ -120,6 +120,7 @@ from .errors import (
     WatchlightContractError,
     WatchlightError,
     IntentRefused,
+    OtlpConfigurationError,
 )
 from .env import governance_mode, require_manifest
 from .events_schema import (
@@ -181,6 +182,7 @@ from .otlp import (
     OtlpConfig,
     OtlpProfile,
     WatchlightOtlpExporter,
+    publish_and_export,
 )
 from .plan import normalize_plan
 from .plan_event import (
@@ -336,8 +338,10 @@ __all__ = [
     "ScopeViolationDimension",
     # OTLP export
     "OtlpConfig",
+    "OtlpConfigurationError",
     "OtlpProfile",
     "WatchlightOtlpExporter",
+    "publish_and_export",
     # Result wrappers
     "AuthorizeResult",
     "PlanResult",
@@ -551,4 +555,4 @@ try:  # pragma: no cover - trivial, and environment-dependent
 
     __version__ = _dist_version("watchlight-agent-sdk")
 except Exception:  # noqa: BLE001 - a version string must never fail an import
-    __version__ = "0.12.2"
+    __version__ = "0.12.3"

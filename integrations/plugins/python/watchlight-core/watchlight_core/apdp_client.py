@@ -97,6 +97,7 @@ from .errors import (
     ScopeViolationDimension,
 )
 from .log import get_logger
+from .otlp import check_env_config as check_otlp_env
 from .results import authorize_response_problem
 
 logger = get_logger("watchlight_core.apdp_client")
@@ -535,6 +536,8 @@ class ApdpClient:
         lineage_retry: Optional[LineageRetryPolicy] = None,
         proxy_url: Optional[str] = None,
     ):
+        # A bad WL_OTLP_* setting fails here, at startup, not in a run.
+        check_otlp_env()
         _enforce_channel_safety(base_url)
 
         if api_key is not None and credential is not None:

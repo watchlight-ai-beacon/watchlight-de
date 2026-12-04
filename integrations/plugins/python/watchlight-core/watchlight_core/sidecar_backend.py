@@ -82,6 +82,7 @@ from .errors import (
     WatchlightContractError,
 )
 from .log import get_logger
+from .otlp import check_env_config as check_otlp_env
 
 logger = get_logger("watchlight_core.sidecar_backend")
 
@@ -950,6 +951,8 @@ class SidecarBackend:
         request_timeout_s: float = _DEFAULT_REQUEST_TIMEOUT_S,
         _endpoint: Optional[_Endpoint] = None,
     ) -> None:
+        # A bad WL_OTLP_* setting fails here, at startup, not in a run.
+        check_otlp_env()
         if _endpoint is None:
             _endpoint = self._endpoint_from(socket_path, address, secret_file)
         self._endpoint = _endpoint
