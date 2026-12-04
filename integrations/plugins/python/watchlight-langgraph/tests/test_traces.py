@@ -393,7 +393,7 @@ def test_llm_start_emits_api_request_observed():
     assert result["payload"]["resource"]["endpoint"] == "langgraph://llm/gpt-4-turbo"
     assert result["metadata"]["model"] == "gpt-4-turbo"
     # Value-free: the number of prompts, never their text.
-    assert result["metadata"]["prompt_summary"] == "1 prompts"
+    assert result["metadata"]["prompt_summary"] == "1 prompt"
     assert "research analyst" not in str(result)
 
 
@@ -661,3 +661,17 @@ def test_parent_execution_id_propagates():
     assert result is not None
     assert result["execution_id"] == "exec_child"
     assert result["parent_execution_id"] == "exec_parent"
+
+
+def test_a_caller_supplied_input_summary_is_treated_as_a_raw_value():
+    """``translate_langgraph_event`` is public. A hand-built tool-start
+    event whose ``input_summary`` holds a raw value publishes names and
+    types only, never the value."""
+    result = translate_langgraph_event(
+        event={"hook": "on_tool_start", "name": "lookup", "input_summary": "SENTINEL-raw-value-91c2"},
+        execution_id="exec",
+        agent_id="agent-1",
+    )
+    assert result is not None
+    assert "SENTINEL-raw-value-91c2" not in str(result)
+    assert result["payload"]["input_summary"] == "1 arg: (str)"

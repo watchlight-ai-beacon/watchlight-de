@@ -114,6 +114,8 @@ async def test_no_argument_prompt_or_output_text_reaches_lineage() -> None:
     assert plans[0]["payload"]["intended_tools"] == ["lookup_account"]
     assert "rationale" not in plans[0]["payload"]
     assert _events_of(events, "tool_call_observed"), "the tool call must be in lineage"
+    # The handler's value-free summary reaches the published tool event.
+    assert _events_of(events, "tool_call_observed")[0]["payload"]["input_summary"] == "1 args: account(str)"
     model_calls = _events_of(events, "api_request_observed")
     assert model_calls, "the model calls must be in lineage"
     assert model_calls[0]["metadata"]["prompt_summary"] == "2 messages"

@@ -137,6 +137,9 @@ def translate_langgraph_event(
         event: A callback-event dict. Schema (produced by
             :class:`WatchlightCallbackHandler`):
             ``{"hook": "on_tool_start", ...hook-specific fields...}``.
+            Only the handler sets ``_value_free_input_summary``; a
+            plain ``input_summary`` from any other caller is treated
+            as a raw value and reduced to argument names and types.
         execution_id: Watchlight execution id to attribute the
             event to.
         agent_id: Watchlight agent UUID.
@@ -390,14 +393,19 @@ def _on_tool_start(
     value-free (argument names and value types, at most 120 chars): a
     truncated argument value can still hold a credential."""
     tool_name = str(event.get("name") or event.get("serialized", {}).get("name") or "unknown")
-    input_summary = event.get("input_summary")
-    if input_summary is None:
+    # Only the callback handler's own summary is trusted as value-free.
+    # Anything else, including a caller-supplied ``input_summary``, is
+    # treated as a raw value and reduced to names and types.
+    trusted = event.get("_value_free_input_summary")
+    if trusted is not None:
+        input_summary = _truncate_summary(str(trusted))
+    elif event.get("input_summary") is not None:
+        input_summary = redacted_input_summary(event.get("input_summary"))
+    else:
         raw = event.get("inputs")
         if not isinstance(raw, dict):
             raw = event.get("input_str") or event.get("input")
         input_summary = redacted_input_summary(raw)
-    else:
-        input_summary = _truncate_summary(str(input_summary))
     # Sorted, comma-joined argument KEYS (never values) — computed at
     # capture time from the structured `inputs` kwarg (see callbacks.py).
     # This is the behavioural feature Watchlight's drift detector's
@@ -664,7 +672,7 @@ def _value_free_prompt_summary(event: Dict[str, Any]) -> Optional[str]:
     prompts = event.get("prompts")
     if prompts is not None:
         if isinstance(prompts, (list, tuple)):
-            return f"{len(prompts)} prompts"
+            return f"{len(prompts)} prompt" + ("" if len(prompts) == 1 else "s")
         return f"1 prompt ({type(prompts).__name__})"
     messages = event.get("messages")
     if messages is not None:

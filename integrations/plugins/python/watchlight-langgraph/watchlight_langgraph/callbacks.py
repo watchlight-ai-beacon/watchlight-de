@@ -234,7 +234,7 @@ def _capture_tool_start(
     # argument VALUES are never retained beyond this callback frame.
     # Absent on older langchain-core → arg_key_summary stays None
     # (back-compat: the event simply omits the field).
-    # The buffered ``input_summary`` is value-free (argument names and
+    # The buffered ``_value_free_input_summary`` is value-free (argument names and
     # value types only); the raw ``input_str`` is never retained.
     arg_key_summary = summarize_arg_keys(inputs)
     buffer.append(
@@ -242,7 +242,9 @@ def _capture_tool_start(
             "hook": "on_tool_start",
             "serialized": serialized or {},
             "name": (serialized or {}).get("name"),
-            "input_summary": redacted_input_summary(
+            # Named for what it is: the translator trusts only this key
+            # and redacts a plain ``input_summary`` as a raw value.
+            "_value_free_input_summary": redacted_input_summary(
                 inputs if isinstance(inputs, dict) else input_str
             ),
             "arg_key_summary": arg_key_summary,
