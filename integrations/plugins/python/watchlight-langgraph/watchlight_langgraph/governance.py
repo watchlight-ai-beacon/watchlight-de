@@ -49,6 +49,7 @@ from watchlight_core import AuthorizeResult, get_logger
 from watchlight_core import langchain_tool_backstop as backstop
 
 from . import RunHandle
+from . import tool_phase
 from .tool_gate import publish_tool_gate_refusals
 
 logger = get_logger("watchlight_langgraph.governance")
@@ -231,7 +232,9 @@ async def _run_granted(
     marked, so the shared backstop lets that start through and nothing
     else."""
     try:
-        with backstop.grant_tool_start(None, tool_name, handle, body="binding"):
+        with backstop.grant_tool_start(
+            None, tool_name, handle, body="binding"
+        ), tool_phase.marked_tool_call(tool_name, None, tool_phase.ALLOW):
             return await _maybe_await(impl, **impl_kwargs)
     finally:
         await publish_tool_gate_refusals(handle)

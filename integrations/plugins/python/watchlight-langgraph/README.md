@@ -19,7 +19,7 @@ pip install watchlight-langgraph "watchlight-engine>=0.2.5,<0.3"
 `watchlight-engine` is the compiled Developer Edition engine that
 `InProcessClient` uses. The plugin needs Python 3.10 or later, `langgraph`
 1.0.10 or later and `langchain-core` 1.3.3 or later (earlier releases of both
-carry known advisories), and `watchlight-agent-sdk` 0.12.3 or later (below
+carry known advisories), and `watchlight-agent-sdk` 0.12.4 or later (below
 0.13), which `pip` installs with it. CI tests it on Python 3.12 and 3.13.
 
 ## Quickstart
@@ -75,13 +75,13 @@ Enforced:
 - `handle.submit_plan(...)` and `handle.preflight_step(...)` validate a plan or a step and return Allow, Modify or Deny. Your code must act on the result. With the Developer Edition engine (`InProcessClient`), `submit_plan` raises `NotImplementedError`: validate each step with `preflight_step`, or authorize each action.
 - `handle.spawn_subagent(..., child_intent=ChildIntent(category, objective))` asks the backend for an attenuated child run. The child intent is required and must derive from the parent run's intent and goal. A refused spawn raises, and the child gets its own credential and scope, granted exactly the declared intent category.
 - `plugin.start_run(...)` refuses to start (raises `AgentNotRegistered` or `GovernanceUnavailable`) when the agent is not registered, the backend does not accept the session, or a Watchlight proxy URL is configured but governed egress cannot be set up. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its sidecar is stopped and `HTTPS_PROXY` stays on the stopped port, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
-- Every tool that LangGraph's `ToolNode` runs while a governed run is open is authorized before it runs, with no change to your graph. This covers `create_agent`, `create_react_agent` and graphs you build yourself with `ToolNode`. A run is open from the moment `start_run` (or `spawn_subagent`) returns it until it completes or is terminated. The call is decided for the run acting where the graph runs: the sub-agent that `spawn_subagent` bound there, its parent again once that sub-agent has completed, or else the run that `start_run` returned. An allowed tool runs, a denied tool raises `ToolDenied` and its body never runs, a tool that needs a human approval pauses the graph through `interrupt`, and a tool whose decision cannot be made is refused. Decisions need the run entered with `async with handle:`. A graph that runs after a bare `start_run` is refused with an error that says so. If the installed LangGraph does not have the `ToolNode` methods the plugin wraps, `start_run` refuses the run.
+- Every tool that LangGraph's `ToolNode` runs while a governed run is open is authorized before it runs, with no change to your graph. This covers `create_agent`, `create_react_agent` and graphs you build yourself with `ToolNode`. A run is open from the moment `start_run` (or `spawn_subagent`) returns it until it completes or is terminated. The call is decided for the run acting where the graph runs: the sub-agent that `spawn_subagent` bound there, its parent again once that sub-agent has completed, or else the run that `start_run` returned. An allowed tool runs, a denied tool raises `ToolDenied` and its body never runs, a tool that needs a human approval pauses the graph through `interrupt`, and a tool whose decision cannot be made is refused. These refusals are recorded once in the run's lineage: a Deny decision, the plugin's own decision timeout, an unreadable call or an unexpected error. Each record is a `tool_call_observed` with decision `Deny` and the argument names and types only, with `metadata.refused` only for a cause the plugin saw itself (`timeout` for its own decision timeout, `invalid_request` for a call it could not read, `unreachable` for an exception that is not Watchlight's; a Deny answer from the SDK, which is also how it fails closed when the backend cannot be reached, carries no `refused`); the refusal is raised whatever happens to that record. Decisions need the run entered with `async with handle:`. A graph that runs after a bare `start_run` is refused with an error that says so. If the installed LangGraph does not have the `ToolNode` methods the plugin wraps, `start_run` refuses the run.
 - While a governed run is open, any other tool start in the process is refused with `UngovernedToolCall`: a tool called directly with `tool.invoke(...)`, a tool started with `callbacks=[]`, from a raw thread or from a fresh context, and a second tool started inside an allowed tool's body. A model call that binds tools is allowed as the acting run's own turn, and refused inside a tool body (an agent built inside a tool) or where no run acts, with `UngovernedModelCall`. A model call without tools inside a tool body is allowed. Each refusal is recorded in the run's lineage, when the run was entered with `async with`.
 - Each provider-hosted tool on a model call is decided before the provider request is sent. See [Provider-hosted tools](#provider-hosted-tools).
 - **One LangChain-governing plugin per process.** `watchlight-langgraph` and `watchlight-deepagents` govern the same LangChain surfaces. While one of them has a governed run live, or opening, in the process, the other refuses to open one with `OtherPluginGoverns` (a `GovernanceUnavailable`) that names both plugins, and it works again once that run has ended (completed or severed; a quarantined run still counts, and so does a run that was started and never completed, so complete or terminate every run). This covers a deepagents-governed agent invoked inside a `watchlight-langgraph` run, the reverse, and a run in another task. Two plugins on one agent would decide each tool call twice, under two resource names, in two root runs. Use one of them per process; runs of the same plugin are not affected.
 
 - Sub-agents: a sub-agent's graph runs as that sub-agent, never with its parent's authority, whether or not you enter it with `async with child:`. While a live sub-agent is bound in a context, `spawn_subagent` there raises `SiblingSubagentLive` unless that sub-agent is the one spawning (nesting). This covers a sibling, a grandchild and any other live sub-agent. Finish a sub-agent before you spawn its sibling in the same context, or spawn each sub-agent in an asyncio task created before any sub-agent is bound (a task copies the context it was created in).
-- Root runs: one live root run per context. Start concurrent root runs in separate asyncio tasks.
+- Root runs: start one root run per execution context, and each concurrent root run in its own asyncio task. Use `handle.spawn_subagent(...)` for nested agents.
 - A run that is never completed or terminated stays open for the life of the process, and every tool start outside it stays refused. Use `async with`, or call `complete()` or `terminate()`.
 
 Not enforced:
@@ -89,6 +89,18 @@ Not enforced:
 - The callback handlers (`WatchlightCallbackHandler`, `WatchlightAsyncCallbackHandler`, `handle.callback_handler()`) only observe. They record tool, model and chain events for lineage and never block a call.
 - Plain Python code is not a LangChain tool. A function that your graph calls directly, such as a tool's underlying `tool.func` or any helper in a node, runs in the run's context without a tool start, so neither the `ToolNode` gate nor the backstop sees it. Put actions behind a tool that `ToolNode` runs, or call them through `governed_tool_call`.
 - A failed lineage report never stops the run.
+
+## Declaring the run's objective
+
+The run records an objective only when you declare one:
+`handle.callback_handler(declared_intent_objective="Collect the Q3 filings")`,
+or the agent's call to the `watchlight.declare_intent` tool (see
+`intent_enforcement_mode` below). It is recorded with provenance `declared`.
+No intent category is derived or guessed: an objective declared through the
+handler is sent with no `intent_category`, and OTLP reads `unknown`.
+Nothing is derived from the graph's input: with no declared objective, the
+run's `execution_started` carries no intent fields, and prompt text never
+becomes the objective.
 
 ## Settings
 
@@ -145,6 +157,7 @@ plugin publishes for a run is exported once the backend accepted it. That is:
 - with `handle.callback_handler()`, the events its handler records: the
   graph's start and end, each model call, the start and end of each tool call,
   and a plan when your graph fires LangChain's agent-action callback;
+- a tool call the `ToolNode` gate refused (one `Deny` record);
 - a tool or a tool-binding model call the run refused because it started
   outside the run's `ToolNode` (`UngovernedToolCall`, `UngovernedModelCall`).
 
@@ -197,26 +210,37 @@ Each profile includes everything in the one before it.
 
 | Profile | Exports |
 |---|---|
-| `metrics` | Counters `wl.tool.calls`, `wl.lineage.events_published` and, for a quarantined run, `wl.quarantine.events` (labelled with `trigger`), labelled with `tenant_id`, `source` and `authority_class`. `wl.tool.calls` counts tool events, not tool calls: a call the handler records adds one for its start (labelled `decision` `Allow`) and one for its end (`decision` `completed`), and a refused call adds one labelled `Deny`. |
-| `standard` | Metrics, plus spans: `agent.started` and `agent.completed` or `agent.failed` for each of the run's start and end events, the handler's and each sub-agent's included; `tool.invoke` for each tool event, with `wl.tool.resource` (`langgraph://tool/<name>`) and `wl.tool.decision` (`completed` on the end of a call, none on its start, `Deny` for a refused call); `api.request` for each model call (the model name, no prompt); `plan.observed` for a plan; and `agent.quarantine` for a quarantined run. Every span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id`; join a run's spans, and its sub-agents', on `wl.execution_id`. |
+| `metrics` | Counters `wl.authz.requests` (the decision of each tool call, counted once from its `started` record or its single record, labelled `decision` `Allow` or `Deny`), `wl.tool.calls` (each tool call once, labelled with its decision, `none` when it has none), `wl.lineage.events_published` and, for a quarantined run, `wl.quarantine.events` (labelled with `trigger`), and the histogram `wl.tool.duration_ms` (the tool body's time, for a call that ran). Labels: `tenant_id`, `source` and `authority_class`. |
+| `standard` | Metrics, plus spans. Each run is one trace whose root span is its end, `agent.completed` or `agent.failed`, spanning the run; everything else is a child of that root: `agent.started`, `tool.invoke` for each tool call (one span per call that returns, raises or is refused, from its `completed` record or its single record; a cancelled call has no span; with `wl.tool.resource` `langgraph://tool/<name>` and `wl.tool.decision` `Allow` or `Deny`; an allowed call's span lasts as long as the tool body), `api.request` for each model call (the model name, no prompt), `plan.observed` for a plan and `agent.quarantine` for a quarantined run. A sub-agent is its own trace, whose root and `agent.started` link to the parent run's root. Every span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id`. |
 | `governance` | Standard, plus a log record for a quarantined run (body `execution_quarantined`, severity `high`). |
 
 `agent.started` carries `wl.goal_id` when the run has a `goal_id` set in code
 and it is an identifier matching `^[A-Za-z0-9_.:-]{1,128}$`; any other goal id
 is left out.
 
-What watchlight-langgraph 0.6.0 does not export:
+A tool call the plugin let run has two records, `started` (with the
+decision) and `completed` (the same decision, the body's `duration_ms` and
+`metadata.completion`, `returned` or `raised`), marked with
+`metadata.phase`; a call recorded once because it was refused has no phase. A
+cancelled call has only its `started` record, so it adds to
+`wl.authz.requests` and not to `wl.tool.calls`. The `started` record makes no span and is the one counted in
+`wl.authz.requests`; the `completed` record is the call's span and is counted
+in `wl.tool.calls`.
 
-- A tool call that the `ToolNode` gate denies (`ToolDenied`). The tool never
-  starts, so the plugin publishes no event for it; the server records the
-  decision. Watch for it with the server's audit log, not with OTLP.
+What watchlight-langgraph 0.6.0 does not export, or exports with limits:
+
 - The intent category of a root run: its `agent.started` spans read
-  `wl.intent.category` `unknown`. `wl.intent.provenance` reads
-  `plugin_derived` when the handler read an objective from the graph's input
-  (the objective itself is never exported). A sub-agent's start carries the
-  category the server derived for it at the spawn.
+  `wl.intent.category` `unknown`. `wl.intent.provenance` reads `declared`
+  when you declared an objective (the objective itself is never exported),
+  else `absent`. A sub-agent's start carries the category the server derived
+  for it at the spawn.
 - Plans of a `create_agent` or `create_react_agent` graph. They do not fire
   LangChain's agent-action callback, so the handler records no plan for them.
+- A run in which a tool or a model call raises. The handler records an
+  `execution_failed` when the error is reported, and again for each graph
+  step the error passes through, so the run's root span is a zero-length
+  `agent.failed` at the first error, and the later ones are zero-length
+  children of it.
 
 ### What is never exported
 

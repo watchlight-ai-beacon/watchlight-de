@@ -17,6 +17,10 @@ authors = [
 classifiers = [
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 
 # Floor 1.0.10: earlier langgraph releases carry CVE-2026-28277 (a
@@ -38,16 +42,17 @@ classifiers = [
 # the provider SDK gate decides provider-hosted tools on every request the
 # provider SDK sends, including options set on the client, from 0.12.2.
 # Floor 0.12.3: ``publish_and_export`` and the run handle's OpenTelemetry
-# export.
+# export. Floor 0.12.4: the public ``BaseRunHandle.otlp_exporter()`` and
+# the trace shape and counters that read a tool call's ``metadata.phase``.
 dependencies = [
     "httpx>=0.27",
     "langchain-core>=1.3.3,<2",
     "langgraph>=1.0.10",
-    "watchlight-agent-sdk>=0.12.3,<0.13",
+    "watchlight-agent-sdk>=0.12.4,<0.13",
 ]
 
 [project.optional-dependencies]
-otlp = ["watchlight-agent-sdk[otlp]>=0.12.3,<0.13"]
+otlp = ["watchlight-agent-sdk[otlp]>=0.12.4,<0.13"]
 dev = ["pytest>=7", "pytest-asyncio>=0.21"]
 
 [project.urls]
