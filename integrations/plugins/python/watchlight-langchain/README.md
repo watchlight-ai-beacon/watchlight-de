@@ -318,6 +318,10 @@ export WL_OTLP_PROFILE=standard WL_OTLP_ENDPOINT=http://localhost:4318
 
 Use `https://` for any receiver that is not on the same host.
 
+OpenTelemetry's own `OTEL_SDK_DISABLED=true` turns every OpenTelemetry
+provider in the process into a no-op, so nothing is exported, whatever
+`WL_OTLP_PROFILE` says. Leave it unset when you want export.
+
 ## Errors
 
 A refused tool call is not an exception: the model gets an error tool message and the tool never runs. The errors below are raised to your code. Branch on the error class, not on the message text.

@@ -40,6 +40,10 @@ _OTLP_ENV = (
     "WL_OTLP_RESOURCE_ATTRIBUTES",
     "WL_OTLP_GOVERNANCE_ANOMALY_FLOOR",
     "WL_OTLP_EXPORT_TIMEOUT_SECONDS",
+    # OpenTelemetry's own switch: "true" makes every provider a no-op, so
+    # nothing is exported. A CI lane sets it to keep other suites quiet; the
+    # tests that need it set it themselves.
+    "OTEL_SDK_DISABLED",
 )
 
 _CANARY = "wl-canary-5d1e-prompt-or-argument"
@@ -217,6 +221,16 @@ async def test_an_exporter_that_raises_changes_nothing(mock_apdp):
 
     plugin = _plugin(mock_apdp, otlp_exporter=_Broken(OtlpConfig()))
     await _governed_run(plugin, mock_apdp)
+    assert len(events(mock_apdp, "execution_completed")) == 2
+
+
+async def test_otel_sdk_disabled_turns_export_off_and_changes_nothing(monkeypatch, in_memory_otel, mock_apdp):
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+    monkeypatch.setenv("WL_OTLP_PROFILE", "standard")
+    monkeypatch.setenv("WL_OTLP_ENDPOINT", "http://collector.invalid:4318")
+    plugin = _plugin(mock_apdp)
+    await _governed_run(plugin, mock_apdp)
+    assert in_memory_otel.spans.get_finished_spans() == ()
     assert len(events(mock_apdp, "execution_completed")) == 2
 
 
