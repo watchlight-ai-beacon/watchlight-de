@@ -43,6 +43,8 @@ from typing import Any, Iterable, Mapping, Optional
 
 from watchlight_core import INTENT_OBJECTIVE_MAX_BYTES, get_logger
 
+from ._text import clean_text
+
 logger = get_logger(__name__)
 
 
@@ -56,15 +58,17 @@ def truncate_intent_objective(text: Optional[str]) -> Optional[str]:
     """Byte-truncate an intent-objective string to
     :data:`INTENT_OBJECTIVE_MAX_BYTES`.
 
-    Returns ``None`` on ``None`` / empty / whitespace-only input.
-    Truncation is UTF-8-safe: any partial multi-byte codepoint at
+    Returns ``None`` on ``None`` / empty / whitespace-only input, and on
+    input that is empty once surrogates, NUL and other control
+    characters are removed (:func:`._text.clean_text`, applied first, so
+    the result always encodes as UTF-8). Truncation is UTF-8-safe: any partial multi-byte codepoint at
     the boundary is dropped via ``errors='ignore'``. Mirrors the
     sibling helpers in the ADK / LangGraph / Claude Agent / Bedrock
     plugins.
     """
-    if text is None:
+    if not isinstance(text, str):
         return None
-    cleaned = text.strip()
+    cleaned = clean_text(text).strip()
     if not cleaned:
         return None
     encoded = cleaned.encode("utf-8")
@@ -133,10 +137,11 @@ def _is_user_authored(msg: Any) -> bool:
     else:
         role = getattr(msg, "role", None)
     # MSAF's ``Role`` enum stringifies as its name (``Role.USER`` →
-    # "Role.USER"). Tolerate both the enum-string + a plain lowercase
-    # "user" by lowercasing + matching the trailing identifier.
+    # "Role.USER"). Accept exactly that form or a plain "user",
+    # case-insensitively; a role that merely ends in "user"
+    # ("superuser") is not the user.
     if isinstance(role, str):
-        return role.lower().endswith("user")
+        return role.lower() in ("user", "role.user")
     # Enum value with a ``.name`` attribute.
     name = getattr(role, "name", None)
     if isinstance(name, str) and name.lower() == "user":

@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -84,6 +88,81 @@ class KnownFailureTest(unittest.TestCase):
         for plugin in cwc.KNOWN_FAILURES:
             self.assertIn(plugin, cwc.PLUGINS)
             self.assertNotIn(plugin, cwc.SDK_PROBE_PLUGINS)
+
+
+class TranslatorOnlyTest(unittest.TestCase):
+    def test_msaf_is_translator_only_not_a_known_failure(self) -> None:
+        self.assertEqual(cwc.TRANSLATOR_ONLY["watchlight-msaf"],
+                         "pure translator; exports no GovernanceTelemetry plugin by design")
+        self.assertNotIn("watchlight-msaf", cwc.KNOWN_FAILURES)
+
+    def test_the_adk_known_failure_is_unchanged(self) -> None:
+        self.assertIn("watchlight-adk", cwc.KNOWN_FAILURES)
+
+    def test_translator_only_packages_are_published_and_each_has_a_check(self) -> None:
+        self.assertEqual(set(cwc.TRANSLATOR_ONLY), set(cwc.TRANSLATOR_CHECKS))
+        for package in cwc.TRANSLATOR_ONLY:
+            self.assertIn(package, cwc.PLUGINS)
+            self.assertNotIn(package, cwc.SDK_PROBE_PLUGINS)
+            self.assertNotIn(package, cwc.KNOWN_FAILURES)
+            ast.parse(cwc.TRANSLATOR_CHECKS[package])
+
+    def test_translator_only_packages_export_no_plugin_class(self) -> None:
+        for package in cwc.TRANSLATOR_ONLY:
+            module = cd.PUBLISHED_PLUGINS[package][1]
+            for path in (PACKAGES / package / module).rglob("*.py"):
+                self.assertNotIn("GovernanceTelemetry", path.read_text(encoding="utf-8"), path)
+
+    def test_the_event_level_check_covers_the_wheel_and_the_server_contract(self) -> None:
+        """The check asserts, from the installed wheel, that no module
+        exports a GovernanceTelemetry subclass; that execution_started
+        never pairs an objective with proxy_inferred or absent; that the
+        integer fields fit u16/u32/u64; and that each event encodes as
+        UTF-8 with no NUL."""
+        script = cwc.TRANSLATOR_CHECKS["watchlight-msaf"]
+        for needle in ("pkgutil.walk_packages", "issubclass(value, GovernanceTelemetry)",
+                       '("proxy_inferred", "absent")', "2**16 - 1", "2**32 - 1", "2**64 - 1",
+                       "ensure_ascii=False", 'b"\\x00" not in body'):
+            self.assertIn(needle, script)
+
+    def test_the_event_level_check_is_judged_on_its_ok_line_and_exit(self) -> None:
+        self.assertIsNone(cwc.judge_translator("OK translator events: 8 conform\n", 0))
+        self.assertIsNotNone(cwc.judge_translator("OK translator events: 8 conform\n", 1))
+        self.assertIsNotNone(cwc.judge_translator("OK translator events: 0 conform\n", 0))
+        self.assertIsNotNone(cwc.judge_translator("", 0))
+        self.assertIsNotNone(cwc.judge_translator("Traceback ...\nConformanceFailure: x\n", 1))
+
+    def test_the_event_level_check_passes_on_this_checkout(self) -> None:
+        """Runs each check against the packages of this checkout, when
+        they are importable (the plugin jobs install them)."""
+        for package, script in cwc.TRANSLATOR_CHECKS.items():
+            module = cd.PUBLISHED_PLUGINS[package][1]
+            if importlib.util.find_spec(module) is None or importlib.util.find_spec(
+                    "watchlight_core_testing") is None:
+                self.skipTest(f"{module} or watchlight_core_testing is not installed")
+            with tempfile.TemporaryDirectory() as tmp:
+                # nosemgrep: community.python.lang.security.audit.dangerous-subprocess-use-audit an argument list, no shell; the interpreter running this test and a script fixed in check_wheel_conformance.py
+                proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                                      cwd=tmp, timeout=120, env={**os.environ, "OTEL_SDK_DISABLED": "true"})
+            self.assertIsNone(cwc.judge_translator(proc.stdout + proc.stderr, proc.returncode),
+                              proc.stdout + proc.stderr)
+
+    def test_a_misfiled_translator_cannot_run(self) -> None:
+        saved = dict(cwc.KNOWN_FAILURES)
+        cwc.KNOWN_FAILURES["watchlight-msaf"] = ("FAIL: x", "y")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(cwc.main(["--dist", tmp]), 2)
+        finally:
+            cwc.KNOWN_FAILURES.clear()
+            cwc.KNOWN_FAILURES.update(saved)
+        saved_checks = dict(cwc.TRANSLATOR_CHECKS)
+        cwc.TRANSLATOR_CHECKS.clear()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(cwc.main(["--dist", tmp]), 2)
+        finally:
+            cwc.TRANSLATOR_CHECKS.update(saved_checks)
 
 
 class ProbeProviderTest(unittest.TestCase):

@@ -100,7 +100,8 @@ jobs:
   # users can install today breaks a plugin.
   #
   # watchlight-msaf and watchlight-bedrock are not in this job: neither
-  # declares a framework range for it to upgrade.
+  # requires an agent framework, so neither has a framework range for it
+  # to upgrade.
   #
   # watchlight-claude-agent is not in this job: it refuses a Claude Code CLI
   # its maintainers have not reviewed, and claude-agent-sdk bundles the CLI,

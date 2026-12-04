@@ -23,7 +23,8 @@ from typing import Iterable, List
 from packaging.requirements import InvalidRequirement, Requirement
 
 #: The plugins whose framework the lane upgrades. watchlight-msaf and
-#: watchlight-bedrock declare no framework range to upgrade;
+#: watchlight-bedrock require no agent framework, so they have no
+#: framework range to upgrade;
 #: watchlight-claude-agent refuses a CLI that has not been reviewed.
 PLUGINS = ("pydantic-ai", "langchain", "langgraph", "deepagents", "strands", "adk")
 

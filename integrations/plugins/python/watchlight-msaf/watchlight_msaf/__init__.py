@@ -14,11 +14,10 @@ mirrors the surface of the other framework plugins
 - :func:`translate_msaf_events` — batch translator preserving order
 
 The translator is a pure function and doesn't import the MAF SDK
-itself. The optional ``msaf`` extra installs only the framework; no
-middleware shim ships yet, so the caller builds the capture dicts this
-package consumes. That split lets the translator's unit tests run
-without pulling in the heavy MAF runtime, and lets operators on
-different MAF release cadences pin compatible versions.
+itself, and the package has no optional extras: it depends on no
+framework or model provider SDK. No middleware shim ships, so the
+caller builds the capture dicts this package consumes from MAF's
+hooks, on whatever MAF release it runs.
 
 Current scope:
 
@@ -32,8 +31,6 @@ Deferred to a follow-up release:
 
 - DurableExecution checkpoint events
 - Multi-agent FSM orchestration events
-- Real OTLP exporter wiring (the ``otlp`` extra installs the deps but
-  the wiring lands later)
 
 Provenance: every event carries ``metadata.source = "msaf.callback"``.
 Resource URIs use the ``msaf://`` scheme so downstream consumers can

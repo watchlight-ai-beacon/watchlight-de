@@ -110,8 +110,7 @@ def test_non_text_content_part_is_skipped():
 
 def test_enum_role_object_recognised():
     """MSAF's ``Role`` enum stringifies as ``Role.USER``. The
-    extractor matches the trailing ``user`` substring case-
-    insensitively rather than depending on exact equality."""
+    extractor recognises an enum role by its ``name``."""
 
     class _RoleEnum:
         name = "USER"
