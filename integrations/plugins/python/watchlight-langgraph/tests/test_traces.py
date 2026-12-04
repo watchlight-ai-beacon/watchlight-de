@@ -268,7 +268,9 @@ def test_agent_action_emits_plan_observed():
     assert result["event_type"] == "plan_observed"
     assert result["payload"]["intended_tools"] == ["bank_transfer"]
     assert result["payload"]["plan_kind"] == "incremental"
-    assert result["payload"]["rationale"] == "$10000"
+    # Value-free: argument names and types only, never the value.
+    assert result["payload"]["rationale"] == "1 arg: (str)"
+    assert "$10000" not in str(result)
     assert result["metadata"]["tool_name"] == "bank_transfer"
     # The legacy `decision` and `phase` fields are gone — the new
     # canonical shape is explicit about the plan signal.

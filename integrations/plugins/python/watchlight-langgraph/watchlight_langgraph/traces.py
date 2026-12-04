@@ -507,11 +507,14 @@ def _on_agent_action(
     """
     tool_name = str(event.get("tool") or "unknown")
 
-    # Rationale is operator-legibility only; it is not part of the plan set.
+    # Rationale = bounded, value-free summary of the tool arguments
+    # (argument names and types only, never a value: raw arguments can
+    # carry credentials or personal data). Operator legibility only; it
+    # is not part of the plan set.
     tool_input = event.get("tool_input")
     rationale: Optional[str] = None
     if tool_input is not None:
-        summary = _truncate_summary(tool_input)
+        summary = redacted_input_summary(tool_input)
         if summary:
             rationale = summary
 
