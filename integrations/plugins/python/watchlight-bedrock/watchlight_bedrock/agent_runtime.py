@@ -391,8 +391,8 @@ class GovernedBedrockAgentRuntime:
         expected, params = self._transport.expect(method, kwargs)
 
         def call() -> Any:
-            token = _THROUGH_WRAPPER.set(client_id)
             bound = self._transport.calling(expected)
+            token = _THROUGH_WRAPPER.set(client_id)
             try:
                 return getattr(self._client, method)(**params)
             finally:

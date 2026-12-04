@@ -29,7 +29,7 @@ from .plugin import (
 from .agent_runtime import CustomOrchestrationObserved, GovernedBedrockAgentRuntime
 from .runtime import BedrockRequestRefused, BedrockToolUseRefused, GovernedBedrockRuntime
 from .sdk_model import SdkModelOutdated
-from .transport import RequestChangedAfterDecision, SdkInternalsUnsupported
+from .transport import RequestChangedAfterDecision, SdkInternalsUnsupported, TransportCheckMissing
 from .collaborator import (
     ENV_DEFAULT_SUBAGENT_SCOPE,
     SESSION_ATTR_PARENT_AGENT_ID,
@@ -82,6 +82,7 @@ __all__ = [
     # the request check cannot read.
     "RequestChangedAfterDecision",
     "SdkInternalsUnsupported",
+    "TransportCheckMissing",
     # Cross-process collaborator pattern. Governed spawn itself is
     # deferred to a future single-use spawn-authorization token; these
     # are the pattern + non-sensitive reference plumbing.

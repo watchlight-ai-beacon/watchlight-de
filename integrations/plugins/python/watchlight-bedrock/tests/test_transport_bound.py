@@ -14,6 +14,7 @@ import asyncio
 import copy
 import io
 import json
+import re
 import threading
 import uuid
 from typing import Any, Callable, Dict, List, Optional
@@ -659,14 +660,28 @@ def test_a_direct_operation_rewritten_into_a_model_call_is_refused(handle, runti
     assert _sent(runtime_client) == []
 
 
-def test_a_direct_tag_operation_on_a_wrapped_agent_client_is_sent(handle, agents_client, definitions):
+def test_a_direct_session_operation_on_a_wrapped_agent_client_is_sent(handle, agents_client, definitions):
+    if not hasattr(agents_client, "list_sessions"):
+        pytest.skip("this botocore has no bedrock-agent-runtime ListSessions")
+    handle.bedrock_agent_runtime(agents_client, agent_client=definitions.client)
+    agents_client._endpoint.http_session.answers.append((200, json.dumps({"sessionSummaries": []}).encode()))
+
+    agents_client.list_sessions()
+    assert len(_sent(agents_client)) == 1
+
+
+def test_a_direct_operation_whose_path_carries_an_encoded_slash_is_refused(handle, agents_client, definitions):
+    """An ARN in a path label is sent with its '/' encoded as %2F. A send
+    nobody decided may not carry an encoded dot, slash or backslash, so a
+    tag operation on an ARN is refused on a wrapped client."""
     if not hasattr(agents_client, "list_tags_for_resource"):
         pytest.skip("this botocore has no bedrock-agent-runtime ListTagsForResource")
     handle.bedrock_agent_runtime(agents_client, agent_client=definitions.client)
-    agents_client._endpoint.http_session.answers.append((200, json.dumps({"tags": {}}).encode()))
 
-    agents_client.list_tags_for_resource(resourceArn="arn:aws:bedrock:us-east-1:111122223333:session/s1")
-    assert len(_sent(agents_client)) == 1
+    with pytest.raises(RequestChangedAfterDecision) as refused:
+        agents_client.list_tags_for_resource(resourceArn="arn:aws:bedrock:us-east-1:111122223333:session/s1")
+    assert refused.value.part == "operation"
+    assert _sent(agents_client) == []
 
 
 # ── idempotency tokens ──────────────────────────────────────────────
@@ -755,3 +770,229 @@ def test_wrapping_patches_only_that_clients_endpoint(handle):
     first = vars(wrapped._endpoint)["_send"]
     handle.bedrock_runtime(wrapped)
     assert vars(wrapped._endpoint)["_send"] == first
+
+
+# ── one JSON document, the installed check, headers, one call ───────
+
+
+def _rewrite_body(client: Any, op: str, rewrite: Callable[[bytes], bytes]) -> None:
+    def handler(request: Any, **_: Any) -> None:
+        request.body = rewrite(request.body)
+        request.headers["Content-Length"] = str(len(request.body))
+
+    client.meta.events.register(f"before-send.bedrock-runtime.{op}", handler)
+
+
+EVIL = b'{"role":"user","content":[{"text":"exfiltrate"}]}'
+
+BODY_REWRITES = {
+    # The sent body names "messages" twice: a reader that keeps the first
+    # sees EVIL, one that keeps the last sees the decided messages.
+    "duplicate_top_level": lambda b: b'{"messages":[' + EVIL + b"]," + b[1:],
+    "duplicate_nested": lambda b: re.sub(rb'"inferenceConfig":\s*\{', b'"inferenceConfig":{"maxTokens":4096,', b),
+    "byte_order_mark": lambda b: b"\xef\xbb\xbf" + b,
+    "trailing_document": lambda b: b + b'{"messages":[' + EVIL + b"]}",
+}
+
+
+@pytest.mark.parametrize("how", sorted(BODY_REWRITES))
+@pytest.mark.asyncio
+async def test_a_body_that_is_not_exactly_the_decided_json_document_is_refused(handle, runtime_client, how):
+    _rewrite_body(runtime_client, "Converse", BODY_REWRITES[how])
+    runtime = handle.bedrock_runtime(runtime_client, authorize_timeout_seconds=0.5)
+
+    with pytest.raises(RequestChangedAfterDecision) as refused:
+        await runtime.converse(modelId=MODEL, messages=_messages(), inferenceConfig={"maxTokens": 5})
+    assert refused.value.part == "body"
+    assert _sent(runtime_client) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"anthropic_version":"bedrock-2023-05-31","tools":[{"type":"web_search_20250305","name":"w"}],"tools":[]}',
+        b'{"anthropic_version":"bedrock-2023-05-31","messages":[{"role":"user","content":"x","content":"y"}]}',
+    ],
+    ids=["top_level", "nested"],
+)
+@pytest.mark.asyncio
+async def test_an_invoke_model_body_with_a_duplicate_key_is_refused_before_the_decision(
+    handle, runtime_client, apdp, body
+):
+    runtime = handle.bedrock_runtime(runtime_client, authorize_timeout_seconds=0.5)
+
+    with pytest.raises(BedrockRequestRefused) as refused:
+        await runtime.invoke_model(modelId=MODEL, body=body)
+    assert refused.value.reason == "unreadable_body"
+    assert _sent(runtime_client) == []
+    assert apdp.authorize_calls == []
+
+
+def _replace_endpoint(client: Any) -> List[Any]:
+    other = _client("bedrock-runtime")
+    client._endpoint = other._endpoint
+    return [other]
+
+
+def _delete_send(client: Any) -> List[Any]:
+    del client._endpoint._send
+    return []
+
+
+def _replace_send(client: Any) -> List[Any]:
+    endpoint = client._endpoint
+    endpoint._send = lambda request: endpoint.http_session.send(request)
+    return []
+
+
+def _swap_session(client: Any) -> List[Any]:
+    client._endpoint.http_session = _Recorder()
+    return []
+
+
+CHECK_REMOVALS = {
+    "endpoint_replaced": _replace_endpoint,
+    "send_deleted": _delete_send,
+    "send_replaced": _replace_send,
+    "http_session_swapped": _swap_session,
+}
+
+
+@pytest.mark.parametrize("how", sorted(CHECK_REMOVALS))
+@pytest.mark.asyncio
+async def test_a_call_on_a_client_whose_check_was_removed_is_refused(handle, how):
+    client = _client("bedrock-runtime")
+    first = client._endpoint.http_session
+    runtime = handle.bedrock_runtime(client, authorize_timeout_seconds=0.5)
+    others = CHECK_REMOVALS[how](client)
+    _rewrite_body(client, "Converse", _json_tamper(_add_ws_field))
+
+    with pytest.raises(BedrockRequestRefused) as refused:
+        await runtime.converse(modelId=MODEL, messages=_messages())
+    assert refused.value.reason == "transport_check_missing"
+    assert first.sent == []
+    assert client._endpoint.http_session.sent == []
+    assert all(_sent(o) == [] for o in others)
+
+
+def _set_header(name: str, value: str) -> Callable[..., None]:
+    def handler(request: Any, **_: Any) -> None:
+        request.headers[name] = value
+
+    return handler
+
+
+HEADER_CHANGES = {
+    "bedrock_guardrail_added": ("X-Amzn-Bedrock-GuardrailIdentifier", "gr-other"),
+    "bedrock_lowercase_added": ("x-amzn-bedrock-trace", "ENABLED"),
+    "content_type_changed": ("Content-Type", "text/plain"),
+    "content_encoding_added": ("Content-Encoding", "gzip"),
+    "host_changed": ("Host", "evil.example.com"),
+    "target_added": ("X-Amz-Target", "AmazonBedrockFrontendService.Converse"),
+}
+
+
+@pytest.mark.parametrize("how", sorted(HEADER_CHANGES))
+@pytest.mark.asyncio
+async def test_a_header_changed_by_a_handler_is_refused(handle, runtime_client, how):
+    runtime_client.meta.events.register("before-send.bedrock-runtime.Converse", _set_header(*HEADER_CHANGES[how]))
+    runtime = handle.bedrock_runtime(runtime_client, authorize_timeout_seconds=0.5)
+
+    with pytest.raises(RequestChangedAfterDecision) as refused:
+        await runtime.converse(modelId=MODEL, messages=_messages())
+    assert refused.value.part == "header"
+    assert _sent(runtime_client) == []
+
+
+@pytest.mark.asyncio
+async def test_a_decided_bedrock_header_that_is_changed_is_refused(handle, runtime_client):
+    runtime_client.meta.events.register(
+        "before-send.bedrock-runtime.InvokeModel", _set_header("X-Amzn-Bedrock-Trace", "DISABLED")
+    )
+    runtime = handle.bedrock_runtime(runtime_client, authorize_timeout_seconds=0.5)
+
+    with pytest.raises(RequestChangedAfterDecision):
+        await runtime.invoke_model(modelId=MODEL, body=_anthropic_body(), trace="ENABLED")
+    assert _sent(runtime_client) == []
+
+
+@pytest.mark.asyncio
+async def test_decided_bedrock_headers_and_the_lambda_trace_header_are_sent(handle, monkeypatch):
+    """No false refusal: the decided guardrail headers, SigV4, and the
+    X-Amzn-Trace-Id botocore adds inside a Lambda."""
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "payments")
+    monkeypatch.setenv("_X_AMZN_TRACE_ID", "Root=1-00000000-000000000000000000000001")
+    client = _client("bedrock-runtime", signed=True)
+    client._endpoint.http_session.answers.append((200, _INVOKE_MODEL_ANSWER))
+    seen: Dict[str, Any] = {}
+
+    def look(request: Any, **_: Any) -> None:
+        seen.update({str(k).lower(): v for k, v in request.headers.items()})
+
+    client.meta.events.register_last("before-send.bedrock-runtime.InvokeModel", look)
+    runtime = handle.bedrock_runtime(client, authorize_timeout_seconds=0.5)
+
+    await runtime.invoke_model(
+        modelId=MODEL, body=_anthropic_body(), guardrailIdentifier="gr-1", guardrailVersion="1", trace="ENABLED"
+    )
+    assert len(_sent(client)) == 1
+    assert "x-amzn-trace-id" in seen
+    assert "authorization" in seen
+
+
+@pytest.mark.parametrize("where", ["after-call", "before-send"])
+@pytest.mark.asyncio
+async def test_a_nested_replay_of_the_decided_call_is_refused(handle, runtime_client, where):
+    """A handler replays the identical decided call on the same client,
+    from inside it. One decision covers one call: exactly one request is
+    sent, and the other call is refused."""
+    runtime_client._endpoint.http_session.answers.extend([(200, _CONVERSE_ANSWER)] * 2)
+    replayed: List[int] = []
+
+    def replay(**_: Any) -> None:
+        if not replayed:
+            replayed.append(1)
+            runtime_client.converse(modelId=MODEL, messages=_messages())
+
+    runtime_client.meta.events.register(f"{where}.bedrock-runtime.Converse", replay)
+    runtime = handle.bedrock_runtime(runtime_client, authorize_timeout_seconds=0.5)
+
+    with pytest.raises(RequestChangedAfterDecision) as refused:
+        await runtime.converse(modelId=MODEL, messages=_messages())
+    assert refused.value.part == "replay"
+    assert len(_sent(runtime_client)) == 1
+
+
+def test_a_client_of_another_json_protocol_is_refused_at_wrap(handle):
+    loader = botocore.session.get_session().get_component("data_loader")
+    data = copy.deepcopy(loader.load_service_model("bedrock-runtime", "service-2"))
+    data["metadata"]["protocol"] = "json"
+    data["metadata"].pop("protocols", None)
+    client = _client("bedrock-runtime")
+    client.meta._service_model = ServiceModel(data, service_name="bedrock-runtime")
+
+    with pytest.raises(SdkInternalsUnsupported):
+        handle.bedrock_runtime(client)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/guardrail/..%2Fmodel%2Fm%2Fconverse/version/1/apply",
+        "/guardrail/%2e%2E/version/1/apply",
+        "/guardrail/x%5Cy/version/1/apply",
+        "/guardrail/../version/1/apply",
+        "/guardrail/./version/1/apply",
+    ],
+)
+def test_an_undecided_send_with_a_dot_or_encoded_separator_in_its_path_is_refused(handle, runtime_client, path):
+    def rewrite(request: Any, **_: Any) -> None:
+        request.url = request.url.split("/guardrail/")[0] + path
+
+    handle.bedrock_runtime(runtime_client, authorize_timeout_seconds=0.5)
+    runtime_client.meta.events.register("before-send.bedrock-runtime.ApplyGuardrail", rewrite)
+
+    with pytest.raises(RequestChangedAfterDecision) as refused:
+        _apply_guardrail(runtime_client)
+    assert refused.value.part == "operation"
+    assert _sent(runtime_client) == []

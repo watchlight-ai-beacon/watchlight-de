@@ -264,6 +264,37 @@ def _is_anthropic(model_id: Any, body: Mapping[str, Any]) -> bool:
     return "anthropic_version" in body or (isinstance(model_id, str) and "anthropic." in model_id)
 
 
+class _NotOneDocument(ValueError):
+    pass
+
+
+def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _NotOneDocument(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _no_constant(name: str) -> Any:
+    raise _NotOneDocument(f"non-standard constant {name}")
+
+
+def strict_json(raw: Any) -> Any:
+    """Parse ``raw`` as exactly one JSON document, or raise ``ValueError``.
+
+    Stricter than :func:`json.loads`, so a reader that keeps the first of
+    two equal keys cannot see a different request from the one decided:
+    a duplicate key at any depth, ``NaN`` / ``Infinity``, a byte-order
+    mark, bytes that are not UTF-8, and data after the document are all
+    refused."""
+    text = bytes(raw).decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    if not isinstance(text, str):
+        raise _NotOneDocument("not text")
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+
+
 def _snapshot(kwargs: Mapping[str, Any]) -> Dict[str, Any]:
     """A deep copy of a call's parameters, taken before the decision: the
     decision, the expected request and the call are all made from it, so
@@ -346,8 +377,8 @@ class GovernedBedrockRuntime:
         expected, params = self._transport.expect(method, kwargs)
 
         def call() -> Any:
-            token = _THROUGH_WRAPPER.set(client_id)
             bound = self._transport.calling(expected)
+            token = _THROUGH_WRAPPER.set(client_id)
             try:
                 return getattr(self._client, method)(**params)
             finally:
@@ -661,14 +692,15 @@ class GovernedBedrockRuntime:
     @staticmethod
     def _read_request_body(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         """The request body as a mapping. A file-like body is read once and
-        replaced by its bytes; a body that is not a JSON object is refused,
-        since what it enables cannot be read."""
+        replaced by its bytes; a body that is not exactly one JSON object
+        (with no duplicate key) is refused, since what it enables cannot be
+        read."""
         body = kwargs.get("body")
         if hasattr(body, "read"):
             body = body.read()
             kwargs["body"] = body
         try:
-            parsed = json.loads(body) if isinstance(body, (bytes, bytearray, str)) else None
+            parsed = strict_json(body) if isinstance(body, (bytes, bytearray, str)) else None
         except ValueError:
             parsed = None
         if not isinstance(parsed, dict):

@@ -47,32 +47,45 @@ from __future__ import annotations
 import contextvars
 import copy
 import inspect
-import json
 import re
 import threading
 from typing import Any, Dict, FrozenSet, List, NoReturn, Optional, Tuple
 from urllib.parse import parse_qsl, urlsplit
 
-from .runtime import BedrockRequestRefused
+from .runtime import BedrockRequestRefused, strict_json
 
 __all__ = [
     "RequestChangedAfterDecision",
     "SdkInternalsUnsupported",
     "TransportCheck",
+    "TransportCheckMissing",
     "bind_transport",
 ]
 
 _CHANGED = "request_changed_after_decision"
 _INTERNALS = "sdk_internals_unsupported"
-#: Protocols whose bodies this check can compare.
-_PROTOCOLS = frozenset({"rest-json", "json"})
+_MISSING = "transport_check_missing"
+#: Protocols whose requests this check can compare (every wrapped
+#: Bedrock service is rest-json).
+_PROTOCOLS = frozenset({"rest-json"})
+#: Headers that are compared exactly, whether or not a member binds them.
+_EXACT_HEADERS = ("content-type", "content-encoding", "x-amz-target")
+#: Every header with this prefix is compared: the set sent must equal the
+#: set decided, with the same values.
+_BEDROCK_PREFIX = "x-amzn-bedrock-"
+#: The id botocore gives one call; every attempt of that call shares it.
+_INVOCATION_ID = "amz-sdk-invocation-id"
+#: A path a send nobody decided may not contain (any case): an encoded
+#: dot, slash or backslash, which a server could resolve into another path.
+_ENCODED_PATH = re.compile(r"%(2e|2f|5c)", re.IGNORECASE)
 
 
 class RequestChangedAfterDecision(BedrockRequestRefused):
     """The request about to be sent is not the request Watchlight decided
     on (a client event handler changed it after the decision), or it is a
     request nobody decided. Nothing was sent. ``part`` names what differed:
-    ``method``, ``url``, ``header``, ``body`` or ``operation``."""
+    ``method``, ``url``, ``header``, ``body``, ``operation`` (a request no
+    decision covers) or ``replay`` (a second call under one decision)."""
 
     def __init__(self, part: str, message: str) -> None:
         self.part = part
@@ -93,10 +106,39 @@ class SdkInternalsUnsupported(BedrockRequestRefused, TypeError):
         )
 
 
+class TransportCheckMissing(BedrockRequestRefused):
+    """The request check installed when the client was wrapped is no longer
+    the one the client would send through (its ``_endpoint``,
+    ``_endpoint._send`` or ``_endpoint.http_session`` was replaced or
+    removed), so the call was refused before it was made. Wrap a fresh
+    client instead; the check is never installed again silently."""
+
+    def __init__(self, what: str) -> None:
+        self.what = what
+        super().__init__(
+            _MISSING,
+            f"the client's {what} changed after it was wrapped, so the request sent could not be checked",
+        )
+
+
 class _Expected:
     """The request botocore would build from a decided snapshot."""
 
-    __slots__ = ("client", "operation", "method", "url", "query", "headers", "prefixes", "body", "blob")
+    __slots__ = (
+        "client",
+        "operation",
+        "method",
+        "url",
+        "query",
+        "headers",
+        "prefixes",
+        "exact",
+        "bedrock",
+        "body",
+        "blob",
+        "sends",
+        "invocation",
+    )
 
     def __init__(self, client: Any, operation: str) -> None:
         self.client = client
@@ -106,8 +148,13 @@ class _Expected:
         self.query: List[Tuple[str, str]] = []
         self.headers: Dict[str, Optional[bytes]] = {}
         self.prefixes: Dict[str, Dict[str, bytes]] = {}
+        self.exact: Dict[str, Optional[bytes]] = {}
+        self.bedrock: Dict[str, bytes] = {}
         self.body = b""
         self.blob = False
+        #: Sends that matched so far, and the invocation id of the first.
+        self.sends = 0
+        self.invocation: Optional[bytes] = None
 
 
 #: The expectation of the call being made on this thread or task, set by
@@ -208,6 +255,7 @@ class TransportCheck:
         self._prepare_request_dict = prepare_request_dict
         self._create_request_object = create_request_object
         self._original = send
+        self._http_session = endpoint.http_session
         # (method, path regex, is direct) for every operation of the model.
         self._routes = []
         for name in model.operation_names:
@@ -235,6 +283,7 @@ class TransportCheck:
         copy of ``kwargs``, with any idempotency token botocore's builtin
         handler would add already filled in, so the call and the
         expectation carry the same one."""
+        self.verify()
         operation = self.operation_name(method)
         operation_model = self._model.operation_model(operation)
         try:
@@ -273,7 +322,24 @@ class TransportCheck:
                 exp.headers[name.lower()] = None if value is None else _as_bytes(value)
             elif where == "headers":
                 exp.prefixes[name.lower()] = self._prefixed(prepared.headers, name.lower())
+        for name in _EXACT_HEADERS:
+            value = prepared.headers.get(name)
+            exp.exact[name] = None if value is None else _as_bytes(value)
+        exp.bedrock = self._prefixed(prepared.headers, _BEDROCK_PREFIX)
         return exp, snapshot
+
+    def verify(self) -> None:
+        """Raise :class:`TransportCheckMissing` unless the client still
+        sends through this check: the same ``_endpoint``, with this check
+        as its own ``_send`` and the ``http_session`` seen when it was
+        installed."""
+        endpoint = getattr(self._client, "_endpoint", None)
+        if endpoint is not self._endpoint:
+            raise TransportCheckMissing("'_endpoint'")
+        if vars(endpoint).get("_send") != self._send:
+            raise TransportCheckMissing("'_endpoint._send'")
+        if getattr(endpoint, "http_session", None) is not self._http_session:
+            raise TransportCheckMissing("'_endpoint.http_session'")
 
     @staticmethod
     def _prefixed(headers: Any, prefix: str) -> Dict[str, bytes]:
@@ -285,7 +351,9 @@ class TransportCheck:
 
     def calling(self, expected: _Expected) -> contextvars.Token:
         """Make ``expected`` the expectation of the call about to be made
-        on this thread. Reset it with :func:`done` when the call returns."""
+        on this thread. Reset it with :func:`done` when the call returns.
+        The check is verified again first."""
+        self.verify()
         return _EXPECTED.set(expected)
 
     @staticmethod
@@ -317,26 +385,62 @@ class TransportCheck:
         for prefix, want_map in exp.prefixes.items():
             if self._prefixed(headers, prefix) != want_map:
                 _refuse("header", op, f"'{prefix}*' headers")
+        for name, want in exp.exact.items():
+            got = headers.get(name)
+            if (None if got is None else _as_bytes(got)) != want:
+                _refuse("header", op, f"'{name}' header")
+        if self._prefixed(headers, _BEDROCK_PREFIX) != exp.bedrock:
+            _refuse("header", op, f"'{_BEDROCK_PREFIX}*' headers")
+        for key, value in headers.items():
+            if str(key).lower() != "host":
+                continue
+            host = (_as_bytes(value) or b"").decode("utf-8", "replace").lower()
+            if host != exp.url[1]:
+                _refuse("header", op, "'Host' header")
         body = _as_bytes(getattr(request, "body", None))
         if body is None:
             _refuse("body", op, "body (replaced by a stream)")
-        if body == exp.body:
-            return
-        if exp.blob or not body or not exp.body:
-            _refuse("body", op, "body")
-        try:
-            same = _same(json.loads(body), json.loads(exp.body))
-        except ValueError:
-            same = False
-        if not same:
-            _refuse("body", op, "body")
+        if body != exp.body:
+            if exp.blob or not body or not exp.body:
+                _refuse("body", op, "body")
+            try:
+                same = _same(strict_json(body), strict_json(exp.body))
+            except ValueError:  # not one JSON document: a duplicate key, trailing data, a BOM
+                same = False
+            if not same:
+                _refuse("body", op, "body")
+        self._count_send(exp, headers)
+
+    @staticmethod
+    def _count_send(exp: _Expected, headers: Any) -> None:
+        """One decision covers one boto3 call: its first attempt and the
+        retries of that call, which share botocore's invocation id. A send
+        under the same decision with another id (a second, nested call that
+        replays the decided request) is refused. Without an id, only one
+        send is allowed (no retry)."""
+        got = headers.get(_INVOCATION_ID)
+        invocation = None if got is None else _as_bytes(got)
+        if exp.sends == 0:
+            exp.invocation = invocation
+        elif invocation is None or exp.invocation is None or invocation != exp.invocation:
+            raise RequestChangedAfterDecision(
+                "replay", f"a second {exp.operation} call was made under one decision; it was refused"
+            )
+        exp.sends += 1
 
     def _require_direct(self, request: Any) -> None:
         """A send nobody decided: only an operation callers may make
         directly, on this client's own endpoint."""
         (scheme, netloc, path), _ = _url_parts(str(getattr(request, "url", "")))
         method = str(getattr(request, "method", "")).upper()
-        if (scheme, netloc) == self._origin and (not self._base_path or path.startswith(self._base_path + "/")):
+        segments = path.split("/")
+        plain = (
+            not _ENCODED_PATH.search(path)
+            and "\\" not in path
+            and "." not in segments
+            and ".." not in segments
+        )
+        if plain and (scheme, netloc) == self._origin and (not self._base_path or path.startswith(self._base_path + "/")):
             relative = path[len(self._base_path):] if self._base_path else path
             matches = [direct for m, regex, direct in self._routes if m == method and regex.match(relative)]
             if matches and all(matches):
