@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "watchlight-bedrock"
 version = "0.4.0"
-description = "Watchlight authorization for AWS Bedrock action-group Lambdas: each call is allowed or refused before the Lambda body runs, fail-closed. Bedrock's own planning and model turns are not gated (independent plugin, not affiliated with AWS)"
+description = "Fail-closed Watchlight authorization for AWS Bedrock: governed bedrock-runtime and bedrock-agent-runtime clients, Bedrock Agents hosted capabilities, and an action-group Lambda decorator (independent plugin, not affiliated with AWS)"
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).
 license = "Apache-2.0"
