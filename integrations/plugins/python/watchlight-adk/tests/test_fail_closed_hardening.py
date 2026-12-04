@@ -351,7 +351,7 @@ async def test_tool_authorize_context_carries_no_argument_values():
     assert ctx["tool_arg_metadata"]["arg_types"] == {"to": "str", "api_key": "str"}
 
 
-def test_the_plan_event_rationale_carries_no_argument_values():
+def test_the_plan_event_carries_no_argument_values():
     result = translate_adk_event(
         capture={
             "hook": "before_tool_callback",
@@ -364,7 +364,7 @@ def test_the_plan_event_rationale_carries_no_argument_values():
     )
     assert result is not None
     assert SECRET not in repr(result)
-    assert result["payload"]["rationale"] == "1 args: api_key(str)"
+    assert "rationale" not in result["payload"]
 
 
 # ── Gemini built-in tools are authorized at the model turn ───────────
