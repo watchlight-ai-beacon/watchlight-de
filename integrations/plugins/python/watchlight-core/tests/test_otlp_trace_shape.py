@@ -348,6 +348,23 @@ def test_counters_for_a_pre_call_tool_shape(otel):
     assert _counts(reader, "wl.tool.duration_ms") == {}
 
 
+def test_counters_for_a_single_completed_record(otel):
+    """The shape watchlight-adk and watchlight-msaf publish up to their
+    current versions: one record per call, marked completed. Its decision
+    is not counted (a completed record never is); the calls are."""
+    exporter = _exporter(OtlpProfile.METRICS)
+    exporter.export_events(
+        [
+            _tool("t-adk-allow", 10, decision="Allow", phase="completed", duration_ms=4),
+            _tool("t-adk-deny", 20, decision="Deny", phase="completed"),
+        ]
+    )
+    (reader,) = otel.readers
+    assert _counts(reader, "wl.authz.requests") == {}
+    assert _counts(reader, "wl.tool.calls") == {"Allow": 1, "Deny": 1}
+    assert sum(_counts(reader, "wl.tool.calls").values()) == 2
+
+
 def test_counters_for_a_two_phase_tool_shape(otel):
     """A started event carrying the decision and a completed event carrying
     the duration: one decision, one call, one span."""
@@ -668,3 +685,85 @@ async def test_a_quarantined_completion_stamps_the_real_duration(otel):
     (root,) = _roots(_spans(otel))
     assert root.name == "agent.completed"
     assert root.end_time - root.start_time == completed["payload"]["duration_ms"] * _MS
+
+
+
+# ─── Free text never leaves: error text and policy reasons ───────────
+
+_SENTINEL = "wl-sentinel-3e8c1f40-free-text"
+
+
+def _everything(sink) -> str:
+    """Every span (name, status, attributes, events, links), every metric
+    and every log the in-memory receivers got, as text."""
+    parts = [s.to_json() for s in sink.spans.get_finished_spans()]
+    for reader in sink.readers:
+        data = reader.get_metrics_data()
+        parts.append(data.to_json() if data is not None else "")
+    for item in sink.logs.get_finished_logs():
+        record = getattr(item, "log_record", item)
+        parts.append(str(record.body))
+        parts.append(repr(dict(record.attributes or {})))
+        to_json = getattr(record, "to_json", None)
+        if callable(to_json):
+            parts.append(to_json())
+    return "\n".join(parts)
+
+
+@pytest.mark.asyncio
+async def test_error_text_and_policy_reasons_are_never_exported(otel):
+    exporter = _exporter(OtlpProfile.GOVERNANCE)
+    exporter.export_events(
+        [
+            _event("execution_started", "s-free", 0),
+            _event("policy_decision_made", "p-free", 10,
+                   payload={"action": "execute", "resource": "Tool::x",
+                            "decision": "Deny", "reason": _SENTINEL}),
+            _event("execution_quarantined", "q-free", 20, payload={}),
+            _event("token.revoked_use_attempt", "l-free", 30, payload={"severity": "high"}),
+            _event("execution_failed", "f-free", 40,
+                   payload={"error": _SENTINEL, "error_type": "KeyError", "duration_ms": 40}),
+            _event("execution_failed", "f-free-2", 50,
+                   payload={"error": _SENTINEL, "duration_ms": 50}),
+        ]
+    )
+    # And through a real run handle, whose terminate reason is the error.
+    plugin = _Plugin(exporter)
+    handle = _handle(plugin, execution_id="exec_shape_free_text")
+    await handle.terminate(reason="run_failed: " + _SENTINEL)
+    assert any(_SENTINEL in str(e["payload"].get("error", ""))
+               for e in plugin.apdp.published_events)  # lineage keeps it
+
+    by_name = _by_name(otel)
+    failed = by_name["agent.failed"]
+    assert len(failed) == 3
+    for span in failed:
+        assert span.status.status_code.name == "ERROR"
+        assert span.status.description == "execution_failed"
+    assert {s.attributes.get("wl.error.code") for s in failed} >= {"KeyError"}
+    assert len(otel.logs.get_finished_logs()) == 2  # positive control
+    text = _everything(otel)
+    assert "execution_failed" in text and "policy.decision" in text
+    assert _SENTINEL not in text
+
+
+def test_the_policy_decision_span_exports_exactly_its_allow_list(otel):
+    exporter = _exporter()
+    exporter.export_events(
+        [
+            _event("policy_decision_made", "p-keys", 10,
+                   payload={"action": "execute", "resource": "Tool::x",
+                            "decision": "Allow", "reason": _SENTINEL}),
+        ]
+    )
+    (span,) = _spans(otel)
+    assert set(dict(span.attributes)) == {
+        "wl.agent_id",
+        "wl.execution_id",
+        "wl.tenant_id",
+        "wl.source",
+        "wl.policy.action",
+        "wl.policy.resource",
+        "wl.policy.decision",
+    }
+    assert "wl.policy.reason" not in dict(span.attributes)

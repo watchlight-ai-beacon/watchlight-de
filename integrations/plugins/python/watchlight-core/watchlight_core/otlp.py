@@ -85,9 +85,13 @@ The full partitioning table lives in the Watchlight documentation. Summary:
   a span the process has open (the customer's own), and none adds events
   to one. Logs carry the trace id and span id of their span or run root.
 - **Decision label.** ``decision`` is ``Allow``, ``Deny`` or ``none``.
-  ``wl.authz.requests`` counts tool (``payload.decision``) and model
-  (``metadata.decision``) decisions once per call; ``policy_decision_made``
-  is not counted.
+  ``wl.authz.requests``: governance decisions on tool and model calls,
+  counted from each call's decision record (an unphased or ``started``
+  event): tool (``payload.decision``) and model (``metadata.decision``).
+  A ``completed`` record is not counted, and ``policy_decision_made`` is
+  not counted.
+- **Failures.** An ``agent.failed`` span's status description is the fixed
+  text ``execution_failed``; ``wl.error.code`` carries the error type.
 
 **Never exported** (stays in Watchlight lineage):
 - Raw ``ExecutionEvent`` stream with all metadata
@@ -95,6 +99,8 @@ The full partitioning table lives in the Watchlight documentation. Summary:
 - An intent's objective, a custom intent category's name, a plan's
   rationale, and a quarantine's reason, policy, score, threshold and
   contributing features
+- A failed run's error text (``payload.error``) and a policy decision's
+  reason
 - Goal-baseline statistics, drift scores
 - ABR raw numeric score (operator-private; only ``authority_class`` label exports)
 - Failed-auth + kind-mismatch anomalies (security-internal)
@@ -590,6 +596,9 @@ _PLAN_KINDS = frozenset(k.value for k in PlanKind)
 _INTENT_PROVENANCES = frozenset(p.value for p in IntentProvenance)
 _BUILTIN_INTENT_CATEGORIES = frozenset(INTENT_CATEGORIES)
 
+#: The fixed status description of an ``agent.failed`` span.
+_FAILED_STATUS_DESCRIPTION = "execution_failed"
+
 #: Severity of the quarantine log, and its fixed body.
 _QUARANTINE_SEVERITY = "high"
 _QUARANTINE_BODY = "execution_quarantined"
@@ -1072,7 +1081,10 @@ class WatchlightOtlpExporter:
             return
         self._counters["authz_requests"] = self._meter.create_counter(
             name="wl.authz.requests",
-            description="Governance decisions on tool and model calls",
+            description=(
+                "Governance decisions on tool and model calls, counted from each "
+                "call's decision record (an unphased or `started` event)."
+            ),
             unit="1",
         )
         self._counters["tool_calls"] = self._meter.create_counter(
@@ -1481,11 +1493,12 @@ class WatchlightOtlpExporter:
             # the legacy key some emitters used before the payload
             # shape was pinned — read both so events already in
             # flight from an older plugin still carry the category.
+            # The status description is fixed text: ``payload.error`` is
+            # free text (an exception message, say) and is never exported.
             error_code = payload.get("error_type") or payload.get("error_code")
-            error_msg = payload.get("error") or "unknown_error"
             if error_code:
                 attrs["wl.error.code"] = str(error_code)
-            status = Status(StatusCode.ERROR, description=str(error_msg))
+            status = Status(StatusCode.ERROR, description=_FAILED_STATUS_DESCRIPTION)
 
         duration = _duration_ms(payload.get("duration_ms"))
         if execution_id is None:
@@ -1590,10 +1603,7 @@ class WatchlightOtlpExporter:
             "wl.policy.resource": str(payload.get("resource", "")),
             "wl.policy.decision": str(payload.get("decision", "")),
         }
-        # Reason is bounded (already truncated upstream); safe to
-        # include in attrs.
-        if payload.get("reason"):
-            attrs["wl.policy.reason"] = str(payload["reason"])[:120]
+        # The decision's reason is free text and is never exported.
         span_attrs = {**self._common_span_attrs(event), **attrs}
         self._emit_span("policy.decision", event, span_attrs, root=False)
         return True
@@ -1760,10 +1770,11 @@ class WatchlightOtlpExporter:
         type. Always runs when METRICS profile (or higher) is on.
         True when a metric was recorded.
 
-        * ``wl.authz.requests``: a tool call (``payload.decision``) or a
-          model call (``metadata.decision``) that carries ``Allow`` or
-          ``Deny``, unless its ``metadata.phase`` is ``completed`` (the
-          decision was counted on the ``started`` half).
+        * ``wl.authz.requests``: governance decisions on tool and model
+          calls, counted from each call's decision record (an unphased or
+          ``started`` event): a tool call (``payload.decision``) or a model
+          call (``metadata.decision``) that carries ``Allow`` or ``Deny``.
+          A ``completed`` record is not counted.
         * ``wl.tool.calls`` and ``wl.tool.duration_ms``: a tool call whose
           ``metadata.phase`` is not ``started`` (one record per call); the
           duration only when ``payload.duration_ms`` is an int of 0 or

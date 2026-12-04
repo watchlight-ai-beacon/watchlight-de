@@ -682,8 +682,8 @@ Each profile includes everything in the one before it.
 | Profile | Exports |
 |---|---|
 | `off` | Nothing. |
-| `metrics` | Counters `wl.authz.requests` (governance decisions on tool and model calls, labelled with the decision), `wl.tool.calls` (labelled with the decision), `wl.lineage.events_published` (run lifecycle), `wl.plan.events` (labelled with `plan_kind`) and `wl.quarantine.events` (labelled with `trigger`), and the histogram `wl.tool.duration_ms`. Labels: `tenant_id`, `source`, `authority_class`. See [Metrics](#metrics). |
-| `standard` | Metrics, plus spans: `agent.completed` or `agent.failed` as the run's root span and `agent.started` under it, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents, `policy.decision` for policy decisions, Allow and Deny, and `agent.quarantine` for a quarantined run. A plan and the run's intent are exported too (see below). Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them. A run's spans form one trace (see [Trace shape](#trace-shape)). |
+| `metrics` | Counters `wl.authz.requests` (governance decisions on tool and model calls, counted from each call's decision record (an unphased or `started` event), labelled with the decision), `wl.tool.calls` (labelled with the decision), `wl.lineage.events_published` (run lifecycle), `wl.plan.events` (labelled with `plan_kind`) and `wl.quarantine.events` (labelled with `trigger`), and the histogram `wl.tool.duration_ms`. Labels: `tenant_id`, `source`, `authority_class`. See [Metrics](#metrics). |
+| `standard` | Metrics, plus spans: `agent.completed` or `agent.failed` as the run's root span and `agent.started` under it, `tool.<action>` for tool calls (no arguments), `api.request` for model and API calls (model name, no prompt), `agent.spawn` for sub-agents, `policy.decision` for policy decisions, Allow and Deny (`wl.policy.action`, `wl.policy.resource`, `wl.policy.decision`; never the reason), and `agent.quarantine` for a quarantined run. An `agent.failed` span carries `wl.error.code` (the error type) and the fixed status description `execution_failed`, never the error text. A plan and the run's intent are exported too (see below). Each span carries `wl.execution_id`, `wl.agent_id`, `wl.session_id` and `wl.tenant_id` where the event has them. A run's spans form one trace (see [Trace shape](#trace-shape)). |
 | `governance` | Standard, plus a log record for each customer-visible anomaly at or above `WL_OTLP_GOVERNANCE_ANOMALY_FLOOR`, such as the use of a revoked or expired token, a tenant mismatch, a goal drift or a quarantined run. |
 
 Plan, intent and quarantine carry only these attributes, plus the run attributes every span carries (`wl.execution_id`, `wl.parent_execution_id`, `wl.agent_id`, `wl.session_id`, `wl.tenant_id`, `wl.source`, `wl.authority_class`, where the event has them). `wl.goal_id` is exported only when it looks like an identifier (letters, digits, `_`, `.`, `:`, `-`, up to 128 characters):
@@ -732,10 +732,21 @@ Plan, intent and quarantine carry only these attributes, plus the run attributes
 
 ### Metrics
 
-- `wl.authz.requests` counts each tool call (`payload.decision`) and model
-  call (`metadata.decision`) that carries an `Allow` or `Deny`, once per
-  call: the `completed` half of a two-phase call is not counted again. A
-  `policy_decision_made` event is a `policy.decision` span, not a count.
+- `wl.authz.requests`: governance decisions on tool and model calls,
+  counted from each call's decision record (an unphased or `started`
+  event). That is a tool call's `payload.decision` or a model call's
+  `metadata.decision`, when it is `Allow` or `Deny`. A `completed` record is
+  not counted. A `policy_decision_made` event is a `policy.decision` span,
+  not a count. Runs of `watchlight-langchain`, `watchlight-langgraph` 0.6.0
+  and later, `watchlight-strands`, `watchlight-claude-agent`,
+  `watchlight-pydantic-ai`, `watchlight-deepagents` and `watchlight-bedrock`
+  feed it.
+- Known limitation: `watchlight-adk` and `watchlight-msaf`, up to their
+  current versions, mark their only tool record `completed`, so their tool
+  decisions (including ADK's hosted-tool and provider-API refusals) are not
+  counted in `wl.authz.requests` until their next patch releases. Those
+  calls still appear in `wl.tool.calls` and `wl.tool.duration_ms`, and their
+  spans carry `wl.tool.decision`.
 - `wl.tool.calls` counts each tool call once (its `started` half is not
   counted), and `wl.tool.duration_ms` records the call's duration when the
   plugin sets one.
@@ -755,6 +766,7 @@ it. These never leave the process by OTLP:
   an outcome and free-form logs;
 - a quarantine's reason, policy, anomaly score, threshold and contributing
   features;
+- a failed run's error text and a policy decision's reason;
 - drift and baseline statistics, and the numeric blast-radius score (only its
   `authority_class` label is exported);
 - policy internals: the policies evaluated or matched, the determining policy
