@@ -95,6 +95,7 @@ from .errors import (
     WatchlightContractError,
 )
 from .otlp import check_env_config as check_otlp_env
+from .results import invalid_request_deny
 from .root_identity import (
     CHILD_IDENTITY_ANONYMOUS,
     CHILD_IDENTITY_MAPPED,
@@ -577,7 +578,7 @@ class InProcessClient:
         run: Optional[RunRef] = None,
     ) -> Dict[str, Any]:
         if run is not None and not self._live(run):
-            return {"decision": "Deny", "reason": "unknown or ended run", "details": {}}
+            return invalid_request_deny("unknown or ended run", details={})
         # A sub-agent's time budget is enforced here, as the server enforces it:
         # once its granted deadline has passed, every call it makes is denied.
         mismatch = self._handle_ownership_refusal(run, context)
@@ -637,7 +638,7 @@ class InProcessClient:
         # As authorize: an unknown or ended run is denied first, so a
         # sub-agent whose run has ended cannot skip its deadline check.
         if run is not None and not self._live(run):
-            return {"preflight": {"decision": "Deny", "reason": "unknown or ended run"}}
+            return {"preflight": invalid_request_deny("unknown or ended run")}
         mismatch = self._handle_ownership_refusal(run, context)
         if mismatch is not None:
             return {"preflight": {"decision": "Deny", "reason": mismatch}}
@@ -663,7 +664,7 @@ class InProcessClient:
         principal = _session_agent_principal(self._sessions.get(session_id or ""))
         if principal is None:
             # No session agent to decide for: fail closed.
-            return {"preflight": {"decision": "Deny", "reason": "unknown or ended run"}}
+            return {"preflight": invalid_request_deny("unknown or ended run")}
         result = self._decide(principal, action, resource, self._run_context(run, context))
         return {"preflight": {"decision": result["decision"]}}
 

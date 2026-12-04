@@ -98,7 +98,13 @@ from .errors import (
 )
 from .log import get_logger
 from .otlp import check_env_config as check_otlp_env
-from .results import authorize_response_problem
+from .results import (
+    authorize_response_problem,
+    invalid_request_deny,
+    policy_deny,
+    unknown_cause_deny,
+    unreachable_deny,
+)
 
 logger = get_logger("watchlight_core.apdp_client")
 
@@ -133,6 +139,25 @@ def typed_refusal(body: Any) -> Tuple[Optional[str], Optional[str]]:
     if isinstance(error, dict):
         return _code(error.get("code")), reason or _code(error.get("reason"))
     return _code(error), reason
+
+
+def _http_error_deny(resp: httpx.Response) -> Dict[str, Any]:
+    """The Deny for an HTTP error with no decision body. A trust refusal
+    code core knows is a policy refusal; any other typed code has a cause
+    core cannot state; no code at all (an opaque error) is unreachable.
+    Only the typed code is read, never text."""
+    try:
+        body = resp.json() if resp.content else None
+    except Exception:  # noqa: BLE001 - an unreadable body carries no code
+        body = None
+    error, reason = typed_refusal(body)
+    code = error or reason
+    status = f"server error: {resp.status_code}"
+    if code is None:
+        return unreachable_deny(status)
+    if code in _TRUST_REFUSAL_CODES:
+        return policy_deny(code)
+    return unknown_cause_deny(status)
 
 
 def _declared_root_refusal(resp: httpx.Response) -> Optional[DeclaredRootRefused]:
@@ -1310,7 +1335,7 @@ class ApdpClient:
         session_token: Optional[str] = None
         if run is not None:
             if self._run_credential(run, "authorize") is None:
-                return {"decision": "Deny", "reason": "unknown, ended or uncredentialed run"}
+                return invalid_request_deny("unknown, ended or uncredentialed run")
         # ``principal`` / ``action`` / ``resource`` go on the wire EXACTLY as
         # given. This is a published public method: silently rewriting a
         # caller's terms here would change what the server evaluates for anyone
@@ -1336,7 +1361,7 @@ class ApdpClient:
             # Re-checked after the await: the run may have left the client.
             session_token = self._run_credential(run, "authorize")
             if session_token is None:
-                return {"decision": "Deny", "reason": "unknown, ended or uncredentialed run"}
+                return invalid_request_deny("unknown, ended or uncredentialed run")
         # Per-request header merge: httpx layers these over the client's
         # default auth headers, so the plugin Authorization stays and the
         # run credential is added for THIS request only.
@@ -1349,10 +1374,10 @@ class ApdpClient:
             body = resp.json()
         except httpx.HTTPStatusError as e:
             logger.warning("authorization failed: the server returned HTTP %s", e.response.status_code)
-            return {"decision": "Deny", "reason": f"server error: {e.response.status_code}"}
+            return _http_error_deny(e.response)
         except httpx.ConnectError:
             logger.error("Cannot reach the server (ConnectError); failing closed to Deny")
-            return {"decision": "Deny", "reason": "server unreachable"}
+            return unreachable_deny("server unreachable")
         except httpx.RequestError as e:
             # Timeout, protocol error, read/write error: the decision is
             # unknown, so it is a Deny (fail closed), never an exception a
@@ -1361,12 +1386,12 @@ class ApdpClient:
                 "authorize transport failure (%s); failing closed to Deny",
                 type(e).__name__,
             )
-            return {"decision": "Deny", "reason": "server transport failure"}
+            return unreachable_deny("server transport failure")
         except ValueError:
             # A 200 whose body is not JSON (an intercepting proxy page, a
             # truncated answer) carries no decision: fail closed.
             logger.error("authorize returned a non-JSON body; failing closed to Deny")
-            return {"decision": "Deny", "reason": "the server returned a non-JSON response"}
+            return unreachable_deny("the server returned a non-JSON response")
         except Exception as e:  # noqa: BLE001 - any failure is an unknown decision
             # A failure nobody planned for (a broken transport, an HTTP
             # library bug) leaves the decision unknown: a Deny, never an
@@ -1375,7 +1400,7 @@ class ApdpClient:
                 "authorize failed unexpectedly (%s); failing closed to Deny",
                 type(e).__name__,
             )
-            return {"decision": "Deny", "reason": "client failure"}
+            return unreachable_deny("client failure")
         problem = authorize_response_problem(body)
         if problem is not None:
             # Not a decision the server sends: truncated, tampered with or from
@@ -1385,7 +1410,7 @@ class ApdpClient:
                 "failing closed to Deny",
                 problem,
             )
-            return {"decision": "Deny", "reason": "the server returned an unrecognised response"}
+            return unreachable_deny("the server returned an unrecognised response")
         return body
 
     # ─── Plan governance ──────────────────────────────────────────
