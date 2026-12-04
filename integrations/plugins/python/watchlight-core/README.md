@@ -716,7 +716,7 @@ it. These never leave the process by OTLP:
 
 ```bash
 export WL_OTLP_PROFILE=standard
-export WL_OTLP_ENDPOINT=https://otel-collector.internal:4318
+export WL_OTLP_ENDPOINT=https://otel-collector.example.com:4318
 export WL_OTLP_HEADERS="x-api-key=<your receiver key>"
 ```
 
@@ -745,7 +745,7 @@ from watchlight_core import OtlpConfig, OtlpProfile, WatchlightOtlpExporter
 exporter = WatchlightOtlpExporter(
     OtlpConfig(
         profile=OtlpProfile.STANDARD,
-        endpoint="https://otel-collector.internal:4318",
+        endpoint="https://otel-collector.example.com:4318",
         headers={"x-api-key": receiver_key},
         resource_attributes={"deployment.environment": "prod"},
     )
