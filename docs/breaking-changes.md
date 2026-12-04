@@ -10,6 +10,22 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-langgraph` 0.6.0.** OpenTelemetry export is opt-in and off by
+default; with `WL_OTLP_PROFILE` unset or `off`, nothing is exported.
+
+- *Versions move together.* It requires `watchlight-agent-sdk>=0.12.3,<0.13`.
+  Upgrade the plugin and the SDK together.
+- *`otlp_exporter` must be a `WatchlightOtlpExporter`.*
+  `handle.callback_handler(otlp_exporter=...)`, `WatchlightCallbackHandler`
+  and `WatchlightAsyncCallbackHandler` raise `TypeError` for any other object,
+  such as one that only has an `export_events` method. Before, any object was
+  accepted. Subclass `WatchlightOtlpExporter`, or pass `None`. Fails when the
+  handler is built, before any run.
+- *The `WL_OTLP_*` variables now reach the callback handler's events.* A
+  handler without its own exporter exports to its run's exporter, which is
+  built from `WL_OTLP_*` when the plugin has none. Before, it exported only to
+  an exporter passed to it.
+
 **`watchlight-agent-sdk` 0.12.3.** OpenTelemetry export is opt-in and off by
 default; with `WL_OTLP_PROFILE` unset or `off`, nothing changes.
 
