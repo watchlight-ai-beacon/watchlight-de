@@ -373,6 +373,10 @@ ANSWERS = [
     {"returnControlInvocationResults": RESULTS},
     {"invocationId": "i1"},
     {"invocationId": "i1", "returnControlInvocationResults": RESULTS},
+    # A user confirmation answer.
+    {"invocationId": "i1", "returnControlInvocationResults": [
+        {"functionResult": {"actionGroup": "tools", "function": "f", "confirmationState": "CONFIRM"}},
+    ]},
 ]
 
 
@@ -399,3 +403,44 @@ async def test_an_inline_call_answering_a_return_of_control_is_refused_with_noth
     assert refused.value.reason == REFUSED
     _not_sent(rt, "InvokeInlineAgent")
     assert apdp.authorize_calls == []
+
+
+# ── user confirmation ───────────────────────────────────────────────
+#
+# An action with user confirmation enabled (``requireConfirmation`` or
+# ``x-requireConfirmation``) returns control for the confirmation, even in
+# a Lambda action group. In 0.4.0 that ends the run, and the answer is
+# refused.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["USER_CONFIRMATION", "USER_CONFIRMATION_AND_RESULT"])
+async def test_a_user_confirmation_on_a_lambda_group_ends_the_run_and_its_answer_is_refused(
+    governed, rt, ag, apdp, handle, kind
+):
+    _permit(apdp, "3")
+    _alias(ag, "3")
+    _agent(ag, "3")
+    _group(ag, "3", LAMBDA)
+    _kbs(ag, "3", [])
+    confirmation = {"returnControl": {"invocationId": "i1", "invocationInputs": [
+        {"functionInvocationInput": {"actionGroup": "tools", "function": "f", "actionInvocationType": kind}},
+    ]}}
+    rt.add_response(
+        "invoke_agent",
+        {"completion": [_chunk("a"), confirmation, _chunk("b")], "contentType": "application/json",
+         "sessionId": "s1"},
+    )
+    response = await _invoke(governed)
+    assert await _read_until_refused(response) == [_chunk("a")]
+    await _run_ended(handle)
+
+    rt._params.clear()
+    _invoke_ok(rt)
+    answer = {"invocationId": "i1", "returnControlInvocationResults": [
+        {"functionResult": {"actionGroup": "tools", "function": "f", "confirmationState": "CONFIRM"}},
+    ]}
+    with pytest.raises(BedrockRequestRefused) as refused:
+        await _invoke(governed, sessionState=answer)
+    assert refused.value.reason == REFUSED
+    _not_sent(rt)
