@@ -137,7 +137,8 @@ def _keys(attributes: Any) -> Set[str]:
 def test_every_signal_exports_exactly_its_allow_list(in_memory_otel):
     exporter = _exporter(OtlpProfile.GOVERNANCE)
     exporter.export_events([_started(), _plan(["search", "fetch"]), _quarantine()])
-    # A plan seen inside a recording span becomes a span event.
+    # A plan seen while another span is current is still its own span: it
+    # never becomes an event on the current span.
     with exporter._tracer.start_as_current_span("outer"):
         exporter.export_events([_plan(["search"], kind="incremental", event_id="evt_piq_plan2")])
 
@@ -153,9 +154,11 @@ def test_every_signal_exports_exactly_its_allow_list(in_memory_otel):
         "wl.plan.tools",
         "wl.plan.tools_truncated",
     }
-    assert _keys(spans["plan.observed"].attributes) == plan_keys
-    (plan_event,) = [e for e in spans["outer"].events if e.name == "wl.plan"]
-    assert _keys(plan_event.attributes) == plan_keys
+    plans = [s for s in in_memory_otel.spans.get_finished_spans() if s.name == "plan.observed"]
+    assert len(plans) == 2
+    for plan_span in plans:
+        assert _keys(plan_span.attributes) == plan_keys
+    assert spans["outer"].events == ()
     quarantine_keys = _COMMON | {"wl.quarantine.trigger", "wl.quarantine.severity"}
     assert _keys(spans["agent.quarantine"].attributes) == quarantine_keys
 
@@ -271,7 +274,10 @@ def test_standard_profile_exports_spans_but_no_quarantine_log(in_memory_otel):
     spans = _spans(in_memory_otel)
     assert {"agent.started", "plan.observed", "agent.quarantine", "outer"} <= set(spans)
     assert "wl.intent.category" in spans["agent.started"].attributes
-    assert [e.name for e in spans["outer"].events] == ["wl.plan"]
+    # The plan is a span of its own, never an event on the current span.
+    assert spans["outer"].events == ()
+    plans = [s for s in in_memory_otel.spans.get_finished_spans() if s.name == "plan.observed"]
+    assert len(plans) == 2
     assert _logs(in_memory_otel) == []
     assert "wl.quarantine.events" in _metric_points(in_memory_otel)
 
