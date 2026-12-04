@@ -79,8 +79,14 @@ REQUIRED_MODEL_MEMBERS: Mapping[str, Tuple[Tuple[str, str], ...]] = {
         # orchestration, and return of control.
         ("InvokeAgent", "completion.trace.trace.customOrchestrationTrace"),
         ("InvokeAgent", "completion.returnControl"),
+        # An action-group invocation in the trace: anything but a Lambda
+        # execution ends the run.
+        ("InvokeAgent", "completion.trace.trace.orchestrationTrace.invocationInput.actionGroupInvocationInput.executionType"),
+        ("InvokeAgent", "completion.trace.trace.routingClassifierTrace.invocationInput.actionGroupInvocationInput.executionType"),
         ("InvokeInlineAgent", "completion.trace.trace.customOrchestrationTrace"),
         ("InvokeInlineAgent", "completion.returnControl"),
+        ("InvokeInlineAgent", "completion.trace.trace.orchestrationTrace.invocationInput.actionGroupInvocationInput.executionType"),
+        ("InvokeInlineAgent", "completion.trace.trace.routingClassifierTrace.invocationInput.actionGroupInvocationInput.executionType"),
     ),
     "bedrock-runtime": (
         # The tool uses of a Converse answer.

@@ -279,3 +279,123 @@ async def test_an_inline_stream_without_return_control_is_passed_through(governe
     response = await _inline(governed)
     assert list(response["completion"]) == events
     assert handle._completed is False
+
+
+# ── a trace that shows an action-group invocation ───────────────────
+#
+# Bedrock reports the tool request in the trace before it sends the
+# ``returnControl`` event. A trace whose action-group invocation does not
+# run as a Lambda is withheld and ends the run the same way.
+
+
+def _trace(execution: Any, container: str = "orchestrationTrace") -> dict:
+    action = {"actionGroupName": "tools", "function": "f", "invocationId": "i1"}
+    if execution is not None:
+        action["executionType"] = execution
+    return {"trace": {
+        "agentId": AGENT, "agentAliasId": ALIAS, "sessionId": "s1",
+        "trace": {container: {"invocationInput": {"traceId": "t1", "actionGroupInvocationInput": action}}},
+    }}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("container", ["orchestrationTrace", "routingClassifierTrace"])
+async def test_a_return_control_trace_is_withheld_and_ends_the_run(governed, rt, ag, apdp, handle, container):
+    _alias(ag, "DRAFT")
+    _definition(ag, "DRAFT")
+    rt.add_response(
+        "invoke_agent",
+        {"completion": [_chunk("a"), _trace("RETURN_CONTROL", container), _chunk("b")],
+         "contentType": "application/json", "sessionId": "s1"},
+    )
+    response = await _invoke(governed)
+    assert await _read_until_refused(response) == [_chunk("a")]
+    await _run_ended(handle)
+
+    _alias(ag, "DRAFT")
+    _invoke_ok(rt)
+    with pytest.raises(BedrockRequestRefused) as again:
+        await _invoke(governed)
+    assert again.value.reason == REFUSED
+
+
+@pytest.mark.asyncio
+async def test_a_return_control_trace_on_an_inline_agent_is_withheld_and_ends_the_run(governed, rt, apdp, handle):
+    rt.add_response(
+        "invoke_inline_agent",
+        {"completion": [_chunk("a"), _trace("RETURN_CONTROL"), _chunk("b")],
+         "contentType": "application/json", "sessionId": "s1"},
+    )
+    response = await _inline(governed)
+    assert await _read_until_refused(response) == [_chunk("a")]
+    await _run_ended(handle)
+
+    _inline_ok(rt)
+    with pytest.raises(BedrockRequestRefused) as again:
+        await _inline(governed)
+    assert again.value.reason == REFUSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution", ["SOMETHING_NEW", "lambda", "", None])
+async def test_an_unknown_or_missing_execution_type_ends_the_run(governed, rt, apdp, handle, execution):
+    rt.add_response(
+        "invoke_inline_agent",
+        {"completion": [_chunk("a"), _trace(execution)], "contentType": "application/json", "sessionId": "s1"},
+    )
+    response = await _inline(governed)
+    assert await _read_until_refused(response) == [_chunk("a")]
+    await _run_ended(handle)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("container", ["orchestrationTrace", "routingClassifierTrace"])
+async def test_a_lambda_trace_is_passed_through(governed, rt, ag, apdp, handle, container):
+    events = [_chunk("a"), _trace("LAMBDA", container), _chunk("b")]
+    _alias(ag, "DRAFT")
+    _definition(ag, "DRAFT")
+    rt.add_response("invoke_agent", {"completion": events, "contentType": "application/json", "sessionId": "s1"})
+    response = await _invoke(governed)
+    assert list(response["completion"]) == events
+    assert handle._completed is False
+
+    rt.add_response("invoke_inline_agent", {"completion": events, "contentType": "application/json", "sessionId": "s1"})
+    response = await _inline(governed)
+    assert list(response["completion"]) == events
+    assert handle._completed is False
+
+
+# ── a call that answers a return of control ─────────────────────────
+
+
+RESULTS = [{"functionResult": {"actionGroup": "tools", "function": "f", "responseBody": {"TEXT": {"body": "ok"}}}}]
+ANSWERS = [
+    {"returnControlInvocationResults": RESULTS},
+    {"invocationId": "i1"},
+    {"invocationId": "i1", "returnControlInvocationResults": RESULTS},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ANSWERS)
+async def test_invoke_agent_answering_a_return_of_control_is_refused_with_nothing_sent(governed, rt, ag, apdp, state):
+    _invoke_ok(rt)
+    with pytest.raises(BedrockRequestRefused) as refused:
+        await _invoke(governed, sessionState={"sessionAttributes": {"k": "v"}, **state})
+    assert refused.value.reason == REFUSED
+    _not_sent(rt)
+    ag.assert_no_pending_responses()
+    assert apdp.authorize_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ANSWERS)
+async def test_an_inline_call_answering_a_return_of_control_is_refused_with_nothing_sent(governed, rt, apdp, state):
+    _inline_ok(rt)
+    with pytest.raises(BedrockRequestRefused) as refused:
+        await _inline(governed, inlineSessionState=state, actionGroups=[
+            {"actionGroupName": "ci", "parentActionGroupSignature": "AMAZON.CodeInterpreter"},
+        ])
+    assert refused.value.reason == REFUSED
+    _not_sent(rt, "InvokeInlineAgent")
+    assert apdp.authorize_calls == []

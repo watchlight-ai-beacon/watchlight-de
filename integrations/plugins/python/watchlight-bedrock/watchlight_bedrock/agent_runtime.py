@@ -160,6 +160,12 @@ _CUSTOM_ORCHESTRATION_OBSERVED = "custom_orchestration_observed"
 _RETURN_CONTROL_UNSUPPORTED = "return_control_unsupported"
 #: The ``completion`` stream event Bedrock sends when it returns control.
 _RETURN_CONTROL_EVENT = "returnControl"
+#: The only ``actionGroupInvocationInput.executionType`` a trace may show
+#: (the model's enum is ``LAMBDA`` and ``RETURN_CONTROL``).
+_LAMBDA_EXECUTION = "LAMBDA"
+#: Call members that answer or resume a return of control, on
+#: ``sessionState`` and ``inlineSessionState``.
+_RETURN_CONTROL_STATE_MEMBERS = ("returnControlInvocationResults", "invocationId")
 _SUPERVISOR_MODES = frozenset({"SUPERVISOR", "SUPERVISOR_ROUTER"})
 _COLLABORATION_OFF = "DISABLED"
 #: Pages read from one list operation before the definition counts as
@@ -423,7 +429,48 @@ def _shows_custom_orchestration(event: Any) -> bool:
 
 
 def _returns_control(event: Any) -> bool:
-    return isinstance(event, Mapping) and _RETURN_CONTROL_EVENT in event
+    """Whether ``event`` returns control, or a trace in it shows an
+    action-group invocation that does not run as a Lambda.
+
+    A ``returnControl`` event returns control. A trace part with an
+    ``invocationInput`` (in the model, ``orchestrationTrace`` and
+    ``routingClassifierTrace``; any other part that carries one is read
+    the same way) whose ``actionGroupInvocationInput.executionType`` is not
+    ``LAMBDA`` (``RETURN_CONTROL``, a value the model does not know, or
+    none) carries the tool request ahead of the ``returnControl`` event,
+    so it counts too. A part that cannot be read counts as well."""
+    if not isinstance(event, Mapping):
+        return False
+    if _RETURN_CONTROL_EVENT in event:
+        return True
+    trace = event.get("trace") if "trace" in event.keys() else None
+    inner = trace.get("trace") if isinstance(trace, Mapping) else None
+    if not isinstance(inner, Mapping):
+        return False
+    for part in inner.values():
+        if not isinstance(part, Mapping) or "invocationInput" not in part.keys():
+            continue
+        invocation = part["invocationInput"]
+        if not isinstance(invocation, Mapping):
+            return True
+        if "actionGroupInvocationInput" not in invocation:
+            continue
+        action = invocation["actionGroupInvocationInput"]
+        if not isinstance(action, Mapping) or action.get("executionType") != _LAMBDA_EXECUTION:
+            return True
+    return False
+
+
+def _refuse_return_control_state(state: Any) -> None:
+    """Refuse a call that answers or resumes a return of control
+    (``returnControlInvocationResults`` or ``invocationId`` on its session
+    state). Return of control is not governed yet."""
+    if isinstance(state, Mapping) and any(m in state for m in _RETURN_CONTROL_STATE_MEMBERS):
+        logger.warning("[DENY-RETURN-CONTROL] a call answers a return of control; refused")
+        raise BedrockRequestRefused(
+            _RETURN_CONTROL_UNSUPPORTED,
+            "answering a return of control is not governed yet; the call is refused",
+        )
 
 
 def _watch_completion(stream: Any, stop: Callable[[str], None]) -> Iterator[Any]:
@@ -765,6 +812,8 @@ class GovernedBedrockAgentRuntime:
             raise BedrockRequestRefused(
                 _MEMORY_UNSUPPORTED, "agent memory (memoryId) is not governed; the call is refused"
             )
+        # Before any read or send.
+        _refuse_return_control_state(kwargs.get("sessionState"))
         kwargs = _snapshot(kwargs)
         state = self._session_state(kwargs.get("sessionState"), collaborator=collaborator)
         on_call = self._call_knowledge_bases(
@@ -782,6 +831,8 @@ class GovernedBedrockAgentRuntime:
         """``InvokeInlineAgent``, made only after every hosted capability
         the request carries is allowed. Collaborators are refused."""
         self._refuse_if_halted()
+        # Before any read or send.
+        _refuse_return_control_state(kwargs.get("inlineSessionState"))
         kwargs = _snapshot(kwargs)
         if kwargs.get("collaborators") or kwargs.get("collaboratorConfigurations"):
             _refuse_supervisor("SUPERVISOR")

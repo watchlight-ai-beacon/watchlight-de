@@ -369,8 +369,18 @@ def _reads() -> set:
 
     # bedrock-agent-runtime: the completion stream watch, on both operations.
     for op in ("InvokeAgent", "InvokeInlineAgent"):
-        stream = _wrap_value([{"trace": {"trace": {"orchestrationTrace": {}}}}, {"chunk": {}}], (op, "completion"), log)
-        assert list(agent_runtime_module._watch_completion(stream, lambda: None))
+        lambda_call = {"invocationInput": {"actionGroupInvocationInput": {"executionType": "LAMBDA"}}}
+        stream = _wrap_value(
+            [
+                {"trace": {"trace": {"orchestrationTrace": {}}}},
+                {"trace": {"trace": {"orchestrationTrace": lambda_call}}},
+                {"trace": {"trace": {"routingClassifierTrace": lambda_call}}},
+                {"chunk": {}},
+            ],
+            (op, "completion"),
+            log,
+        )
+        assert list(agent_runtime_module._watch_completion(stream, lambda _reason: None))
 
     # bedrock-runtime: Converse, ConverseStream and InvokeModel.
     converse = {
