@@ -16,8 +16,8 @@ LangChain callback hook     Agentic stage               Canonical Watchlight eve
 ``on_agent_action``         Plan                        ``PlanObserved`` (incremental plan kind, one tool per event)
 ``on_chat_model_start``     Act                         ``ApiRequestObserved`` (LLM call)
 ``on_llm_start``            Act                         ``ApiRequestObserved`` (LLM call)
-``on_tool_start``           Act                         ``ToolCallObserved`` (if not already emitted by ``on_agent_action``)
-``on_tool_end``             Observe                     ``ToolCallObserved`` updated with duration + summary (replaces prior buffered event)
+``on_tool_start``           Act                         ``ToolCallObserved`` (``phase: started`` and the decision, for a call the plugin let run)
+``on_tool_end``             Observe                     ``ToolCallObserved`` (``phase: completed``, the same decision and the body's ``duration_ms``)
 ``on_chain_end``            Observe (top-level only)    ``ExecutionCompleted``
 ``on_agent_finish``         Observe (terminal)          ``ExecutionCompleted``
 ``on_chain_error``          Observe (failure)           ``ExecutionFailed``
@@ -47,6 +47,19 @@ skipped. The translator never raises. Partial coverage beats no
 coverage when upstream ships a shape change — the same posture the
 other Watchlight framework translators take.
 
+# Tool calls: two records, one phase contract
+
+A tool call the plugin let run is recorded twice: a ``started`` record
+when the tool starts and a ``completed`` record when it returns or
+raises, both with the decision the call ran under, the second with the
+tool body's ``duration_ms`` and ``metadata.completion`` (``returned`` or
+``raised``). A cancelled call has only its ``started`` record. ``metadata.phase`` is set on every call
+the plugin lets run (a cancelled call keeps only its ``started``); a call
+recorded once because it was refused is unphased. A call with no
+decision (one the plugin did not decide) carries none: a missing decision
+is never recorded as Allow. A tool the ``ToolNode`` gate denies never
+starts and is recorded once, by the gate, unphased, as ``Deny``.
+
 # Bounded per-event size
 
 No event carries a tool argument value, prompt text or model output
@@ -71,6 +84,7 @@ from watchlight_core import (
     get_logger,
     redacted_error_summary,
     redacted_input_summary,
+    truncate_intent_objective,
 )
 
 logger = get_logger(__name__)
@@ -147,6 +161,11 @@ def translate_langgraph_event(
         tenant_id: Optional tenant id for multi-tenant routing.
         parent_execution_id: Optional parent execution id (for
             nested runs).
+
+    The phase and decision of a tool record are read only from the
+    handler's own ``_phase`` (``started`` or ``completed``) and
+    ``_decision`` (``Allow`` or ``Deny``) keys; any other value is left
+    out.
 
     Returns:
         A canonical ``ExecutionEvent`` dict, or ``None`` if the
@@ -310,31 +329,16 @@ def _on_chain_start(
         "depth": 0,
     }
 
-    # Apply the intent precedence chain to populate the canonical
-    # execution_started payload's intent_objective + intent_provenance
-    # fields:
-    #
-    #   1. customer-declared (start_run(intent_objective=…))
-    #   2. plugin-derived (extracted from on_chain_start.inputs)
-    #   3. absent (default — Cedar policies decide)
-    #
-    # Whichever lane fires first stamps both the objective string and
-    # the matching IntentProvenance enum. Empty strings are treated
-    # as "no signal" so an empty inputs dict doesn't masquerade as
-    # plugin-derived (which would break the conformance invariant that
-    # every provenance value reflects a real signal).
-    declared = event.get("_intent_declared") if isinstance(event.get("_intent_declared"), str) else None
-    extracted = event.get("_intent_extracted") if isinstance(event.get("_intent_extracted"), str) else None
+    # Only an objective the operator declared is recorded, with
+    # provenance ``declared``. Nothing is derived from the graph's input:
+    # with no declared objective both fields stay off the payload (no
+    # placeholder), which the backend reads as "no intent declared".
+    # Bounded to the server's cap, at a UTF-8 character boundary; an
+    # objective that is empty once normalised records no intent.
+    declared = truncate_intent_objective(event.get("_intent_declared"))
     if declared:
         payload["intent_objective"] = declared
         payload["intent_provenance"] = IntentProvenance.DECLARED.value
-    elif extracted:
-        payload["intent_objective"] = extracted
-        payload["intent_provenance"] = IntentProvenance.PLUGIN_DERIVED.value
-    # Absent case: leave both fields off the payload. Omitting the
-    # intent_provenance key is byte-identical to
-    # IntentProvenance.ABSENT in the canonical execution_started
-    # schema, so the backend treats it as "no intent declared".
 
     return _build_event(
         event_type=_EVENT_TYPE_STARTED,
@@ -429,6 +433,9 @@ def _on_tool_start(
         payload["input_summary"] = input_summary
     if arg_key_summary:
         payload["arg_key_summary"] = arg_key_summary
+    decision = _tool_decision(event)
+    if decision is not None:
+        payload["decision"] = decision
 
     return _build_event(
         event_type=_EVENT_TYPE_TOOL_CALL,
@@ -441,6 +448,7 @@ def _on_tool_start(
         metadata={
             "source": _PROVENANCE_TAG,
             "tool_name": tool_name,
+            "phase": _tool_phase(event, "started"),
         },
     )
 
@@ -453,9 +461,10 @@ def _on_tool_end(
     tenant_id: Optional[str],
     parent_execution_id: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """Tool returned → emit a follow-up ToolCallObserved that
-    includes duration_ms. Operators correlate by run_id to pair
-    this with the prior on_tool_start event."""
+    """Tool returned or raised → the call's end record, with the tool
+    body's ``duration_ms``. When the call has both records it is the
+    ``completed`` half and carries the start's decision; an end with no
+    recorded start is a single, unphased record with no decision."""
     tool_name = str(event.get("name") or "unknown")
     duration_ms = event.get("duration_ms")
 
@@ -470,10 +479,16 @@ def _on_tool_end(
             "endpoint": f"{_RESOURCE_PREFIX_TOOL}{tool_name}",
         },
         "action": {"action": "invoke"},
-        "decision": "completed",
     }
-    if isinstance(duration_ms, (int, float)) and duration_ms >= 0:
+    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and duration_ms >= 0:
         payload["duration_ms"] = int(duration_ms)
+    phase = _tool_phase(event, "completed")
+    decision = _tool_decision(event) if phase is not None else None
+    if decision is not None:
+        payload["decision"] = decision
+    completion = event.get("_completion") if phase is not None else None
+    if completion not in ("returned", "raised"):
+        completion = None
 
     return _build_event(
         event_type=_EVENT_TYPE_TOOL_CALL,
@@ -486,7 +501,9 @@ def _on_tool_end(
         metadata={
             "source": _PROVENANCE_TAG,
             "tool_name": tool_name,
-            "phase": "completed",
+            "phase": phase,
+            # How the call ended, never the exception's text.
+            "completion": completion,
         },
     )
 
@@ -662,6 +679,18 @@ def _on_error(
 
 
 # ─── Helpers ───────────────────────────────────────────────────────────
+
+
+def _tool_phase(event: Dict[str, Any], expected: str) -> Optional[str]:
+    """``expected`` when the handler marked this record as that half of a
+    two-record call, else ``None`` (unphased)."""
+    return expected if event.get("_phase") == expected else None
+
+
+def _tool_decision(event: Dict[str, Any]) -> Optional[str]:
+    """The decision the call ran under, ``Allow`` or ``Deny`` only."""
+    decision = event.get("_decision")
+    return decision if decision in ("Allow", "Deny") else None
 
 
 def _value_free_prompt_summary(event: Dict[str, Any]) -> Optional[str]:

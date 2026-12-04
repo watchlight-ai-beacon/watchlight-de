@@ -1,0 +1,31 @@
+# Changelog
+
+Releases before 0.6.0 are in the repository's
+[CHANGELOG](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHANGELOG.md).
+
+## 0.6.0 (unreleased)
+
+### Added
+
+- Lineage: the `completed` record of a tool call carries `metadata.completion`, `returned` or `raised`.
+- OpenTelemetry export. `WatchlightLangGraphPlugin(otlp_exporter=...)` takes a `WatchlightOtlpExporter`, stored as `plugin.otlp_exporter`, with the same meaning as in `watchlight-langchain` and `watchlight-adk`; anything else raises `TypeError`. With none, the exporter built from `WL_OTLP_PROFILE` and `WL_OTLP_ENDPOINT` is used, so those two variables are enough: every event a run publishes is exported once the backend accepted it, a sub-agent's start and end and the callback handler's events included (they now go through `publish_and_export` too). Each run is one trace rooted at its end, a sub-agent's trace links to its parent's root, and each tool call is one span whose length is the tool body's time. Off by default. An exporter that fails never changes a decision, a tool result or lineage. The README's "OpenTelemetry export" section lists the profiles, what is never exported and the behaviour while the receiver is down.
+- A tool call the `ToolNode` gate refuses on a Deny decision, its own decision timeout, an unreadable call or an unexpected error is recorded in the run's lineage: one `tool_call_observed` with `decision` `Deny`, no `metadata.phase`, `metadata.refused` only for a cause the plugin saw itself (`timeout` for its own decision timeout, `invalid_request` for a call it could not read, `unreachable` for an exception that is not Watchlight's; a Deny answer from the SDK, which is also how it fails closed when the backend cannot be reached, carries no `refused`) and the argument names and types only. The refusal is raised whatever happens to that record.
+- New `[otlp]` extra: `watchlight-agent-sdk[otlp]>=0.12.4,<0.13`.
+- Python 3.10 to 3.13 classifiers.
+
+### Changed (breaking)
+
+- Requires `watchlight-agent-sdk` 0.12.4 or later (was 0.12.2), below 0.13. The handler reads the run's exporter through the public `BaseRunHandle.otlp_exporter()`.
+- The objective is no longer derived from prompts. With no declared objective, `execution_started` carries neither `intent_objective` nor `intent_provenance` (never a placeholder). Declare it with `handle.callback_handler(declared_intent_objective=...)` or the `watchlight.declare_intent` tool; it is recorded with provenance `declared` and no `intent_category`: none is derived or guessed. A policy or an `intent_enforcement_mode` that requires an objective now refuses runs that had only a derived one. The `watchlight_langgraph.intent` module is removed.
+- A tool call the plugin lets run has two records, both with the decision it ran under: `started` when the tool starts and `completed` when it returns or raises, with the tool body's `duration_ms` and `metadata.completion` (`returned` or `raised`, never the exception's text). A cancelled call has only its `started` record. Before, the start had no decision and the end carried `decision` `completed`. `metadata.phase` is set on every call the plugin lets run: `started`, then `completed` when the call returns or raises; a cancelled call keeps only its `started` record. A call recorded once because it was refused has none. A call the plugin did not decide carries no decision, never Allow.
+- `handle.callback_handler(otlp_exporter=...)` and the handler classes raise `TypeError` for anything but a `WatchlightOtlpExporter` or `None`, when the handler is built. With none, the handler exports to its run's exporter (the plugin's, else the one from `WL_OTLP_*`); a handler built without a run uses the one from `WL_OTLP_*`. A batch the backend did not accept is no longer exported.
+
+### Fixed
+
+- A tool call's end record carries the tool body's `duration_ms`; before, it had none. Each tool call is counted once in `wl.tool.calls`, and its decision once in `wl.authz.requests`.
+- README: root-run guidance is one root run per execution context, with `handle.spawn_subagent(...)` for nested agents; the list of recorded gate refusals is exact; the OpenTelemetry section and metrics table describe `watchlight-agent-sdk` 0.12.4.
+
+### Known limits
+
+- A run in which a tool or a model call raises (or, with newer langchain-core, a tool is cancelled) records an `execution_failed` when the error is reported and again for each graph step the error passes through, so its root span is a zero-length `agent.failed` at the first error.
+- A root run's intent category reads `unknown` in OTLP.
