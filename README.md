@@ -208,7 +208,7 @@ with OIDC and mTLS, and your policies stay the same.
   run an unattended agent in CI behind a recording guard, with a verifiable
   evidence bundle.
 
-## Enterprise and Cloud
+## Enterprise
 
 The Developer Edition keeps every guarantee that fits in one process. These
 include fail-closed decisions, strict-subset sub-agent attenuation, explicit
@@ -218,11 +218,8 @@ revocation, quarantine and drift detection, signed lineage, attested identity
 and discovery. In the Developer Edition a containment policy (quarantine,
 terminate, sever, revoke) denies the call, but the containment action itself
 does not fire; see [enforcement effects](docs/enforcement-effects.md).
-**Watchlight Cloud** (early access) manages policy, decision
-history and agent inventory across your Developer Edition deployments.
 
 → [watchlight.ai/platform](https://www.watchlight.ai/platform) ·
-[watchlight.cloud](https://www.watchlight.cloud/) ·
 [sales@watchlight.ai](mailto:sales@watchlight.ai?subject=Watchlight%20Enterprise)
 
 ## License
