@@ -112,7 +112,7 @@ async def test_no_argument_prompt_or_output_text_reaches_lineage() -> None:
     plans = _events_of(events, "plan_observed")
     assert plans, "the plan event must be in lineage"
     assert plans[0]["payload"]["intended_tools"] == ["lookup_account"]
-    assert plans[0]["payload"]["rationale"] == "1 args: account(str)"
+    assert "rationale" not in plans[0]["payload"]
     assert _events_of(events, "tool_call_observed"), "the tool call must be in lineage"
     model_calls = _events_of(events, "api_request_observed")
     assert model_calls, "the model calls must be in lineage"

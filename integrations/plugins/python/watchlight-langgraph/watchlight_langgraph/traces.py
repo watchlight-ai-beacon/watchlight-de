@@ -50,8 +50,8 @@ other Watchlight framework translators take.
 # Bounded per-event size
 
 No event carries a tool argument value, prompt text or model output
-text. Tool input summaries, the plan rationale and the prompt summary
-are value-free (argument names and types, or counts), and an error is
+text. The plan event has no rationale; tool input summaries and the
+prompt summary are value-free (argument names and types, or counts), and an error is
 described by its class only. Summaries are capped at the same limits
 every Watchlight translator uses: 120 chars for input summaries, 512
 chars for error descriptions.
@@ -508,22 +508,13 @@ def _on_agent_action(
     """
     tool_name = str(event.get("tool") or "unknown")
 
-    # Rationale = bounded, value-free summary of the tool arguments
-    # (argument names and types only, never a value: raw arguments can
-    # carry credentials or personal data). Operator legibility only; it
-    # is not part of the plan set.
-    tool_input = event.get("tool_input")
-    rationale: Optional[str] = None
-    if tool_input is not None:
-        summary = redacted_input_summary(tool_input)
-        if summary:
-            rationale = summary
-
+    # No rationale: a plugin's plan event never carries one. The tool
+    # call's own event already records the argument names and types,
+    # and model or user text never goes into lineage.
     try:
         payload = build_plan_payload(
             intended_tools=[tool_name],
             plan_kind=PlanKind.INCREMENTAL,
-            rationale=rationale,
         )
     except PlanValidationError as exc:
         logger.debug("plan_observed dropped: %s", exc)
