@@ -50,7 +50,10 @@ The full partitioning table lives in the Watchlight documentation. Summary:
   plan kind, the tool count and at most 32 tool names (STANDARD+)
 - ``ExecutionQuarantined`` → an ``agent.quarantine`` span (STANDARD+) and a
   log (GOVERNANCE), with the trigger and severity only
-- Customer-visible anomalies (revoked/expired/tenant-mismatch/cross-tenant) → OTel logs (GOVERNANCE)
+- Customer-visible anomalies (revoked/expired/tenant-mismatch/cross-tenant) → OTel logs (GOVERNANCE).
+  A log's body is its event type, and its severity one of the known levels
+  (any other value becomes the kind's default); a ``description`` is never
+  exported.
 - Counters: governance decisions on tool and model calls, tool calls,
   lineage emissions — labeled by tenant + authority class (METRICS+)
 - Histograms: tool duration (METRICS+). ``wl.authz.duration_ms`` is
@@ -531,6 +534,16 @@ _SEVERITY_ORDER: Dict[str, int] = {
     "critical": 4,
     "fatal": 4,
 }
+
+
+def _known_severity(value: Any) -> Optional[str]:
+    """``value`` as one of the known levels (the keys of
+    :data:`_SEVERITY_ORDER`, any case), else None."""
+    if isinstance(value, str):
+        folded = value.strip().lower()
+        if folded in _SEVERITY_ORDER:
+            return folded
+    return None
 
 
 def _anomaly_passes_floor(anomaly_severity: str, floor: str) -> bool:
@@ -1713,10 +1726,13 @@ class WatchlightOtlpExporter:
         metadata = event.get("metadata") or {}
         payload = event.get("payload") or {}
         if severity is None:
+            # Only a known level is used (and exported); any other value,
+            # which could be free text, becomes the kind's default.
+            default = _default_severity_for_anomaly(event_type)
             severity = (
-                payload.get("severity")
-                or metadata.get("severity")
-                or _default_severity_for_anomaly(event_type)
+                _known_severity(payload.get("severity"))
+                or _known_severity(metadata.get("severity"))
+                or default
             )
         if not _anomaly_passes_floor(severity, self._config.governance_anomaly_floor):
             return False
@@ -1749,7 +1765,9 @@ class WatchlightOtlpExporter:
                 v = payload.get(k)
                 if v is not None:
                     attrs[f"wl.anomaly.{k}"] = str(v)
-            body = payload.get("description") or event_type
+            # The body is the event type: ``description`` is free text and
+            # is never exported.
+            body = event_type
         fields: Dict[str, Any] = {
             "body": str(body),
             "severity_number": otel_severity,

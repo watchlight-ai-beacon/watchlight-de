@@ -767,3 +767,44 @@ def test_the_policy_decision_span_exports_exactly_its_allow_list(otel):
         "wl.policy.decision",
     }
     assert "wl.policy.reason" not in dict(span.attributes)
+
+
+
+def test_an_anomaly_log_exports_no_free_text(otel):
+    exporter = _exporter(OtlpProfile.GOVERNANCE)
+    exporter.export_events(
+        [
+            _event("token.revoked_use_attempt", "l-desc", 10,
+                   payload={"description": _SENTINEL, "severity": "critical " + _SENTINEL}),
+            _event("agent.goal_drift", "l-meta", 20,
+                   payload={"description": _SENTINEL},
+                   metadata={"severity": _SENTINEL}),
+        ]
+    )
+    records = [getattr(i, "log_record", i) for i in otel.logs.get_finished_logs()]
+    assert len(records) == 2  # still emitted, at the kind's default
+    by_kind = {r.attributes["wl.anomaly.kind"]: r for r in records}
+    revoked = by_kind["token.revoked_use_attempt"]
+    assert str(revoked.body) == "token.revoked_use_attempt"
+    assert revoked.severity_text == "high"
+    assert revoked.attributes["wl.anomaly.severity"] == "high"
+    drift = by_kind["agent.goal_drift"]
+    assert str(drift.body) == "agent.goal_drift"
+    assert drift.severity_text == "warn"
+    assert drift.attributes["wl.anomaly.severity"] == "warn"
+    assert _SENTINEL not in _everything(otel)
+    for record in records:
+        assert _SENTINEL not in str(record.body)
+        assert _SENTINEL not in repr(dict(record.attributes or {}))
+        assert _SENTINEL not in str(record.severity_text)
+
+
+def test_a_known_anomaly_severity_is_kept(otel):
+    exporter = _exporter(OtlpProfile.GOVERNANCE)
+    exporter.export_events(
+        [_event("token.expired_use_attempt", "l-known", 10, payload={"severity": "Error"})]
+    )
+    (item,) = otel.logs.get_finished_logs()
+    record = getattr(item, "log_record", item)
+    assert record.severity_text == "error"
+    assert record.attributes["wl.anomaly.severity"] == "error"
