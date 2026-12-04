@@ -782,3 +782,39 @@ def test_the_class_level_check_is_in_place():
 
     WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
     assert getattr(BaseClient._make_api_call, "__watchlight_guard__", False) is True
+
+
+def test_unwrapping_the_class_level_check_returns_the_check_itself():
+    """Code that unwraps the function (``inspect.unwrap``, instrumentation that
+    follows ``__wrapped__``) gets the check, not the unguarded original."""
+    import inspect
+
+    from botocore.client import BaseClient
+
+    WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
+    guard = BaseClient._make_api_call
+    assert not hasattr(guard, "__wrapped__")
+    assert inspect.unwrap(guard) is guard
+    assert isinstance(getattr(guard, "__watchlight_base_id__", None), int)
+
+
+def test_an_ungoverned_call_through_the_unwrapped_function_is_refused():
+    import inspect
+
+    import boto3
+    from botocore.client import BaseClient
+    from botocore.stub import Stubber
+
+    client = boto3.client(
+        "bedrock-agent-runtime",
+        region_name="us-east-1",
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",
+    )
+    WatchlightBedrockPlugin(apdp_url="https://watchlight.test")
+    request = {"input": {"text": "q"}, "retrieveAndGenerateConfiguration": {"type": "KNOWLEDGE_BASE"}}
+    with Stubber(client) as stub:
+        with pytest.raises(BedrockRequestRefused) as refused:
+            inspect.unwrap(BaseClient._make_api_call)(client, "RetrieveAndGenerate", request)
+        stub.assert_no_pending_responses()
+    assert refused.value.reason == "ungoverned_call"

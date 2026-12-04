@@ -206,7 +206,10 @@ def install_unwrapped_call_guard() -> bool:
                     )
                 return original(self, operation_name, api_params)
 
-            _make_api_call.__wrapped__ = original  # type: ignore[attr-defined]
+            # No ``__wrapped__``: ``inspect.unwrap`` and wrapt-aware
+            # instrumentation follow it, and would call the unguarded
+            # original. Only the original's identity is kept.
+            _make_api_call.__watchlight_base_id__ = id(original)  # type: ignore[attr-defined]
             _make_api_call.__watchlight_guard__ = True  # type: ignore[attr-defined]
             BaseClient._make_api_call = _make_api_call  # type: ignore[method-assign]
             _guard_installed = True
