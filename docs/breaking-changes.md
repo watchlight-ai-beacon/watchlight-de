@@ -8,6 +8,36 @@ different verdict. Only some announce themselves; the rest surface as a denial
 that looks exactly like a policy of yours doing its job. Read every entry
 between the version you are on and the one you are moving to.
 
+## 0.16.0
+
+**`watchlight-langgraph` 0.7.0.** Each run writes one `execution_started`.
+
+- *Declare the objective before the run's first call.*
+  `handle.callback_handler(declared_intent_objective=...)` records the
+  objective on the run handle, and the run's one `execution_started` (from the
+  run handle, `metadata.source` `langgraph.workload`) carries it with
+  provenance `declared`. The start is written at the first of the run's first
+  authorize, preflight, plan or spawn, its first published event, the graph's
+  top-level chain start, or the run's close. A handler built with an objective
+  after that raises `WatchlightContractError`, and so does one whose objective
+  differs from the run's declared objective (`watchlight.declare_intent` or an
+  earlier handler); nothing is recorded or sent. So does a handler that names
+  another `execution_id` with an objective: a sub-agent's intent comes from
+  its spawn. Build the handler first, at the top of the `async with` block.
+  Fails at the call.
+- *The agent cannot replace the operator's objective.* With an objective from
+  the handler, the agent's `watchlight.declare_intent` with a different
+  objective returns `rejected` and is recorded as intent drift; the same
+  objective is accepted. An agent that declares an objective when the operator
+  declared none is accepted, as before.
+- *No `execution_started` from the callback handler for its run.* A consumer
+  that read the run's start with `metadata.source` `langgraph.callback` reads
+  the one with `langgraph.workload`. A handler writes no start for an
+  execution the run's tree already started (a spawned sub-agent's), so each
+  execution has one.
+- *Versions move together.* It requires `watchlight-agent-sdk` 0.12.6 or later,
+  below 0.13.
+
 ## 0.15.1
 
 **The framework extras install `watchlight-agent-sdk` 0.12 and the current

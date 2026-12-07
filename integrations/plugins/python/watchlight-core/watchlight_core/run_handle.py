@@ -451,6 +451,33 @@ class BaseRunHandle:
     #: per-framework override.
     _observation_source: ClassVar[str] = "watchlight-core.publish_observation"
 
+    #: Internal opt-in for plugins: defer this run's own
+    #: ``execution_started`` from ``async with`` entry to the first of
+    #: the run's first ``authorize*`` / ``preflight_step`` /
+    #: ``submit_plan`` / ``spawn_subagent`` (before the request is sent),
+    #: its first ``publish_observation``, the plugin's own trigger
+    #: (:meth:`_mint_deferred_start`), or the run's close (before its
+    #: terminal event). Entry still records the run's start time, so
+    #: ``duration_ms`` counts from entry. ``False`` (the default): the
+    #: start is minted at entry.
+    _defer_execution_started: ClassVar[bool] = False
+
+    #: The objective a plugin declared for this run's ``execution_started``
+    #: only (:meth:`_declare_start_objective`); never sent on authorize.
+    _start_objective: Optional[str] = None
+    #: The event loop the run was entered on (``None`` before entry).
+    _entered_loop: Optional[asyncio.AbstractEventLoop] = None
+    #: ``_defer_execution_started`` as it was when the run was entered;
+    #: the only value the deferred-start triggers read (``False`` before
+    #: entry, so a run never entered writes no deferred start).
+    _start_deferred_at_entry: bool = False
+    #: Execution ids whose ``execution_started`` this run's tree wrote or
+    #: was told about (this handle's and its descendants'); see
+    #: :meth:`_start_known_in_tree`.
+    _tree_started_ids: Optional[Set[str]] = None
+    #: Scheduled deferred-start mints (:meth:`_schedule_deferred_start`).
+    _deferred_start_tasks: Optional[Set["asyncio.Task[None]"]] = None
+
     #: A sub-agent's label (``spawn_subagent(child_label=...)``), as the server
     #: echoed it; ``None`` for a root run or a child spawned without one.
     #: Evidence only: policy sees it as ``context.subagent_label``, set by
@@ -1252,8 +1279,9 @@ class BaseRunHandle:
         The payload carries the canonical ``PrincipalRef`` (agent
         principal, this handle's ``agent_uuid``) plus the declared
         intent objective + provenance when set via the
-        synthetic-tool path. Frameworks that already emit a richer
-        ``execution_started`` (LangGraph's callback handler) call
+        synthetic-tool path, or declared for the start only
+        (:meth:`_declare_start_objective`). Frameworks that emit their own
+        ``execution_started`` call
         :meth:`mark_execution_started_emitted` BEFORE triggering the
         first authorize / publish round-trip so this method's
         defensive late-binding is a no-op — no duplicate event lands.
@@ -1303,13 +1331,22 @@ class BaseRunHandle:
         # Surface declared intent on the canonical event if
         # the workload populated it via the synthetic-tool path
         # before entering the run. Plugins emitting
-        # ``execution_started`` via their own callback stream
-        # (LangGraph) own the precedence chain; this late-binding
-        # path is for direct-authorize / direct-publish workloads
-        # that have no other emitter.
-        if self._intent_objective is not None:
-            payload["intent_objective"] = self._intent_objective
+        # ``execution_started`` via their own callback stream own the
+        # precedence chain; this path is the run handle's own start.
+        # An objective a plugin declared for the start only
+        # (:meth:`_declare_start_objective`) is recorded the same way,
+        # with provenance ``declared``.
+        # The operator's objective for the run's own start takes precedence;
+        # it is never stamped on another execution's start.
+        own_objective: Optional[str] = None
+        provenance: Any = IntentProvenance.DECLARED
+        if execution_id == self.execution_id and self._start_objective is not None:
+            own_objective = self._start_objective
+        elif self._intent_objective is not None:
+            own_objective = self._intent_objective
             provenance = self._intent_provenance or IntentProvenance.DECLARED
+        if own_objective is not None:
+            payload["intent_objective"] = own_objective
             payload["intent_provenance"] = (
                 provenance.value
                 if isinstance(provenance, IntentProvenance)
@@ -1329,7 +1366,7 @@ class BaseRunHandle:
                 payload["intent_category"] = category
             derived_provenance = derived.get("provenance")
             if derived_provenance in ("plugin_derived", "proxy_inferred"):
-                objective = self._intent_objective or derived.get("objective")
+                objective = own_objective or derived.get("objective")
                 if isinstance(objective, str) and objective:
                     payload["intent_objective"] = objective
                     payload["intent_provenance"] = derived_provenance
@@ -1435,6 +1472,11 @@ class BaseRunHandle:
         async with self._execution_started_lock:
             if effective in self._emitted_execution_started_for:
                 return effective
+            # A direct attempt already in flight for this execution: take
+            # its outcome rather than send the same event a second time.
+            pending = self._started_direct_attempts.get(effective)
+            if pending is not None and await asyncio.shield(pending):
+                return effective
             # Emit FIRST; only mark as emitted on success. If the
             # transport fails (the server unreachable), the caller
             # MUST see the error so the observation isn't silently
@@ -1446,6 +1488,29 @@ class BaseRunHandle:
     def _mark_started(self, execution_id: str) -> None:
         self._emitted_execution_started_for.add(execution_id)
         self._started_event_cache.pop(execution_id, None)
+        # Record it on this handle and every ancestor, so a handler on any
+        # handle of the tree writes no second start for it.
+        handle: Optional[BaseRunHandle] = self
+        while handle is not None:
+            ids = handle._tree_started_ids
+            if ids is None:
+                ids = handle._tree_started_ids = set()
+            ids.add(execution_id)
+            ref = handle._parent_handle_ref
+            handle = ref() if ref is not None else None
+
+    def _start_known_in_tree(self, execution_id: Optional[str]) -> bool:
+        """``True`` when ``execution_id`` is this run's own execution, or
+        one whose ``execution_started`` this handle or a descendant wrote
+        or was told about. A framework handler writes no start for such an
+        execution."""
+        if not execution_id:
+            return False
+        if execution_id == self.execution_id:
+            return True
+        if execution_id in getattr(self, "_emitted_execution_started_for", ()):
+            return True
+        return execution_id in (self._tree_started_ids or ())
 
     async def _mint_started_direct(self, effective: str) -> str:
         """The mint in front of ``authorize``: one direct attempt, never
@@ -1479,10 +1544,10 @@ class BaseRunHandle:
         """Record that ``execution_id`` has already had its
         ``execution_started`` event emitted by some other path.
 
-        Frameworks that drive their own callback stream — LangGraph's
-        ``on_chain_start`` translator is the canonical example —
-        publish ``execution_started`` themselves with framework-level
-        attribution (e.g. ``metadata.source = "langgraph.callback"``).
+        Frameworks that drive their own callback stream publish
+        ``execution_started`` themselves with framework-level
+        attribution (LangGraph's spawn path does so for a sub-agent's
+        execution).
         Calling this method BEFORE the first
         :meth:`authorize_action_detailed` /
         :meth:`publish_observation` of that execution suppresses the
@@ -1495,6 +1560,114 @@ class BaseRunHandle:
         SDK guard mints ``execution_started`` for them automatically.
         """
         self._mark_started(execution_id)
+
+    # ── Deferred start (``_defer_execution_started``) ─────────────────
+
+    def _own_start_built(self) -> bool:
+        """``True`` once this run's own ``execution_started`` was minted,
+        or built for an attempt (its content is then set)."""
+        own = self.execution_id
+        return (
+            own in self._emitted_execution_started_for
+            or own in self._started_event_cache
+        )
+
+    def _declare_start_objective(self, objective: Any) -> Optional[str]:
+        """Record ``objective`` for this run's own ``execution_started``
+        (provenance ``declared``). Internal, for plugins that take the
+        run's objective as an argument (LangGraph's ``callback_handler``).
+
+        The objective is normalised as on every other declared path
+        (:func:`watchlight_core.declare_intent.truncate_intent_objective`);
+        one that is not a non-empty string records nothing and returns
+        ``None``. The same objective the run already holds is a no-op.
+        Raises :class:`WatchlightContractError`, recording nothing, when
+        the run's start was already minted (declare the objective before
+        the run's first call) or when the run already holds a different
+        declared objective. Never sends anything.
+        """
+        from .declare_intent import truncate_intent_objective
+        from .errors import WatchlightContractError
+
+        normalised = truncate_intent_objective(objective)
+        if normalised is None:
+            return None
+        held = self._intent_objective if self._intent_objective is not None else self._start_objective
+        if held == normalised:
+            return normalised
+        if self._own_start_built():
+            raise WatchlightContractError(
+                "the run's execution_started was already written; declare "
+                "the run's objective before the run's first call"
+            )
+        if held is not None:
+            raise WatchlightContractError(
+                "the run already holds a different declared objective; a run "
+                "declares one objective"
+            )
+        self._start_objective = normalised
+        return normalised
+
+    async def _mint_deferred_start(self, *, direct: bool = True) -> None:
+        """Mint this run's own deferred ``execution_started`` if it is not
+        minted yet. A no-op for a run that does not defer its start (it
+        was minted at entry), and for a run that was never entered (no
+        start is written for it, as without deferral). Raises when the
+        mint fails (fail closed): ``direct`` is one direct attempt, as in
+        front of ``authorize``."""
+        if not self._start_deferred_at_entry:
+            return
+        if self._completed:
+            # The run has ended: no start is written after its terminal event.
+            return
+        if self.execution_id in self._emitted_execution_started_for:
+            return
+        await self._ensure_execution_started_emitted(self.execution_id, direct=direct)
+
+    async def _mint_deferred_start_best_effort(self, *, direct: bool = True) -> None:
+        """:meth:`_mint_deferred_start`, logging a failure instead of
+        raising. The next authorize, publish or the run's close mints it
+        again (fail-loud on the authorize and publish paths)."""
+        try:
+            await self._mint_deferred_start(direct=direct)
+        except Exception as exc:  # noqa: BLE001 — retried by the next trigger
+            logger.warning(
+                "execution_started for the run could not be written yet "
+                "(%s); the run's next call or its close writes it",
+                type(exc).__name__,
+            )
+
+    def _schedule_deferred_start(self) -> None:
+        """From synchronous code (a framework callback): schedule the
+        deferred mint on the loop the run was entered on, without
+        waiting. Safe from any thread. A no-op when the start is not
+        deferred, already minted, or the run's loop is gone; the run's
+        next call or its close mints it then."""
+        if not self._start_deferred_at_entry:
+            return
+        if self.execution_id in self._emitted_execution_started_for:
+            return
+        loop = self._entered_loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            running: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        try:
+            if running is loop:
+                task = loop.create_task(self._mint_deferred_start_best_effort())
+                tasks = self._deferred_start_tasks
+                if tasks is None:
+                    tasks = self._deferred_start_tasks = set()
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+            else:
+                asyncio.run_coroutine_threadsafe(
+                    self._mint_deferred_start_best_effort(), loop
+                )
+        except Exception:  # noqa: BLE001 — the next trigger mints it
+            logger.debug("deferred execution_started could not be scheduled", exc_info=True)
 
     async def submit_plan(self, plan: Any) -> PlanResult:
         """Submit a plan for validation.
@@ -1511,6 +1684,8 @@ class BaseRunHandle:
         normalized = normalize_plan(plan)
         self._plugin.last_proposed_plan = normalized
 
+        # A run that defers its start writes it before its first request.
+        await self._mint_deferred_start()
         resp = await self._plugin.apdp.submit_plan(self.run, normalized)
         if resp is None:
             return PlanResult.deny_transport_failure()
@@ -1534,6 +1709,9 @@ class BaseRunHandle:
         for surfacing diagnostics in the customer's UI before invoking
         a tool.
         """
+        # A run that defers its start writes it before its first request
+        # (one direct attempt; a failure raises, nothing is sent).
+        await self._mint_deferred_start()
         resp = await self._plugin.apdp.preflight_step(
             self.run, action, resource, intent=intent
         )
@@ -1868,6 +2046,10 @@ class BaseRunHandle:
         # execution_started (the decision would not be recorded under
         # its run). A transient failure is also queued for
         # background delivery; dedup on event_id makes that harmless.
+        # A call for another execution: this run's own deferred start is
+        # written first (one direct attempt, fail closed).
+        if execution_id and execution_id != self.execution_id:
+            await self._mint_deferred_start()
         effective_execution_id = await self._ensure_execution_started_emitted(
             execution_id, direct=True
         )
@@ -2628,6 +2810,10 @@ class BaseRunHandle:
         # attribution.
         if execution_id == self.execution_id:
             await self._ensure_execution_started_emitted(execution_id)
+        else:
+            # An event for another execution: this run's own deferred start
+            # is written first.
+            await self._mint_deferred_start(direct=False)
 
         ok = await self._publish_events([event])
         if not ok:
@@ -3557,6 +3743,9 @@ class BaseRunHandle:
                 return
 
             was_quarantined = self._state == RunHandleState.QUARANTINED
+            # A run that defers its start and made no call writes its start
+            # now, before its session closes and before its terminal event.
+            await self._mint_deferred_start_best_effort(direct=False)
             # Retries a transient answer (503 / 429 / transport) within
             # the client's bounded budget and returns only once the
             # server accepted the close or the budget ran out, so the
@@ -3684,6 +3873,10 @@ class BaseRunHandle:
             # authoritative record of the abnormal end is the
             # ``execution_failed`` lineage event emitted below — which,
             # unlike the old server round-trip, actually works.
+            #
+            # A run that defers its start and made no call writes its start
+            # first, before its terminal event.
+            await self._mint_deferred_start_best_effort(direct=False)
             await self._plugin.apdp.terminate_session(self.run, reason)
             self._completed = True
             self._state = RunHandleState.COMPLETED
@@ -3915,6 +4108,11 @@ class BaseRunHandle:
             child_intent=declared_child_intent,
         )
         body = spawn_subagent_request_to_dict(request)
+
+        # A parent that defers its start writes it before the spawn request,
+        # so the child is recorded under a started execution (one direct
+        # attempt; a failure raises and the spawn is not sent).
+        await self._mint_deferred_start()
 
         # The backend presents the PARENT run's own credential to
         # authenticate the spawn — the shared tenant bearer is refused on
@@ -4377,7 +4575,7 @@ class BaseRunHandle:
         # :meth:`publish_observation` / :meth:`spawn_subagent` call
         # has a parent execution row to attach under. Frameworks
         # that emit their own ``execution_started`` via callback
-        # streams (LangGraph's ``on_chain_start``) MAY call
+        # streams MAY call
         # :meth:`mark_execution_started_emitted` immediately after
         # ``__aenter__`` to suppress this defensive mint and avoid a
         # duplicate event on the wire.
@@ -4389,6 +4587,18 @@ class BaseRunHandle:
         # publish call will retry it via
         # :meth:`_ensure_execution_started_emitted` (and that path
         # IS fail-loud — the caller will see the transport failure).
+        #
+        # A run that defers its start (``_defer_execution_started``) sends
+        # nothing here: its start is minted by the first of its first
+        # request, its first publish, the plugin's trigger or its close.
+        # Its start time is already recorded above.
+        self._entered_loop = asyncio.get_running_loop()
+        # Read once: a later change to the attribute does not move the
+        # run's start.
+        deferred = bool(self._defer_execution_started)
+        self._start_deferred_at_entry = deferred
+        if deferred:
+            return self
         try:
             await self._ensure_execution_started_emitted(self.execution_id)
         except Exception:  # noqa: BLE001 — defensive emission is best-effort

@@ -573,15 +573,23 @@ def _summarize(value: Any) -> Optional[str]:
 #: The run's terminal lifecycle events.
 _TERMINAL_EVENT_TYPES = frozenset({"execution_completed", "execution_failed"})
 
+#: The events a run handle writes for its own execution, never its
+#: handlers: its one ``execution_started`` and its one terminal event.
+_RUN_HANDLE_OWNED_EVENT_TYPES = _TERMINAL_EVENT_TYPES | {"execution_started"}
+
 
 def take_translated_events(handler: Any) -> List[Dict[str, Any]]:
     """Drain ``handler``'s buffer and return its events translated to
     canonical event dicts. Synchronous: the SDK calls it (through the run
     handle) when a decision ends the run, before anything awaits.
 
-    A handler owned by a run handle returns no terminal event for that
-    run's execution: the run handle's close sends the run's one terminal
-    event when the run ends (``execution_completed`` when the ``async
+    A handler owned by a run handle returns no ``execution_started`` for
+    that run's execution: the run handle writes the run's one start, with
+    the objective the handler declared (see ``RunHandle.callback_handler``).
+    Nor does it return one for an execution whose start the run's tree
+    already wrote (a spawned sub-agent's): each execution has one start. It also returns no terminal
+    event for that run's execution: the run handle's close sends the run's
+    one terminal event when the run ends (``execution_completed`` when the ``async
     with`` body returns, ``execution_failed`` when it raises or the run
     is terminated). The graph's own end or error is not the run's end: a
     run may invoke a graph more than once, and may catch an error that
@@ -603,9 +611,43 @@ def take_translated_events(handler: Any) -> List[Dict[str, Any]]:
         events = [
             e
             for e in events
-            if not (e.get("event_type") in _TERMINAL_EVENT_TYPES and e.get("execution_id") == own)
+            if not (
+                e.get("execution_id") == own
+                and e.get("event_type") in _RUN_HANDLE_OWNED_EVENT_TYPES
+            )
+            and not (
+                e.get("event_type") == "execution_started"
+                and handle._start_known_in_tree(e.get("execution_id"))  # noqa: SLF001
+            )
         ]
     return events
+
+
+def _own_root_start_handle(handler: Any, hook_kwargs: Dict[str, Any]) -> Optional[BaseRunHandle]:
+    """The owning run handle when this ``on_chain_start`` is the graph's
+    top-level chain for the handle's own execution (the run handle's
+    trigger for its deferred start), else ``None``."""
+    if hook_kwargs.get("parent_run_id") is not None:
+        return None
+    handle = getattr(handler, "_run_handle", None)
+    if not isinstance(handle, BaseRunHandle):
+        return None
+    if handler._execution_id != handle.execution_id:  # noqa: SLF001
+        return None
+    return handle
+
+
+def _drop_undelivered(handler: Any, cause: str) -> None:
+    """Drain ``handler``'s buffer without sending it, logging the count at
+    WARNING as the run's close does for events it cannot deliver."""
+    count = len(handler._buffer.drain())  # noqa: SLF001 - the handler's own buffer
+    if count:
+        logger.warning(
+            "callback events not delivered: %s; %d captured callback event(s) "
+            "are missing from the run's lineage",
+            cause,
+            count,
+        )
 
 
 def _mark_terminal_on_handle(handle: Any, events: List[Dict[str, Any]]) -> None:
@@ -664,6 +706,40 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
     number of events lost, and returns ``0``. A cancelled publish logs
     the same way and re-raises.
     """
+    handle = handler._run_handle  # noqa: SLF001
+    if (
+        isinstance(handle, BaseRunHandle)
+        and handler._execution_id == handle.execution_id  # noqa: SLF001
+        and handler.buffered_count()
+    ):
+        if getattr(handle, "_completed", False):
+            # The run has ended and its terminal event was sent: no start is
+            # written after it, and these events are not sent.
+            _drop_undelivered(handler, "the run had already ended")
+            return 0
+        # The run's own start is written before any event of the run, and
+        # before the buffer is drained.
+        try:
+            await handle._mint_deferred_start(direct=False)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001 - a lineage report never stops the run
+            if getattr(handle, "_closing", False):
+                # The run's close is the last flush: its events are dropped.
+                _drop_undelivered(
+                    handler,
+                    f"the flush at the run's close failed ({type(exc).__name__})",
+                )
+                return 0
+            # Before the close the events stay buffered for the next flush
+            # or the run's close.
+            logger.warning(
+                "flush()%s deferred (%s): the run's execution_started could "
+                "not be written; %d callback event(s) stay buffered for the "
+                "next flush or the run's close",
+                flavour,
+                type(exc).__name__,
+                handler.buffered_count(),
+            )
+            return 0
     events = take_translated_events(handler)
     if not events:
         return 0
@@ -1049,6 +1125,15 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("on_chain_start capture failed: %s", exc)
+        handle = _own_root_start_handle(self, kwargs)
+        if handle is not None:
+            # A synchronous hook cannot wait: the mint is scheduled on the
+            # run's loop. The run's next call or its close writes it
+            # first otherwise.
+            try:
+                handle._schedule_deferred_start()  # noqa: SLF001
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("on_chain_start start trigger failed: %s", exc)
 
     def on_chain_end(self, outputs, **kwargs) -> None:  # noqa: ANN001
         try:
@@ -1232,6 +1317,11 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("on_chain_start (async) capture failed: %s", exc)
+        handle = _own_root_start_handle(self, kwargs)
+        if handle is not None:
+            # Best-effort: a failure is logged, and the run's next call
+            # (fail closed) or its close writes the start.
+            await handle._mint_deferred_start_best_effort()  # noqa: SLF001
 
     async def on_chain_end(self, outputs, **kwargs) -> None:  # noqa: ANN001
         try:

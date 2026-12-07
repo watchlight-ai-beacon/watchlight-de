@@ -105,6 +105,9 @@ __all__ = [
     "check_scope_attenuation_propagation",
     "check_execution_started_precedes_non_lifecycle_events",
     "check_single_correlated_execution_id",
+    "assert_one_start_per_execution",
+    "ONE_START_PER_EXECUTION_INVARIANT_NUMBER",
+    "ONE_START_PER_EXECUTION_INVARIANT_NAME",
     "assert_payload_schema_conformance",
     "PAYLOAD_SCHEMA_CONFORMANCE_INVARIANT_NUMBER",
     "PAYLOAD_SCHEMA_CONFORMANCE_INVARIANT_NAME",
@@ -306,6 +309,14 @@ def assert_payload_schema_conformance(event: Dict[str, Any]) -> None:
     assert_payload_matches_schema(event)
 
 
+_ONE_START_PER_EXECUTION_DESCRIPTION = (
+    "every execution in the captured stream has exactly one "
+    "execution_started (counted by event_id, so a redelivered event is "
+    "one start). The server reads a run's intent from its start; a "
+    "second start leaves the run two readings. Checked by "
+    "assert_one_start_per_execution."
+)
+
 #: The canonical invariants in numbered order. Used by the CLI
 #: report and the cross-plugin conformance test.
 #:
@@ -442,6 +453,7 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "check_hosted_tools_authorized_before_model_call on a recorded "
         "trace of the plugin's model turns (not part of run_conformance).",
     ),
+    (20, "one_start_per_execution", _ONE_START_PER_EXECUTION_DESCRIPTION),
 ]
 
 #: Invariant #17 — mirrors the TS lane's ``LABELLED_SPAWN_ATTENUATED_*``.
@@ -1342,6 +1354,53 @@ def check_execution_started_precedes_non_lifecycle_events(
             f"events: "
             f"{sorted(EXECUTION_STARTED_PRECEDES_MINT_EVENTS)!r}. "
             f"Violations: {details}.",
+        )
+
+
+# ─── Invariant 20 — one execution_started per execution ────────────────
+
+
+#: Invariant #20 — exported number/name for SDK consumers + tests.
+ONE_START_PER_EXECUTION_INVARIANT_NUMBER = 20
+ONE_START_PER_EXECUTION_INVARIANT_NAME = "one_start_per_execution"
+
+
+def assert_one_start_per_execution(events: List[Dict[str, Any]]) -> None:
+    """Invariant #20 — every execution in the captured stream has exactly
+    one ``execution_started``.
+
+    The server reads a run's intent from its ``execution_started``; two
+    different starts for one execution leave it two readings. Starts are
+    counted by ``event_id`` per ``execution_id``: the same event delivered
+    again (a retry carries the same ``event_id``, and the event plane
+    deduplicates on it) is one start. An execution with events but no start
+    is invariant #14's concern, not this one's.
+
+    Raises:
+        ConformanceFailure: ``(20, reason)`` naming each execution with
+            more than one distinct ``execution_started``.
+    """
+    starts: Dict[str, List[Any]] = collections.defaultdict(list)
+    for ev in events:
+        if ev.get("event_type") != "execution_started":
+            continue
+        exec_id = ev.get("execution_id")
+        if not isinstance(exec_id, str) or not exec_id:
+            continue
+        event_id = ev.get("event_id")
+        ids = starts[exec_id]
+        if event_id is None or event_id not in ids:
+            ids.append(event_id)
+    duplicated = {exec_id: ids for exec_id, ids in starts.items() if len(ids) > 1}
+    if duplicated:
+        details = "; ".join(
+            f"execution_id={exec_id!r} has {len(ids)} execution_started (event_ids={ids!r})"
+            for exec_id, ids in sorted(duplicated.items())
+        )
+        raise ConformanceFailure(
+            ONE_START_PER_EXECUTION_INVARIANT_NUMBER,
+            f"{len(duplicated)} execution(s) wrote more than one "
+            f"execution_started: {details}.",
         )
 
 
@@ -2713,6 +2772,28 @@ async def run_conformance(
         return False, report
     report.append(
         "OK   invariant 15 (single correlated execution_id)"
+    )
+
+    # --- Step 5i: assert invariant 20 (one start per execution) ────────
+    try:
+        assert_one_start_per_execution(events)
+    except ConformanceFailure as exc:
+        inv_num, reason = exc.args
+        inv_label = next(
+            (label for n, label, _ in INVARIANTS if n == inv_num),
+            "unknown",
+        )
+        report.append(
+            f"FAIL invariant {inv_num} ({inv_label}): {reason}"
+        )
+        return False, report
+    except Exception as exc:  # noqa: BLE001
+        report.append(
+            f"FAIL invariant 20 check raised unexpectedly: {exc}"
+        )
+        return False, report
+    report.append(
+        "OK   invariant 20 (one execution_started per execution)"
     )
 
     # --- Step 6: assert the seven invariants per event -----------------

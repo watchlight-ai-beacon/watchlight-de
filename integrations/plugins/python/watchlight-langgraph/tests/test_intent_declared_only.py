@@ -103,8 +103,8 @@ def _started(backend: MockApdpClient) -> List[Dict[str, Any]]:
 async def test_no_intent_objective_from_prompt_text() -> None:
     backend = await _run(declared=None)
     started = _started(backend)
-    # The handler's own start (from the graph's top-level chain) is there.
-    assert any((e.get("metadata") or {}).get("source") == "langgraph.callback" for e in started)
+    # The run's one start is the run handle's.
+    assert [(e.get("metadata") or {}).get("source") for e in started] == ["langgraph.workload"]
     for event in started:
         assert "intent_objective" not in event["payload"]
         assert "intent_provenance" not in event["payload"]
@@ -117,12 +117,10 @@ async def test_no_intent_objective_from_prompt_text() -> None:
 @pytest.mark.asyncio
 async def test_declared_objective_is_recorded() -> None:
     backend = await _run(declared="Collect the Q3 filings")
-    handler_started = [
-        e for e in _started(backend)
-        if (e.get("metadata") or {}).get("source") == "langgraph.callback"
-    ]
-    assert handler_started
-    for event in handler_started:
+    started = _started(backend)
+    # One start, the run handle's, carrying the declared objective.
+    assert [(e.get("metadata") or {}).get("source") for e in started] == ["langgraph.workload"]
+    for event in started:
         assert event["payload"]["intent_objective"] == "Collect the Q3 filings"
         assert event["payload"]["intent_provenance"] == "declared"
     for event in backend.published_events:
@@ -160,11 +158,8 @@ async def test_declared_objective_without_category(monkeypatch, in_memory_otel) 
     assert started
     for event in started:
         assert "intent_category" not in event["payload"]
-    handler_started = [
-        e for e in started if (e.get("metadata") or {}).get("source") == "langgraph.callback"
-    ]
-    assert [e["payload"]["intent_objective"] for e in handler_started] == ["Collect the Q3 filings"]
-    assert [e["payload"]["intent_provenance"] for e in handler_started] == ["declared"]
+    assert [e["payload"]["intent_objective"] for e in started] == ["Collect the Q3 filings"]
+    assert [e["payload"]["intent_provenance"] for e in started] == ["declared"]
     for event in backend.published_events:
         assert CANARY not in json.dumps(event, default=str)
     spans = [s for s in in_memory_otel.spans.get_finished_spans() if s.name == "agent.started"]

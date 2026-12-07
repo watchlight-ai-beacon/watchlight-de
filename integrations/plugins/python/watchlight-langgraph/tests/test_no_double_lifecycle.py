@@ -103,7 +103,9 @@ async def test_callback_flush_then_handle_complete_no_double() -> None:
         }
     )
     flushed = await handler.flush()
-    assert flushed == 1  # started only: the graph's end is not the run's end
+    # Nothing: the run handle writes the run's one start and its one
+    # terminal event; the graph's end is not the run's end.
+    assert flushed == 0
     assert not _completion_events(plugin.apdp.published_events)
 
     # Now close the handle as the customer's `async with` would.

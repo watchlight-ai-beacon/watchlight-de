@@ -154,12 +154,16 @@ def _emitter_plugin_cls(
             # own execution_id MUST match the id we just emitted
             # execution_started for — otherwise the harness's downstream
             # authorize() would mint a SECOND divergent root. Align them.
-            return _M46JTaggedHandle(
+            handle = _M46JTaggedHandle(
                 plugin=self,
                 agent_uuid=agent_uuid,
                 session_id=session_id,
                 execution_id=execution_id,
             )
+            # This plugin wrote the run's start itself: say so, so the
+            # handle writes no second one (invariant #20).
+            handle.mark_execution_started_emitted(execution_id)
+            return handle
 
     return EmitterPlugin
 
@@ -204,12 +208,16 @@ def _opt_out_plugin_cls() -> type:
             # Align the handle's execution_id with the emitted started id
             # (correlation invariant #15) so the harness authorize()
             # doesn't mint a divergent second root.
-            return _M46JTaggedHandle(
+            handle = _M46JTaggedHandle(
                 plugin=self,
                 agent_uuid=agent_uuid,
                 session_id=session_id,
                 execution_id=execution_id,
             )
+            # This plugin wrote the run's start itself: say so, so the
+            # handle writes no second one (invariant #20).
+            handle.mark_execution_started_emitted(execution_id)
+            return handle
 
     return OptOutPlugin
 
