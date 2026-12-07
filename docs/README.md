@@ -23,6 +23,7 @@ repository: every link between them is a relative link to a file beside it.
 | [Attribute-based access control](abac.md) | You are deciding on runtime facts — an amount, a region, a verified session. |
 | [Enforcement effects](enforcement-effects.md) | You want a policy to hold an action for a person, run a rule in monitor mode, or you are reading `@enforcement_effect`. |
 | [Testing your policies](testing-policies.md) | You want to prove a policy behaves before it gates anything real, and fail a CI run when it does not. |
+| [Running Watchlight in CI](ci.md) | You want one CI step that runs your suites, measures how much of your tool surface is governed, and writes evidence and a JUnit report. |
 
 ## Govern agents and servers
 

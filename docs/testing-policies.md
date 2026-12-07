@@ -201,6 +201,8 @@ not, so a fix cannot quietly widen something else.
 
 ## See also
 
+- [Running Watchlight in CI](ci.md) — `watchlight test --ci`: the suites from
+  `watchlight.toml`, a static scan for governed tools, evidence JSON and JUnit XML.
 - [`examples/showcase/policy-tests-ci/`](../examples/showcase/policy-tests-ci/README.md)
   — a suite, a GitHub Actions workflow that runs it in both lanes, and a widened
   policy that turns the run red.

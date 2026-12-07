@@ -1,0 +1,16 @@
+{
+  "policies": [
+    {
+      "name": "refund-small",
+      "code": "// refunds up to the limit\npermit(principal, action == Action::\"refund\", resource) when { context.amount <= 500 };"
+    },
+    {
+      "name": "read-invoices",
+      "code": "permit(principal, action == Action::\"read_invoice\", resource);"
+    },
+    {
+      "name": "wire-approval",
+      "code": "@enforcement_effect(\"require_approval\")\npermit(principal, action == Action::\"wire\", resource) when { context.amount > 1000 };"
+    }
+  ]
+}

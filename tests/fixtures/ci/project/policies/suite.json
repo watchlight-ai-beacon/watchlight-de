@@ -1,0 +1,9 @@
+{
+  "policyFile": "policy.json",
+  "tests": [
+    {"name": "small refund allows", "action": "refund", "context": {"amount": 100}, "expect": "Allow"},
+    {"name": "large refund denies", "action": "refund", "context": {"amount": 900}, "expect": "Deny"},
+    {"name": "read invoice allows", "action": "read_invoice", "expect": "Allow"},
+    {"name": "big wire needs approval", "action": "wire", "context": {"amount": 5000}, "expect": "NeedsApproval"}
+  ]
+}
