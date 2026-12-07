@@ -186,6 +186,11 @@ def _holds_python(directory: pathlib.Path) -> bool:
     return False
 
 
+def _is_virtualenv(directory: pathlib.Path) -> bool:
+    marker = directory / "pyvenv.cfg"
+    return marker.is_file() and not marker.is_symlink()
+
+
 @dataclass
 class _Walk:
     py: List[pathlib.Path]
@@ -201,6 +206,8 @@ def iter_files(
 
     The default excludes (:data:`DEFAULT_EXCLUDES`) apply to directories directly
     under the project root or directly under a scan path, not deeper. A
+    virtual environment (a directory holding ``pyvenv.cfg``) and any directory
+    named ``site-packages`` are skipped at any depth. A
     configured exclude is a directory name (skipped at any depth) or a path
     relative to ``root``. Every skipped directory that holds Python files is
     returned, so the run can report it."""
@@ -223,6 +230,8 @@ def iter_files(
             return "scan.config_exclude"
         if name in DEFAULT_EXCLUDES and d in tops:
             return "scan.default_exclude"
+        if name == "site-packages" or _is_virtualenv(child):
+            return "scan.virtualenv"
         return None
 
     for start in paths:

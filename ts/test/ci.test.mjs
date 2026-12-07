@@ -80,7 +80,10 @@ console.log("exit codes");
   ok("junit written", fs.readFileSync(join(dir, ".watchlight/ci/watchlight-junit.xml"), "utf8").includes('<testsuites name="watchlight"'));
   const again = (run(dir, ["--ci"]), evidenceOf(dir));
   ok("ids identical across runs", JSON.stringify(doc.items.map((i) => i.id)) === JSON.stringify(again.items.map((i) => i.id)));
-  ok("--strict on a project with no unverified item → 0", run(dir, ["--ci", "--strict"]).code === 0);
+  const st = run(dir, ["--ci", "--strict"]);
+  ok("--strict is refused: this lane has no scanner → 2",
+    st.code === 2 && st.err.includes("no scanner") && st.err.includes("Python CLI"), st.err);
+  ok("--no-strict is accepted", run(dir, ["--ci", "--no-strict"]).code === 0);
   const mc = run(dir, ["--ci", "--min-coverage", "90"]);
   ok("--min-coverage is refused: this lane cannot measure coverage → 2",
     mc.code === 2 && mc.err.includes("cannot measure coverage"), mc.err);
@@ -161,12 +164,13 @@ console.log("review regressions");
   ok("symlinked scan path → 2", r2.code === 2 && r2.err.includes("symlink"), r2.err);
 }
 {
-  // --strict fails on a failed test; configured items never fail it.
+  // strict = true in the config is refused too, and nothing is written.
   const dir = project();
-  const s = suiteOf(dir);
-  s.tests[1].expect = "Allow";
-  writeSuite(dir, s);
-  ok("--strict fails on a failed test", run(dir, ["--ci", "--strict"]).code === 1);
+  fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nstrict = true\n');
+  const r = run(dir, ["--ci"]);
+  ok("strict = true in watchlight.toml → 2", r.code === 2 && r.err.includes("no scanner"), r.err);
+  ok("nothing written when strict is refused", !fs.existsSync(join(dir, ".watchlight/ci/watchlight-evidence.json")));
+  ok("--no-strict overrides strict = true", run(dir, ["--ci", "--no-strict"]).code === 0);
 }
 {
   // Report writes never follow a committed symlink.
@@ -256,7 +260,9 @@ console.log("review regressions");
   ok("lone surrogate and U+FFFE/U+FFFF dropped", xml.includes('name="abc [s#0]"') && !/[\ud800-\udfff\ufffe\uffff]/u.test(xml), xml);
 }
 {
-  ok("help has a strict mode section", spawnSync(process.execPath, [CLI, "test", "--help"], { encoding: "utf8" }).stdout.includes("strict mode (--strict)"));
+  const help = spawnSync(process.execPath, [CLI, "test", "--help"], { encoding: "utf8" }).stdout;
+  ok("help has a strict mode section that says the lane refuses it",
+    help.includes("strict mode (--strict)") && help.includes("refuses --strict"));
 }
 
 for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });

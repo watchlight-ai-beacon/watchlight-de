@@ -3,12 +3,11 @@
 // test`, written as a `watchlight.evidence/v1` file, a JUnit XML file and a
 // short summary. The Python lane (`pip install watchlight`) runs the same
 // command and also runs the static coverage scan over Python source. This lane
-// has no source detector, so it cannot measure coverage: it refuses
-// min_coverage (exit 2) rather than pass a run it did not measure.
+// has no scanner, so it refuses min_coverage and --strict (exit 2) rather than
+// pass a run it did not measure: run the Python CLI for those.
 //
 // Exit codes: 0 when everything passed, 1 when an item failed, 2 on a usage,
-// config or schema error, or an unexpected error. --strict also fails a run
-// with unverified items; configured items never fail it.
+// config or schema error, or an unexpected error.
 //
 // The evidence is hashed, not signed: its `digest` is a SHA-256 of its
 // canonical JSON. The digest detects accidental changes; anyone who edits the
@@ -355,7 +354,11 @@ function checkScanPaths(root: string, entries: string[]): void {
   }
 }
 
-/** The Node lane has no source detector, so it cannot measure coverage. */
+/** The Node lane has no scanner: no coverage and no strict mode. */
+export const NO_STRICT_IN_NODE =
+  "--strict cannot be used with the Node lane: it has no scanner. " +
+  "Run the Python CLI for strict mode (pip install watchlight; watchlight test --ci --strict)";
+
 export const NO_COVERAGE_IN_NODE =
   "min_coverage cannot be used with the Node lane: it has no source detector, so it cannot measure coverage " +
   "(the static scan runs in the Python package, pip install watchlight)";
@@ -703,10 +706,11 @@ function writeAtomic(file: string, data: string): void {
 
 /** The strict-mode section of `watchlight test --help`. */
 export const STRICT_HELP = `strict mode (--strict):
-  fails the run on any failed item, and on any unverified item. The unverified
-  detail codes: parse_error, file_too_large, excluded_dir, no_detector,
-  tool_dynamic, agent_unresolved, mcp_server_unlinked, no_deny_case.
-  configured items (governance found in code or config) never fail it.`;
+  this lane has no scanner, so it refuses --strict and strict = true with
+  exit 2. Run the Python CLI for strict mode (pip install watchlight). There,
+  --strict fails the run on any failed item and on any unverified item:
+  parse_error, file_too_large, excluded_dir, no_detector, tool_dynamic,
+  agent_unresolved, mcp_server_unlinked, no_deny_case.`;
 
 interface Flags {
   ci: boolean;
@@ -766,6 +770,7 @@ async function runTestCommand(args: string[]): Promise<number> {
     if (flags.minCoverage !== null) cfg.minCoverage = flags.minCoverage;
     if (flags.strict !== null) cfg.strict = flags.strict;
     if (cfg.minCoverage !== null) throw new ConfigError(NO_COVERAGE_IN_NODE);
+    if (cfg.strict) throw new ConfigError(NO_STRICT_IN_NODE);
   } catch (e) {
     console.error(`watchlight: ${errorText(e)}`);
     return 2;

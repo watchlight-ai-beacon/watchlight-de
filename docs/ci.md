@@ -45,8 +45,9 @@ npx --package @watchlight/sdk watchlight test --ci
 
 It reads the same `watchlight.toml` and writes the same evidence format. The
 static scan reads Python source and runs in the Python package only, so the Node
-command cannot measure coverage: it refuses `--min-coverage` and `min_coverage`
-with exit 2 and a message that says so.
+command has no scanner: it refuses `--min-coverage`, `min_coverage`, `--strict`
+and `strict = true` with exit 2 and a message that says so. Run the Python CLI
+for coverage and strict mode.
 
 ## `watchlight.toml`
 
@@ -108,8 +109,10 @@ an `unverified` item with `detail_code` `file_too_large`.
 
 The default excludes (`.git`, virtual environments, `node_modules`, build
 output, caches and `.watchlight`) apply to directories directly under the
-project root or directly under a scan path, not deeper. A directory named in
-`exclude` is skipped at any depth; a path in `exclude` is skipped from the root.
+project root or directly under a scan path, not deeper. A virtual environment
+(any directory that holds a `pyvenv.cfg` file) and any directory named
+`site-packages` are skipped at any depth. A directory named in `exclude` is
+skipped at any depth; a path in `exclude` is skipped from the root.
 Every skipped directory that holds Python files is one `unverified` item with
 `detail_code` `excluded_dir`, so nothing is left out without a trace.
 
@@ -182,7 +185,7 @@ tool `tested`, and a deny fixture does not make the wiring `tested`.
 
 ## Strict mode
 
-`--strict` (or `strict = true`) fails the run on any failed item and on any
+In the Python CLI, `--strict` (or `strict = true`) fails the run on any failed item and on any
 `unverified` item. `configured` items, governance found in code or config,
 never fail it. The `unverified` detail codes are:
 
@@ -198,7 +201,8 @@ never fail it. The `unverified` detail codes are:
 | `no_deny_case` | A governed tool that no fixture expects to be denied. |
 
 Without `--strict`, these items are counted in the summary and do not fail the
-run.
+run. The Node command has no scanner, so it refuses `--strict` and
+`strict = true` with exit 2.
 
 ## Exit codes
 

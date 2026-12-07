@@ -400,6 +400,43 @@ def test_default_excludes_at_the_root_only_and_reported(tmp_path):
     ]
 
 
+def test_nested_virtualenvs_and_site_packages_are_excluded_and_reported(tmp_path):
+    hidden = "from langchain_core.tools import tool\n@tool\ndef hidden(x: str) -> str:\n    return x\n"
+    venv = tmp_path / "services" / "api" / ".venv"
+    site = venv / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (site / "x.py").write_text(hidden)
+    other = tmp_path / "services" / "worker" / "env2"      # any name: pyvenv.cfg marks it
+    other.mkdir(parents=True)
+    (other / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (other / "y.py").write_text(hidden)
+    vendored = tmp_path / "pkg" / "vendor" / "site-packages"
+    vendored.mkdir(parents=True)
+    (vendored / "z.py").write_text(hidden)
+    r = scan(tmp_path)
+    assert r.tools == []
+    assert sorted((f.code, f.source, f.rule) for f in r.findings) == [
+        ("excluded_dir", "pkg/vendor/site-packages", "scan.virtualenv"),
+        ("excluded_dir", "services/api/.venv", "scan.virtualenv"),
+        ("excluded_dir", "services/worker/env2", "scan.virtualenv"),
+    ]
+
+
+def test_nested_virtualenv_item_is_unverified_in_the_evidence(project):
+    site = project / "src" / "services" / "api" / ".venv" / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    (site.parents[2] / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (site / "x.py").write_text(
+        "from langchain_core.tools import tool\n@tool\ndef hidden(x: str) -> str:\n    return x\n"
+    )
+    assert _run("--min-coverage", "100") == 0          # the hidden tool is not counted
+    [item] = _by_code(_evidence(project), "excluded_dir")
+    assert (item["basis"], item["status"], item["source"]) == (
+        "unverified", "not_run", "src/services/api/.venv")
+    assert _run("--strict") == 1
+
+
 # --------------------------------------------------------------------------- #
 # A deny case and the project's own policy file
 # --------------------------------------------------------------------------- #

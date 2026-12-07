@@ -3,9 +3,9 @@
 //
 //   npx watchlight policy test <suite.json>
 //   npx watchlight audit check [audit.jsonl] [--limit N]
-//   npx watchlight test --ci [--out DIR] [--strict] [--config PATH]
+//   npx watchlight test --ci [--out DIR] [--config PATH]
 //
-// (--min-coverage is refused here with exit 2: this lane cannot measure coverage.)
+// (--min-coverage and --strict are refused here with exit 2: this lane has no scanner.)
 //
 // Runs a policy test suite (golden fixtures → expected Allow/Deny/NeedsApproval)
 // against the DE engine and exits non-zero if any fixture fails — drop it into
@@ -37,12 +37,12 @@ usage:
                                         exit 1 if there are any (default file:
                                         $WATCHLIGHT_AUDIT_DIR/audit.jsonl, else
                                         .watchlight/audit.jsonl)
-  watchlight test --ci [--out DIR] [--strict] [--config PATH]
+  watchlight test --ci [--out DIR] [--config PATH]
                                         run the suites in watchlight.toml and write
                                         evidence JSON and JUnit XML; exit 1 on a
                                         failure, 2 on a usage or config error.
-                                        --min-coverage needs the Python package:
-                                        this lane has no source detector
+                                        --min-coverage and --strict need the
+                                        Python package: this lane has no scanner
 
 ${STRICT_HELP}
 
