@@ -279,8 +279,9 @@ evidence file holds the suite items only: `policy_regression` and
 `approval_requirement`, plus one `exclude_unmatched` item per `exclude` entry
 that matches nothing. Its `tested` items carry the caveat "decided by the
 Watchlight engine with this project's policies", with nothing about wiring. It
-refuses `--min-coverage`, `min_coverage`, `--strict` and `strict = true` with
-exit 2 and a message that says so. Use the Python command for coverage and
+refuses `--min-coverage`, `min_coverage` and `--strict` with exit 2 and a
+message that says so, and refuses `strict = true` from the config the same way
+unless `--no-strict` is given. Use the Python command for coverage and
 strict mode; it reads the same `watchlight.toml`.
 
 ## Reading the results
@@ -398,7 +399,7 @@ watchlight test --ci [--out DIR] [--min-coverage N] [--strict | --no-strict] [--
 |---|---|
 | `--ci` | Required. CI mode is the only mode in this release. |
 | `--out DIR` | Where the reports go. Default: `.watchlight/ci` under the project root. The flag may name a directory outside the root; the reports are never written through a symlink. |
-| `--min-coverage N` | Fail when fewer than `N` percent of the tools found are governed, when no tool is found, or when a file is too large to read. `N` is 0 to 100. |
+| `--min-coverage N` | Fail when fewer than `N` percent of the tools found are governed, when no tool is found, when a file is too large to read, or when an `unverified` `excluded_dir` item exists. `N` is 0 to 100. |
 | `--strict` | Also fail on any `unverified` item (see [Strict mode](#strict-mode)). `--no-strict` turns a `strict = true` from the config off. |
 | `--config PATH` | The config file. Default: `./watchlight.toml`. Its directory is the project root. |
 
@@ -504,8 +505,8 @@ inside a virtual environment outside its installation), `no_detector`,
 found no governance. Use `--min-coverage 100` to fail on any ungoverned tool.
 
 Without `--strict`, the `unverified` items are counted in the summary and do
-not fail the run. The Node command has no scanner, so it refuses `--strict` and
-`strict = true` with exit 2.
+not fail the run. The Node command has no scanner, so it refuses `--strict`
+with exit 2, and `strict = true` too unless `--no-strict` is given.
 
 ## Scan rules
 

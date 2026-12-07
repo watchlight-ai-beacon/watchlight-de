@@ -246,12 +246,21 @@ while the run is open:
 
 - Only the `with` body counts, never its items.
 - A call in the body is `unverified` once the run may have ended before it.
-  With an `as` name, that is any earlier use of the name other than a call of
-  one of its methods outside `__aexit__`, `__exit__`, `complete()` and
-  `terminate()`: a closer call, or the handle assigned, passed as an argument,
-  put in a container, read with `getattr`, unpacked or bound again. Calls such
-  as `run.authorize_action(...)` keep the run open. With no `as` name, it is
-  `__aexit__` or `__exit__` called on any object.
+  The scan checks this in two cases:
+  - When the `as` target is a plain name (`as run`), it checks every direct
+    use of that name inside the body before the call. A call of one of its
+    methods other than `__aexit__`, `__exit__`, `complete()` and
+    `terminate()`, such as `run.authorize_action(...)`, keeps the run open.
+    Any other use counts as a possible end: a closer call, or the name
+    assigned, passed as an argument, put in a container, read with `getattr`,
+    unpacked or bound again.
+  - When there is no `as` name, it checks for `__aexit__` or `__exit__` called
+    on any object in the body before the call.
+
+  The scan cannot follow the handle when the `as` target is an attribute
+  (`as self.run`), when a closure or lambda uses it, when a later item of the
+  same `with` uses it, or when it is reached through `locals()` or `vars()`.
+  In those cases it treats the run as open until the end of the block.
 - A call inside a nested function, lambda, class or generator expression runs
   later, so it does not count.
 - `ainvoke` and `abatch` must be awaited in place, directly or as the first

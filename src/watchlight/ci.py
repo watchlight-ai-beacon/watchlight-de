@@ -736,7 +736,8 @@ def add_parser(sub: Any) -> None:
                    help="where the reports go (default: .watchlight/ci under the project root)")
     t.add_argument("--min-coverage", type=float, default=None, dest="min_coverage", metavar="N",
                    help="fail when fewer than N percent (0 to 100) of the tools found are "
-                        "governed, when no tool is found, or when a file is too large to read")
+                        "governed, when no tool is found, when a file is too large to read, "
+                        "or when an unverified excluded_dir item exists")
     t.add_argument("--strict", action=argparse.BooleanOptionalAction, default=None,
                    help="also fail on any unverified item (see strict mode below); --no-strict "
                         "turns strict = true from the config off")

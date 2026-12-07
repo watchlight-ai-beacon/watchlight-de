@@ -85,6 +85,11 @@ def test_the_flag_table_matches_the_python_help(capsys):
     out = capsys.readouterr().out
     shown = set(re.findall(r"^  (--[a-z-]+)", out, re.M))
     assert documented == shown == {"--ci", "--out", "--min-coverage", "--strict", "--config"}
+    # Every --min-coverage condition is in the flag table and the help.
+    [row] = [r for r in _table_rows(_section("Command-line flags")) if r[0].startswith("`--min-coverage")]
+    flat = " ".join(out.split())
+    for words in ("no tool is found", "a file is too large to read", "excluded_dir"):
+        assert words in row[1] and words in flat, words
     usage = re.search(r"```text\n(watchlight test --ci[^\n]*)\n```", DOCS).group(1)
     for flag in ("--out DIR", "--min-coverage N", "--strict | --no-strict", "--config PATH"):
         assert flag in usage and flag.split(" |")[0] in " ".join(out.split())

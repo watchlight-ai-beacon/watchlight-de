@@ -795,8 +795,8 @@ function writeAtomic(file: string, data: string): void {
 
 /** The strict-mode section of `watchlight test --help`. */
 export const STRICT_HELP = `strict mode (--strict):
-  this lane has no scanner, so it refuses --strict and strict = true with
-  exit 2. Run the Python CLI for strict mode (pip install watchlight). There,
+  this lane has no scanner, so it refuses --strict with exit 2, and
+  strict = true too unless --no-strict is given. Run the Python CLI for strict mode (pip install watchlight). There,
   --strict fails the run on any failed item and on any unverified item:
   parse_error, file_too_large, excluded_dir (default excludes and code inside
   a virtualenv outside its installation), no_detector, no_detector_ambiguous,

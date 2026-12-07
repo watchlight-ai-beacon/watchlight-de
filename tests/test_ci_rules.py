@@ -654,7 +654,7 @@ def test_frameworks_without_a_detector(tmp_path, module, label):
 
 
 def test_a_framework_import_is_always_reported(tmp_path):
-    # A deeper module named like the framework never hides it (repro p2).
+    # A deeper module named like the framework never hides it.
     (tmp_path / "src" / "myapp").mkdir(parents=True)
     (tmp_path / "src" / "myapp" / "agents.py").write_text('"""helpers"""\n')
     (tmp_path / "src" / "bot.py").write_text(
@@ -720,27 +720,27 @@ RUN_HEAD = (
 
 
 @pytest.mark.parametrize("body,want", [
-    # q1: awaited in the body
+    # awaited in the body
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
      + "        return await agent.ainvoke(x)\n", True),
-    # q2: in the with items, not the body
+    # in the with items, not the body
     ("async def main(x):\n    async with await plugin.start_run('a', goal_id=await agent.ainvoke(x)):\n"
      + "        pass\n", False),
-    # q3: a list comprehension in the body runs there
+    # a list comprehension in the body runs there
     ("async def main(x):\n    for _ in range(1):\n        async with await plugin.start_run('a'):\n"
      + "            res = [await agent.ainvoke(x) for _ in range(1)]\n    return res\n", True),
-    # q4: a generator expression runs later
+    # a generator expression runs later
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        later = (agent.astream(x) for _ in range(1))\n"
      + "    async for chunk in next(later):\n        print(chunk)\n", None),
     ("def main(x):\n    with plugin.start_run('a'):\n        later = (agent.invoke(x) for _ in range(1))\n"
      + "    return next(later)\n", False),
-    # q5: wrapped in a task, it runs later
+    # wrapped in a task, it runs later
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        t = asyncio.ensure_future(agent.ainvoke(x))\n    return await t\n", None),
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        await asyncio.gather(agent.ainvoke(x))\n", None),
-    # q6: a stream assigned in the block and consumed after it
+    # a stream assigned in the block and consumed after it
     ("async def main(x):\n    async with await plugin.start_run('a'):\n        it = agent.astream(x)\n"
      + "    async for c in it:\n        print(c)\n", None),
     # consumed in place
@@ -748,12 +748,12 @@ RUN_HEAD = (
      + "        async for c in agent.astream(x):\n            print(c)\n", True),
     ("def main(x):\n    with plugin.start_run('a'):\n        return [c for c in agent.stream(x)]\n", True),
     ("def main(x):\n    with plugin.start_run('a'):\n        agent.invoke(x)\n", True),
-    # r1: a run that is opened but not entered with `with`
+    # a run that is opened but not entered with `with`
     ("async def main(x):\n    run = await plugin.start_run('a')\n    return await agent.ainvoke(x)\n", False),
-    # t2: asyncio.wait_for and asyncio.shield, awaited in place, run there
+    # asyncio.wait_for and asyncio.shield, awaited in place, run there
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        return await asyncio.wait_for(agent.ainvoke(x), 5)\n", True),
-    # u4: a shielded call can outlive the run
+    # a shielded call can outlive the run
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        return await asyncio.shield(agent.ainvoke(x))\n", None),
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
@@ -762,7 +762,7 @@ RUN_HEAD = (
      + "        return await wait_for(agent.ainvoke(x), 5)\n", None),
     ("async def main(x, asyncio):\n    async with await plugin.start_run('a'):\n"
      + "        return await asyncio.wait_for(agent.ainvoke(x), 5)\n", None),
-    # t3: a stream held by contextlib.aclosing/closing and iterated in its block
+    # a stream held by contextlib.aclosing/closing and iterated in its block
     ("import contextlib\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        async with contextlib.aclosing(agent.astream(x)) as s:\n            async for c in s:\n"
      + "                pass\n", True),
@@ -777,12 +777,12 @@ RUN_HEAD = (
     ("from mylib import aclosing\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        async with aclosing(agent.astream(x)) as s:\n            async for c in s:\n"
      + "                pass\n", None),
-    # t6: an explicit close inside the body leaves every later call unverified
+    # an explicit close inside the body leaves every later call unverified
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
      + "        await run.__aexit__(None, None, None)\n        await agent.ainvoke(x)\n", None),
     ("def main(x):\n    with plugin.start_run('a'):\n"
      + "        other.__exit__(None, None, None)\n        agent.invoke(x)\n", None),
-    # u6, u10: complete() and terminate() on the run's own name end it
+    # complete() and terminate() on the run's own name end it
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
      + "        await run.complete()\n        await agent.ainvoke(x)\n", None),
     ("import contextlib\nasync def main(x):\n    async with await plugin.start_run('a') as run:\n"
@@ -796,7 +796,7 @@ RUN_HEAD = (
      + "        await other_stream.aclose()\n        await agent.ainvoke(x)\n", True),
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
      + "        await agent.ainvoke(x)\n        await run.complete()\n", True),
-    # w1-w4: the handle leaves the scan's view before the call
+    # the handle leaves the scan's view before the call
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
      + "        r2 = run\n        await r2.complete()\n        await agent.ainvoke(x)\n", None),
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
@@ -862,7 +862,7 @@ def test_a_tool_node_in_a_compiled_state_graph(tmp_path, tail, want):
 
 
 def test_a_tool_node_added_twice_to_one_builder_is_not_a_cycle(tmp_path):
-    # u8: the same ToolNode under two node names, the graph run inside a run.
+    # the same ToolNode under two node names, the graph run inside a run.
     (tmp_path / "graph.py").write_text(
         STATEGRAPH + "builder.add_node('again', tool_node)\n"
         + "async def main(x):\n    async with await plugin.start_run('a'):\n        return await graph.ainvoke(x)\n"
@@ -873,7 +873,7 @@ def test_a_tool_node_added_twice_to_one_builder_is_not_a_cycle(tmp_path):
 
 
 def test_nested_graphs_are_followed_in_linear_time(tmp_path):
-    # x16 at 20 levels: each graph is added twice to the next builder. Every
+    # 20 levels: each graph is added twice to the next builder. Every
     # finished verdict is computed once, so this stays fast.
     import time
     levels = 20
@@ -892,7 +892,7 @@ def test_nested_graphs_are_followed_in_linear_time(tmp_path):
 
 
 def test_a_graph_added_back_into_its_own_builder_is_unverified(tmp_path):
-    # s6: following the graph must end, never recurse without bound.
+    # following the graph must end, never recurse without bound.
     (tmp_path / "graph.py").write_text(STATEGRAPH + "builder.add_node('self', graph)\n")
     r = scan(tmp_path)
     assert [s.governed for s in r.sites] == [None]
@@ -914,7 +914,7 @@ GOVERNED_MAIN = "async def main(x):\n    async with await plugin.start_run('a'):
 
 
 def test_an_agent_bound_in_a_class_body_is_unresolved(tmp_path):
-    # s1: the module-level agent is governed; the class-body agent of the
+    # the module-level agent is governed; the class-body agent of the
     # same name is a different binding the scan cannot follow.
     (tmp_path / "graph.py").write_text(
         S1 + "class Bot:\n    agent = create_react_agent('gpt', [delete_everything])\n"
@@ -948,7 +948,7 @@ def test_an_agent_bound_to_an_attribute_is_unresolved(tmp_path):
 
 
 @pytest.mark.parametrize("tail", [
-    # s3: a graph compiled in a class body
+    # a graph compiled in a class body
     "class Holder:\n    g = builder.compile()\ndef unguarded(x):\n    return Holder.g.invoke(x)\n",
     "class Holder:\n    g = builder.compile()\n",
 ])
@@ -975,7 +975,7 @@ def test_a_builder_bound_in_a_class_body_is_unresolved(tmp_path):
 # --------------------------------------------------------------------------- #
 
 def test_a_parameter_shadowing_an_import_resolves_to_nothing(tmp_path):
-    # r4
+    # a parameter of the same name hides the import
     tools, _ = _agent_file(
         tmp_path,
         "def build(WatchlightGateMiddleware):\n"
@@ -999,7 +999,7 @@ def test_a_parameter_shadowing_an_import_resolves_to_nothing(tmp_path):
 
 
 def test_a_name_rebound_to_something_else_has_no_kind(tmp_path):
-    # r5
+    # a name bound again to something else has no kind
     head = "from watchlight_langchain import WatchlightGateMiddleware\n"
     tools, _ = _agent_file(
         tmp_path,
@@ -1019,8 +1019,8 @@ def test_a_name_rebound_to_something_else_has_no_kind(tmp_path):
 
 
 def test_controls_that_stay_as_they_are(tmp_path):
-    # r2: plugin constructed inline; r3: a factory named like ours from elsewhere;
-    # r6: an agent handed to a governed factory leaves the scan's view.
+    # a plugin constructed inline; a factory named like ours from elsewhere;
+    # an agent handed to a governed factory leaves the scan's view.
     (tmp_path / "graph.py").write_text(
         "from langchain_core.tools import tool\n"
         "from langgraph.prebuilt import create_react_agent\n"
@@ -1047,7 +1047,7 @@ def test_controls_that_stay_as_they_are(tmp_path):
 # --------------------------------------------------------------------------- #
 
 def test_code_placed_inside_a_virtualenv_is_reported_unverified(project, capsys):
-    # p1: pyvenv.cfg plus an (empty) site-packages, and a tool beside them.
+    # pyvenv.cfg plus an (empty) site-packages, and a tool beside them.
     venv = project / "src" / "danger"
     _venv(venv)
     (venv / "tools.py").write_text(HIDDEN)
@@ -1066,7 +1066,7 @@ def test_code_placed_inside_a_virtualenv_is_reported_unverified(project, capsys)
 
 
 def test_bare_exclude_matches_only_at_the_top(project, capsys):
-    # p3: "scripts" is not directly under the root or a scan path, so it
+    # "scripts" is not directly under the root or a scan path, so it
     # matches nothing: a configured item and one summary line, not an error.
     (project / "src" / "agent" / "scripts").mkdir(parents=True)
     (project / "src" / "agent" / "scripts" / "t.py").write_text(HIDDEN)
@@ -1097,7 +1097,7 @@ def test_bare_exclude_matches_only_at_the_top(project, capsys):
 
 
 def test_an_exclude_that_removes_a_scan_path_is_refused(project, capsys):
-    # p3b
+    # an exclude that names the scan path itself
     _config(project, 'scan = ["src"]\nexclude = ["src"]\n')
     assert _run() == 2
     assert "exclude 'src' removes the scan path 'src'" in capsys.readouterr().err
