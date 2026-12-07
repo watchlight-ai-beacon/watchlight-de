@@ -3,7 +3,16 @@
 Releases before 0.6.0 are in the repository's
 [CHANGELOG](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHANGELOG.md).
 
-## 0.6.0 (unreleased)
+## 0.7.0 (unreleased)
+
+### Changed (breaking)
+
+- Declare a run's objective before its first call; a declaration after the run has started, or one that conflicts with an existing declaration, raises `WatchlightContractError`. Each run writes one `execution_started`.
+- Conflicting objectives are refused in either order: a handler whose objective differs from one the agent declared with `watchlight.declare_intent` raises `WatchlightContractError`, and the agent's `watchlight.declare_intent` with an objective other than the handler's returns `rejected` (recorded as intent drift); the same objective is accepted. The handler raises `WatchlightContractError` when its objective comes after the run's start was written, or when it names another `execution_id` (a sub-agent's intent comes from its spawn). An agent that declares an objective when the operator declared none is still accepted, at any point of the run, and its intent rides on later authorize calls.
+- The run's one `execution_started` is the run handle's (`metadata.source` `langgraph.workload`). The handle writes it at the first of: the run's first authorize, preflight, plan or spawn (before that request is sent), its first published event, the graph's top-level chain start, or the run's close (a run that did nothing writes its start, then its end). `callback_handler(declared_intent_objective=...)` records the objective on the run handle when the handler is built, and the start carries it with provenance `declared`. The callback handler writes no `execution_started` for its run's own execution, nor for an execution the run's tree already started (a spawned sub-agent's); a handler for an execution not yet started writes its start. The run's `duration_ms` counts from `async with` entry.
+- Requires `watchlight-agent-sdk` 0.12.6 or later, below 0.13, for the base dependency and the `[otlp]` extra.
+
+## 0.6.0
 
 ### Added
 

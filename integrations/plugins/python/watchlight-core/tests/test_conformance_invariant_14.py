@@ -520,10 +520,11 @@ def test_invariant_14_total_count_is_13() -> None:
     (payload_schema_conformance). The credential-bound root work added
     #17 (labelled_spawn_attenuated) and #18 (credential_bound_root). The
     provider-hosted tool gate added #19
-    (hosted_tools_authorized_before_model_call)."""
-    assert len(INVARIANTS) == 18
+    (hosted_tools_authorized_before_model_call). The single-start
+    contract added #20 (one_start_per_execution)."""
+    assert len(INVARIANTS) == 19
     ids = [row[0] for row in INVARIANTS]
-    assert ids == [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    assert ids == [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
 
 # ─── Synthetic plugin fixtures for harness wire-up tests ──────────────
@@ -635,12 +636,16 @@ def _well_formed_emitter_plugin_cls() -> type:
             # execution_id MUST equal the id we emitted execution_started
             # for, so the harness's downstream authorize() re-uses the
             # SAME root instead of minting a divergent second one.
-            return _M47ETaggedHandle(
+            handle = _M47ETaggedHandle(
                 plugin=self,
                 agent_uuid=agent_uuid,
                 session_id=session_id,
                 execution_id=exec_id,
             )
+            # This plugin wrote the run's start itself: say so, so the
+            # handle writes no second one (invariant #20).
+            handle.mark_execution_started_emitted(exec_id)
+            return handle
 
     return WellFormedEmitterPlugin
 

@@ -559,6 +559,26 @@ def handle_declare_intent_call(
             ),
         }
 
+    operator_objective = getattr(handle, "_start_objective", None)
+    if operator_objective is not None and objective != operator_objective:
+        # The operator declared the run's objective (for example LangGraph's
+        # ``callback_handler(declared_intent_objective=...)``). The agent may
+        # declare that same objective (adding its category), never another
+        # one: a different objective is intent drift, refused and recorded.
+        logger.warning(
+            "intent drift: watchlight.declare_intent tried to replace the "
+            "objective the operator declared for the run; refused, the "
+            "declared intent is unchanged",
+            extra={"event": "intent_drift", "attempted": "objective"},
+        )
+        return {
+            "status": "rejected",
+            "reason": (
+                "the operator declared this run's objective; declaring a "
+                "different objective is refused"
+            ),
+        }
+
     # Mutate the run handle. The attributes default to ``None`` on
     # BaseRunHandle; we set them unconditionally so the subsequent
     # authorize_action() call auto-injects ``intent={"objective": ...}``

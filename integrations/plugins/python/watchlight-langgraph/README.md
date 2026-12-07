@@ -19,7 +19,7 @@ pip install watchlight-langgraph "watchlight-engine>=0.2.5,<0.3"
 `watchlight-engine` is the compiled Developer Edition engine that
 `InProcessClient` uses. The plugin needs Python 3.10 or later, `langgraph`
 1.0.10 or later and `langchain-core` 1.3.3 or later (earlier releases of both
-carry known advisories), and `watchlight-agent-sdk` 0.12.4 or later (below
+carry known advisories), and `watchlight-agent-sdk` 0.12.6 or later (below
 0.13), which `pip` installs with it. CI tests it on Python 3.12 and 3.13.
 
 ## Quickstart
@@ -101,6 +101,37 @@ handler is sent with no `intent_category`, and OTLP reads `unknown`.
 Nothing is derived from the graph's input: with no declared objective, the
 run's `execution_started` carries no intent fields, and prompt text never
 becomes the objective.
+
+Declare the objective before the run's first call. Each run writes one
+`execution_started`, and the server reads the run's objective from it. The
+run writes it at the first of: its first authorize, preflight, plan or
+spawn (before that request is sent), its first published event, the
+graph's top-level chain start, or the end of the `async with` block (a run
+that did nothing still writes its start, then its end). Its `duration_ms`
+still counts from the start of the `async with` block. Build the handler
+with the objective before any of these:
+
+```python
+async with await wl.start_run("research-analyst") as handle:
+    handle.callback_handler(
+        async_handler=True, declared_intent_objective="Collect the Q3 filings"
+    )
+    result = await graph.ainvoke({"messages": [...]})
+```
+
+`callback_handler(declared_intent_objective=...)` raises
+`WatchlightContractError` when the run's `execution_started` was already
+written, when the run already declared another objective (with
+`watchlight.declare_intent` or an earlier handler), or when the handler names
+another `execution_id` (a sub-agent's intent comes from its spawn). Nothing is
+recorded or sent when it raises. The same objective again is accepted.
+
+Conflicting objectives are refused in either order. Once the handler declared
+the objective, the agent's `watchlight.declare_intent` call with a different
+objective returns `rejected` and is recorded as intent drift; with the same
+objective it is accepted. An agent that declares an objective when you declared
+none is accepted at any point of the run, and its intent rides on the run's
+later authorize calls.
 
 ## Settings
 
@@ -236,7 +267,7 @@ cancelled call has only its `started` record, so it adds to
 `wl.authz.requests`; the `completed` record is the call's span and is counted
 in `wl.tool.calls`.
 
-What watchlight-langgraph 0.6.0 does not export, or exports with limits:
+What watchlight-langgraph 0.7.0 does not export, or exports with limits:
 
 - The intent category of a root run: its `agent.started` spans read
   `wl.intent.category` `unknown`. `wl.intent.provenance` reads `declared`
@@ -314,6 +345,7 @@ Branch on the error class, not on the message text.
 | `AgentQuarantinedError` | The run was quarantined; it cannot act or spawn. |
 | `HostedToolRefused`, `UnknownModelClassRefused`, `UnmarkedToolBindingRefused` | A model call was refused before its request was sent. See [Provider-hosted tools](#provider-hosted-tools). |
 | `ValueError` | An `application_id` that is not a UUID, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
+| `WatchlightContractError` | `callback_handler(declared_intent_objective=...)` was called after the run's `execution_started` was written, or with an objective other than the one the run already declared. Declare the objective before the run's first call. |
 
 All of these except `ToolDenied`, `AgentQuarantinedError` and `ValueError` are
 `WatchlightError`s from `watchlight_core`.

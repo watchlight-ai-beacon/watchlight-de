@@ -53,6 +53,7 @@ from watchlight_core import (
     PlanResult,
     get_logger,
     PreflightResult,
+    WatchlightContractError,
     WatchlightError,
     governance_mode,
     load_default_credential,
@@ -228,6 +229,13 @@ class RunHandle(BaseRunHandle):
     #: Identifies LangGraph workloads on the canonical event stream.
     _observation_source = "langgraph.workload"
 
+    #: The run's own ``execution_started`` is written once, by the first of
+    #: its first request (authorize, preflight, plan or spawn), its first
+    #: publish, its graph's top-level chain start, or its close, so it
+    #: carries the objective ``callback_handler(declared_intent_objective=...)``
+    #: declares. See :attr:`watchlight_core.BaseRunHandle._defer_execution_started`.
+    _defer_execution_started = True
+
     # Delegation tree linkage stamped by ``spawn_subagent``. Read by
     # callers that need to populate ``parent_execution_id`` on
     # downstream events; ``None`` for top-level (non-spawned) handles.
@@ -262,6 +270,8 @@ class RunHandle(BaseRunHandle):
     # governed run from ``async with`` entry until the run ends (see
     # ``watchlight_core.langchain_backstop``).
     _hosted_gate_run: Optional[Any] = None
+    # Set when ``complete`` / ``terminate`` starts: the run is closing.
+    _closing: bool = False
 
     async def __aenter__(self) -> "RunHandle":
         tool_gate.install()
@@ -622,7 +632,7 @@ class RunHandle(BaseRunHandle):
         # execution id) while it handles the spawn request above. The
         # server rejects one a plugin sends
         # (``lineage_event_class_not_permitted``).
-        await _emit_child_started(
+        child_started = await _emit_child_started(
             plugin=self._plugin,
             parent_execution_id=effective_parent_execution_id,
             child_session_id=child.session_id,
@@ -641,8 +651,11 @@ class RunHandle(BaseRunHandle):
         # ``execution_started`` event for ``child_exec_id``. Mark it as
         # already emitted so the SDK's defensive late-binding mint in
         # :meth:`BaseRunHandle.authorize_action_detailed` doesn't emit a
-        # duplicate when the child's first authorize call lands.
-        child.mark_execution_started_emitted(child_exec_id)
+        # duplicate when the child's first authorize call lands. Only an
+        # accepted start counts: otherwise the child's first call (or a
+        # handler for the child's execution) writes it.
+        if child_started:
+            child.mark_execution_started_emitted(child_exec_id)
 
         # Step 7 — bind the child as the active sub-agent handle in
         # this asyncio task's contextvars copy so plugin
@@ -692,6 +705,9 @@ class RunHandle(BaseRunHandle):
         arrives during that delivery does not skip the close: the rest
         of it runs, then the cancel is raised.
         """
+        # From here the run is closing: a flush that cannot write the
+        # run's start drops its events instead of keeping them.
+        self._closing = True
         cancelled = await self._deliver_callback_events()
         if not self._completed and self.spawned_execution_id is not None:
             # Declare the lifecycle emission BEFORE the manual
@@ -739,6 +755,9 @@ class RunHandle(BaseRunHandle):
         :meth:`complete`, a cancel during that delivery is raised only
         after the rest of the close has run.
         """
+        # From here the run is closing: a flush that cannot write the
+        # run's start drops its events instead of keeping them.
+        self._closing = True
         cancelled = await self._deliver_callback_events()
         if not self._completed and self.spawned_execution_id is not None:
             # See complete() for rationale.
@@ -952,14 +971,14 @@ class RunHandle(BaseRunHandle):
             execution_id: The Watchlight execution id to attribute
                 captured events to. Defaults to **this handle's own
                 ``execution_id``** — the canonical root of the run.
-                The SDK's ``__aenter__`` already emits an
-                ``execution_started`` for ``handle.execution_id`` and
-                every ``authorize_action`` attaches its
+                The run handle writes the run's one ``execution_started``
+                for ``handle.execution_id`` and every
+                ``authorize_action`` attaches its
                 ``policy_decision_made`` to the same id; defaulting the
-                callback stream to that id keeps the framework's
-                ``execution_started`` + the SDK's + every
+                callback stream to that id keeps that start and every
                 ``tool_call_observed`` on ONE canonical root, so the
-                run is recorded as a single execution. A *fresh* id
+                run is recorded as a single execution. The handler
+                writes no ``execution_started`` of its own for it. A *fresh* id
                 here would split the run in two: ``handle.execution_id``
                 with no tools, plus the
                 real tree under the fresh id. Pass an explicit value
@@ -983,12 +1002,25 @@ class RunHandle(BaseRunHandle):
                 set). Anything else raises :class:`TypeError`. Events are
                 exported only once the server accepted them.
             declared_intent_objective: The objective the operator
-                declares for this run. When set, the handler stamps the
-                canonical ``execution_started`` payload with it and
+                declares for this run. When set, the run's
+                ``execution_started`` carries it with
                 :attr:`IntentProvenance.DECLARED`. When ``None``
                 (default), the payload carries no intent fields: nothing
                 is derived from the graph's input, so prompt text never
-                becomes the run's objective.
+                becomes the run's objective. Declare it before the
+                run's first call (authorize, preflight, plan, spawn or
+                publish): it is recorded on the run handle when the
+                handler is built, and the run's start is written once.
+                A declaration after the run's start was written, or one
+                that differs from the objective the run already
+                declared (``declare_intent`` or an earlier handler),
+                raises :class:`watchlight_core.WatchlightContractError`
+                and builds nothing; the same objective again is a
+                no-op. With another ``execution_id`` it raises
+                :class:`watchlight_core.WatchlightContractError`: a
+                sub-agent's intent comes from its spawn. A handler for
+                another execution writes no start for an execution the
+                run's tree already started.
             attach: ``True`` (default) installs the handler on the
                 current context via the configure hook, so every
                 callback manager built until this handle closes picks
@@ -1014,6 +1046,20 @@ class RunHandle(BaseRunHandle):
         # one. See the ``execution_id`` arg docstring: a fresh id here
         # splits the run into two root executions.
         exec_id = execution_id or self.execution_id
+        if exec_id != self.execution_id and declared_intent_objective is not None:
+            # Another execution (a sub-agent's) takes its intent from its
+            # spawn only; nothing is built or sent.
+            raise WatchlightContractError(
+                "declared_intent_objective applies to this run's own "
+                "execution only; a sub-agent's intent comes from its spawn"
+            )
+        if exec_id == self.execution_id:
+            # The run's one execution_started is the run handle's, and it
+            # carries this objective. Recorded before the handler exists:
+            # a declaration after the run's start was written, or one that
+            # conflicts with the run's declared objective, raises
+            # WatchlightContractError and nothing is built or sent.
+            self._declare_start_objective(declared_intent_objective)
         handler_cls = (
             WatchlightAsyncCallbackHandler if async_handler else WatchlightCallbackHandler
         )
@@ -1167,8 +1213,9 @@ async def _emit_child_started(
     tenant_id: Optional[str],
     child_run: Optional[RunRef] = None,
     derived_intent: Optional[Dict[str, Any]] = None,
-) -> None:
+) -> bool:
     """Publish the child ``execution_started`` for one governed spawn.
+    Returns ``True`` when the backend accepted it.
 
     ``derived_intent`` is the intent the server derived for the child at the
     spawn: its category is stamped, and its objective with its provenance
@@ -1234,11 +1281,13 @@ async def _emit_child_started(
 
     try:
         # Child-attributed execution start → CHILD credential.
-        await publish_and_export(
+        ok = await publish_and_export(
             plugin.apdp, child_run, [started_event], run_exporter_for(plugin)
         )
     except Exception:  # noqa: BLE001 — observability is best-effort
         logger.debug("spawn_subagent: event emission failed", exc_info=True)
+        return False
+    return bool(ok)
 
 
 async def _emit_spawn_execution_completed(
