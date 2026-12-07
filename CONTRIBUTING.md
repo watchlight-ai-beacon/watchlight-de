@@ -20,7 +20,7 @@ The repository is laid out like this:
 | `tests/` | the Python suite for `watchlight` |
 | `examples/` | runnable examples, patterns and showcases |
 | `docs/` | the Developer Edition documentation |
-| `scripts/` | the preflight, the editions table generator, the adversarial harness and the scope wording check |
+| `scripts/` | the preflight, the editions table generator, the adversarial harness, the scope wording check and the docs check |
 
 Each package under `integrations/plugins/` is built, tested and released on its
 own, and none of them is part of the `watchlight` package. See
@@ -89,6 +89,7 @@ It runs, in order:
 | [`examples/showcase/check.sh`](examples/showcase/check.sh) | every showcase, both lanes |
 | [`scripts/adversarial-harness.mjs`](scripts/adversarial-harness.mjs) | hostile inputs — malformed identities, forged tokens, broken stores |
 | [`scripts/check-scope-wording.sh`](scripts/check-scope-wording.sh) | no page says a delegated scope is skipped when a call is authorized |
+| [`scripts/check_docs_gfm.py`](scripts/check_docs_gfm.py) | every page in `docs/` is plain GitHub Markdown, and every relative link and `#anchor` in it resolves |
 
 It does **not** stop at the first failure: you get the full picture in one run,
 and a summary at the end naming every step that failed. It exits `1` if anything

@@ -418,5 +418,5 @@ column explains what causes it, and the third tells you how to fix it.
   allowed and a denied call, and proof the denied one never ran.
 - [How policy works](policies.md) — default deny, and how `permit` and `forbid`
   combine.
-- [The MCP server guide](https://docs.watchlight.ai/de/mcp-server) — the full
+- [The MCP server guide](mcp-server.md) — the full
   reference, error codes included.

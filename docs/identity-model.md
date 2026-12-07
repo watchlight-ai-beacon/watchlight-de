@@ -21,7 +21,8 @@ That call answers four questions:
 | Under what narrowed authority? | the attenuation **scope** | `govern.scope(tools=[…])` → `delegate(…)` |
 
 The subject and the actor are independent. An agent working for a person has
-both; an agent working for itself has one identity in both roles.
+both; an agent working for itself has one identity in both roles. The scope is
+separate from both; see [sub-agent scope attenuation](scope-attenuation.md).
 
 ## The three cases
 
@@ -50,6 +51,9 @@ await govern.authorize({ action: "book", principal: principals.user("db:4412") }
 const seatPicker = govern.as("seat-picker");   // same engine, same policies, same trail
 await seatPicker.authorize({ action: "pick_seat", principal: principals.user("db:4412") });
 ```
+
+All three run and assert their verdicts in the [identity
+showcase](../examples/showcase/identity/README.md).
 
 ## Where the actor comes from
 
@@ -428,8 +432,8 @@ is the `principal`, `act.sub` is `context.actor`, and the nested `act` chain is
 
 The Developer Edition authorizes the identities the application asserts. It
 authenticates nothing itself, so establishing who the subject is remains your
-job. See *A note on identity* in the
-[README](../README.md#a-note-on-identity). Attested identity — federated OIDC
+job. See the *Identity* section of the
+[README](../README.md#identity). Attested identity — federated OIDC
 and workload mTLS — is the Enterprise plane;
 [email sales@watchlight.ai](mailto:sales@watchlight.ai?subject=Watchlight%20Enterprise) if your deployment needs it.
 
@@ -441,6 +445,9 @@ changes](breaking-changes.md).
 - [`examples/showcase/identity/`](../examples/showcase/identity/README.md) — this page as a
   runnable example in both lanes, with every refusal asserted
 - [`README.md`](../README.md) — quickstart, the audit trail, the identity ladder
+- [Quickstart](quickstart.md) — govern a tool and print your first ALLOW/DENY
+- [How policy works](policies.md) — the Cedar surface the engine resolves
+- [Field & behavior reference](reference.md) — every field, enforced vs advisory
 - [`docs/using-the-governor.md`](using-the-governor.md) — where the governor lives in an
   application, and the request-handler / worker / test shapes
 - [The signing secret](signing-secret.md) — what a scope token needs before it

@@ -3,7 +3,7 @@
 #
 #   scripts/preflight.sh
 #
-# It runs seven things, in this order:
+# It runs eight things, in this order:
 #
 #   1. the Python suite            tests/                       — the fastest
 #   2. the editions check          scripts/gen_editions.py --check  signal, and
@@ -12,11 +12,15 @@
 #   5. the showcase check          examples/showcase/check.sh
 #   6. the adversarial harness     scripts/adversarial-harness.mjs
 #   7. the scope wording check     scripts/check-scope-wording.sh
+#   8. the docs check              scripts/check_docs_gfm.py
 #
 # Cheapest and most fundamental first: the two unit suites tell you what broke
 # in the smallest terms, the editions check proves every copy of the Developer
 # Edition and Enterprise table matches docs/editions.yaml, and steps 4 to 6 all
-# run against the TypeScript build that step 3 produces. It does NOT stop at the first failure. A preflight is
+# run against the TypeScript build that step 3 produces. Steps 7 and 8 need no
+# build: step 7 checks that no page says a delegated scope is skipped when a
+# call is authorized, and step 8 checks that every page in docs/ is plain GitHub
+# Markdown and that every relative link in it resolves. It does NOT stop at the first failure. A preflight is
 # something you run to find out everything that is wrong before you push, not
 # something you run five times to be told about one problem at a time. Every
 # step runs, every step's output is printed, and the summary at the end names
@@ -133,6 +137,7 @@ step "patterns check"      "$repo/examples/patterns/check.sh"
 step "showcase check"      "$repo/examples/showcase/check.sh"
 step "adversarial harness" node "$repo/scripts/adversarial-harness.mjs"
 step "scope wording check" "$repo/scripts/check-scope-wording.sh"
+step "docs check"          "$PY" "$repo/scripts/check_docs_gfm.py"
 
 # ── summary ──────────────────────────────────────────────────────────────────
 

@@ -2,7 +2,7 @@
 
 Every decision is one [Cedar](https://www.cedarpolicy.com/) evaluation: *may this
 principal take this action on this resource, in this context?* Policies are
-`permit` and `forbid` rules you keep in a file.
+`permit` and `forbid` rules you keep in a [policy file](policy-files.md).
 
 ```cedar
 permit(principal, action == Action::"read", resource)
@@ -47,8 +47,8 @@ unless { context.quarantined == true };
 
 ## `forbid` wins
 
-A request is allowed **if and only if** some `permit` matches and no `forbid`
-does.
+A request is allowed only when at least one `permit` matches it and no `forbid`
+does. A single matching `forbid` overrides any number of matching permits.
 
 ```cedar
 permit(principal == User::"admin", action, resource);
@@ -89,29 +89,43 @@ Full detail is in [the identity model](identity-model.md).
 
 ## What the engine resolves
 
-For policies that decide on **runtime facts** — the common case — the reliable
-building blocks are:
+Most policies decide on **runtime facts** that you pass in at call time. For
+those, the engine reliably resolves the following:
 
-- **`context.*`** — any field you pass, compared with `==` `!=` `<` `<=` `>`
-  `>=`, combined with `&&` `||` `!`;
-- **identity `==`** on the request triple;
-- **`is`** (entity-type test), **`like`** (glob on strings), and **`.contains()`**,
-  **`.containsAny()`** and **`.containsAll()`** on a set you put in `context`.
+- Any `context.*` field you pass. You can compare it with `==`, `!=`, `<`, `<=`,
+  `>` and `>=`, and combine comparisons with `&&` (and), `||` (or) and `!` (not).
+- An `==` test on the principal, the action or the resource, such as
+  `principal == User::"alice"`.
+- `is`, which tests an entity's type, as in `principal is User`.
+- `like`, which matches a string against a glob pattern, as in
+  `context.path like "public/*"`.
+- `.contains()`, `.containsAny()` and `.containsAll()`, which test a set that
+  you put in `context`.
 
-Three things do **not** resolve, in either edition, and deny silently: entity
-relationships (`principal in Group::"admins"`), app-defined entity attributes
-(`principal.clearance`), and `in` against a list of strings
-(`context.role in ["admin", "ops"]` denies even when the role *is* `admin` —
-`in` is the entity-hierarchy operator, not list membership). There is no entity
-store to consult. Pass those facts in `context` and test membership with a set:
-`context.roles.contains("admins")`, `context.roles.containsAny(["admin", "ops"])`,
-`context.role == "editor"`.
+Three things do **not** resolve, in either edition, and none of them can ever
+allow. There is no entity store to consult.
 
-:::note String matching uses `like`, not `.startsWith()`
-Cedar has no `.startsWith()` / `.endsWith()` / `.contains()` on **strings**, and a
-policy using them fails to load. Use a glob: `like "analyze_*"`, `like "*_report"`,
-`like "*write*"`. `.contains()` is for sets only.
-:::
+- App-defined entity attributes, such as `principal.clearance`. The policy
+  loads, and the rule denies.
+- Entity relationships, such as `principal in Group::"admins"`.
+- `in` against a list of strings, such as `context.role in ["admin", "ops"]`.
+  `in` is the entity-hierarchy operator, not list membership.
+
+The Python package refuses a policy that uses `in` this way: `allow` and
+`load` raise `PolicyCompileError`. (`action in [Action::"read", Action::"list"]`
+is the form of `in` to use: a list of actions in the action scope.) The
+TypeScript SDK's current engine loads such a policy without an error, and the
+rule never matches, even when the role *is* `admin`. Pass those facts in `context` and test membership with a
+set: `context.roles.contains("admins")`,
+`context.roles.containsAny(["admin", "ops"])`, `context.role == "editor"`.
+
+> [!NOTE]
+> **String matching uses `like`, not `.startsWith()`**
+>
+> Cedar has no `.startsWith()` or `.endsWith()` on **strings**, and a policy
+> using them fails to load. `.contains()` is for sets only: on a string the
+> policy loads, and the rule denies. Use a glob: `like "analyze_*"`,
+> `like "*_report"`, `like "*write*"`.
 
 ## Cheat sheet
 

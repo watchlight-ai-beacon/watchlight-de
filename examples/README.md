@@ -108,7 +108,7 @@ variable (`WATCHLIGHT_APDP_URL`), never a rewrite.
 
 ## Policies
 
-The `*.policy.json` files are plain [Cedar](https://docs.watchlight.ai/de/policies)
+The `*.policy.json` files are plain [Cedar](../docs/policies.md)
 policies. `govern.load()`, `govern.reload()` and `watchlight policy test` read
 three shapes:
 

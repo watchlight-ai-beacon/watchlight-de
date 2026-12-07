@@ -47,20 +47,22 @@ when { context.roles.containsAll(["accountant", "on_call"]) }
 
 ## Do not use `in` for this
 
-This is the mistake worth knowing about, because it fails in the direction that
-looks like your policy working:
+This is the mistake worth knowing about:
 
 ```cedar
-// Denies even when the role IS "admin".
+// Never allows, even when the role IS "admin".
 when { context.role in ["admin", "ops"] }
 ```
 
-`in` is Cedar's entity-hierarchy operator. Against a list of plain strings it
-does not match, and nothing reports an error — the call simply denies. Write
-`context.roles.containsAny(["admin", "ops"])` instead.
+`in` is Cedar's entity-hierarchy operator, not list membership, so against a
+list of plain strings it can never match. The Python package refuses such a
+policy when you load it (`PolicyCompileError`). The TypeScript SDK's current
+engine loads it without an error, and the call simply denies, which looks like
+your policy working. Write `context.roles.containsAny(["admin", "ops"])`
+instead.
 
 The same applies to `principal in Group::"admins"`. There is no entity store to
-consult, so a group test denies silently too. Pass the group as a role.
+consult, so a group test never allows either. Pass the group as a role.
 
 ## Roles that imply other roles
 

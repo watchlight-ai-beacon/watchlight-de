@@ -19,9 +19,9 @@ verifier — it authorizes the identity your application asserts.
 | Pair | One | The other |
 |---|---|---|
 | **Subject vs actor** | The subject is *for whom* the call runs, and one person can be the subject of calls from many runtimes. | The actor is *who is running*, and one runtime can act for many people. |
-| **Renaming vs delegating** | `as("name")` returns another governor under a different name, acting alone. | `delegate(scope, "name")` narrows authority *and* appends to the chain. |
+| **Renaming vs delegating** | `as("name")` returns another governor under a different name, acting alone. Only a governor that was not delegated can rename. | `delegate(scope, "name")` narrows authority *and* appends to the chain. |
 | **Scope vs policy** | A scope is what `delegate` may hand a sub-agent. A delegated governor's calls are checked against its scope (tool, resource, intent and time budget) before the policy; see [using the governor](using-the-governor.md#a-delegated-governor-checks-its-scope). | A policy decides each call inside the scope. Confining a sub-agent means narrowing the scope *and* writing the policy. |
-| **Scope vs goal** | A scope bounds what a delegated agent may *hold*. | A goal bounds what a *run* may do: its actions, its spend, its progress. Goals are Enterprise. |
+| **Scope vs goal** | A scope bounds what a delegated agent may *hold*, and a delegated governor checks each of its calls against it. | A goal bounds what a *run* may do: its actions, its spend, its progress. Goals are Enterprise. |
 | **Sanitizing vs screening** | Sanitizing strips personal data out of what leaves. | Screening decides whether what arrives is safe to act on. |
 | **Approval token vs scope token** | An approval token records that a human confirmed one action, once. | A scope token carries a sub-agent's narrowed authority. |
 
@@ -33,7 +33,7 @@ verifier — it authorizes the identity your application asserts.
 | **Agent name** | The agent name is what a governor acts under, stamped on every record and read as `context.actor`. An unnamed governor still runs, but it asserts no actor and records `<unconfigured>`. | |
 | **Approval store** | An approval store is a shared store you supply, so a used approval token is recorded once across replicas. It needs one method, `add`, which must reserve atomically. | [destructive actions](../examples/patterns/destructive-actions.md) |
 | **Approval token** | An approval token is a single-use grant, minted after a person confirms, that turns one `NeedsApproval` into an `Allow` for that subject, action and resource. | [human in the loop](../examples/showcase/human-in-the-loop/README.md) |
-| **Attenuation** | Attenuation is narrowing a scope for a sub-agent, strictly to a subset. A child can never hold what its parent lacked, including time: a named time budget larger than the whole seconds the parent has left is refused, never shortened. | [sub-agent confinement](../examples/patterns/subagent-confinement.md) |
+| **Attenuation** | Attenuation is narrowing a scope for a sub-agent, strictly to a subset. A child can never hold what its parent lacked, including time: a named time budget larger than the whole seconds the parent has left is refused, never shortened. | [scope attenuation](scope-attenuation.md) |
 | **Audit record** | An audit record is one line of the trail: who acted, on whose behalf, the intent, the resource, the verdict, never argument values. The five kinds — `decision`, `sanitization`, `screening`, `egress`, `attenuation` — are discriminated by `event`. | [audit forensics](../examples/showcase/audit-forensics/README.md) |
 | **Audit sink** | An audit sink is a destination you supply that receives every record, alongside the local file. | [the audit trail](audit-trail.md) |
 | **Audit trail** | The audit trail is the local `.watchlight/audit.jsonl` that every governor appends to. | [the audit trail](audit-trail.md) |
@@ -41,7 +41,7 @@ verifier — it authorizes the identity your application asserts.
 | **Counter** | A counter is a count of past decisions for a subject and a window, and it is what a quota is built from. A **counter source** answers the same query from your durable store instead of the local file. | [quotas](../examples/patterns/quotas.md) |
 | **Decision id** | The decision id is the correlation id on a verdict and on every record it produced. Join your own logs and traces to it. | |
 | **Delegation** | Delegation is spawning a sub-agent under a narrowed scope, which appends it to the actor chain. The subject does not change. | |
-| **Delegation depth** | Delegation depth is how many attenuation hops a sub-agent sits below its root, which is depth 0. `max_delegation_depth` on the governor caps it — default 8 — and a hop past it is a deny with reason code `DELEGATION_DEPTH_EXCEEDED`. | [sub-agent confinement](../examples/patterns/subagent-confinement.md) |
+| **Delegation depth** | Delegation depth is how many attenuation hops a sub-agent sits below its root, which is depth 0. `max_delegation_depth` on the governor caps it — default 8 — and a hop past it is a deny with reason code `DELEGATION_DEPTH_EXCEEDED`. | [scope attenuation](scope-attenuation.md) |
 | **Deny reason** | The deny reason is what a refused caller is told: a uniform *not authorized*. The specific reason stays in the trail. | |
 | **Detector** | A detector is one rule that finds one kind of identifier in text — email, SSN, card. `sanitize` runs the built-in set, plus any you register for your own vocabulary. | [extending Watchlight](extending.md) |
 | **Egress** | An egress record is written when a result leaves a governed call, and it says whether the result was withheld or rewritten. | [data egress](../examples/patterns/data-egress.md) |
@@ -51,13 +51,13 @@ verifier — it authorizes the identity your application asserts.
 | **Intent** | The intent is the purpose you declare for a governed tool, and the action a policy matches. You declare it; it is never inferred. | |
 | **Obligation** | An obligation is a constraint attached to an Allow that the caller must honour, such as redacting named fields. | [allow but redact](../examples/patterns/allow-but-redact.md) |
 | **Policy** | A policy is one Cedar rule, `permit` or `forbid`, optionally guarded by a `when` clause over context. A **policy set** is what one governor holds; a **policy suite** is a JSON file of policies *and* their golden tests. | [testing your policies](testing-policies.md) |
-| **Principal** | The principal is the field the subject is passed in, and it is always typed: `User::"db:4412"`, `Agent::"flight-booker"`. | |
+| **Principal** | The principal is the field the subject is passed in. Write it typed, such as `User::"db:4412"` or `Agent::"flight-booker"`; a bare id is read as a `User`. | [how policy works](policies.md#name-the-entity-type) | |
 | **Quarantine** | A quarantine is a policy you flip to refuse an agent's next governed action. | [kill switch](../examples/patterns/kill-switch.md) |
 | **Quota** | A quota is a limit on how often something may happen in a window, enforced by reading counters from the trail. | [quotas](../examples/patterns/quotas.md) |
 | **Resource** | The resource is what the action is taken on. You choose the string, such as `trip/AX8821`. | |
 | **Rotation** | Rotation replaces a signing secret without breaking tokens in flight: pass an ordered list, newest first, then drop the old value one deploy later. | [the signing secret](signing-secret.md) |
 | **Sanitization** | Sanitization removes personal data from text before it goes further, and records that it happened. | [PII before read](../examples/patterns/pii-before-read.md) |
-| **Scope** | A scope is the authority `delegate` may hand a sub-agent: which tools, resources and intents, and for how long. A **scope token** is its signed carrier between processes, and it does not carry the actor chain. | [sub-agent confinement](../examples/patterns/subagent-confinement.md) |
+| **Scope** | A scope is the authority `delegate` may hand a sub-agent: which tools, resources and intents, and for how long. A **scope token** is its signed carrier between processes, and it does not carry the actor chain. | [scope attenuation](scope-attenuation.md) |
 | **Screening** | Screening decides whether incoming text is safe to act on, and withholds it when it is not. | [screen before model](../examples/patterns/screen-before-model.md) |
 | **Screening family** | A screening family is a named category of injection phrasing that `screen` counts — `INSTRUCTION_OVERRIDE`, `ROLE_SWITCH`, and seven more. One label covers many phrasings of the same trick, and you can register families of your own. | [extending Watchlight](extending.md) |
 | **Signing secret** | The signing secret is what makes a scope token or an approval token verifiable in another of your processes. It is never logged, written, or echoed in an error. | [the signing secret](signing-secret.md) |

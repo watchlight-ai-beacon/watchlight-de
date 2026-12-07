@@ -46,7 +46,7 @@ import { Watchlight } from "@watchlight/sdk";
 const POLICIES = fileURLToPath(new URL("watchlight.policy.json", import.meta.url)); // not relative to the working directory
 
 export const govern = new Watchlight({ agent: "statements-api" });
-govern.load(POLICIES);
+await govern.load(POLICIES).ready();   // compile now: a Cedar error throws here, not in a request
 
 // No policies means every call is denied. Fail at start-up, not in a request.
 if (!govern.hasPolicies) throw new Error("no policies loaded — every call would be denied");
@@ -54,10 +54,11 @@ if (!govern.hasPolicies) throw new Error("no policies loaded — every call woul
 
 Two details in that block matter:
 
-- **The policy path does not depend on the working directory.** A `load` that
-  misses its file raises `FileNotFoundError` (TypeScript: an `Error` with
-  `code: "ENOENT"`), so a path resolved against the wrong directory stops
-  start-up instead of serving requests.
+- **The policy path does not depend on the working directory.** Since 0.13.0 a
+  `load` that misses its file raises `FileNotFoundError` (TypeScript: an `Error`
+  with `code: "ENOENT"`), naming the file, so a path resolved against the wrong
+  directory stops start-up instead of serving requests. The
+  [policy files](policy-files.md) page lists every refusal.
 - **It asserts that policies arrived.** The failure lands at start-up rather
   than in a request nobody can explain.
 
@@ -534,6 +535,10 @@ Worth knowing:
 
 ## Loading policies
 
+A governor gets its policies from `load` (a policy file) and `allow` (one policy
+written inline). Both only ever add policies; the counts below show what each
+call does:
+
 ```python
 from watchlight import Watchlight
 
@@ -677,10 +682,13 @@ Worth knowing:
 
 - **A refusal is whole-file or nothing.** One bad policy loads none of the file,
   and the source is not remembered — fix it and load again.
-- **A misspelled annotation NAME warns and still loads.** An annotation such as
-  `@enforcment_effect` is valid Cedar, and it may be one of your own, so it
-  cannot be refused. A name close to `enforcement_effect` prints a warning; a
-  name further away is accepted silently.
+- **A misspelled annotation NAME is refused too.** An annotation whose name is
+  within two edits of `enforcement_effect` (case folded), such as
+  `@enforcment_effect`, raises `PolicyError` with the code
+  `ENFORCEMENT_EFFECT_NAME_NEAR_MISS`, and nothing from that call loads. A value
+  the engine does not implement has the code `UNRECOGNISED_ENFORCEMENT_EFFECT`.
+  A name further away is valid Cedar, and may be an annotation of your own, so
+  it is accepted.
 
 ## Names have a length limit
 
