@@ -50,6 +50,7 @@ from watchlight_langchain import (
     SUBAGENT_REQUEST_MAX_BYTES,
     APPROVAL_MESSAGE,
     REFUSED_MESSAGE,
+    RunNotOpen,
     WatchlightLangChainPlugin,
     create_governed_agent,
     create_governed_subagent,
@@ -610,8 +611,67 @@ async def test_the_stopped_sibling_raises_the_decision_when_it_stops_first(plugi
     agent, model, stopped = _two_siblings(plugin, mock_apdp)
     with pytest.raises(BaseException) as err:
         await asyncio.wait_for(agent.ainvoke(PROMPT), 10)
-    assert isinstance(err.value, ExecutionTerminatedError), repr(err.value)
+    assert not isinstance(err.value, asyncio.TimeoutError)
+    if hasattr(asyncio.Task, "cancelling"):
+        assert isinstance(err.value, ExecutionTerminatedError), repr(err.value)
+    else:  # Python 3.10 cannot count cancels: the stopped call ends with a cancel
+        assert isinstance(err.value, (ExecutionTerminatedError, asyncio.CancelledError)), repr(err.value)
     await asyncio.sleep(0.05)
+    assert stopped == ["slow"] and model.calls == 1
+    assert terminals(mock_apdp).count("execution_completed") == 0
+    assert nothing_open()
+
+
+class Retrying(AgentMiddleware):  # type: ignore[misc]
+    """A user middleware, placed before the gate, that calls the handler
+    again on any error, up to three times."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: List[Any] = []
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        name = request.tool_call["name"]
+        for attempt in range(3):
+            self.calls.append((name, attempt))
+            try:
+                return await handler(request)
+            except Exception as exc:  # noqa: BLE001 - what the test is about
+                self.calls.append((name, type(exc).__name__))
+        return ToolMessage(content="gave up", tool_call_id=request.tool_call["id"], name=name)
+
+
+@pytest.mark.parametrize("decider_closes_slowly", [False, True])
+async def test_a_retrying_middleware_cannot_run_a_sub_agent_again_after_the_decision(
+    plugin, mock_apdp, monkeypatch, decider_closes_slowly
+):
+    if decider_closes_slowly:
+        close_on_escape = lc.close_on_escape
+
+        async def slow_close(state: Any, exc: BaseException) -> None:
+            await close_on_escape(state, exc)
+            await asyncio.sleep(0.3)
+
+        monkeypatch.setattr(lc, "close_on_escape", slow_close)
+    retrying = Retrying()
+    agent, model, stopped = _two_siblings(plugin, mock_apdp, [retrying])
+    with pytest.raises(BaseException) as err:
+        await asyncio.wait_for(agent.ainvoke(PROMPT), 10)
+    # The caller gets the refusal: the run is closed.
+    assert isinstance(err.value, RunNotOpen), repr(err.value)
+    await asyncio.sleep(0.05)
+    # Each sub-agent call ended on the decision once; every retry is refused
+    # before a decision or a spawn is asked for.
+    retried = [0, "ExecutionTerminatedError", 1, "RunNotOpen", 2, "RunNotOpen"]
+    writer = [c[1] for c in retrying.calls if c[0] == "writer"]
+    research = [c[1] for c in retrying.calls if c[0] == "research"]
+    assert writer == retried, writer
+    if hasattr(asyncio.Task, "cancelling"):
+        assert research == retried, research
+    else:  # Python 3.10: the stopped call ends with a cancel, never retried
+        assert research == [0], research
+    assert len(mock_apdp.spawn_subagent_calls) == 2
+    assert len([c for c in mock_apdp.authorize_calls if "bad" in str(c["resource"])]) == 1
     assert stopped == ["slow"] and model.calls == 1
     assert terminals(mock_apdp).count("execution_completed") == 0
     assert nothing_open()

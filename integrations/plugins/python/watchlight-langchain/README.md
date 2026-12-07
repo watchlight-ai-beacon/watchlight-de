@@ -340,9 +340,9 @@ A refused tool call is not an exception: the model gets an error tool message an
 | `AgentQuarantinedError` | The backend quarantined the run, and the agent stops. Raised by a sub-agent, it ends the whole tree. |
 | `ExecutionTerminatedError`, `AgentRevokedError`, `SubtreeSeveredError` | From `watchlight_core`. The backend ended the run; raised by a sub-agent, they end the whole tree. |
 
-**When a sub-agent's decision ends the run.** A quarantine, terminate, revoke or sever decision in one sub-agent ends the whole tree. Watchlight stops the other sub-agent calls that are still running, and `ainvoke` raises the decision itself: `AgentQuarantinedError`, `ExecutionTerminatedError`, `AgentRevokedError` or `SubtreeSeveredError`. You never get LangGraph's `NodeCancelledError` for a call Watchlight stopped (on Python 3.11 and later). The run is closed. Do not retry it: start a new run only after you know why the backend ended it.
+**When a sub-agent's decision ends the run.** A quarantine, terminate, revoke or sever decision in one sub-agent ends the whole tree. Watchlight stops the other sub-agent calls that are still running. On Python 3.11 and later, a call Watchlight stops while it is running raises that same decision: `AgentQuarantinedError`, `ExecutionTerminatedError`, `AgentRevokedError` or `SubtreeSeveredError`. So `ainvoke` raises the decision, not LangGraph's `NodeCancelledError`. On Python 3.10, the stopped call ends with a cancel instead. The run is closed. A retry of a tool call is refused with `RunNotOpen`. Do not retry the run: start a new one only after you know why the backend ended it.
 
-**When you cancel the run.** If your code cancels the task that runs the agent, you get `asyncio.CancelledError`, as with any task. Watchlight closes the run and its sub-agents, and changes nothing about the cancel.
+**When you cancel the run.** If your code cancels the task that runs the agent, you get `asyncio.CancelledError`, as with any task. Watchlight closes the run and its sub-agents, and changes nothing about the cancel. Any cancel Watchlight did not send, or one that reaches a call after Watchlight's tool gate has returned, stays a plain `asyncio.CancelledError`.
 
 ## Moving to Watchlight Beacon (Enterprise)
 
