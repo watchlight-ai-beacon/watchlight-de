@@ -18,9 +18,10 @@ import schemaJson from "./evidence-v1.json";
 
 export const SCHEMA_ID = "watchlight.evidence/v1";
 
-/** Every `tested` item carries this text, word for word. */
-export const CAVEAT =
-  "decided by the Watchlight engine with this project's policies; wiring found by static scan";
+/** Every `tested` item this lane writes carries this text, word for word.
+ *  This lane does not scan source code, so, unlike the Python lane's caveat,
+ *  it says nothing about wiring. */
+export const CAVEAT = "decided by the Watchlight engine with this project's policies";
 
 /** The closed set of detail codes, one template per code (same as Python). */
 export const DETAIL_TEMPLATES: Readonly<Record<string, string>> = {

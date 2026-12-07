@@ -150,7 +150,10 @@
           }
         },
         "caveat": {
-          "const": "decided by the Watchlight engine with this project's policies; wiring found by static scan"
+          "enum": [
+            "decided by the Watchlight engine with this project's policies; wiring found by static scan",
+            "decided by the Watchlight engine with this project's policies"
+          ]
         }
       },
       "allOf": [

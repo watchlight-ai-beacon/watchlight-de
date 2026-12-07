@@ -76,6 +76,11 @@ console.log("exit codes");
   ok("exit 0 on a passing project", r.code === 0, r.err);
   const doc = evidenceOf(dir);
   ok("evidence validates", ev.schemaErrors(doc).length === 0);
+  const tested = doc.items.filter((i) => i.basis === "tested");
+  ok("tested caveat names no static scan in this lane",
+    tested.length > 0 && tested.every((i) => i.caveat === "decided by the Watchlight engine with this project's policies"));
+  ok("a Node run writes only suite items", doc.items.every((i) => ["policy_regression", "approval_requirement"].includes(i.category)),
+    JSON.stringify([...new Set(doc.items.map((i) => i.category))]));
   ok("summary says hashed, not signed", r.out.includes("hashed, not signed"));
   ok("junit written", fs.readFileSync(join(dir, ".watchlight/ci/watchlight-junit.xml"), "utf8").includes('<testsuites name="watchlight"'));
   const again = (run(dir, ["--ci"]), evidenceOf(dir));

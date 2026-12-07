@@ -3,7 +3,7 @@
 //
 //   npx watchlight policy test <suite.json>
 //   npx watchlight audit check [audit.jsonl] [--limit N]
-//   npx watchlight test --ci [--out DIR] [--config PATH]
+//   npx watchlight test --ci [--out DIR] [--no-strict] [--config PATH]
 //
 // (--min-coverage and --strict are refused here with exit 2: this lane has no scanner.)
 //
@@ -37,7 +37,7 @@ usage:
                                         exit 1 if there are any (default file:
                                         $WATCHLIGHT_AUDIT_DIR/audit.jsonl, else
                                         .watchlight/audit.jsonl)
-  watchlight test --ci [--out DIR] [--config PATH]
+  watchlight test --ci [--out DIR] [--no-strict] [--config PATH]
                                         run the suites in watchlight.toml and write
                                         evidence JSON and JUnit XML; exit 1 on a
                                         failure, 2 on a usage or config error.

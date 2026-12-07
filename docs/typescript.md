@@ -365,6 +365,18 @@ The `--package` flag is not optional. The binary is named `watchlight` but ships
 inside `@watchlight/sdk`, and an unrelated package holds the bare name on npm.
 Full guide: [testing your policies](testing-policies.md).
 
+## CI
+
+```bash
+npx --package @watchlight/sdk watchlight test --ci
+```
+
+runs the policy suites listed in `watchlight.toml` and writes an evidence file
+and a JUnit report. It runs the policy suites only: it does not scan source
+code, so `--min-coverage` and `--strict` exit 2. For governance coverage and
+strict mode, run the Python command (`pip install watchlight`) on the same
+`watchlight.toml`. See [Running Watchlight in CI](ci.md).
+
 ## Upgrading
 
 Every change that can flip a verdict or raise where it used to return is in

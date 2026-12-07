@@ -501,6 +501,8 @@ class _File:
     #: id(function or lambda) -> the names local to it (bound there, not
     #: declared global or nonlocal)
     local_binds: Dict[int, Set[str]] = field(default_factory=dict)
+    #: Finished use verdicts, keyed on (name, id(scope)).
+    use_memo: Dict[Tuple[str, int], object] = field(default_factory=dict)
 
 
 def _resolve_from(rel: str, level: int, module: Optional[str]) -> str:
@@ -959,25 +961,37 @@ def _pos(node: ast.AST) -> Tuple[int, int]:
 
 
 def _closes_run_before(
-    body: Sequence[ast.stmt], stmt: ast.AST, start: ast.AST, run_name: Optional[str]
+    f: _File, body: Sequence[ast.stmt], stmt: ast.AST, start: ast.AST, run_name: Optional[str]
 ) -> bool:
-    """True when a statement of ``body`` before ``start`` may end the run:
-    ``__aexit__``, ``__exit__``, ``complete`` or ``terminate`` called on the
-    run's ``as`` name ``run_name``; with no ``as`` name, ``__aexit__`` or
-    ``__exit__`` called on any object. A later call in the block is then not
-    known to run inside the run."""
+    """True when a statement of ``body`` before ``start`` may end the run.
+
+    With an ``as`` name ``run_name``: any use of that name other than a call
+    of one of its methods outside ``__aexit__``, ``__exit__``, ``complete``
+    and ``terminate``. A closer call ends the run; any other use (assigned,
+    passed as an argument, put in a container, read with ``getattr``,
+    unpacked, bound again) hands the handle to code the scan does not
+    follow. With no ``as`` name: ``__aexit__`` or ``__exit__`` called on any
+    object. A later call in the block is then not known to run inside the
+    run."""
     for b in body:
         for n in ast.walk(b):
-            if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)):
-                continue
             if b is stmt and not _pos(n) < _pos(start):
                 continue
-            target = n.func.value
             if run_name is None:
-                if n.func.attr in _ANY_CLOSERS:
+                if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                        and n.func.attr in _ANY_CLOSERS):
                     return True
-            elif n.func.attr in _RUN_CLOSERS and isinstance(target, ast.Name) and target.id == run_name:
-                return True
+                continue
+            if not (isinstance(n, ast.Name) and n.id == run_name):
+                continue
+            attr = f.parents.get(id(n))
+            call = f.parents.get(id(attr)) if attr is not None else None
+            if (
+                isinstance(n.ctx, ast.Load) and isinstance(attr, ast.Attribute) and attr.value is n
+                and isinstance(call, ast.Call) and call.func is attr and attr.attr not in _RUN_CLOSERS
+            ):
+                continue
+            return True
         if b is stmt:
             return False
     return False
@@ -1006,7 +1020,7 @@ def _inside_governed_run(project: _Project, f: _File, start: ast.AST) -> Optiona
                     and project.kind_of(f, expr.func.value) == "plugin"
                 ):
                     run_name = item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
-                    return None if _closes_run_before(node.body, prev, start, run_name) else True
+                    return None if _closes_run_before(f, node.body, prev, start, run_name) else True
     return False
 
 
@@ -1113,14 +1127,18 @@ def _use_verdict(
     again through itself on the current path makes it None. With no use at
     all, the result is ``"unused"``."""
     key = (var, id(scope))
+    if key in f.use_memo:
+        return f.use_memo[key]
     seen = set() if seen is None else seen
     if key in seen:
-        return None
+        return None          # a cycle on the current path: not cached
     seen.add(key)
     try:
-        return _use_verdict_of(project, f, var, scope, seen)
+        verdict = _use_verdict_of(project, f, var, scope, seen)
     finally:
         seen.discard(key)
+    f.use_memo[key] = verdict
+    return verdict
 
 
 def _use_verdict_of(

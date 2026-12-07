@@ -16,10 +16,12 @@ What it does, in order:
    file and a short summary.
 
 Exit codes: 0 when everything passed; 1 when an item failed, or when
-``--min-coverage`` is set and coverage is below it, no tool was found, or a file
-was too large to scan; 2 on a usage, config or schema error, or an unexpected
-error. ``--strict`` also fails a run with ``unverified`` items; ``configured``
-items never fail it.
+``--min-coverage`` is set and coverage is below it, no tool was found, a file
+was too large to scan, or an ``unverified`` ``excluded_dir`` item exists
+(``scan.default_exclude`` or ``scan.virtualenv_extra``); 2 on a usage, config
+or schema error, or an unexpected error. ``--strict`` also fails a run with
+``unverified`` items; ``configured`` items never fail it, so ``--strict`` does
+not fail on ungoverned tools or agents: ``--min-coverage 100`` does.
 
 The evidence is hashed, not signed: its ``digest`` is a SHA-256 of its
 canonical JSON. The digest detects accidental changes; anyone who edits the
@@ -480,8 +482,9 @@ def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], 
 
     * 1 when any item failed;
     * 1 when ``min_coverage`` is set and coverage is below it, no tool was
-      found, or any file was skipped as too large (coverage would be measured
-      over less than the scan paths);
+      found, any file was skipped as too large, or an ``unverified``
+      ``excluded_dir`` item exists (coverage would be measured over less than
+      the scan paths);
     * with ``strict``, also 1 when any item is ``unverified``. ``configured``
       items never fail a run.
     """
@@ -709,7 +712,17 @@ STRICT_HELP = """strict mode (--strict):
   no_detector_ambiguous, no_tools, tool_dynamic, agent_unresolved,
   mcp_server_unlinked, no_deny_case. configured items (governance found in
   code or config, third-party code, excludes listed in watchlight.toml) never
-  fail it."""
+  fail it. --strict does not fail on ungoverned tools or agents
+  (tool_ungoverned, agent_ungoverned), because they are configured: use
+  --min-coverage 100 to fail on any ungoverned tool.
+
+exit codes:
+  0  every test case passed, and every --min-coverage condition holds
+  1  a check failed (a test case, --min-coverage, or --strict)
+  2  the run could not be done as configured; nothing is written
+
+guide: docs/ci.md (Running Watchlight in CI): quickstart, CI jobs, how to
+read the reports, and what to do about each detail code."""
 
 
 def add_parser(sub: Any) -> None:
@@ -717,11 +730,17 @@ def add_parser(sub: Any) -> None:
         "test", help="run policy suites and the coverage scan for CI (--ci)",
         epilog=STRICT_HELP, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    t.add_argument("--ci", action="store_true", help="run in CI mode (required)")
-    t.add_argument("--out", default=None, help="report directory (default: .watchlight/ci)")
-    t.add_argument("--min-coverage", type=float, default=None, dest="min_coverage",
-                   help="fail when fewer than N percent of found tools are governed")
+    t.add_argument("--ci", action="store_true",
+                   help="required; CI mode is the only mode in this release")
+    t.add_argument("--out", default=None, metavar="DIR",
+                   help="where the reports go (default: .watchlight/ci under the project root)")
+    t.add_argument("--min-coverage", type=float, default=None, dest="min_coverage", metavar="N",
+                   help="fail when fewer than N percent (0 to 100) of the tools found are "
+                        "governed, when no tool is found, or when a file is too large to read")
     t.add_argument("--strict", action=argparse.BooleanOptionalAction, default=None,
-                   help="also fail on unverified items (see strict mode below)")
-    t.add_argument("--config", default=None, help="path to watchlight.toml (default: ./watchlight.toml)")
+                   help="also fail on any unverified item (see strict mode below); --no-strict "
+                        "turns strict = true from the config off")
+    t.add_argument("--config", default=None, metavar="PATH",
+                   help="the config file (default: ./watchlight.toml); its directory is the "
+                        "project root")
     t.set_defaults(func=cmd_test)

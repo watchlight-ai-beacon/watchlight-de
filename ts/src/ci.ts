@@ -800,7 +800,18 @@ export const STRICT_HELP = `strict mode (--strict):
   --strict fails the run on any failed item and on any unverified item:
   parse_error, file_too_large, excluded_dir (default excludes and code inside
   a virtualenv outside its installation), no_detector, no_detector_ambiguous,
-  no_tools, tool_dynamic, agent_unresolved, mcp_server_unlinked, no_deny_case.`;
+  no_tools, tool_dynamic, agent_unresolved, mcp_server_unlinked, no_deny_case.
+  --strict does not fail on ungoverned tools or agents (tool_ungoverned,
+  agent_ungoverned), because they are configured: use --min-coverage 100 there
+  to fail on any ungoverned tool.
+
+exit codes (test --ci):
+  0  every test case passed
+  1  a check failed
+  2  the run could not be done as configured; nothing is written
+
+guide: docs/ci.md (Running Watchlight in CI): quickstart, CI jobs, how to
+read the reports, and what to do about each detail code.`;
 
 interface Flags {
   ci: boolean;

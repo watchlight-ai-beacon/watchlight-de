@@ -162,6 +162,7 @@ Three separate inputs; do not collapse them.
 - [Governed agents (in-process)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/governed-agents.md): govern an agent lifecycle with `InProcessClient` (from `watchlight-agent-sdk` / `watchlight_core`).
 - [Sub-agent scope attenuation](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/scope-attenuation.md): strict-subset confinement, `max_delegation_depth`, and the deepagents example.
 - [Govern an MCP server](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/mcp-server.md): `serve` (HTTP) and `serve_stdio` (stdio) transports.
+- [Running Watchlight in CI](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci.md): `watchlight test --ci` runs the policy suites, reports which tools are governed (`--min-coverage 100` fails on any ungoverned tool; `--strict` fails on unverified items, not on ungoverned ones), and writes hashed, not signed, evidence JSON and JUnit XML; scan rules in [ci-scan-rules.md](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci-scan-rules.md).
 - [Enforcement effects](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/enforcement-effects.md): what a policy can do beyond allow/deny.
 - [Field reference](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/reference.md): the request/response shape and what is enforced vs advisory.
 - [Developer Edition vs Enterprise](https://docs.watchlight.ai/de/comparison): what the control plane adds and when to reach for it.

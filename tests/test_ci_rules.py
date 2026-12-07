@@ -517,9 +517,9 @@ def test_deny_case_says_when_the_suite_policy_is_not_the_projects(project):
 
 
 def test_docs_state_the_digest_and_deny_case_rules():
-    docs = (HERE.parent / "docs" / "ci.md").read_text()
+    docs = (HERE.parent / "docs" / "ci.md").read_text() + (HERE.parent / "docs" / "ci-scan-rules.md").read_text()
     flat = " ".join(docs.split())
-    assert ("detects accidental changes; anyone who edits the file can recompute it, "
+    assert ("The digest detects accidental changes. Anyone who edits the file can recompute it, "
             "so it is not tamper-evident") in flat
     assert "proves that the suite's policies deny the call" in flat
     assert "suite_policy_not_project" in docs
@@ -796,6 +796,24 @@ RUN_HEAD = (
      + "        await other_stream.aclose()\n        await agent.ainvoke(x)\n", True),
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
      + "        await agent.ainvoke(x)\n        await run.complete()\n", True),
+    # w1-w4: the handle leaves the scan's view before the call
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        r2 = run\n        await r2.complete()\n        await agent.ainvoke(x)\n", None),
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await getattr(run, 'complete')()\n        await agent.ainvoke(x)\n", None),
+    ("async def finish(h):\n    await h.complete()\n"
+     + "async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await finish(run)\n        await agent.ainvoke(x)\n", None),
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        handles = [run]\n        await handles[0].terminate()\n        await agent.ainvoke(x)\n", None),
+    ("async def main(x, finish):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await finish(*[run])\n        await agent.ainvoke(x)\n", None),
+    ("async def main(x, other):\n    async with await plugin.start_run('a') as run:\n"
+     + "        run = other\n        await agent.ainvoke(x)\n", None),
+    # control: other methods on the handle keep the run open
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await run.authorize_action('read')\n        run.record('x')\n"
+     + "        await agent.ainvoke(x)\n", True),
 ])
 def test_a_call_must_run_and_be_consumed_inside_the_run_body(tmp_path, body, want):
     (tmp_path / "graph.py").write_text(RUN_HEAD + body)
@@ -852,6 +870,25 @@ def test_a_tool_node_added_twice_to_one_builder_is_not_a_cycle(tmp_path):
     r = scan(tmp_path)
     assert [s.governed for s in r.sites] == [True]
     assert {t.subject: t.governed for t in r.tools} == {"delete_everything": True}
+
+
+def test_nested_graphs_are_followed_in_linear_time(tmp_path):
+    # x16 at 20 levels: each graph is added twice to the next builder. Every
+    # finished verdict is computed once, so this stays fast.
+    import time
+    levels = 20
+    src = [STATEGRAPH.split("builder = ")[0], "b0 = StateGraph(MessagesState)\n",
+           "b0.add_node('a', tool_node)\ng0 = b0.compile()\n"]
+    for i in range(1, levels + 1):
+        src.append(f"b{i} = StateGraph(MessagesState)\nb{i}.add_node('a', g{i - 1})\n"
+                   + f"b{i}.add_node('b', g{i - 1})\ng{i} = b{i}.compile()\n")
+    src.append(f"async def main(x):\n    async with await plugin.start_run('a'):\n"
+               + f"        return await g{levels}.ainvoke(x)\n")
+    (tmp_path / "graph.py").write_text("".join(src))
+    began = time.monotonic()
+    r = scan(tmp_path)
+    assert time.monotonic() - began < 2.0
+    assert [s.governed for s in r.sites] == [True]
 
 
 def test_a_graph_added_back_into_its_own_builder_is_unverified(tmp_path):
