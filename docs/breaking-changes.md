@@ -10,6 +10,44 @@ between the version you are on and the one you are moving to.
 
 ## Unreleased
 
+**`watchlight-langgraph` 0.6.0.** OpenTelemetry export is opt-in and off by
+default; with `WL_OTLP_PROFILE` unset or `off`, nothing is exported.
+
+- *Versions move together.* It requires `watchlight-agent-sdk` 0.12.4 or
+  later (was 0.12.2), below 0.13. Upgrade the plugin and the SDK together.
+- *The objective is no longer derived from prompts.* With no declared
+  objective, the run's `execution_started` carries neither `intent_objective`
+  nor `intent_provenance`; before, the callback handler took one from the
+  graph's input with provenance `plugin_derived`. A policy that reads the
+  objective, or an `intent_enforcement_mode` that requires one, now sees none
+  and refuses (fails closed). Declare it with
+  `handle.callback_handler(declared_intent_objective=...)` or the
+  `watchlight.declare_intent` tool (provenance `declared`). No intent
+  category is derived or guessed: a declared objective alone is sent with no
+  `intent_category`. The
+  `watchlight_langgraph.intent` module is removed.
+- *Tool records carry the decision and a phase.* A tool call the plugin lets
+  run has a `started` and a `completed` record, both with `payload.decision`
+  (`Allow`) and `metadata.phase`; the `completed` one has the body's
+  `duration_ms` and `metadata.completion` (`returned` or `raised`). A
+  cancelled call has only its `started` record. Before, the start had no decision and the end carried
+  `decision: "completed"`. A consumer that read `"completed"` from
+  `payload.decision` reads `metadata.phase` instead. A call recorded once
+  because it was refused (by the `ToolNode` gate, now recorded as `Deny`)
+  has no phase; a cancelled call keeps its phased `started` record only.
+  `metadata.refused` is set on it only for a cause the plugin saw itself
+  (`timeout`, `invalid_request`, `unreachable`); a Deny answer carries none.
+- *`otlp_exporter` must be a `WatchlightOtlpExporter`.*
+  `handle.callback_handler(otlp_exporter=...)`, `WatchlightCallbackHandler`
+  and `WatchlightAsyncCallbackHandler` raise `TypeError` for any other object,
+  such as one that only has an `export_events` method. Before, any object was
+  accepted. Subclass `WatchlightOtlpExporter`, or pass `None`. Fails when the
+  handler is built, before any run.
+- *The `WL_OTLP_*` variables now reach the callback handler's events.* A
+  handler without its own exporter exports to its run's exporter, which is
+  built from `WL_OTLP_*` when the plugin has none. Before, it exported only to
+  an exporter passed to it.
+
 **`watchlight-agent-sdk` 0.12.3.** OpenTelemetry export is opt-in and off by
 default; with `WL_OTLP_PROFILE` unset or `off`, nothing changes.
 

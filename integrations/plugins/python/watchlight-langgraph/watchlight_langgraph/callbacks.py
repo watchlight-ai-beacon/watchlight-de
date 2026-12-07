@@ -63,6 +63,7 @@ import asyncio
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterable, Iterator, List, Optional, cast
@@ -84,9 +85,16 @@ except ImportError as exc:  # pragma: no cover — defensive only
         "with the langgraph extra (already a transitive dep)."
     ) from exc
 
-from watchlight_core import get_logger, redacted_input_summary, summarize_arg_keys
+from watchlight_core import (
+    BaseRunHandle,
+    get_logger,
+    publish_and_export,
+    redacted_input_summary,
+    summarize_arg_keys,
+)
+from watchlight_core.otlp import WatchlightOtlpExporter, run_exporter_for
 
-from .intent import extract_intent_from_langgraph_inputs
+from . import tool_phase
 from .traces import translate_langgraph_events
 
 logger = get_logger("watchlight_langgraph.callbacks")
@@ -110,6 +118,8 @@ class _EventBuffer:
     def __init__(self) -> None:
         self._events: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
+        # Tool calls started and not yet ended, by LangChain run id.
+        self._open_tools: "OrderedDict[str, _OpenToolCall]" = OrderedDict()
 
     def append(self, event: Dict[str, Any]) -> None:
         with self._lock:
@@ -117,15 +127,67 @@ class _EventBuffer:
 
     def drain(self) -> List[Dict[str, Any]]:
         """Swap the buffer for an empty list, returning the prior
-        contents."""
+        contents. Each drained event is marked, so a later tool end
+        never changes a start record that has already been sent."""
         with self._lock:
             prior = self._events
             self._events = []
+            for event in prior:
+                event["_drained"] = True
         return prior
+
+    def open_tool(self, run_id: str, call: "_OpenToolCall") -> None:
+        with self._lock:
+            self._open_tools[run_id] = call
+            while len(self._open_tools) > _MAX_OPEN_TOOL_CALLS:
+                self._open_tools.popitem(last=False)
+
+    def close_tool(self, run_id: Optional[str]) -> Optional["_OpenToolCall"]:
+        """The open call ``run_id``, removed; ``None`` when it was never
+        opened or has already ended."""
+        if run_id is None:
+            return None
+        with self._lock:
+            return self._open_tools.pop(run_id, None)
+
+    def phase_start(self, call: "_OpenToolCall") -> bool:
+        """Whether ``call`` has a two-record shape: its start record
+        already says ``started``, or that record is still held here and is
+        now marked ``started``. A start record already sent unphased stays
+        unphased, and so does its end."""
+        with self._lock:
+            if call.phased:
+                return True
+            if call.event.get("_drained"):
+                return False
+            call.event["_phase"] = "started"
+            call.phased = True
+            return True
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._events)
+
+
+#: Tool calls a handler tracks between their start and end. Beyond it the
+#: oldest is forgotten: its end is then recorded as a single, unphased
+#: record with no duration.
+_MAX_OPEN_TOOL_CALLS = 1024
+
+
+class _OpenToolCall:
+    """A tool call whose start was recorded and whose end was not yet."""
+
+    __slots__ = ("name", "decision", "started", "phased", "event")
+
+    def __init__(
+        self, name: str, decision: Optional[str], phased: bool, event: Dict[str, Any]
+    ) -> None:
+        self.name = name
+        self.decision = decision
+        self.started = time.monotonic()
+        self.phased = phased
+        self.event = event
 
 
 def _capture_chain_start(
@@ -140,38 +202,18 @@ def _capture_chain_start(
     declared_intent_objective: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
-    # Zero-touch intent extraction. The captured event stashes BOTH
-    # the extracted-from-inputs objective and any customer-declared
-    # override; the translator (_on_chain_start) picks the
-    # higher-precedence one when it builds the canonical
-    # execution_started payload. Precedence chain:
-    #
-    #   declared (start_run(intent_objective=…))
-    #   > plugin-derived (extracted from inputs — THIS hook)
-    #   > absent (no signal anywhere)
-    #
-    # The customer-declared lane is plumbed via the handler's
-    # constructor today, not via this kwarg directly — see
-    # ``WatchlightCallbackHandler.__init__``. The kwarg here is the
-    # internal seam.
-    extracted_objective: Optional[str] = None
-    try:
-        extracted_objective = extract_intent_from_langgraph_inputs(inputs)
-    except Exception as exc:  # noqa: BLE001 — extraction is best-effort
-        logger.debug("intent extraction failed: %s", exc)
-
+    # Only an objective the operator declared is recorded. Nothing is
+    # derived from the graph's input: prompt text never becomes the
+    # run's objective, and with no declared objective the run's
+    # ``execution_started`` carries no intent fields at all.
     buffer.append(
         {
             "hook": "on_chain_start",
             "serialized": serialized or {},
             "name": (serialized or {}).get("name"),
-            "inputs_summary": _summarize(inputs),
-            # Stash both signals on the buffered event so the
-            # translator at flush time can apply precedence. Internal
-            # keys (single-underscore prefix); the translator strips
-            # them before building the canonical envelope.
+            # Internal key (single-underscore prefix), read only by the
+            # translator.
             "_intent_declared": declared_intent_objective,
-            "_intent_extracted": extracted_objective,
             "run_id": str(run_id) if run_id is not None else None,
             "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
             "tags": list(tags or []),
@@ -224,6 +266,7 @@ def _capture_tool_start(
     run_id: Any = None,
     parent_run_id: Any = None,
     inputs: Optional[Dict[str, Any]] = None,
+    tool_call_id: Any = None,
     **kwargs: Any,
 ) -> None:
     # langchain-core >= 0.2 passes the STRUCTURED tool arguments as the
@@ -237,21 +280,68 @@ def _capture_tool_start(
     # The buffered ``_value_free_input_summary`` is value-free (argument names and
     # value types only); the raw ``input_str`` is never retained.
     arg_key_summary = summarize_arg_keys(inputs)
-    buffer.append(
-        {
-            "hook": "on_tool_start",
-            "serialized": serialized or {},
-            "name": (serialized or {}).get("name"),
-            # Named for what it is: the translator trusts only this key
-            # and redacts a plain ``input_summary`` as a raw value.
-            "_value_free_input_summary": redacted_input_summary(
-                inputs if isinstance(inputs, dict) else input_str
-            ),
-            "arg_key_summary": arg_key_summary,
-            "run_id": str(run_id) if run_id is not None else None,
-            "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
-        }
+    name = (serialized or {}).get("name")
+    # The decision this call runs under, from the grant site that let it
+    # run (the ToolNode gate, governed_tool_call or the declare_intent
+    # carve-out). A start no grant site marked records no decision: it is
+    # never taken to be Allow.
+    mark = tool_phase.current()
+    claimed = mark is not None and mark.claim(
+        name, tool_call_id if isinstance(tool_call_id, str) else None
     )
+    decision = mark.decision if claimed and mark is not None else None
+    rid = str(run_id) if run_id is not None else None
+    event: Dict[str, Any] = {
+        "hook": "on_tool_start",
+        "serialized": serialized or {},
+        "name": name,
+        # Named for what it is: the translator trusts only this key
+        # and redacts a plain ``input_summary`` as a raw value.
+        "_value_free_input_summary": redacted_input_summary(
+            inputs if isinstance(inputs, dict) else input_str
+        ),
+        "arg_key_summary": arg_key_summary,
+        # A granted call gets its end record from on_tool_end or
+        # on_tool_error, so its start is the ``started`` half of a
+        # two-record call. A cancelled call never gets one.
+        "_phase": "started" if claimed else None,
+        "_decision": decision,
+        "run_id": rid,
+        "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
+    }
+    buffer.append(event)
+    if rid is None:
+        return
+    buffer.open_tool(rid, _OpenToolCall(str(name or "unknown"), decision, claimed, event))
+    if claimed and mark is not None:
+        # On a cancel neither end hook runs: the open call is discarded and
+        # nothing is recorded for its end.
+        mark.on_close(lambda: buffer.close_tool(rid))
+
+
+def _record_tool_end(
+    buffer: _EventBuffer, run_id: Optional[str], *, completion: str
+) -> Optional[Dict[str, Any]]:
+    """Append the end record of the open tool call ``run_id``: its
+    duration (the tool body, from its start to its end), and, when the
+    call has both records, ``completed`` with the decision of its start
+    and ``completion`` (``returned`` or ``raised``). ``None`` (nothing
+    appended) when the call is not open."""
+    call = buffer.close_tool(run_id)
+    if call is None:
+        return None
+    event: Dict[str, Any] = {
+        "hook": "on_tool_end",
+        "name": call.name,
+        "duration_ms": max(0, int((time.monotonic() - call.started) * 1000)),
+        "run_id": run_id,
+    }
+    if buffer.phase_start(call):
+        event["_phase"] = "completed"
+        event["_decision"] = call.decision
+        event["_completion"] = completion
+    buffer.append(event)
+    return event
 
 
 def _capture_tool_end(
@@ -263,12 +353,15 @@ def _capture_tool_end(
     name: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
+    rid = str(run_id) if run_id is not None else None
+    if _record_tool_end(buffer, rid, completion="returned") is not None:
+        return
+    # An end with no recorded start: a single, unphased record.
     buffer.append(
         {
             "hook": "on_tool_end",
-            "output_summary": _summarize(output),
             "name": name,
-            "run_id": str(run_id) if run_id is not None else None,
+            "run_id": rid,
             "parent_run_id": str(parent_run_id) if parent_run_id is not None else None,
         }
     )
@@ -282,6 +375,15 @@ def _capture_tool_error(
     parent_run_id: Any = None,
     **kwargs: Any,
 ) -> None:
+    rid = str(run_id) if run_id is not None else None
+    if isinstance(error, asyncio.CancelledError):
+        # A cancelled call returned nothing to the agent: it keeps only its
+        # ``started`` record. Newer langchain-core reports a cancel through
+        # this hook, so discard the open call instead of completing it.
+        buffer.close_tool(rid)
+    else:
+        # The tool call's own end record first, then the error as before.
+        _record_tool_end(buffer, rid, completion="raised")
     buffer.append(
         {
             "hook": "on_tool_error",
@@ -429,6 +531,33 @@ def take_translated_events(handler: Any) -> List[Dict[str, Any]]:
     )
 
 
+def _check_otlp_exporter(otlp_exporter: Any) -> None:
+    """Refuse an ``otlp_exporter`` that is neither ``None`` nor a
+    :class:`watchlight_core.WatchlightOtlpExporter`, when it is passed."""
+    if otlp_exporter is not None and not isinstance(otlp_exporter, WatchlightOtlpExporter):
+        raise TypeError("otlp_exporter must be a watchlight_core.WatchlightOtlpExporter or None")
+
+
+def _flush_exporter(handler: Any) -> Optional[WatchlightOtlpExporter]:
+    """The exporter a handler's flush exports to: the one passed to the
+    handler; else its run's (the plugin's ``otlp_exporter``, else the one
+    built from ``WL_OTLP_*``); else, for a handler with no run, the one
+    built from ``WL_OTLP_*``. Never raises: an exporter that cannot be
+    resolved exports nothing."""
+    explicit = handler._otlp  # noqa: SLF001 - the handler's own exporter
+    if explicit is not None:
+        return cast(WatchlightOtlpExporter, explicit)
+    try:
+        handle = handler._run_handle  # noqa: SLF001
+        if isinstance(handle, BaseRunHandle):
+            resolved = handle.otlp_exporter()
+        else:
+            resolved = run_exporter_for(None)
+    except Exception:  # noqa: BLE001 - export never affects governance
+        return None
+    return resolved if isinstance(resolved, WatchlightOtlpExporter) else None
+
+
 async def _flush_handler(handler: Any, flavour: str) -> int:
     """The body of both handlers' ``flush()``: drain, translate, publish.
 
@@ -445,8 +574,14 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
     # translated events to the run's session (it refuses events for
     # another run). ``None`` when no handle is wired.
     run = getattr(handler._run_handle, "run", None)  # noqa: SLF001
+    # The batch goes through core's ``publish_and_export``: it is exported
+    # to OpenTelemetry only once the backend accepted it, an exporter that
+    # fails never changes the publish result, and an event the exporter
+    # already exported is skipped.
     try:
-        ok = await handler._apdp.publish_events(run, events)  # noqa: SLF001
+        ok = await publish_and_export(
+            handler._apdp, run, events, _flush_exporter(handler)  # noqa: SLF001
+        )
     except asyncio.CancelledError:
         logger.warning(
             "flush()%s cancelled: %d callback event(s) not delivered; the "
@@ -481,14 +616,6 @@ async def _flush_handler(handler: Any, flavour: str) -> int:
     # flush() racing the close could now send a terminal event twice; a
     # duplicate is visible, a missing one is not.)
     handler._mark_lifecycle_on_handle(events)  # noqa: SLF001
-    # Optional OTLP export — runs only if customer wired an exporter.
-    # OTLP failure does not affect the publish outcome we report back.
-    otlp = handler._otlp  # noqa: SLF001
-    if otlp is not None:
-        try:
-            otlp.export_events(events)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("flush()%s OTLP export failed: %s", flavour, exc)
     return len(events)
 
 
@@ -759,28 +886,29 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
         session_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
         parent_execution_id: Optional[str] = None,
-        otlp_exporter: Optional[Any] = None,
+        otlp_exporter: Optional[WatchlightOtlpExporter] = None,
         declared_intent_objective: Optional[str] = None,
         run_handle: Optional[Any] = None,
     ):
         super().__init__()
+        _check_otlp_exporter(otlp_exporter)
         self._apdp = apdp_client
         self._execution_id = execution_id
         self._agent_id = agent_id
         self._session_id = session_id
         self._tenant_id = tenant_id
         self._parent_execution_id = parent_execution_id
-        # Optional `WatchlightOtlpExporter`; when present, flush() also
-        # routes the translated events through OTLP for customer-facing
-        # observability. Publishing to the server remains the source of truth for
-        # Watchlight lineage; OTLP is opt-in customer observability.
+        # Optional `WatchlightOtlpExporter` for this handler's events. With
+        # none, flush() exports to the run's exporter (the plugin's
+        # ``otlp_exporter``, else the one built from ``WL_OTLP_*``, off
+        # unless those are set). Either way only once the server accepted
+        # the batch. Publishing to the server remains the source of truth
+        # for Watchlight lineage; OTLP is opt-in customer observability.
         self._otlp = otlp_exporter
-        # Customer-declared intent objective (precedence: highest).
-        # If the caller passed ``start_run(intent_objective=…)`` (the
-        # synthetic declare_intent path) it lands here and ALWAYS wins
-        # over the plugin-derived extraction from
-        # ``on_chain_start.inputs``. ``None`` means "no declared
-        # intent" and the extraction lane is consulted.
+        # The objective the operator declared for this run. It is the
+        # only objective the handler records (provenance ``declared``);
+        # ``None`` records no intent. Nothing is derived from the graph's
+        # input.
         self._declared_intent_objective = declared_intent_objective
         # Optional reference to the owning :class:`BaseRunHandle`.
         # When supplied, the handler calls ``mark_execution_completed_emitted``
@@ -969,11 +1097,12 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
         session_id: Optional[str] = None,
         tenant_id: Optional[str] = None,
         parent_execution_id: Optional[str] = None,
-        otlp_exporter: Optional[Any] = None,
+        otlp_exporter: Optional[WatchlightOtlpExporter] = None,
         declared_intent_objective: Optional[str] = None,
         run_handle: Optional[Any] = None,
     ):
         super().__init__()
+        _check_otlp_exporter(otlp_exporter)
         self._apdp = apdp_client
         self._execution_id = execution_id
         self._agent_id = agent_id

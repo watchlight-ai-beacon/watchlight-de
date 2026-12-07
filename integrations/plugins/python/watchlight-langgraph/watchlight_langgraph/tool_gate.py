@@ -14,11 +14,22 @@ its nearest live ancestor once it completed normally, else the root
 the semantics of ``governed_tool_call``:
 
 * Allow: the tool runs, under a single-use grant for this run, call id and
-  tool name, and with its body marked.
+  tool name, and with its body marked. The callback handler records the
+  call twice (``started`` and ``completed``), both with ``Allow``.
 * Deny: :class:`ToolDenied`, and the tool body never runs.
 * Needs approval: the graph pauses through ``interrupt()``; on resume the
   call is authorized again with the approval token.
 * Policy unreachable: refused.
+
+A call the gate refuses on a Deny decision, its own decision timeout, an
+unreadable call or an unexpected error is recorded once, unphased, as
+``Deny`` with the value-free argument summary (a refusal raised as a
+Watchlight error is not recorded here). ``metadata.refused`` is set only for a cause
+the plugin saw itself: ``timeout`` (its own decision timeout),
+``invalid_request`` (a call it could not read) or ``unreachable`` (an
+exception that is not Watchlight's). A Deny answer from the SDK, which is
+also how it fails closed when the backend cannot be reached, carries no
+``refused``. The refusal is raised whatever happens to that record.
 
 Every other tool start in the process, while any governed run is live, is
 refused by the shared LangChain backstop
@@ -37,6 +48,7 @@ observing.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import functools
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -45,9 +57,13 @@ from watchlight_core import (
     GovernanceUnavailable,
     WatchlightError,
     redacted_arg_metadata,
+    redacted_input_summary,
+    summarize_arg_keys,
 )
 from watchlight_core import attribution
 from watchlight_core import langchain_tool_backstop as backstop
+
+from . import tool_phase
 
 #: The wrapped ``ToolNode`` methods: (name, is_async).
 _TARGETS: Tuple[Tuple[str, bool], ...] = (
@@ -60,6 +76,19 @@ _MARK = "__watchlight_tool_gate__"
 DECISION_TIMEOUT_SECONDS = 30.0
 
 _lock = threading.Lock()
+#: Refusals the gate made and has not yet published: (handle, bounded tool
+#: name, value-free input summary, argument-key summary, refused or ``None``
+#: for a Deny answer). No argument value is kept. Published by
+#: :func:`publish_tool_gate_refusals`.
+_gate_refusals: List[Tuple[Any, str, Optional[str], Optional[str], Optional[str]]] = []
+#: The longest tool name a refusal record carries.
+MAX_TOOL_NAME_LEN = 128
+#: Recorded as a Deny with no ``refused``: the SDK's Deny answer.
+_DENY_ANSWER = ""
+#: The ``metadata.refused`` values a gate refusal carries.
+REFUSED_TIMEOUT = "timeout"
+REFUSED_UNREACHABLE = "unreachable"
+REFUSED_INVALID_REQUEST = "invalid_request"
 #: Every LangGraph run open now, from the moment ``start_run``,
 #: ``adopt_run`` or ``spawn_subagent`` returns it until it completes or
 #: is terminated, whether or not it was entered with ``async with``.
@@ -202,7 +231,7 @@ def verify() -> None:
 def _call_of(request: Any) -> Tuple[str, Any, Optional[str]]:
     call = getattr(request, "tool_call", None)
     if not isinstance(call, dict) or not isinstance(call.get("name"), str):
-        raise GovernanceUnavailable("Watchlight refused a tool call it could not read")
+        raise _UnreadableCall("Watchlight refused a tool call it could not read")
     call_id = call.get("id")
     return call["name"], call.get("args"), call_id if isinstance(call_id, str) else None
 
@@ -301,6 +330,69 @@ def _decide_sync(run: _Run, request: Any) -> Tuple[str, Optional[str]]:
     return name, call_id
 
 
+class _UnreadableCall(GovernanceUnavailable):
+    """A tool call the gate could not read (no tool name)."""
+
+
+def _refusal_kind(exc: BaseException) -> Optional[str]:
+    """What a gate refusal is recorded as: its ``refused`` label, ``""``
+    for a Deny answer from the SDK (no label: whatever its cause, the
+    plugin did not see it), or ``None`` when ``exc`` is not one the gate
+    records: a graph interrupt (a pause, not a refusal), or a Watchlight
+    error that ends the run or says how to fix the call (the run records
+    it, as langchain's middleware does)."""
+    from langgraph.errors import GraphBubbleUp
+
+    from .governance import ToolDenied
+
+    if isinstance(exc, ToolDenied):
+        return _DENY_ANSWER
+    if isinstance(exc, _UnreadableCall):
+        return REFUSED_INVALID_REQUEST
+    if isinstance(exc, (GraphBubbleUp, WatchlightError)):
+        return None
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError)):
+        return REFUSED_TIMEOUT
+    if isinstance(exc, Exception):
+        return REFUSED_UNREACHABLE
+    return None  # a cancel or an exit: not a decision
+
+
+def _queue_refusal(handle: Any, request: Any, exc: BaseException) -> bool:
+    """Queue the lineage record of a gate refusal; ``True`` when queued.
+    Never raises."""
+    try:
+        kind = _refusal_kind(exc)
+        if kind is None:
+            return False
+        call = getattr(request, "tool_call", None)
+        name = call.get("name") if isinstance(call, dict) else None
+        args = call.get("args") if isinstance(call, dict) else None
+        # Only value-free summaries are kept: no argument value outlives
+        # this frame.
+        entry = (
+            handle,
+            _bounded_name(name),
+            redacted_input_summary(args),
+            summarize_arg_keys(args),
+            kind or None,
+        )
+        with _lock:
+            _gate_refusals.append(entry)
+        return True
+    except Exception:  # noqa: BLE001 - the refusal holds whatever happens here
+        return False
+
+
+def _bounded_name(name: Any) -> str:
+    """The tool name for a refusal record, at most
+    :data:`MAX_TOOL_NAME_LEN` characters; ``"unknown"`` when it is not a
+    non-empty string."""
+    if not isinstance(name, str) or not name:
+        return "unknown"
+    return name[:MAX_TOOL_NAME_LEN]
+
+
 def _refused(exc: BaseException) -> BaseException:
     """``exc`` unchanged when it is a decision, a Watchlight refusal (one
     that says how to fix it, such as a run not entered) or a graph
@@ -322,6 +414,22 @@ def _is_synthetic(request: Any) -> bool:
     from .synthetic_tools import is_synthetic_tool
 
     return is_synthetic_tool(getattr(request, "tool", None))
+
+
+def _synthetic_mark(request: Any) -> Any:
+    """Mark Watchlight's own ``declare_intent`` call, which runs with no
+    decision, so its start and end are recorded as one two-record call
+    that carries no decision."""
+    import contextlib
+
+    call = getattr(request, "tool_call", None)
+    name = call.get("name") if isinstance(call, dict) else None
+    call_id = call.get("id") if isinstance(call, dict) else None
+    if not isinstance(name, str):
+        return contextlib.nullcontext()
+    return tool_phase.marked_tool_call(
+        name, call_id if isinstance(call_id, str) else None, None
+    )
 
 
 def _publish_soon(run: _Run) -> None:
@@ -351,11 +459,21 @@ def _wrap(original: Callable[..., Any], is_async: bool) -> Callable[..., Any]:
             self: Any, request: Any, *args: Any, **kwargs: Any
         ) -> Any:
             run = _acting()
-            if run is None or _is_synthetic(request):
+            if run is None:
                 return await original(self, request, *args, **kwargs)
+            if _is_synthetic(request):
+                with _synthetic_mark(request):
+                    return await original(self, request, *args, **kwargs)
             try:
                 name, call_id = await _decide_async(run, request)
             except BaseException as exc:
+                try:
+                    if _queue_refusal(run.handle, request, exc):
+                        # Recorded before the refusal is raised; a publish
+                        # that fails is counted and logged, never raised.
+                        await publish_tool_gate_refusals(run.handle)
+                except Exception:  # noqa: BLE001 - the refusal holds
+                    pass
                 refusal = _refused(exc)
                 if refusal is exc:
                     raise
@@ -363,7 +481,7 @@ def _wrap(original: Callable[..., Any], is_async: bool) -> Callable[..., Any]:
             try:
                 with backstop.grant_tool_start(
                     call_id, name, run.handle, body="binding"
-                ):
+                ), tool_phase.marked_tool_call(name, call_id, tool_phase.ALLOW):
                     return await original(self, request, *args, **kwargs)
             finally:
                 await publish_tool_gate_refusals(run.handle)
@@ -374,11 +492,18 @@ def _wrap(original: Callable[..., Any], is_async: bool) -> Callable[..., Any]:
         @functools.wraps(original)
         def execute_sync(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
             run = _acting()
-            if run is None or _is_synthetic(request):
+            if run is None:
                 return original(self, request, *args, **kwargs)
+            if _is_synthetic(request):
+                with _synthetic_mark(request):
+                    return original(self, request, *args, **kwargs)
             try:
                 name, call_id = _decide_sync(run, request)
             except BaseException as exc:
+                if _queue_refusal(run.handle, request, exc):
+                    # Published on the run's loop without waiting; what is
+                    # not published by then is published when the run ends.
+                    _publish_soon(run)
                 refusal = _refused(exc)
                 if refusal is exc:
                     raise
@@ -386,7 +511,7 @@ def _wrap(original: Callable[..., Any], is_async: bool) -> Callable[..., Any]:
             try:
                 with backstop.grant_tool_start(
                     call_id, name, run.handle, body="binding"
-                ):
+                ), tool_phase.marked_tool_call(name, call_id, tool_phase.ALLOW):
                     return original(self, request, *args, **kwargs)
             finally:
                 _publish_soon(run)
@@ -400,12 +525,44 @@ def _wrap(original: Callable[..., Any], is_async: bool) -> Callable[..., Any]:
 
 
 async def publish_tool_gate_refusals(handle: Any) -> None:
-    """Publish, value-free, what the backstop refused under ``handle``. The
-    refusal itself already held; a failure to publish is counted and
-    logged, never raised."""
+    """Publish, value-free, what the gate and the backstop refused under
+    ``handle``. The refusal itself already held; a failure to publish is
+    counted and logged, never raised."""
     from watchlight_core import get_logger
 
     from .traces import _RESOURCE_PREFIX_TOOL, _NO_HTTP_REQUEST
+
+    with _lock:
+        mine = [r for r in _gate_refusals if r[0] is handle]
+        _gate_refusals[:] = [r for r in _gate_refusals if r[0] is not handle]
+    for _, name, input_summary, keys, refused in mine:
+        payload: Dict[str, Any] = {
+            "tool": {
+                "resource_type": "tool",
+                "identifier": name,
+                "endpoint": f"{_RESOURCE_PREFIX_TOOL}{name}",
+            },
+            "action": {"action": "invoke"},
+            "decision": "Deny",
+        }
+        # Argument names and types only, never a value.
+        if input_summary:
+            payload["input_summary"] = input_summary
+        if keys:
+            payload["arg_key_summary"] = keys
+        try:
+            await handle.publish_observation(
+                event_type="tool_call_observed",
+                payload=payload,
+                extra_metadata={"refused": refused} if refused else None,
+            )
+        except Exception:  # noqa: BLE001 - the refusal itself already held
+            backstop.record_emit_failure()
+            get_logger("watchlight_langgraph.tool_gate").debug(
+                "tool gate refusal could not be published to lineage (refused=%s)",
+                refused,
+                exc_info=True,
+            )
 
     for refusal in backstop.take_refusals(handle):
         try:
