@@ -43,7 +43,8 @@ import sys
 import threading
 import time
 import unicodedata
-from typing import Any, Awaitable, Callable, Optional, Sequence, TypeVar, Union
+import uuid
+from typing import Any, Awaitable, Callable, NoReturn, Optional, Sequence, TypeVar, Union
 
 import watchlight_engine as _engine
 
@@ -115,6 +116,12 @@ from .attenuation import (
     ScopePreview,
 )
 from .attenuation import _check_root_time_budget
+from .attenuation import SCOPE_MISSING as _SCOPE_MISSING
+from .attenuation import SCOPE_VIOLATION as _SCOPE_VIOLATION
+from .attenuation import DELEGATION_INVALIDATED as _DELEGATION_INVALIDATED
+from .attenuation import AUTHORITY_REFUSED as _AUTHORITY_REFUSED
+from .attenuation import _attenuate_scope, _deny_invalidated_scope, _minted_child_of
+from .attenuation import _IdentityMap, _in_lineage, _invalidate, _lineage_invalidated, _mint, _record_of, _scope_membership
 from .scope_token import MAX_CHAIN_LENGTH as _DEPTH_BOUND
 from ._policy_file import policy_entries as _policy_entries
 from ._policy_file import read_policy_file as _read_policy_file
@@ -519,6 +526,52 @@ def _with_actor_context(
     out[ACTOR_CONTEXT_KEY] = actor
     out[ACTOR_CHAIN_CONTEXT_KEY] = list(chain)
     return out
+
+
+class _Identity:
+    """A governor's own name, held in :data:`_GOVERNORS` — never on the object."""
+
+    __slots__ = ("agent", "unconfigured")
+
+    def __init__(self, agent: str, unconfigured: bool) -> None:
+        self.agent, self.unconfigured = agent, unconfigured
+
+
+class _Delegation:
+    """What :meth:`Watchlight.delegate` granted a governor, held in
+    :data:`_DELEGATIONS`: the minted scope and the actor chain."""
+
+    __slots__ = ("scope", "chain")
+
+    def __init__(self, scope: Optional[Scope], chain: tuple) -> None:
+        self.scope, self.chain = scope, chain
+
+
+#: Governor → (shared state, identity), for every governor the SDK made
+#: (``Watchlight()``, :meth:`Watchlight.as_`, :meth:`Watchlight.delegate`). A
+#: copy of a governor is not in it, so it has no engine and cannot decide.
+_GOVERNORS = _IdentityMap()
+#: Governor → _Delegation, for every governor :meth:`Watchlight.delegate` made.
+#: "Delegated" means present here — never the length of a public attribute.
+_DELEGATIONS = _IdentityMap()
+
+def _shared_of(gov: Any) -> "_GovernorState":
+    """The state a governor the SDK made shares with its renames and delegates —
+    read from the registry, never from the object, so a copy has none."""
+    entry = _GOVERNORS.get(gov)
+    if entry is None:
+        raise TypeError(_NOT_MADE_BY_SDK)
+    return entry[0]
+
+
+_NOT_MADE_BY_SDK = (
+    "this governor was not made by watchlight (Watchlight(), as_ or delegate): "
+    "a copy has no engine and cannot decide"
+)
+
+#: The attributes a delegated governor may still write: its own first-decision
+#: notice, through the shared state.
+_DELEGATE_WRITABLE = frozenset({"_announced"})
 
 
 class _GovernorState:
@@ -1971,6 +2024,24 @@ DENY_REASON = "not authorized"
 APPROVAL_REASON = "approval required"
 
 
+def _scope_deny_id() -> str:
+    """The ``decision_id`` of a Deny decided against a delegated scope, which the
+    engine never sees: a random UUID in the same hyphenated form as the
+    engine's own decision ids."""
+    return str(uuid.uuid4())
+
+
+def _tools_of(resource: str, action: str) -> tuple[str, ...]:
+    """The tools a plain :meth:`Watchlight.authorize` call names, for a
+    delegated scope: ``action``, and the ``<name>`` of a ``tool/<name>``
+    resource. Every one must be in the scope's tools."""
+    if resource.startswith("tool/") and len(resource) > len("tool/"):
+        label = resource[len("tool/"):]
+        if label != action:
+            return (action, label)
+    return (action,)
+
+
 def _reason_for_verdict(verdict: str) -> str:
     if verdict == "Deny":
         return DENY_REASON
@@ -2486,6 +2557,11 @@ class Watchlight:
     authorized against them.
     """
 
+    # No instance ``__dict__``: a governor's state lives in the SDK's
+    # registries, and nothing can be written onto one to shadow a method the
+    # SDK calls (the scope gate among them).
+    __slots__ = ("__weakref__",)
+
     def __init__(
         self,
         agent: Any = _UNSET,
@@ -2610,28 +2686,18 @@ class Watchlight:
             bare name as a ``User``. See the 0.15.0 entry in the
             breaking-changes log: https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md"""
         _check_strict_principal(strict_principal)
+        if _GOVERNORS.get(self) is not None:
+            raise TypeError("Watchlight.__init__: this governor is already initialised")
         state = _GovernorState()
-        self._shared = state
         # An explicitly passed name is validated as given — an empty one, or an
         # explicit None, is a mistake, not a request for the default.
         configured = _resolve_agent_name(agent, "Watchlight(agent=…)")
-        #: ``True`` when NO agent name was configured — neither the ``agent``
-        #: argument nor :data:`AGENT_ENV` — so :attr:`agent` is the reserved
-        #: :data:`UNCONFIGURED_AGENT` placeholder and this governor asserts no
-        #: actor. :meth:`as_`, :meth:`delegate` and ``configure_default(agent=…)``
-        #: all name it, and clear this.
-        self.unconfigured = configured is None
         # No name anywhere is not an error — the first five minutes must work
         # with no configuration — but it is not a name either: the governor
         # carries the reserved placeholder, asserts no actor, and says so once.
-        self.agent = configured if configured is not None else UNCONFIGURED_AGENT
-        #: The delegation chain this governor acts under, root first; the last
-        #: entry is :attr:`agent`. A governor that was not delegated to acts
-        #: alone, so its chain is just its own name. Set by :meth:`delegate`
-        #: from the scope the sub-agent was spawned under — never by a caller.
-        self.actor_chain: tuple[str, ...] = (self.agent,)
-        #: The scope a delegated governor acts under (``None`` otherwise).
-        self.delegated_scope: Optional[Scope] = None
+        _GOVERNORS.set(self, (state, _Identity(
+            configured if configured is not None else UNCONFIGURED_AGENT, configured is None,
+        )))
         state.engine = _engine.PolicyEngine()
         # Precedence, the same order every other option resolves in: an explicit
         # argument > the environment > the built-in default. A caller that names
@@ -2681,52 +2747,127 @@ class Watchlight:
 
     # The state below is reached through properties so that a governor from
     # :meth:`as_` and the governor it came from read and write ONE copy of it.
+    # It lives in module-private registries the SDK alone writes: nothing set on
+    # the object — or on a copy of it — changes who it is or what it may do.
+
+
+    def _identity(self) -> _Identity:
+        entry = _GOVERNORS.get(self)
+        if entry is None or entry[1] is None:
+            raise TypeError(_NOT_MADE_BY_SDK)
+        return entry[1]
+
+    @property
+    def agent(self) -> str:
+        """This governor's agent name: what decisions and records carry."""
+        d = _DELEGATIONS.get(self)
+        if d is not None:
+            return d.chain[-1]
+        return self._identity().agent
+
+    @agent.setter
+    def agent(self, value: str) -> None:
+        if _DELEGATIONS.get(self) is not None:
+            self._refuse_authority("setattr", "governor attribute")
+        self._identity().agent = value
+
+    @property
+    def unconfigured(self) -> bool:
+        """``True`` when NO agent name was configured — neither the ``agent``
+        argument nor :data:`AGENT_ENV` — so :attr:`agent` is the reserved
+        :data:`UNCONFIGURED_AGENT` placeholder and this governor asserts no
+        actor. :meth:`as_`, :meth:`delegate` and ``configure_default(agent=…)``
+        all name it, and clear this."""
+        if _DELEGATIONS.get(self) is not None:
+            return False
+        return self._identity().unconfigured
+
+    @unconfigured.setter
+    def unconfigured(self, value: bool) -> None:
+        if _DELEGATIONS.get(self) is not None:
+            self._refuse_authority("setattr", "governor attribute")
+        self._identity().unconfigured = value
+
+    @property
+    def actor_chain(self) -> tuple[str, ...]:
+        """The delegation chain this governor acts under, root first; the last
+        entry is :attr:`agent`. A governor that was not delegated to acts alone,
+        so its chain is just its own name. Set by :meth:`delegate` from the
+        scope the sub-agent was spawned under — never by a caller."""
+        d = _DELEGATIONS.get(self)
+        if d is not None:
+            return d.chain
+        return (self._identity().agent,)
+
+    @property
+    def delegated_scope(self) -> Optional[Scope]:
+        """The scope a delegated governor acts under (``None`` otherwise)."""
+        d = _DELEGATIONS.get(self)
+        return d.scope if d is not None else None
+
+    def _delegation(self) -> Optional[_Delegation]:
+        """What :meth:`delegate` granted this governor; ``None`` for a governor
+        that was not delegated. The only test of "delegated"."""
+        return _DELEGATIONS.get(self)
 
     @property
     def _engine(self) -> Any:
-        return self._shared.engine
+        return _shared_of(self).engine
 
     @_engine.setter
     def _engine(self, engine: Any) -> None:
-        self._shared.engine = engine
+        _shared_of(self).engine = engine
 
     @property
     def _trail(self) -> AuditTrail:
         self._apply_env_defaults()
-        return self._shared.trail
+        return _shared_of(self).trail
 
     @property
     def _audit_path(self) -> Optional[pathlib.Path]:
         self._apply_env_defaults()
-        return self._shared.audit_path
+        return _shared_of(self).audit_path
 
     @property
     def _signing_secrets(self) -> Optional[list[bytes]]:
-        return self._shared.signing_secrets
+        return _shared_of(self).signing_secrets
 
     @property
     def _approval(self) -> ApprovalTokens:
-        return self._shared.approval
+        return _shared_of(self).approval
 
     @property
     def _counter_source(self) -> Optional[CounterSource]:
-        return self._shared.counter_source
+        return _shared_of(self).counter_source
 
     @property
     def _announced(self) -> bool:
-        return self._shared.announced
+        return _shared_of(self).announced
 
     @_announced.setter
     def _announced(self, value: bool) -> None:
-        self._shared.announced = value
+        _shared_of(self).announced = value
 
     @property
     def _policy_count(self) -> int:
-        return self._shared.policy_count
+        return _shared_of(self).policy_count
 
     @_policy_count.setter
     def _policy_count(self, value: int) -> None:
-        self._shared.policy_count = value
+        _shared_of(self).policy_count = value
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # A delegated governor's identity — its name, chain, scope and class —
+        # is what the delegation granted: any attribute set after `delegate` is
+        # refused and recorded, like every other change of authority.
+        if name not in _DELEGATE_WRITABLE and _DELEGATIONS.get(self) is not None:
+            self._refuse_authority("setattr", "governor attribute")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if _DELEGATIONS.get(self) is not None:
+            self._refuse_authority("delattr", "governor attribute")
+        object.__delattr__(self, name)
 
     def as_(self, agent: str) -> "Watchlight":
         """Another :class:`Watchlight` acting under a different agent name,
@@ -2750,23 +2891,40 @@ class Watchlight:
         # directly, or through a per-call ``agent`` override, which lands here —
         # would drop the actor chain from the context and the record, so it is
         # refused rather than silently losing the delegation.
-        if len(self.actor_chain) > 1:
-            raise TypeError(
+        if self._delegation() is not None:
+            self._refuse_authority(
+                "as_", "governor name",
                 "as_(agent): a delegated governor cannot be renamed — its name is part "
                 "of the actor chain. Use delegate(parent, agent) to spawn a sub-agent "
-                "under it."
+                "under it.",
             )
         renamed = object.__new__(Watchlight)
-        renamed.agent = agent
-        # A rename NAMES it: the renamed governor is configured even when the one
-        # it came from never was.
-        renamed.unconfigured = False
-        # Renaming is not delegating: it acts alone under its own name.
-        renamed.actor_chain = (agent,)
-        renamed.delegated_scope = None
-        # Shared BY REFERENCE — the whole point of the rename.
-        renamed._shared = self._shared
+        # Shared BY REFERENCE — the whole point of the rename. A rename NAMES it:
+        # the renamed governor is configured even when the one it came from
+        # never was. Renaming is not delegating: it acts alone under its own name.
+        _GOVERNORS.set(renamed, (_shared_of(self), _Identity(agent, False)))
         return renamed
+
+    def _refuse_on_delegate(self, method: str, label: str) -> None:
+        """Refuse new authority on a delegated governor (see
+        :meth:`_refuse_authority`); a governor that was not delegated passes."""
+        if self._delegation() is not None:
+            self._refuse_authority(method, label)
+
+    def _refuse_authority(self, method: str, label: str, message: Optional[str] = None) -> NoReturn:
+        """A delegated governor acts only under the scope it was delegated: it
+        never makes a root scope, a scope from a token, an approval token, or a
+        delegation from a scope outside its own lineage. Record a value-free
+        ``Deny`` (``reason_code`` ``authority_refused``), then raise
+        ``TypeError``."""
+        self._audit(
+            method, label, "Deny", DENY_REASON,
+            decision_id=_scope_deny_id(), reason_code=_AUTHORITY_REFUSED,
+        )
+        raise TypeError(message or (
+            f"{method}: a delegated governor acts only under the scope it was "
+            "delegated. Use delegate(self, agent) to narrow it for a sub-agent."
+        ))
 
     def delegate(
         self,
@@ -2793,7 +2951,7 @@ class Watchlight:
 
             root = govern.scope(tools=["search", "book"])
             picker = govern.delegate(root, "seat-picker", tools=["search"])
-            picker.authorize(action="pick_seat", principal=principals.user("alice"))
+            picker.authorize(action="search", principal=principals.user("alice"))
             govern.delegate(picker, "row-checker")      # one level deeper
 
         ``parent`` is a :class:`~watchlight.attenuation.Scope` or a governor that
@@ -2802,44 +2960,124 @@ class Watchlight:
         Raises :class:`AttenuationDenied` if the request widens the scope and
         :class:`DelegationDepthExceeded` past ``max_delegation_depth`` — which also
         bounds the chain at ``max_delegation_depth + 1`` entries.
+
+        The returned governor checks every :meth:`authorize` and :meth:`tool`
+        call against its scope before the policy is consulted: the tool, the
+        resource, the intent and the time budget (see :meth:`_scope_gate`). A
+        call outside the scope is a ``Deny``, recorded with a ``reason_code``
+        and the dimension names that refused it, and never reaches the engine.
+        A tool, resource or intent outside the scope also invalidates the
+        governor: every later call through it, or through any governor
+        delegated from it, is denied, and :meth:`delegate` from it raises
+        :class:`AttenuationDenied`.
+
+        ``parent`` must be a scope the SDK minted (:meth:`scope`,
+        ``attenuate``, :meth:`delegate`, :meth:`scope_from_token`); a scope
+        built by hand raises ``TypeError`` and the refusal is recorded. On a
+        delegated governor, ``parent`` must also be its own scope or a scope
+        minted under it. Nor can a delegated governor make new authority —
+        :meth:`scope`, :meth:`preview_scope`, :meth:`scope_from_token`,
+        :meth:`mint_approval` and :meth:`as_` all raise ``TypeError``. Nor can
+        it change shared state: :meth:`allow`, :meth:`load` and :meth:`reload`
+        raise ``TypeError``, and so does setting its ``agent``,
+        ``actor_chain``, ``delegated_scope`` or ``unconfigured``. Each refusal
+        is recorded.
         """
         agent = _assert_agent_name(agent, "delegate(parent, agent)")
-        scope = parent.delegated_scope if isinstance(parent, Watchlight) else parent
+        if isinstance(parent, Watchlight):
+            granted = _DELEGATIONS.get(parent)
+            scope = granted.scope if granted is not None else None
+        else:
+            scope = parent
         # A ScopePreview is data, never authority: only a real scope can delegate.
         if not isinstance(scope, Scope):
             raise TypeError(
                 "delegate(parent, agent): `parent` must be a scope, or a governor that "
                 "was itself delegated"
             )
-        child = scope.attenuate(
+        # Only a scope the SDK minted is authority. A scope built by hand —
+        # whatever its fields or its parent say — is refused and recorded.
+        if _record_of(scope) is None:
+            self._refuse_authority(
+                "delegate", f"scope for {agent}",
+                "delegate(parent, agent): the scope was not minted by watchlight "
+                "(Watchlight.scope, attenuate, delegate or scope_from_token)",
+            )
+        own_grant = self._delegation()
+        if own_grant is not None:
+            # A delegated governor delegates only what it was delegated: its own
+            # scope or a scope minted under it. An invalidated lineage is
+            # refused first, through the scope's own recorded deny.
+            own = own_grant.scope
+            if own is None or _record_of(own) is None:
+                self._refuse_authority("delegate", f"scope for {agent}")
+            if _lineage_invalidated(own):
+                _deny_invalidated_scope(
+                    own,
+                    principals.assert_name_list(tools, "tools") if tools is not None
+                    else own.allowed_tools,
+                    agent,
+                )
+            if not _in_lineage(scope, own):
+                self._refuse_authority("delegate", f"scope for {agent}")
+        # Attenuated through the SDK's own method, never the object's; and the
+        # result is accepted only when the SDK minted it directly under
+        # ``scope``, for this agent.
+        child = _attenuate_scope(
+            scope,
             tools=tools,
             resources=resources,
             intents=intents,
             time_budget_seconds=time_budget_seconds,
             agent=agent,
         )
+        rec = _record_of(child)
+        if rec is None or not _minted_child_of(child, scope, agent):
+            self._refuse_authority(
+                "delegate", f"scope for {agent}",
+                "delegate(parent, agent): the granted scope was not minted under `parent` "
+                "for this agent",
+            )
         sub = object.__new__(Watchlight)
-        sub.agent = agent
-        # `delegate(parent, agent)` names the sub-agent explicitly.
-        sub.unconfigured = False
-        sub.actor_chain = tuple(child.actor_chain)
-        sub.delegated_scope = child
-        sub._shared = self._shared
+        # `delegate(parent, agent)` names the sub-agent explicitly; its name and
+        # chain are the minted scope's, captured when it was granted.
+        _GOVERNORS.set(sub, (_shared_of(self), None))
+        _DELEGATIONS.set(sub, _Delegation(child, rec.actor_chain))
         return sub
+
+    def flush_audit(self, timeout: float = 5.0) -> None:
+        """Deliver every audit record still queued for a batching
+        ``audit_sink``; no new delivery starts after ``timeout`` seconds, and a
+        delivery already started runs to completion. Call it before a
+        deliberate shutdown (queued records are also flushed at interpreter
+        exit). Without batching there is no queue and it returns at once.
+        Allowed on a delegated governor: it flushes the trail it shares with
+        its root and changes no authority."""
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout >= 0:
+            raise ValueError("flush_audit: timeout must be a non-negative number of seconds")
+        self._trail.flush(float(timeout))
+
+    @property
+    def audit_dropped(self) -> int:
+        """Audit records the batching queue has dropped, oldest first, because
+        the sink was slower than the rate records were produced. Above zero
+        means the trail has holes that cannot be recovered — watch it.
+        Read-only."""
+        return self._trail.dropped
 
     @property
     def policy_count(self) -> int:
         """How many policies this governor holds — the count shared with every
         governor from :meth:`as_`. Counts what was added, not what the engine
         merged."""
-        return self._shared.policy_count
+        return _shared_of(self).policy_count
 
     @property
     def has_policies(self) -> bool:
         """Whether any policy is loaded. ``False`` means every call is denied
         (fail-closed), which is a configuration mistake worth asserting on at
         start-up."""
-        return self._shared.policy_count > 0
+        return _shared_of(self).policy_count > 0
 
     def _principal(
         self, explicit: Optional[str] = None, *, error: type = TypeError
@@ -2872,9 +3110,13 @@ class Watchlight:
         the CLI included.
 
         A policy the engine cannot compile raises :class:`PolicyCompileError`
-        and is not added."""
+        and is not added.
+
+        A delegated governor cannot add a policy (``TypeError``, recorded): the
+        policy set is shared, and only the root governor changes it."""
+        self._refuse_on_delegate("allow", "policies")
         policy_name = name or f"policy-{self._policy_count}"
-        _compile_into(self._engine, policy_name, cedar_code, None)
+        _compile_into(_shared_of(self).engine, policy_name, cedar_code, None)
         self._policy_count += 1
         return self
 
@@ -2923,7 +3165,11 @@ class Watchlight:
         engine refuses raises :class:`PolicyError`, each naming the policy and
         the file. NOTHING from that file is added: the governor is left
         exactly as it was, and the source is not remembered. See
-        :meth:`allow`."""
+        :meth:`allow`.
+
+        A delegated governor cannot load policies (``TypeError``, recorded):
+        the policy set is shared, and only the root governor changes it."""
+        self._refuse_on_delegate("load", "policies")
         p = pathlib.Path(path)
         if source_id is not None:
             key = source_id
@@ -2934,7 +3180,7 @@ class Watchlight:
                 # A symlink loop (RuntimeError before Python 3.10): the read
                 # below refuses it with its own error.
                 key = str(p.absolute())
-        if key in self._shared.sources and not force:
+        if key in _shared_of(self).sources and not force:
             return self
         entries = _read_policy_file(p, op="load", allow_empty=allow_empty)
         # Compile the whole file into a scratch engine first: the live engine
@@ -2951,7 +3197,7 @@ class Watchlight:
             _compile_into(scratch, name, code, str(p))
         for name, code in named:
             self.allow(code, name)
-        self._shared.sources.add(key)
+        _shared_of(self).sources.add(key)
         return self
 
     def reload(
@@ -2996,7 +3242,11 @@ class Watchlight:
 
         The :meth:`load` memo is cleared, so a file loaded before can be loaded
         again without ``force``.
+
+        A delegated governor cannot replace the policy set (``TypeError``,
+        recorded): only the root governor changes it.
         """
+        self._refuse_on_delegate("reload", "policies")
         if (path is None) == (policies is None):
             raise ValueError("reload takes exactly one of a path or policies=")
 
@@ -3023,7 +3273,7 @@ class Watchlight:
                 None if policies is not None else str(path),
             )
 
-        state = self._shared
+        state = _shared_of(self)
         state.engine = engine
         state.policy_count = len(entries)
         state.sources = set()
@@ -3038,7 +3288,7 @@ class Watchlight:
     def max_delegation_depth(self) -> int:
         """The sub-agent depth limit in force for this governor — shared with
         every name made by :meth:`as_` or :meth:`delegate`."""
-        return self._shared.max_delegation_depth
+        return _shared_of(self).max_delegation_depth
 
     def scope(
         self,
@@ -3061,7 +3311,12 @@ class Watchlight:
         2**32 - 1 (``TypeError`` or ``ValueError`` otherwise). Each sub-agent
         scope gets at most what its parent has left: a larger named budget is
         refused, never shortened.
+
+        A delegated governor (from :meth:`delegate`) cannot make a root scope:
+        it raises ``TypeError`` and the refusal is recorded. It narrows its own
+        authority with :meth:`delegate` instead.
         """
+        self._refuse_on_delegate("scope", "root scope")
         return self._new_root(
             tools=tools, resources=resources, intents=intents, max_depth=max_depth,
             time_budget_seconds=time_budget_seconds, issued_at=None,
@@ -3078,6 +3333,7 @@ class Watchlight:
         issued_at: Optional[int],
     ) -> Scope:
         """:meth:`scope`, issued at ``issued_at`` (``None``: now)."""
+        self._refuse_on_delegate("scope", "root scope")
         # Bounded before the engine: the root's tools are recorded. The checked
         # lists are the ones used — each iterable is read exactly once.
         tools = principals.assert_name_list(tools, "tools")
@@ -3085,11 +3341,13 @@ class Watchlight:
         intents = principals.assert_name_list(intents, "intents")
         budget = self._root_budget(max_depth)
         time_budget_seconds = _check_root_time_budget(time_budget_seconds)
+        issued_at = int(issued_at) if issued_at is not None else _now_seconds()
+        agent = self.agent
         root = Scope(
-            engine=self._engine,
+            engine=_shared_of(self).engine,
             audit_path=self._audit_path,
             audit=self._trail,  # one funnel: attenuations reach the same audit_sink
-            agent=self.agent,
+            agent=agent,
             allowed_tools=tools,
             allowed_resources=resources,
             allowed_intents=intents,
@@ -3100,6 +3358,20 @@ class Watchlight:
             signing_secrets=self._signing_secrets,
             issued_at=issued_at,
         )
+        # Minted by the SDK, from the limits checked above — never read back
+        # from the scope object: authority a delegate can be granted from.
+        _mint(root, None, {
+            "agent": agent,
+            "allowed_tools": tools,
+            "allowed_resources": resources,
+            "allowed_intents": intents,
+            "expires_at": issued_at + int(time_budget_seconds),
+            "depth": 0,
+            "max_depth": int(budget),
+            "time_budget_seconds": int(time_budget_seconds),
+            "actor_chain": (agent,),
+            "max_delegation_depth": min(int(budget), _DEPTH_BOUND),
+        })
         root._emit_root()  # record the tree's starting authority for `watchlight dev`
         return root
 
@@ -3117,7 +3389,10 @@ class Watchlight:
         :meth:`~watchlight.attenuation.ScopePreview.preview_attenuate` on the
         result to preview each sub-agent's scope, decided by the same engine
         check as :meth:`~watchlight.attenuation.Scope.attenuate`. A preview is
-        data, never a scope: it cannot authorize, delegate, or mint a token."""
+        data, never a scope: it cannot authorize, delegate, or mint a token.
+        A delegated governor cannot preview a root scope (``TypeError``,
+        recorded)."""
+        self._refuse_on_delegate("preview_scope", "root scope")
         # Bounded before the engine: the root's tools are recorded. The checked
         # lists are the ones used — each iterable is read exactly once.
         tools = principals.assert_name_list(tools, "tools")
@@ -3126,7 +3401,7 @@ class Watchlight:
         budget = self._root_budget(max_depth)
         time_budget_seconds = _check_root_time_budget(time_budget_seconds)
         return ScopePreview(
-            engine=self._engine,
+            engine=_shared_of(self).engine,
             allowed=True,
             tools=tools,
             resources=resources,
@@ -3141,7 +3416,7 @@ class Watchlight:
     def _root_budget(self, max_depth: Optional[int]) -> int:
         """A root scope's depth budget: the governor's limit, lowered (never
         raised) by ``max_depth``."""
-        limit = self._shared.max_delegation_depth
+        limit = _shared_of(self).max_delegation_depth
         if max_depth is None:
             return limit
         if isinstance(max_depth, bool) or not isinstance(max_depth, int):
@@ -3170,7 +3445,11 @@ class Watchlight:
         The chain is replayed at one whole-second instant, the replayed root's
         issue time, so each level's budget is checked against the level above
         it exactly as granted, and a second ticking over mid-replay cannot
-        refuse a valid token."""
+        refuse a valid token.
+
+        A delegated governor cannot re-establish a scope from a token
+        (``TypeError``, recorded): its authority is the scope it was delegated."""
+        self._refuse_on_delegate("scope_from_token", "scope token")
         # Any configured secret may have signed it — a rotation is two deploys,
         # not a cutover. Which one verified is never reported.
         secrets = require_secrets(self._signing_secrets)
@@ -3178,7 +3457,7 @@ class Watchlight:
         root = claims["root"]
         # The receiving governor's own max_delegation_depth still applies: a token
         # cannot carry a deeper tree than this governor permits.
-        root_budget = min(root["max_depth"], self._shared.max_delegation_depth)
+        root_budget = min(root["max_depth"], _shared_of(self).max_delegation_depth)
         # Every level's budget is a whole number of seconds from 1 to 2**32 - 1,
         # checked before anything is replayed.
         try:
@@ -3256,7 +3535,11 @@ class Watchlight:
         given) is
         called; return ``True`` to proceed after a human confirms. Fail-closed:
         DENY raises :class:`Denied`; unconfirmed approval raises
-        :class:`NeedsApproval`; the body never runs in either case.
+        :class:`NeedsApproval`; the body never runs in either case. A delegated
+        governor refuses ``on_needs_approval`` when the tool is wrapped
+        (``TypeError``, recorded): a sub-agent never approves its own call. Its
+        ``NeedsApproval`` is approved through the root governor —
+        :meth:`mint_approval` there, then :meth:`authorize` with the token.
 
         ``on_result(result, info)`` is the egress hook: called AFTER the body
         returns and BEFORE the result is handed back, with ``info = {"intent",
@@ -3293,6 +3576,17 @@ class Watchlight:
         Python cannot interrupt running code either way, so a hook that BLOCKS
         the event loop is not preempted by the deadline on an async body — bound such a hook
         yourself.
+
+        On a governor from :meth:`delegate`, each call is first checked against
+        the delegated scope: the tool name (``fn.__name__``, whatever
+        ``resource`` says), the ``intent`` and the time budget BEFORE any
+        ``principal``, ``resource`` or ``context`` callable runs, then the
+        resolved resource. A call outside the scope raises :class:`Denied`
+        without running a binding, ``on_needs_approval`` or the body. The time
+        budget is checked when the call is decided; a body already running is
+        not interrupted when the budget runs out. A lambda, or a callable with
+        no ``__name__``, has no tool name to check, so wrapping one on a
+        delegated governor raises ``TypeError``.
         """
 
         # A per-tool `agent` is exactly a rename of this governor (same engine,
@@ -3300,6 +3594,20 @@ class Watchlight:
         gov = self.as_(agent) if agent else self
 
         def decorator(fn: _F) -> _F:
+            if on_needs_approval is not None and gov._delegation() is not None:
+                gov._refuse_authority(
+                    "tool", "approval hook",
+                    "tool(): a delegated governor cannot take on_needs_approval — a "
+                    "sub-agent never approves its own call; approve through the root "
+                    "governor (mint_approval, then authorize with the token)",
+                )
+            if gov._delegation() is not None:
+                named = getattr(fn, "__name__", None)
+                if not isinstance(named, str) or not named or named == "<lambda>":
+                    raise TypeError(
+                        "tool(): a delegated governor checks the tool's name against its "
+                        "scope; wrap a named function, not a lambda"
+                    )
             name = fn.__name__
             body_is_async = inspect.iscoroutinefunction(fn)
             # Validated at decoration: a misconfigured deadline says so at
@@ -3329,14 +3637,17 @@ class Watchlight:
                         return gov._apply_on_result_bounded(out, on_result, info, timeout_ms)[0]
                     return gov._apply_on_result(out, on_result, info)[0]
 
-                d = gov.authorize(action=intent, principal=prin, resource=res, context=ctx)
+                d = gov._authorize(
+                    action=intent, principal=prin, resource=res, context=ctx, scope_tool=name
+                )
                 if d["allowed"]:
                     return run(d)
                 if d["needs_approval"]:
                     if on_needs_approval is not None and on_needs_approval(d):
-                        token = gov.mint_approval(action=intent, principal=prin, resource=res)
-                        d2 = gov.authorize(
-                            action=intent, principal=prin, resource=res, context=ctx, approval=token
+                        token = gov._mint_approval(action=intent, principal=prin, resource=res)
+                        d2 = gov._authorize(
+                            action=intent, principal=prin, resource=res, context=ctx,
+                            approval=token, scope_tool=name,
                         )
                         if d2["allowed"]:
                             return run(d2)
@@ -3350,10 +3661,32 @@ class Watchlight:
                 out = decide_and_run(ctx, prin, res, args, kwargs)
                 return await out if inspect.isawaitable(out) else out
 
+            def refuse_out_of_scope(res: Optional[str]) -> None:
+                # The delegated scope, checked before the binding the next step
+                # evaluates: an out-of-scope call never runs one. Recorded like
+                # any other decision, then raised.
+                gate = gov._scope_gate(name, res, intent)
+                if gate is None:
+                    return
+                label = res if res is not None else (resource if isinstance(resource, str) else f"tool/{name}")
+                gov._audit(
+                    intent, label, "Deny", DENY_REASON,
+                    principal=principal if isinstance(principal, str) else None,
+                    decision_id=_scope_deny_id(),
+                    reason_code=gate[0],
+                    violations=gate[1],
+                )
+                raise Denied(name, intent, DENY_REASON)
+
             @functools.wraps(fn)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
-                prin = gov._principal(_resolve(principal, args, kwargs))
+                # 1. tool, intent and time budget, before any binding runs.
+                refuse_out_of_scope(None)
+                # 2. the resource, before the principal and context bindings.
                 res = _resolve(resource, args, kwargs) or f"tool/{name}"
+                refuse_out_of_scope(res)
+                prin = gov._principal(_resolve(principal, args, kwargs))
+                # 3. the context; 4. the policy (authorize).
                 ctx = _resolve_context(context, args, kwargs)
                 if inspect.isawaitable(ctx):
                     # Fail closed rather than authorize against a context the
@@ -3397,14 +3730,42 @@ class Watchlight:
         ``agent`` names the acting agent for this one call, overriding the
         governor's — the same rename :meth:`as_` returns, applied to a single
         decision. It is what the record carries and what the policy reads as
-        ``context.actor``."""
+        ``context.actor``. A governor from :meth:`delegate` cannot be renamed,
+        so on one it raises ``TypeError``.
+
+        On a governor from :meth:`delegate`, the call is first checked against
+        the delegated scope (see :meth:`_scope_gate`). The scope's tools must
+        hold ``action`` and, for a ``tool/<name>`` resource, ``<name>`` too —
+        ``authorize(action="book", resource="tool/search")`` is a ``Deny`` on a
+        scope holding only ``search`` — and the intent is ``action``. A call outside the scope is a ``Deny`` the engine never
+        sees, and an approval token cannot admit it (the token is not
+        consumed)."""
+        return self._authorize(
+            action=action, principal=principal, resource=resource, context=context,
+            approval=approval, agent=agent,
+        )
+
+    def _authorize(
+        self,
+        *,
+        action: str,
+        principal: Optional[str] = None,
+        resource: Optional[str] = None,
+        context: Optional[dict] = None,
+        approval: Optional[str] = None,
+        agent: Optional[str] = None,
+        scope_tool: Optional[str] = None,
+    ) -> dict:
+        """:meth:`authorize`, with ``scope_tool``: the tool name :meth:`tool`
+        checks against a delegated scope, whatever the resource says."""
         if agent and agent != self.agent:
-            return self.as_(agent).authorize(
+            return self.as_(agent)._authorize(
                 action=action,
                 principal=principal,
                 resource=resource,
                 context=context,
                 approval=approval,
+                scope_tool=scope_tool,
             )
         # Before the try, so a malformed principal raises as itself rather than
         # being recorded and re-raised as an engine refusal — the same place a
@@ -3423,9 +3784,9 @@ class Watchlight:
         if principal is not None:
             principal = principals.assert_principal(principal)
         try:
-            result, prin, res, decision_id = self._decide(
+            result, prin, res, decision_id, gate = self._decide(
                 action=action, principal=principal, resource=resource, context=context,
-                approval=approval,
+                approval=approval, scope_tool=scope_tool,
             )
         except (ReservedContextError, UnresolvedContextError, AuthorizeError):
             # The caller's own context, refused before anything reached the
@@ -3441,6 +3802,8 @@ class Watchlight:
         self._audit(
             action, res, result["decision"], result["reason"],
             principal=prin, decision_id=decision_id, approved=result["approved"],
+            reason_code=gate[0] if gate else None,
+            violations=gate[1] if gate else None,
         )
         return result
 
@@ -3452,13 +3815,36 @@ class Watchlight:
         resource: Optional[str] = None,
         context: Optional[dict] = None,
         approval: Optional[str] = None,
-    ) -> tuple[dict, str, str, Optional[str]]:
-        """The pure decision core behind :meth:`authorize`: run the engine, apply
-        the approval-token downgrade, and compute the three-state verdict —
-        WITHOUT writing to the audit trail. Used by :meth:`authorize` (which then
-        audits) and by :meth:`test` (which must not pollute the trail)."""
+        scope_tool: Optional[str] = None,
+        invalidate: bool = True,
+    ) -> tuple[dict, str, str, Optional[str], Optional[tuple[str, list[str]]]]:
+        """The pure decision core behind :meth:`authorize`: check a delegated
+        governor's scope, run the engine, apply the approval-token downgrade,
+        and compute the three-state verdict — WITHOUT writing to the audit
+        trail. Used by :meth:`authorize` (which then audits) and by :meth:`test`
+        (which must not pollute the trail, and passes ``invalidate=False`` so a
+        fixture run never invalidates the governor).
+
+        The scope check runs first: a call outside a delegated scope is a
+        ``Deny`` decided here, before the engine and before an approval token
+        is consumed. The last element of the result is ``(reason_code,
+        violations)`` for such a Deny, and ``None`` otherwise."""
         prin = self._principal(principal)
         res = resource or "resource"
+        tools = (scope_tool,) if scope_tool is not None else _tools_of(res, action)
+        gate = self._scope_gate(tools[0], res, action, invalidate=invalidate, also=tools[1:])
+        if gate is not None:
+            decision_id = _scope_deny_id()
+            refused = {
+                "decision": "Deny",
+                "allowed": False,
+                "needs_approval": False,
+                "approved": False,
+                "decision_id": decision_id,
+                # The same uniform reason as every other Deny.
+                "reason": _reason_for_verdict("Deny"),
+            }
+            return refused, prin, res, decision_id, gate
         # The acting agent is the ACTOR, and its delegation chain the ACTOR
         # CHAIN — reserved context keys the SDK owns, so a policy can name the
         # runtime (`context.actor == "…"`) or its delegation
@@ -3468,7 +3854,7 @@ class Watchlight:
             context, None if self.unconfigured else self.agent, self.actor_chain
         )
         raw = json.loads(
-            self._engine.authorize(
+            _shared_of(self).engine.authorize(
                 json.dumps({"principal": prin, "action": action, "resource": res, "context": ctx})
             )
         )
@@ -3499,7 +3885,69 @@ class Watchlight:
         # has nothing to honour, whatever the matched permits declared.
         if verdict == "Allow" and obligations:
             result["obligations"] = obligations
-        return result, prin, res, decision_id
+        return result, prin, res, decision_id, None
+
+    def _scope_gate(
+        self,
+        tool: Optional[str],
+        resource: Optional[str],
+        intent: Optional[str],
+        *,
+        invalidate: bool = True,
+        also: Sequence[str] = (),
+    ) -> Optional[tuple[str, list[str]]]:
+        """Check one call against this governor's delegated scope.
+
+        ``None`` lets the call go on to the policy. Otherwise the call is
+        refused, and the result is ``(reason_code, violations)``:
+
+        * ``scope_missing`` — a delegated governor (an actor chain longer than
+          one) with no valid :class:`Scope`. A root governor is never checked.
+        * ``delegation_invalidated`` — this scope, or a scope it was delegated
+          from, was invalidated by an earlier call outside it.
+        * ``scope_violation`` — the tool, resource or intent is outside the
+          scope. It invalidates the scope (unless ``invalidate`` is false).
+        * ``time_budget_exceeded`` — the scope is spent. It does not invalidate.
+        * ``intent_required`` — the scope restricts intents and the call names
+          none. It does not invalidate.
+
+        The checks run in that order, so an invalidated governor records
+        ``delegation_invalidated`` for every later call: never a second
+        ``scope_violation``, and it is never invalidated again.
+
+        ``also`` names more tools the call must hold: a plain :meth:`authorize`
+        names its ``action`` and the ``<name>`` of a ``tool/<name>`` resource,
+        and the scope must hold both. A :meth:`tool` call names only its
+        function's name; its ``action`` is the intent.
+
+        ``resource=None`` leaves the resource unchecked, for :meth:`tool` to
+        check the tool, intent and time before resolving any binding.
+
+        The time budget is checked when the call is decided; a body that is
+        already running is not interrupted when the budget runs out.
+        Invalidation is process-local: a scope rebuilt with
+        :meth:`scope_from_token` in another process does not carry it."""
+        grant = _DELEGATIONS.get(self)
+        if grant is None:
+            return None
+        scope = grant.scope
+        # The limits are the record captured when the scope was minted — never
+        # the scope object's own attributes or class.
+        rec = _record_of(scope) if scope is not None else None
+        if rec is None:
+            return (_SCOPE_MISSING, [])
+        if _lineage_invalidated(scope):
+            return (_DELEGATION_INVALIDATED, [])
+        # Membership checks one tool: the first named tool the scope does not
+        # hold, so any one outside it is a violation.
+        held = rec.allowed_tools
+        tool = next((t for t in (tool, *also) if t not in held), tool)
+        out = _scope_membership(rec, tool, resource, intent, _now_seconds())
+        if out["allowed"]:
+            return None
+        if out["reason_code"] == _SCOPE_VIOLATION and invalidate:
+            _invalidate(scope)
+        return (out["reason_code"], list(out["violations"]))
 
     def test(self, cases: Sequence[dict]) -> dict:
         """Run policy fixtures against the loaded policies and report which pass —
@@ -3522,13 +3970,13 @@ class Watchlight:
             # different `context.actor` — not a second engine.
             other = self.as_(name)
             return (
-                lambda **req: other._decide(**req)[0],
-                lambda **ch: other.mint_approval(**ch),
+                lambda **req: other._decide(**req, invalidate=False)[0],
+                lambda **ch: other._mint_approval(**ch),
             )
 
         return run_policy_tests(
-            lambda **req: self._decide(**req)[0],
-            lambda **ch: self.mint_approval(**ch),
+            lambda **req: self._decide(**req, invalidate=False)[0],
+            lambda **ch: self._mint_approval(**ch),
             cases,
             for_actor,
         )
@@ -3565,7 +4013,25 @@ class Watchlight:
         Both live on the state a governor made by :meth:`as_` shares, so a token
         minted through one name and consumed through another is the SAME token:
         the second use is refused as a replay, not admitted twice.
+
+        A delegated governor cannot mint an approval (``TypeError``, recorded):
+        a sub-agent never approves its own call. Mint on the governor the human
+        approves through, naming the sub-agent's principal.
         """
+        self._refuse_on_delegate("mint_approval", "approval")
+        return self._mint_approval(action=action, principal=principal, resource=resource, ttl_ms=ttl_ms)
+
+    def _mint_approval(
+        self,
+        *,
+        action: str,
+        principal: Optional[str] = None,
+        resource: Optional[str] = None,
+        ttl_ms: int = 120_000,
+    ) -> str:
+        """:meth:`mint_approval` for the governor's own approval paths — the
+        ``on_needs_approval`` hook of :meth:`tool` and :meth:`test` — which run
+        after the human (or the test) has decided."""
         return self._approval.mint(
             self._principal(principal), action, resource or "resource", ttl_ms
         )
@@ -3971,7 +4437,7 @@ class Watchlight:
         not a delegate — a call outside any delegation keeps the record shape it
         has always had, and its chain is the single-element ``[agent]``
         anyway."""
-        return {"actor_chain": list(self.actor_chain)} if len(self.actor_chain) > 1 else {}
+        return {"actor_chain": list(self.actor_chain)} if self._delegation() is not None else {}
 
     def _announce(self) -> None:
         if self.unconfigured:
@@ -3990,6 +4456,8 @@ class Watchlight:
         principal: Optional[str] = None,
         decision_id: Optional[str] = None,
         approved: bool = False,
+        reason_code: Optional[str] = None,
+        violations: Optional[Sequence[str]] = None,
     ) -> None:
         self._announce()
         if decision == "Allow":
@@ -4015,6 +4483,8 @@ class Watchlight:
             decision=decision,
             decision_id=decision_id,
             approved=approved,
+            reason_code=reason_code,
+            violations=violations,
         )
         self._write_audit(record)
 
@@ -4081,7 +4551,7 @@ class Watchlight:
         """The single funnel for every audit record this governor produces: the
         local ``audit.jsonl`` append, then the optional ``audit_sink``
         (fire-and-forget). See :mod:`watchlight._audit`."""
-        state = self._shared
+        state = _shared_of(self)
         if not state.wrote_record:
             state.wrote_record = True
             # The module-level default governor is pre-constructed, so nothing
@@ -4121,8 +4591,9 @@ class Watchlight:
         max_delegation_depth: Optional[int] = None,
     ) -> None:
         """Apply options to the default governor. Behind :func:`configure_default`;
-        not part of the public surface."""
-        state = self._shared
+        not part of the public surface. Refused on a delegated governor."""
+        self._refuse_on_delegate("configure", "configuration")
+        state = _shared_of(self)
         _check_strict_principal(strict_principal)
         if max_delegation_depth is not None:
             _check_max_delegation_depth(max_delegation_depth)
@@ -4160,7 +4631,6 @@ class Watchlight:
             self.agent = _assert_agent_name(agent, "configure_default(agent=…)")
             # Naming it here configures it: it now asserts an actor.
             self.unconfigured = False
-            self.actor_chain = (self.agent,)
         if audit_dir is not None or audit_sink is not None or audit_file is not None:
             # MERGE: a later call that names only one audit option must not drop
             # the sink (or the directory) an earlier one configured.
@@ -4212,7 +4682,7 @@ class Watchlight:
 
         A governor an application constructs resolves the same layer in
         ``__init__``, at the moment it is built, and does not need this."""
-        state = self._shared
+        state = _shared_of(self)
         if state.audit_env_applied or not state.is_default:
             return
         state.audit_env_applied = True
@@ -4255,7 +4725,7 @@ class Watchlight:
         closure — does not match, and is reported as a conflict: the reverse
         would silently keep the first one and quietly discard the records the
         caller believed it had just redirected."""
-        state = self._shared
+        state = _shared_of(self)
         audit = state.audit_options
         if agent is not _UNSET and agent != self.agent:
             return f"agent would change from {self.agent!r} to {agent!r}"
@@ -4307,7 +4777,7 @@ class Watchlight:
 # until `configure_default(...)` gives it one.
 govern = Watchlight()
 # Marked so the first record it writes can point out that it has no sink.
-govern._shared.is_default = True
+_shared_of(govern).is_default = True
 
 
 def configure_default(
@@ -4381,4 +4851,4 @@ def can_configure_default() -> bool:
     ``False`` does not mean every call fails: options identical to the ones
     already in force are still accepted, because applying them changes nothing.
     """
-    return not govern._shared.wrote_record
+    return not _shared_of(govern).wrote_record

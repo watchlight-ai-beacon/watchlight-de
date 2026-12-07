@@ -36,7 +36,7 @@ import sys
 import threading
 import datetime
 import time
-from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, TypedDict, Union
 
 __all__ = [
     "UNCONFIGURED_AGENT",
@@ -148,6 +148,17 @@ class DecisionRecord(_DecisionRequired, total=False):
     #: holds a value-free marker. ``counters()`` counts it as a denied decision
     #: of every principal, inside its window, and never as allowed.
     refused_principal: Literal[True]
+    #: Present only on a ``Deny`` a delegated governor recorded for a call it
+    #: refused against its delegated scope, before the policy was consulted:
+    #: ``scope_violation``, ``intent_required``, ``time_budget_exceeded``,
+    #: ``delegation_invalidated`` or ``scope_missing``. ``counters()`` counts it
+    #: as a denied decision like any other ``Deny``.
+    reason_code: str
+    #: Present with ``reason_code`` when the scope named the dimensions that
+    #: refused the call: a subset of ``AllowedTools``, ``AllowedResources``,
+    #: ``AllowedIntents`` and ``TimeBudget``. Names only, never the scope's
+    #: contents or the call's values.
+    violations: List[str]
 
 
 class _SanitizationRequired(AuditRecordBase):
@@ -308,6 +319,8 @@ def decision_record(
     decision_id: Optional[str] = None,
     approved: bool = False,
     execution_id: Optional[str] = None,
+    reason_code: Optional[str] = None,
+    violations: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build one value-free :class:`DecisionRecord` — the ONE place its shape is
     written. ``Watchlight.authorize`` and the in-process backend a framework
@@ -339,6 +352,12 @@ def decision_record(
         record["approved"] = True
     if execution_id:
         record["execution_id"] = execution_id
+    # A delegated governor's refusal of a call outside its scope: the reason
+    # code and the dimension NAMES that refused it — never the scope's contents.
+    if reason_code:
+        record["reason_code"] = reason_code
+    if violations:
+        record["violations"] = list(violations)
     return record
 
 # ── the size backstop ────────────────────────────────────────────────────────

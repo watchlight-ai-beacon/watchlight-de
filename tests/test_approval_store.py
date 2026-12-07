@@ -21,6 +21,7 @@ import pytest
 
 pytest.importorskip("watchlight_engine")
 
+import watchlight  # noqa: E402
 from watchlight import (
     APPROVAL_KEY_LABEL,
     APPROVAL_PAYLOAD_VERSION,
@@ -491,7 +492,7 @@ def test_a_broken_prune_is_reported_once(tmp_path, capsys):
     # approvals: three real prune failures, reported once.
     for _ in range(3):
         _held(g, g.mint_approval(action="wire", resource="acct/1"))
-        g._shared.approval._last_prune_at = 0
+        watchlight._shared_of(g).approval._last_prune_at = 0
     assert capsys.readouterr().err.count("prune failed") == 1
 
 

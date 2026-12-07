@@ -483,17 +483,22 @@ console.log("every write path is bounded (shared with Python)");
     const g = new Watchlight({ agent: names[0], auditDir, maxDelegationDepth: 64, signingSecret: SECRET });
     g.allow("permit(principal, action, resource);", "all");
     const tools = Array.from({ length: MAX_SCOPE_LIST_BYTES / MAX_NAME_BYTES }, (_, i) => fill(ch, MAX_NAME_BYTES - 2) + pad2(i));
-    let gov = g.delegate(await g.scope({ tools, resources: tools, intents: tools }), names[1]);
-    for (const n of names.slice(2)) gov = g.delegate(gov, n);
     const name = longestName("Action", ch);
     const resource = longestName("Resource", ch);
+    // The calls the worst case makes are inside the delegated scope, so each one
+    // reaches the policy: its longest action and resource, and the tool body.
+    tools[0] = name;
+    tools[1] = "worst";
+    const resources = [resource, ...tools.slice(1)];
+    let gov = g.delegate(await g.scope({ tools, resources, intents: tools }), names[1]);
+    for (const n of names.slice(2)) gov = g.delegate(gov, n);
     const principal = longestReference("User", ch);
     // sanitization and screening record their names without asking the
     // engine, so they take the raw run of `ch` at the bound
     const raw = fill(ch, MAX_NAME_BYTES);
     await quiet(async () => {
       await gov.authorize({ action: name, principal, resource });
-      const body = gov.tool(async () => "ok", {
+      const body = gov.tool(async function worst() { return "ok"; }, {
         intent: name, principal: () => principal, resource: () => resource,
         onResult: (_r, info) => { info.intent = info.resource = "x".repeat(2 * MAX_COUNTERS_LINE_BYTES); },
       });
@@ -503,6 +508,9 @@ console.log("every write path is bounded (shared with Python)");
     });
     const outside = Array.from({ length: MAX_SCOPE_LIST_BYTES / MAX_NAME_BYTES }, (_, i) => fill(ch, MAX_NAME_BYTES - 3) + "z" + pad2(i));
     throws(`worst case (${JSON.stringify(ch)}): the refused attenuation throws`, () => gov.delegatedScope.attenuate({ tools: outside, resources: outside, intents: outside, timeBudgetSeconds: 1e9 }), Error);
+    // a decision refused by the delegated scope, naming every dimension
+    const refused = await quiet(() => gov.authorize({ action: outside[0], principal, resource: outside[0] }));
+    eq(`worst case (${JSON.stringify(ch)}): the out-of-scope decision is refused`, refused?.decision, "Deny");
     eq(`worst case (${JSON.stringify(ch)}): the chain is the longest there is`, gov.actorChain.length, 65);
     const longest = allReadable(`worst case (${JSON.stringify(ch)}): every record fits the line limit`, auditDir);
     ok(`worst case (${JSON.stringify(ch)}): well inside it`, longest < 0.5 * MAX_COUNTERS_LINE_BYTES, String(longest));

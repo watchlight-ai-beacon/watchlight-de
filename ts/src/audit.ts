@@ -96,6 +96,22 @@ export type DecisionRecord = AuditRecordBase &
      *  holds a value-free marker. The counters count it as a denied decision
      *  of every principal, inside its window, and never as allowed. */
     readonly refused_principal?: true;
+    /** Present only on a `Deny` a delegated governor recorded for a call it
+     *  refused against its delegated scope, before the policy was consulted, or
+     *  (`authority_refused`) for new authority it was refused: a root scope, a
+     *  scope from a token, an approval token, or a foreign parent scope.
+     *  The counters count it as a denied decision like any other `Deny`. */
+    readonly reason_code?:
+      | "scope_violation"
+      | "intent_required"
+      | "time_budget_exceeded"
+      | "delegation_invalidated"
+      | "scope_missing"
+      | "authority_refused";
+    /** Present with `reason_code` when the scope named the dimensions that
+     *  refused the call. Names only, never the scope's contents or the call's
+     *  values. */
+    readonly violations?: readonly ("AllowedTools" | "AllowedResources" | "AllowedIntents" | "TimeBudget")[];
   };
 
 /** A PII redaction pass — written by `sanitize()`. Value-free: counts per type
@@ -582,7 +598,8 @@ export class AuditTrail {
     }
   }
 
-  private _deliverNow(): void {
+  private _deliverNow(): Promise<void>[] {
+    const pending: Promise<void>[] = [];
     if (this._timer !== null) {
       clearTimeout(this._timer);
       this._timer = null;
@@ -592,13 +609,32 @@ export class AuditTrail {
       try {
         const ret = (this._sink as unknown as BatchAuditSink)(batch);
         if (ret && typeof (ret as Promise<void>).then === "function") {
-          (ret as Promise<void>).then(undefined, (err) => this._warnOnce(err));
+          pending.push((ret as Promise<void>).then(undefined, (err) => this._warnOnce(err)));
         }
       } catch (err) {
         // A sink that throws must never take the trail down with it, or the
         // trail stops for the life of the process.
         this._warnOnce(err);
       }
+    }
+    return pending;
+  }
+
+  /** Deliver everything queued, now, and wait up to `timeoutMs` for an
+   *  asynchronous sink to settle what it was handed. Resolves either way; a
+   *  sink that fails is reported once, as on every delivery. */
+  async flushAndWait(timeoutMs: number): Promise<void> {
+    if (!this._batching) return;
+    const pending = this._deliverNow();
+    if (pending.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs));
+    });
+    try {
+      await Promise.race([Promise.allSettled(pending).then(() => undefined), limit]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

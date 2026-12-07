@@ -1,0 +1,1810 @@
+{
+  "_comment": "Delegated-scope membership: one call (tool, resource, intent, now) against one scope (tools, resources, intents, expires_at). Run by tests/test_delegated_scope.py and ts/test/delegated-scope.test.mjs; both lanes must decide every case identically. A null resource is one not yet resolved (not checked).",
+  "cases": [
+    {
+      "name": "tool in scope",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "tool/search",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "tool outside scope",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "book",
+      "resource": "tool/book",
+      "intent": "book",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools"
+        ]
+      }
+    },
+    {
+      "name": "empty tool list holds no tools",
+      "scope": {
+        "tools": [],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "tool/search",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools"
+        ]
+      }
+    },
+    {
+      "name": "tool is case-sensitive",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "Search",
+      "resource": "tool/Search",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools"
+        ]
+      }
+    },
+    {
+      "name": "no tool name",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": null,
+      "resource": "tool/search",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools"
+        ]
+      }
+    },
+    {
+      "name": "tools hold no wildcard",
+      "scope": {
+        "tools": [
+          "*"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools"
+        ]
+      }
+    },
+    {
+      "name": "empty resources are unrestricted",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "secrets/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "a * resource is unrestricted",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/a",
+          "*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "secrets/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "exact resource matcher",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/a"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "exact matcher is not a prefix",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/a"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/ab",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "exact matcher is case-sensitive",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/a"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "Docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher is case-sensitive",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "DOCS/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher admits a child",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher admits a deeper child",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a/b",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher refuses another prefix",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "secrets/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a sibling sharing letters",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docsx/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a .. segment",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/../secrets/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a trailing ..",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a/..",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher admits dots inside a name",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a..b",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "typed prefix matcher",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "doc::*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "doc::q3",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "one of several matchers admits",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "crm/*",
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "an inner * cannot be evaluated",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*/a"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/x/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "a double * cannot be evaluated",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/**"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "a leading * cannot be evaluated",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "*/a"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an unevaluable matcher beside a good one refuses",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*",
+          "a*b"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an empty matcher cannot be evaluated",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          ""
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "docs/a",
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an unresolved resource is not checked",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": null,
+      "intent": "search",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "empty intents are unrestricted",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "book",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "a * intent is unrestricted",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [
+          "*"
+        ],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "book",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "intent in scope",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [
+          "research"
+        ],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "research",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "intent outside scope",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [
+          "research"
+        ],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "book",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedIntents"
+        ]
+      }
+    },
+    {
+      "name": "no intent under restricted intents",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [
+          "research"
+        ],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "intent_required",
+        "violations": [
+          "AllowedIntents"
+        ]
+      }
+    },
+    {
+      "name": "null intent under restricted intents",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [
+          "research"
+        ],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": null,
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "intent_required",
+        "violations": [
+          "AllowedIntents"
+        ]
+      }
+    },
+    {
+      "name": "no intent under unrestricted intents",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "one second before expiry",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000010
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "search",
+      "now": 1800000009,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "at expiry",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000010
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "search",
+      "now": 1800000010,
+      "expect": {
+        "allowed": false,
+        "reason_code": "time_budget_exceeded",
+        "violations": [
+          "TimeBudget"
+        ]
+      }
+    },
+    {
+      "name": "after expiry",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000010
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "search",
+      "now": 1800000011,
+      "expect": {
+        "allowed": false,
+        "reason_code": "time_budget_exceeded",
+        "violations": [
+          "TimeBudget"
+        ]
+      }
+    },
+    {
+      "name": "violation and expiry together",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [],
+        "expires_at": 1800000010
+      },
+      "tool": "book",
+      "resource": "r",
+      "intent": "search",
+      "now": 1800000011,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools",
+          "TimeBudget"
+        ]
+      }
+    },
+    {
+      "name": "expiry outranks a missing intent",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [
+          "research"
+        ],
+        "expires_at": 1800000010
+      },
+      "tool": "search",
+      "resource": "r",
+      "intent": "",
+      "now": 1800000011,
+      "expect": {
+        "allowed": false,
+        "reason_code": "time_budget_exceeded",
+        "violations": [
+          "TimeBudget"
+        ]
+      }
+    },
+    {
+      "name": "a violation outranks a missing intent",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [],
+        "intents": [
+          "research"
+        ],
+        "expires_at": 1800000600
+      },
+      "tool": "book",
+      "resource": "r",
+      "intent": "",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools"
+        ]
+      }
+    },
+    {
+      "name": "every dimension at once",
+      "scope": {
+        "tools": [
+          "search"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [
+          "research"
+        ],
+        "expires_at": 1800000010
+      },
+      "tool": "book",
+      "resource": "secrets/a",
+      "intent": "book",
+      "now": 1800000010,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedTools",
+          "AllowedResources",
+          "AllowedIntents",
+          "TimeBudget"
+        ]
+      }
+    },
+    {
+      "name": "a matcher holding a lone high surrogate is unevaluable",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/\ud800"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/\ud800",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "a matcher holding a lone low surrogate is unevaluable",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/\udc00*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/\udc00a",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "a surrogate pair in a matcher is evaluable",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/\ud83d\ude00"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/\ud83d\ude00",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher refuses a backslash",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/..\\secrets",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a lone backslash",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\\b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses %2e",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/%2e%2e/secrets",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses %2E in any case",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a%2Eb",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a fullwidth .. segment (NFKC)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/\uff0e\uff0e/secrets",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a two-dot-leader segment (NFKC)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/\u2025/secrets",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an exact matcher is opaque: no decoding",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/%2e%2e"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/%2e%2e",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher admits a fullwidth dot inside a name",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\uff0eb",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher refuses an encoded slash after ..",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/..%2fsecret",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses fullwidth solidus segments (NFKC)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\uff0f..\uff0fetc",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses fullwidth reverse solidus (NFKC)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\uff3c..\uff3cx",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a double-encoded dot",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/%252e%252e/x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses any percent sign",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a%20b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a ..; segment",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/..;/x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher admits a segment that only starts with ..",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/..a/x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher admits a semicolon inside a name",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a;b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher refuses a NUL in the remainder",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\u0000b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a C0 control (newline)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\nb",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a C0 control (unit separator)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\u001f/x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses DEL",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\u007fb",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a C1 control (NEL)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\u0085b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a C1 control (U+009F)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\u009fb",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a lone high surrogate",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\ud800b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher refuses a lone low surrogate",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\udc00b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "prefix matcher admits a surrogate pair (non-BMP name)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\ud83d\ude00b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "prefix matcher admits a non-breaking space (not a control)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\u00a0b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "a prefix ending in a dot refuses a .. segment anywhere in the resource",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/.*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/../secret",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "a prefix ending in a fullwidth dot refuses a fullwidth .. segment (NFKC)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/\uff0e*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/\uff0e./secret",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "a prefix docs* refuses docs../secret (its remainder starts with ..)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs../secret",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "a prefix docs.* admits docs../secret (a name ending in dots)",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs.*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs../secret",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "name": "a prefix refuses a .. segment before the remainder",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/a/*"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a/../../x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an exact matcher refuses a .. segment even when listed",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/../x"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/../x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an exact matcher refuses a .. segment split by backslashes",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs\\..\\x"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs\\..\\x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an exact matcher refuses a ..; segment",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/..;/x"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/..;/x",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an exact matcher refuses a control character",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/a\u0000"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a\u0000",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": false,
+        "reason_code": "scope_violation",
+        "violations": [
+          "AllowedResources"
+        ]
+      }
+    },
+    {
+      "name": "an exact matcher admits a name with dots",
+      "scope": {
+        "tools": [
+          "read"
+        ],
+        "resources": [
+          "docs/a..b"
+        ],
+        "intents": [],
+        "expires_at": 1800000600
+      },
+      "tool": "read",
+      "resource": "docs/a..b",
+      "intent": "read",
+      "now": 1800000000,
+      "expect": {
+        "allowed": true
+      }
+    }
+  ]
+}

@@ -107,7 +107,7 @@ t.ok("the failure is reported once, by error type only",
     await gb.authorize({ action: "read", principal: 'User::"u"', resource: 'Resource::"r"' });
   }
   const elapsed = Date.now() - started;
-  gb._shared.trail.flush();
+  await gb.flushAudit();
   t.ok("a batching sink receives lists, not records", batches.length > 0 && batches.every((n) => n > 1), JSON.stringify(batches));
   t.ok("every record is still delivered", batches.reduce((a, b) => a + b, 0) === 20, JSON.stringify(batches));
   // Inline, 20 records through a 20ms sink would be ~400ms.

@@ -66,12 +66,13 @@ seconds.
 
 The queue is **bounded**. A destination that stops responding must not become
 unbounded memory growth in the application it is auditing, so the oldest records
-are dropped, the drop is reported once, and `trail.dropped` counts them. Watch
-that counter: any value above zero means records are missing from the trail, and
-there is no way to recover which ones.
+are dropped, the drop is reported once, and the governor's `audit_dropped` /
+`auditDropped` counts them. Watch that counter: any value above zero means
+records are missing from the trail, and there is no way to recover which ones.
 
-Queued records are flushed when the process exits normally. Call `flush()`
-before a deliberate shutdown if you want to wait for them.
+Queued records are flushed when the process exits normally. Call
+`flush_audit()` / `await flushAudit()` before a deliberate shutdown if you want
+to wait for them.
 
 Reference sinks — Postgres, OTLP, a webhook — are in
 [`examples/patterns/audit-sink.md`](../examples/patterns/audit-sink.md). The

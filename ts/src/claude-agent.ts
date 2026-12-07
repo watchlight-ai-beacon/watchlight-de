@@ -172,6 +172,9 @@ export function governedHooks(options: GovernedHooksOptions = {}): GovernedHooks
   // A per-adapter `agent` is exactly a rename of the governor (same engine,
   // same policies, same trail) with a different name on it.
   const governor = options.agent ? base.as(options.agent) : base;
+  // A sub-agent never approves its own call: a delegate's NeedsApproval is
+  // approved through the root governor.
+  if (options.onNeedsApproval) governor._refuseApprovalHook("governedHooks");
   const intentFor = options.intentFor ?? ((t: string) => t);
   const onResult = options.onResult;
   const timeoutMs = options.onResultTimeoutMs ?? DEFAULT_ON_RESULT_TIMEOUT_MS;
@@ -207,12 +210,12 @@ export function governedHooks(options: GovernedHooksOptions = {}): GovernedHooks
     const toolName = ev.tool_name ?? "unknown";
     try {
       const { intent, principal, resource, context } = callTerms(toolName, ev.tool_input);
-      let d: AuthorizeResult = await governor.authorize({
-        principal,
-        action: intent,
-        resource,
-        context,
-      });
+      // On a delegated governor the scope checks the named tool, as tool() does:
+      // the action is the intent, not a tool.
+      let d: AuthorizeResult = await governor._authorize(
+        { principal, action: intent, resource, context },
+        toolName
+      );
       // A `NeedsApproval` is a hold, not a verdict: with a hook, a human can
       // confirm it and the call is re-authorized under a single-use approval.
       // Without a hook it is a denial.
@@ -225,14 +228,11 @@ export function governedHooks(options: GovernedHooksOptions = {}): GovernedHooks
           reason: d.reason,
         });
         if (confirmed) {
-          const approval = governor.mintApproval({ principal, action: intent, resource });
-          const retry = await governor.authorize({
-            principal,
-            action: intent,
-            resource,
-            context,
-            approval,
-          });
+          const approval = governor._mintApproval({ principal, action: intent, resource });
+          const retry = await governor._authorize(
+            { principal, action: intent, resource, context, approval },
+            toolName
+          );
           if (retry.allowed) d = retry;
         }
       }

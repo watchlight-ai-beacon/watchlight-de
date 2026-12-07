@@ -9,6 +9,7 @@ and are reported once; a slow async sink never delays ``authorize``
 """
 import asyncio
 import json
+import threading
 import time
 import warnings
 
@@ -368,3 +369,53 @@ def test_batching_is_off_unless_asked_for():
 def test_an_interval_of_zero_is_refused():
     with pytest.raises(ValueError):
         AuditTrail(None, lambda batch: None, sink_interval=0)
+
+
+# The governor's own route to the batching queue: flush and the drop count,
+# with no handle on the trail itself.
+
+def test_flush_audit_delivers_the_queued_records(tmp_path):
+    batches: list[int] = []
+    g = Watchlight(agent="batched", audit_dir=str(tmp_path), audit_file=False,
+                   audit_sink=lambda batch: batches.append(len(batch)),
+                   audit_sink_batch=100, audit_sink_interval=60.0)
+    g.allow("permit(principal, action, resource);")
+    for _ in range(7):
+        g.authorize(action="read")
+    g.flush_audit()
+    assert sum(batches) == 7
+    assert g.audit_dropped == 0
+    with pytest.raises(ValueError):
+        g.flush_audit(timeout=-1)
+
+
+def test_audit_dropped_counts_what_the_full_queue_dropped(tmp_path):
+    import watchlight
+    from watchlight._audit import DEFAULT_SINK_QUEUE_MAX
+
+    release = threading.Event()
+    g = Watchlight(agent="stuck", audit_dir=str(tmp_path), audit_file=False,
+                   audit_sink=lambda batch: release.wait(1.0),
+                   audit_sink_batch=1, audit_sink_interval=60.0)
+    trail = watchlight._shared_of(g).trail  # test-only: fill the queue past its bound
+    for i in range(DEFAULT_SINK_QUEUE_MAX + 50):
+        trail.write({"i": i})
+    assert g.audit_dropped == trail.dropped > 0
+    release.set()
+    with pytest.raises(AttributeError):
+        g.audit_dropped = 0  # read-only
+
+
+def test_a_delegate_may_flush_and_read_the_shared_trail(tmp_path):
+    seen: list[dict] = []
+    g = Watchlight(agent="root", audit_dir=str(tmp_path), audit_file=False,
+                   audit_sink=seen.extend, audit_sink_batch=100, audit_sink_interval=60.0)
+    g.allow("permit(principal, action, resource);")
+    sub = g.delegate(g.scope(tools=["read"]), "sub")
+    sub.authorize(action="read")
+    sub.flush_audit()
+    assert seen and seen[-1]["agent"] == "sub" and seen[-1]["decision"] == "Allow"
+    assert all(r.get("reason_code") != "authority_refused" for r in seen)
+    assert sub.audit_dropped == g.audit_dropped == 0
+    # The trail object itself is not reachable through the public surface.
+    assert not any(n in ("trail", "audit_trail") for n in dir(g) if not n.startswith("_"))

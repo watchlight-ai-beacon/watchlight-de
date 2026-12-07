@@ -313,9 +313,10 @@ The subject does not change on the way down. The actor does:
 
 Worth knowing:
 
-* **A scope is checked when you delegate, never when a call is authorized.** To
-  confine a sub-agent you therefore need both: narrow its scope, *and* write a
-  policy that limits what it may do.
+* **A delegated governor's calls are checked against its scope (tool, resource,
+  intent and time budget) before the policy.** A call outside the scope is
+  denied and recorded; the policy decides every call inside it. See
+  [using the governor](using-the-governor.md#a-delegated-governor-checks-its-scope).
 * **A scope token does not carry the chain.** `to_token()` / `toToken()`
   serialises only the granted capabilities. A scope rebuilt in another process
   therefore starts a fresh chain from the receiving governor's agent. If the

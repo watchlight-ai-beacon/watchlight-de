@@ -97,8 +97,9 @@ Watchlight(agent="svc", audit_sink=insert_many,
 
 The queue is bounded, because a destination that stops responding must not
 cause unbounded memory growth in the application it is auditing. When the queue
-is full, the oldest records are dropped, the drop is reported once, and
-`trail.dropped` counts them.
+is full, the oldest records are dropped, the drop is reported once, and the
+governor's `audit_dropped` / `auditDropped` counts them. Call `flush_audit()` /
+`await flushAudit()` before a deliberate shutdown.
 
 ## Count from your own store
 

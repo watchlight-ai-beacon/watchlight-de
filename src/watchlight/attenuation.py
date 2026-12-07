@@ -29,8 +29,12 @@ import datetime
 import json
 import math
 import pathlib
+import re
 import time
+import unicodedata
 import uuid
+import weakref
+from dataclasses import dataclass, replace
 from typing import Any, NoReturn, Optional, Sequence
 
 from . import principals
@@ -159,10 +163,474 @@ def _check_request(
     return checked_tools, checked_resources, checked_intents, agent
 
 
+# ── per-call scope membership ───────────────────────────────────────────────
+#
+# A delegated governor checks every call against the scope it was delegated
+# under, before the policy is consulted.
+
+#: Reason codes a delegated governor records on a call its scope refuses.
+SCOPE_VIOLATION = "scope_violation"
+INTENT_REQUIRED = "intent_required"
+TIME_BUDGET_EXCEEDED = "time_budget_exceeded"
+DELEGATION_INVALIDATED = "delegation_invalidated"
+SCOPE_MISSING = "scope_missing"
+#: Recorded when a delegated governor is refused new authority: a root scope, a
+#: scope from a token, an approval token, or a parent outside its own lineage.
+AUTHORITY_REFUSED = "authority_refused"
+
+#: The scope dimensions a refused call names, in this order.
+_DIMENSIONS = ("AllowedTools", "AllowedResources", "AllowedIntents", "TimeBudget")
+
+#: The one character a resource matcher gives a meaning to.
+_WILDCARD = "*"
+
+#: Constant reason on a refused attenuation, token or preview under an invalidated
+#: scope: the reason code itself.
+_INVALIDATED_REASON = DELEGATION_INVALIDATED
+
+
+def _matcher_admits(matcher: Any, resource: str) -> Optional[bool]:
+    """Whether one resource ``matcher`` admits ``resource``; ``None`` when the
+    matcher has a form this lane cannot evaluate.
+
+    The forms are the engine's: a matcher is an opaque string, compared exactly
+    and case-sensitively (``docs/a`` does not admit ``Docs/a``). One form
+    widens that: a single ``*`` as the LAST character is a prefix
+    (``docs/*`` admits ``docs/a`` and ``docs/a/b``). Matchers and resources are
+    never decoded or canonicalised — a tool that reads a path canonicalises it
+    itself — but a prefix refuses a remainder that could name a way out of it:
+    after NFKC normalisation, one holding a ``%`` or a ``\\``, or a ``/``
+    segment that is ``..`` or starts ``..;`` (``docs/../x`` is not under
+    ``docs/*``). Every matcher, an exact one included, also refuses a whole
+    resource that climbs (see :func:`_resource_safe`). Any other
+    ``*`` (``a*b``, ``docs/**``, ``*/x``), an empty matcher, a non-string or a
+    matcher holding a lone surrogate cannot be evaluated."""
+    if not isinstance(matcher, str) or not matcher:
+        return None
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in matcher):
+        return None
+    stars = matcher.count(_WILDCARD)
+    if stars == 0:
+        # Exact: the same string, and one that climbs nowhere (``%`` and ``\\``
+        # stay opaque characters of the name).
+        return resource == matcher and _resource_safe(resource, opaque=True)
+    if stars > 1 or not matcher.endswith(_WILDCARD) or len(matcher) == 1:
+        return None
+    prefix = matcher[:-1]
+    if not resource.startswith(prefix):
+        return False
+    # The whole resource first, then the part past the prefix.
+    if not _resource_safe(resource, opaque=False):
+        return False
+    return _remainder_admitted(resource[len(prefix):])
+
+
+#: A control character (C0, DEL, C1 — NUL included) or a lone surrogate.
+_CONTROL_OR_SURROGATE = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def _resource_safe(resource: str, *, opaque: bool) -> bool:
+    """Whether a WHOLE resource names no way out of where it points. A control
+    character (C0, DEL, C1, NUL) or a lone surrogate is refused; then, after
+    NFKC normalisation, a control character, or a segment that is ``..`` or
+    starts ``..;`` anywhere in it. Segments are split on ``/`` and ``\\``.
+    ``opaque`` (an exact matcher's resource) leaves ``%`` and ``\\`` as
+    characters of the name; otherwise either one is refused too."""
+    if _CONTROL_OR_SURROGATE.search(resource):
+        return False
+    r = unicodedata.normalize("NFKC", resource)
+    if _CONTROL_OR_SURROGATE.search(r):
+        return False
+    if not opaque and ("%" in r or "\\" in r):
+        return False
+    return all(seg != ".." and not seg.startswith("..;") for seg in r.replace("\\", "/").split("/"))
+
+
+def _remainder_admitted(remainder: str) -> bool:
+    """Whether a prefix match's remainder names no way out of the prefix. A
+    control character (C0, DEL, C1, NUL) or a lone surrogate is refused. The
+    whole remainder is then NFKC-normalised (a fullwidth ``／`` or ``＼`` is a
+    ``/`` or ``\\``); then any ``%`` (an encoding, at any depth), ``\\`` or
+    control character is refused, and so is a ``..`` segment or one starting
+    ``..;``."""
+    if _CONTROL_OR_SURROGATE.search(remainder):
+        return False
+    r = unicodedata.normalize("NFKC", remainder)
+    if "%" in r or "\\" in r or _CONTROL_OR_SURROGATE.search(r):
+        return False
+    return all(seg != ".." and not seg.startswith("..;") for seg in r.split("/"))
+
+
+def _scope_membership(
+    scope: Any, tool: Optional[str], resource: Optional[str], intent: Optional[str], now: float
+) -> dict[str, Any]:
+    """Whether one call is inside ``scope`` at the epoch second ``now``. Pure:
+    it reads ``scope.allowed_tools``, ``allowed_resources``, ``allowed_intents``
+    and ``expires_at`` and changes nothing.
+
+    * **tool**: must be in ``allowed_tools``. An empty list holds no tools.
+    * **resource**: an empty list, or one holding ``*``, is unrestricted.
+      Otherwise a matcher must admit it (see :func:`_matcher_admits`). One
+      matcher this lane cannot evaluate makes the scope admit NO resource, even
+      when another matcher in the list would admit it.
+      ``resource=None`` leaves the dimension unchecked (the caller has not
+      resolved it yet).
+    * **intent**: an empty list, or one holding ``*``, is unrestricted.
+      Otherwise the intent must be in the list; no intent at all is
+      ``intent_required``.
+    * **time**: ``now >= scope.expires_at`` is spent.
+
+    Returns ``{"allowed": True}``, or ``{"allowed": False, "reason_code",
+    "violations"}``. A tool, resource or intent outside the scope is
+    ``scope_violation`` (with ``TimeBudget`` too when the scope is also spent);
+    a spent scope alone is ``time_budget_exceeded``; a missing intent alone is
+    ``intent_required``. ``violations`` holds dimension names only."""
+    failed: set[str] = set()
+    tools = list(scope.allowed_tools or ())
+    if not isinstance(tool, str) or tool not in tools:
+        failed.add("AllowedTools")
+    if resource is not None:
+        matchers = list(scope.allowed_resources or ())
+        if matchers and _WILDCARD not in matchers:
+            verdicts = [_matcher_admits(m, resource) for m in matchers]
+            if None in verdicts or True not in verdicts:
+                failed.add("AllowedResources")
+    intent_missing = False
+    intents = list(scope.allowed_intents or ())
+    if intents and _WILDCARD not in intents:
+        if not isinstance(intent, str) or not intent:
+            intent_missing = True
+        elif intent not in intents:
+            failed.add("AllowedIntents")
+    expired = now >= scope.expires_at
+    if failed:
+        if expired:
+            failed.add("TimeBudget")
+        return {
+            "allowed": False,
+            "reason_code": SCOPE_VIOLATION,
+            "violations": [d for d in _DIMENSIONS if d in failed],
+        }
+    if expired:
+        return {"allowed": False, "reason_code": TIME_BUDGET_EXCEEDED, "violations": ["TimeBudget"]}
+    if intent_missing:
+        return {"allowed": False, "reason_code": INTENT_REQUIRED, "violations": ["AllowedIntents"]}
+    return {"allowed": True}
+
+
+# ── the minted-scope registry ───────────────────────────────────────────────
+#
+# What a delegated governor may do is decided only from state this module wrote:
+# a record of every scope the SDK minted (a root from `Watchlight.scope`, a child
+# from `attenuate`, a scope rebuilt by `scope_from_token`), captured when it was
+# minted. A scope built by hand is not in the registry, and nothing a caller can
+# set on a scope object changes its record.
+
+
+class _IdentityMap:
+    """A map keyed on an object's IDENTITY, held weakly. Never ``==`` or
+    ``hash``: an object that claims to equal a registered one is not it."""
+
+    __slots__ = ("_entries",)
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple[Any, Any]] = {}
+
+    def get(self, obj: Any) -> Any:
+        entry = self._entries.get(id(obj))
+        if entry is None or entry[0]() is not obj:
+            return None
+        return entry[1]
+
+    def set(self, obj: Any, value: Any) -> None:
+        key = id(obj)
+        entries = self._entries
+
+        def gone(ref: Any, key: int = key, entries: dict = entries) -> None:
+            entry = entries.get(key)
+            if entry is not None and entry[0] is ref:
+                del entries[key]
+
+        entries[key] = (weakref.ref(obj, gone), value)
+
+
+@dataclass(frozen=True, eq=False)
+class _ScopeRecord:
+    """A minted scope's limits, captured when it was minted. The SDK reads a
+    minted scope's limits only from here — never from the scope object."""
+
+    agent: str
+    allowed_tools: tuple
+    allowed_resources: tuple
+    allowed_intents: tuple
+    expires_at: int
+    depth: int
+    max_depth: int
+    time_budget_seconds: int
+    actor_chain: tuple
+    max_delegation_depth: int
+    parent: Optional["_ScopeRecord"]
+
+
+#: Scope → its _ScopeRecord, for every scope the SDK minted.
+_MINTED = _IdentityMap()
+#: _ScopeRecord → True, for every record invalidated by a call outside it.
+_INVALIDATED = _IdentityMap()
+
+
+def _restricted(values: Sequence[str]) -> bool:
+    return bool(values) and _WILDCARD not in values
+
+
+def _valid_prefix(matcher: Any) -> bool:
+    """Whether ``matcher`` is a prefix matcher: one ``*``, as its last character."""
+    return (
+        isinstance(matcher, str) and len(matcher) > 1 and matcher.endswith(_WILDCARD)
+        and matcher.count(_WILDCARD) == 1
+    )
+
+
+def _matcher_within(parent: Any, child: Any) -> bool:
+    """Whether the parent matcher ``parent`` admits everything the child
+    matcher ``child`` admits: the two are equal, or ``child`` is an exact
+    resource ``parent`` admits, or a prefix at or under ``parent``'s prefix."""
+    if not isinstance(child, str) or not child:
+        return False
+    if parent == child:
+        return True
+    if not _valid_prefix(parent):
+        return False
+    if _valid_prefix(child):
+        pre, inner = parent[:-1], child[:-1]
+        if not inner.startswith(pre) or not _resource_safe(inner, opaque=False):
+            return False
+        # What the child adds to the parent's prefix must be a remainder the
+        # parent admits, and must not end in a run of dots that a resource
+        # could complete into ``..`` or ``..;`` (``docs/.*`` is not within
+        # ``docs/*``: ``docs/../x`` is under it).
+        ext = inner[len(pre):]
+        if not _remainder_admitted(ext):
+            return False
+        tail = unicodedata.normalize("NFKC", ext).split("/")[-1]
+        return not (tail and set(tail) == {"."})
+    if _WILDCARD in child:
+        return False
+    return _matcher_admits(parent, child) is True
+
+
+def _resources_within(parent: Sequence[str], child: Sequence[str]) -> tuple[tuple, list[str]]:
+    """A child's resource matchers held against its parent's: ``(granted,
+    refused)``. An unrestricted parent (no matchers, or ``*``) grants the
+    child's list as asked. An unrestricted child under a restricted parent
+    inherits the parent's list. Otherwise each child matcher must be within
+    some parent matcher (see :func:`_matcher_within`); every one that is not is
+    in ``refused`` — never dropped."""
+    parent, child = tuple(parent), tuple(child)
+    if not _restricted(parent):
+        return child, []
+    if not _restricted(child):
+        return parent, []
+    refused = [m for m in child if not any(_matcher_within(p, m) for p in parent)]
+    return child, refused
+
+
+def _covering(parent: Sequence[str], granted: Sequence[str]) -> list[str]:
+    """The parent matchers the engine is asked for, for a child granted
+    ``granted`` (already within ``parent``): the child's own list under an
+    unrestricted parent, else, for each child matcher, the first parent
+    matcher it is within, once each."""
+    if not _restricted(tuple(parent)):
+        return list(granted)
+    out: list[str] = []
+    for m in granted:
+        p = next(p for p in parent if _matcher_within(p, m))
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def _mint(scope: "Scope", parent: Optional["Scope"], limits: Optional[dict[str, Any]] = None) -> bool:
+    """Record ``scope`` as minted by the SDK, under ``parent`` (``None`` for a
+    root). Returns whether it was minted.
+
+    A root's limits come only from ``limits`` — what the governor checked
+    before it built the scope. A child's come only from ``limits`` — what the engine granted, computed from the parent's
+    record — and are clamped to the parent's record: tools and intents are
+    intersected with the parent's, resources must be within the parent's,
+    the expiry and budgets are capped, the depth is the parent's plus one
+    within the maximum, and the chain extends the parent's by at most one
+    name. A child of a scope that is not minted, or one whose limits do not
+    fit its parent's record, is not minted."""
+    if parent is None:
+        if limits is None:
+            return False
+        _MINTED.set(scope, _ScopeRecord(
+            agent=str(limits["agent"]),
+            allowed_tools=tuple(_norm(limits["allowed_tools"])),
+            allowed_resources=tuple(_norm(limits["allowed_resources"])),
+            allowed_intents=tuple(_norm(limits["allowed_intents"])),
+            expires_at=int(limits["expires_at"]),
+            depth=0,
+            max_depth=int(limits["max_depth"]),
+            time_budget_seconds=int(limits["time_budget_seconds"]),
+            actor_chain=tuple(limits["actor_chain"]),
+            max_delegation_depth=int(limits["max_delegation_depth"]),
+            parent=None,
+        ))
+        return True
+    parent_rec = _MINTED.get(parent)
+    if parent_rec is None or limits is None:
+        return False
+    held = set(parent_rec.allowed_tools)
+    tools = tuple(t for t in _norm(limits["allowed_tools"]) if t in held)
+    intents = tuple(_norm(limits["allowed_intents"]))
+    if _restricted(parent_rec.allowed_intents):
+        if _restricted(intents):
+            allowed = set(parent_rec.allowed_intents)
+            intents = tuple(i for i in intents if i in allowed)
+            if not intents:  # nothing in common: never "unrestricted"
+                return False
+        else:
+            intents = parent_rec.allowed_intents
+    resources, refused = _resources_within(parent_rec.allowed_resources, _norm(limits["allowed_resources"]))
+    if refused:
+        return False
+    depth = parent_rec.depth + 1
+    if int(limits["depth"]) != depth or depth > parent_rec.max_delegation_depth:
+        return False
+    chain = tuple(limits["actor_chain"])
+    if chain != parent_rec.actor_chain and chain[:-1] != parent_rec.actor_chain:
+        return False
+    _MINTED.set(scope, _ScopeRecord(
+        agent=parent_rec.agent,
+        allowed_tools=tools,
+        allowed_resources=resources,
+        allowed_intents=intents,
+        expires_at=min(int(limits["expires_at"]), parent_rec.expires_at),
+        depth=depth,
+        max_depth=min(int(limits["max_depth"]), max(0, parent_rec.max_depth - 1)),
+        time_budget_seconds=min(int(limits["time_budget_seconds"]), parent_rec.time_budget_seconds),
+        actor_chain=chain,
+        max_delegation_depth=parent_rec.max_delegation_depth,
+        parent=parent_rec,
+    ))
+    return True
+
+
+class _RecordLimits:
+    """A minted scope's limits, read from its record, in the shape the
+    attenuation check reads a parent: what :meth:`Scope._attenuate` and the
+    previews hand it instead of the scope object."""
+
+    __slots__ = (
+        "_engine", "agent", "allowed_tools", "allowed_resources", "allowed_intents", "expires_at",
+        "depth", "max_depth", "time_budget_seconds", "actor_chain", "max_delegation_depth",
+    )
+
+    def __init__(self, engine: Any, rec: _ScopeRecord) -> None:
+        self._engine = engine
+        self.agent = rec.agent
+        self.allowed_tools = list(rec.allowed_tools)
+        self.allowed_resources = list(rec.allowed_resources)
+        self.allowed_intents = list(rec.allowed_intents)
+        self.expires_at = rec.expires_at
+        self.depth = rec.depth
+        self.max_depth = rec.max_depth
+        self.time_budget_seconds = rec.time_budget_seconds
+        self.actor_chain = rec.actor_chain
+        self.max_delegation_depth = rec.max_delegation_depth
+
+    def _available_at(self, now: float) -> int:
+        left = math.floor(self.expires_at - now)
+        return max(0, min(self.time_budget_seconds, left))
+
+    def _as_dict(self) -> dict[str, Any]:
+        return {
+            "allowed_tools": self.allowed_tools,
+            "allowed_resources": _matchers(self.allowed_resources),
+            "allowed_intents": self.allowed_intents,
+            "max_depth": self.max_depth,
+            "time_budget_seconds": self.time_budget_seconds,
+            "depth": self.depth,
+        }
+
+
+def _record_of(scope: Any) -> Optional[_ScopeRecord]:
+    """The record of a scope the SDK minted; ``None`` for any other object."""
+    return _MINTED.get(scope)
+
+
+def _invalidate(scope: "Scope") -> None:
+    rec = _MINTED.get(scope)
+    if rec is not None:
+        _INVALIDATED.set(rec, True)
+
+
+def _lineage_invalidated(scope: "Scope") -> bool:
+    """Whether ``scope``'s record, or any record above it, is invalidated. A
+    scope that is not minted has no record and nothing recorded against it. The
+    walk is bounded by the record's ``max_delegation_depth``; a lineage longer
+    than that is treated as invalidated (fail closed)."""
+    rec = _MINTED.get(scope)
+    if rec is None:
+        return False
+    r: Optional[_ScopeRecord] = rec
+    for _ in range(rec.max_delegation_depth + 1):
+        if r is None:
+            return False
+        if _INVALIDATED.get(r):
+            return True
+        r = r.parent
+    return r is not None
+
+
+def _in_lineage(scope: Any, ancestor: Any) -> bool:
+    """Whether ``scope`` is ``ancestor`` or was minted under it — walking the
+    registry's own parent links only. A scope that is not minted is in no
+    lineage. The walk is bounded (fail closed: foreign)."""
+    rec, anc = _MINTED.get(scope), _MINTED.get(ancestor)
+    if rec is None or anc is None:
+        return False
+    r: Optional[_ScopeRecord] = rec
+    for _ in range(rec.max_delegation_depth + 1):
+        if r is None:
+            return False
+        if r is anc:
+            return True
+        r = r.parent
+    return False
+
+
 def _scope_label(depth: int, agent: str | None) -> str:
     """An attenuation record's ``resource``: the sub-agent the scope is for, when
     one is named, else the depth."""
     return f"scope for {agent}" if agent else f"sub-agent depth {depth}"
+
+
+#: Constant reason for an engine grant that does not fit the parent's record.
+_GRANT_NOT_WITHIN = "the granted scope is not within the parent scope's record"
+#: Constant reason for a child resource matcher outside every parent matcher.
+_RESOURCES_NOT_WITHIN = "a requested resource is not within the parent scope's resources"
+
+
+def _step_claim_of(rec: _ScopeRecord) -> dict[str, Any]:
+    """A minted level's granted dimensions, as a token claim."""
+    return {
+        "tools": list(rec.allowed_tools),
+        "resources": list(rec.allowed_resources),
+        "intents": list(rec.allowed_intents),
+        "time_budget_seconds": rec.time_budget_seconds,
+    }
+
+
+def _limits_of(scope: "Scope") -> Any:
+    """What the attenuation check reads as ``scope``'s limits: its record when
+    the SDK minted it (never the object's fields, properties or class), else
+    the object itself — an unminted scope mints nothing either way."""
+    rec = _MINTED.get(scope)
+    if rec is None:
+        return scope
+    return _RecordLimits(scope._engine, rec)
 
 
 def _attenuation_outcome(
@@ -228,9 +696,23 @@ def _attenuation_outcome(
             "reason": _budget_refusal(available),
         }
 
+    # Resources are held against the parent's matchers here: each one the child
+    # names must be within one of them (a narrower prefix is), or it is
+    # refused — never dropped. The engine is asked for the parent matchers
+    # that cover the child's, and the child is granted its own.
+    wanted = _norm(resources) if resources is not None else list(parent.allowed_resources)
+    resources_granted, refused = _resources_within(parent.allowed_resources, wanted)
+    if refused:
+        return {
+            "kind": "deny",
+            "requested_tools": requested_tools,
+            "child_depth": child_depth,
+            "violations": ["AllowedResources"],
+            "reason": _RESOURCES_NOT_WITHIN,
+        }
     request = {
         "allowed_tools": requested_tools,
-        "allowed_resources": _matchers(_norm(resources) if resources is not None else parent.allowed_resources),
+        "allowed_resources": _matchers(_covering(parent.allowed_resources, resources_granted)),
         "allowed_intents": _norm(intents) if intents is not None else parent.allowed_intents,
         "max_depth": max(0, parent.max_depth - 1),
         # An absent budget inherits what the parent has left; a named one is
@@ -268,12 +750,14 @@ def _attenuation_outcome(
             "violations": ["TimeBudget"],
             "reason": _budget_refusal(available),
         }
+    # The engine checked the covering matchers; the child is granted the ones
+    # it named, each within them.
     return {
         "kind": "allow",
         "child_depth": child_depth,
         "grant": {
             "allowed_tools": granted.get("allowed_tools", request["allowed_tools"]),
-            "allowed_resources": _unmatchers(granted.get("allowed_resources", request["allowed_resources"])),
+            "allowed_resources": list(resources_granted),
             "allowed_intents": granted.get("allowed_intents", request["allowed_intents"]),
             "max_depth": granted.get("max_depth", request["max_depth"]),
             "time_budget_seconds": granted_budget,
@@ -291,6 +775,15 @@ class Scope:
     streams into ``watchlight dev``. The tree is bounded by
     :attr:`max_delegation_depth`.
     """
+
+    # No instance ``__dict__``: nothing can be written onto a scope to shadow a
+    # method the SDK calls, and every field is one of these.
+    __slots__ = (
+        "_engine", "_audit_path", "_audit", "agent", "_allowed_tools", "_allowed_resources",
+        "_allowed_intents", "max_depth", "time_budget_seconds", "depth", "max_delegation_depth",
+        "node_id", "parent_id", "actor_chain", "_parent", "_signing_secrets", "issued_at",
+        "_expires_at", "_sealed", "__weakref__",
+    )
 
     def __init__(
         self,
@@ -325,9 +818,9 @@ class Scope:
         # every scope in the tree, so attenuations report through the same sink.
         self._audit = audit if audit is not None else AuditTrail(self._audit_path)
         self.agent = agent
-        self.allowed_tools = _norm(allowed_tools)
-        self.allowed_resources = _norm(allowed_resources)
-        self.allowed_intents = _norm(allowed_intents)
+        self._allowed_tools = tuple(_norm(allowed_tools))
+        self._allowed_resources = tuple(_norm(allowed_resources))
+        self._allowed_intents = tuple(_norm(allowed_intents))
         self.max_depth = int(max_depth)
         self.time_budget_seconds = int(time_budget_seconds)
         self.depth = int(depth)
@@ -362,6 +855,61 @@ class Scope:
         # however it was constructed.
         if parent is not None:
             self._expires_at = min(self._expires_at, parent.expires_at)
+        # Sealed from here on: a scope is authority, and any attribute set or
+        # deleted after construction — its class included — is refused and
+        # recorded (see __setattr__).
+        object.__setattr__(self, "_sealed", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_sealed", False):
+            self._refuse_change()
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if getattr(self, "_sealed", False):
+            self._refuse_change()
+        object.__delattr__(self, name)
+
+    @property
+    def _invalidated(self) -> bool:
+        """Whether a call through a delegated governor acting under this scope
+        fell outside it. Every later call under this scope, or under any scope
+        attenuated from it, is refused, and it attenuates nothing further.
+        Process-local: a scope rebuilt with
+        :meth:`watchlight.Watchlight.scope_from_token` does not carry it. Read
+        only: the state lives in the registry."""
+        rec = _MINTED.get(self)
+        return bool(rec is not None and _INVALIDATED.get(rec))
+
+    def _refuse_change(self, message: str = "a scope cannot be changed; attenuate() it to narrow it") -> NoReturn:
+        """A scope never changes once made: record a value-free ``Deny``
+        (reason ``authority_refused``), then raise ``TypeError``."""
+        self._record(
+            node_id=uuid.uuid4().hex[:8],
+            parent_id=self.node_id,
+            tools=self.allowed_tools,
+            resource=_scope_label(self.depth, None),
+            decision="Deny",
+            depth=self.depth,
+            reason=AUTHORITY_REFUSED,
+            actor_chain=self.actor_chain if len(self.actor_chain) > 1 else None,
+        )
+        raise TypeError(message)
+
+    @property
+    def allowed_tools(self) -> list[str]:
+        """The tools this scope holds (a copy: changing it changes nothing)."""
+        return list(self._allowed_tools)
+
+    @property
+    def allowed_resources(self) -> list[str]:
+        """The resource matchers this scope holds (a copy)."""
+        return list(self._allowed_resources)
+
+    @property
+    def allowed_intents(self) -> list[str]:
+        """The intents this scope holds (a copy)."""
+        return list(self._allowed_intents)
 
     @property
     def expires_at(self) -> int:
@@ -388,7 +936,10 @@ class Scope:
     def _bind_expiry(self, exp: int) -> None:
         """Lower this scope's expiry (never raise it). Used when a scope is
         rebuilt from a token so it cannot outlive the token."""
-        self._expires_at = min(self._expires_at, int(exp))
+        object.__setattr__(self, "_expires_at", min(self._expires_at, int(exp)))
+        rec = _MINTED.get(self)
+        if rec is not None and self._expires_at < rec.expires_at:
+            _MINTED.set(self, replace(rec, expires_at=self._expires_at))
 
     @property
     def expired(self) -> bool:
@@ -404,15 +955,6 @@ class Scope:
         if self.expired:
             raise ScopeTokenError("expired", _EXPIRED_SCOPE)
 
-    def _step_claim(self) -> dict[str, Any]:
-        """The engine-granted dimensions of this level, as a token claim."""
-        return {
-            "tools": list(self.allowed_tools),
-            "resources": list(self.allowed_resources),
-            "intents": list(self.allowed_intents),
-            "time_budget_seconds": self.time_budget_seconds,
-        }
-
     def to_token(self, *, ttl_seconds: Optional[int] = None) -> str:
         """Serialise this scope for another process: an HMAC-signed token carrying
         the root grant and the engine-granted scope at every level down to this
@@ -423,30 +965,45 @@ class Scope:
         is always capped at — the scope's remaining lifetime
         (:attr:`expires_at`). Fails closed with :class:`ScopeTokenError` when no
         ``signing_secret`` was configured or the scope has no remaining lifetime.
-        The token never carries argument values, audit paths, or the secret."""
+        The token never carries argument values, audit paths, or the secret.
+
+        A scope that was invalidated by a call outside it, or one attenuated
+        from such a scope, mints no token: it raises :class:`AttenuationDenied`
+        (``delegation_invalidated``) and records the refusal, exactly as
+        :meth:`attenuate` does. Invalidation is local to the process; keep
+        ``ttl_seconds`` short for scopes handed to other processes."""
         # The FIRST configured secret signs; the rest exist so a token signed
         # under a previous one still verifies while it is listed.
         secret = signing_secret(self._signing_secrets)
         self.assert_active()
+        rec = _MINTED.get(self)
+        if rec is None:
+            # A scope the SDK did not mint is not authority: it mints no token.
+            self._refuse_change("to_token: a scope the SDK did not mint mints no token")
+        if _lineage_invalidated(self):
+            self._deny_invalidated(list(rec.allowed_tools), None)
         now = now_seconds()
-        remaining = self.expires_at - now
+        if now >= rec.expires_at:
+            raise ScopeTokenError("expired", _EXPIRED_SCOPE)
+        remaining = rec.expires_at - now
         ttl = remaining if ttl_seconds is None else ttl_seconds
         if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
             raise ScopeTokenError("lifetime", "ttl_seconds must be a positive integer")
-        exp = min(now + ttl, self.expires_at)
+        exp = min(now + ttl, rec.expires_at)
 
-        # Walk to the root, collecting each level's GRANTED dimensions.
-        levels: list[Scope] = []
-        s: Optional[Scope] = self
-        while s is not None:
-            levels.insert(0, s)
-            s = s._parent
-        root = levels[0]._step_claim()
+        # Walk the minted records to the root, collecting each level's GRANTED
+        # dimensions — never the scope objects' fields.
+        levels: list[_ScopeRecord] = []
+        r: Optional[_ScopeRecord] = rec
+        while r is not None:
+            levels.insert(0, r)
+            r = r.parent
+        root = _step_claim_of(levels[0])
         root["max_depth"] = levels[0].max_depth
-        chain = [lvl._step_claim() for lvl in levels[1:]]
-        if len(chain) != self.depth:
+        chain = [_step_claim_of(lvl) for lvl in levels[1:]]
+        if len(chain) != rec.depth:
             raise ScopeTokenError("mismatch", "scope lineage does not match its depth")
-        claims = {"agent": self.agent, "root": root, "chain": chain, "depth": self.depth, "iat": now, "exp": exp}
+        claims = {"agent": rec.agent, "root": root, "chain": chain, "depth": rec.depth, "iat": now, "exp": exp}
         return sign_scope_token(claims, secret)
 
     # ── the primitive ───────────────────────────────────────────────
@@ -465,7 +1022,10 @@ class Scope:
         Any dimension you omit inherits the parent's (and the engine clamps it
         regardless). Raises :class:`AttenuationDenied` if the request exceeds the
         parent — or :class:`DelegationDepthExceeded`, a subclass, when the child
-        would be deeper than :attr:`max_delegation_depth`.
+        would be deeper than :attr:`max_delegation_depth`. A scope that was
+        invalidated by a call outside it (see
+        :meth:`watchlight.Watchlight.delegate`), or one attenuated from such a
+        scope, raises :class:`AttenuationDenied` too.
 
         ``time_budget_seconds`` is granted exactly or refused, never shortened.
         Omit it to inherit this scope's :meth:`remaining_seconds`. A named
@@ -501,16 +1061,25 @@ class Scope:
         is checked at the one instant the replayed root was issued."""
         self.assert_active()  # a spent scope grants nothing further (fail-closed)
         at = time.time() if now is None else now
+        # The parent's limits: its minted record, never the object's fields.
+        lim = _limits_of(self)
+        minted = lim is not self
+        if minted and math.floor(at) >= lim.expires_at:
+            raise ScopeTokenError("expired", _EXPIRED_SCOPE)
         # Bounded before the engine and before any record: the requested tools,
         # the sub-agent's name and the chain it extends are all written down.
         tools, resources, intents, agent = _check_request(
-            tools, resources, intents, agent, self.actor_chain, "attenuate()"
+            tools, resources, intents, agent, lim.actor_chain, "attenuate()"
         )
         # A named sub-agent's records carry the chain it would act under.
-        named = (*self.actor_chain, agent) if agent else None
+        named = (*lim.actor_chain, agent) if agent else None
+        # A scope invalidated by a call outside it, or one under an invalidated
+        # ancestor, grants nothing further.
+        if _lineage_invalidated(self):
+            self._deny_invalidated(_norm(tools) if tools is not None else lim.allowed_tools, agent)
         out = _attenuation_outcome(
-            self, tools=tools, resources=resources, intents=intents,
-            time_budget_seconds=time_budget_seconds, available=self._available_at(at),
+            lim, tools=tools, resources=resources, intents=intents,
+            time_budget_seconds=time_budget_seconds, available=lim._available_at(at),
         )
         if out["kind"] == "depth":
             # A hop past max_delegation_depth is a deny: the child is never created.
@@ -529,17 +1098,18 @@ class Scope:
             raise AttenuationDenied(out["violations"], out["reason"])
 
         grant = out["grant"]
+        chain = named if named else tuple(lim.actor_chain)
         child = Scope(
-            engine=self._engine,
+            engine=lim._engine,
             audit_path=self._audit_path,
-            agent=self.agent,
+            agent=lim.agent,
             allowed_tools=grant["allowed_tools"],
             allowed_resources=grant["allowed_resources"],
             allowed_intents=grant["allowed_intents"],
             max_depth=grant["max_depth"],
             time_budget_seconds=grant["time_budget_seconds"],
             depth=grant["depth"],
-            max_delegation_depth=self.max_delegation_depth,
+            max_delegation_depth=lim.max_delegation_depth,
             parent_id=self.node_id,
             audit=self._audit,
             parent=self,
@@ -549,8 +1119,26 @@ class Scope:
             # Naming the sub-agent this scope is spawned for extends the
             # delegation chain; narrowing without a name leaves the acting
             # identity unchanged.
-            actor_chain=named if named else self.actor_chain,
+            actor_chain=chain,
         )
+        if minted and not _mint(child, self, {
+            **grant,
+            "expires_at": min(math.floor(at) + int(grant["time_budget_seconds"]), lim.expires_at),
+            "actor_chain": chain,
+        }):
+            # The engine's grant does not fit the parent's record: refused and
+            # recorded, never minted.
+            self._record(
+                node_id=uuid.uuid4().hex[:8],
+                parent_id=self.node_id,
+                tools=out["grant"]["allowed_tools"],
+                resource=_scope_label(out["child_depth"], agent),
+                decision="Deny",
+                depth=out["child_depth"],
+                reason=_GRANT_NOT_WITHIN,
+                actor_chain=named,
+            )
+            raise AttenuationDenied([], _GRANT_NOT_WITHIN)
         self._record(
             node_id=child.node_id,
             parent_id=self.node_id,
@@ -575,16 +1163,51 @@ class Scope:
         anything — for showing a sub-agent's effective authority. Runs the same
         engine check and returns a :class:`ScopePreview`: the engine's grant, or
         the violations and reason it would be refused with. A preview is data,
-        never a scope: it cannot authorize, delegate, or mint a token."""
+        never a scope: it cannot authorize, delegate, or mint a token. Under an
+        invalidated lineage it reports the refusal :meth:`attenuate` would raise
+        (``reason_code`` ``delegation_invalidated``), still recording nothing."""
         self.assert_active()
+        lim = _limits_of(self)
         tools, resources, intents, agent = _check_request(
-            tools, resources, intents, agent, self.actor_chain, "preview_attenuate()"
+            tools, resources, intents, agent, lim.actor_chain, "preview_attenuate()"
         )
+        if _lineage_invalidated(self):
+            return ScopePreview(
+                engine=self._engine,
+                allowed=False,
+                tools=_norm(tools) if tools is not None else self.allowed_tools,
+                resources=(),
+                intents=(),
+                max_depth=0,
+                time_budget_seconds=0,
+                depth=self.depth + 1,
+                max_delegation_depth=self.max_delegation_depth,
+                actor_chain=(*self.actor_chain, agent) if agent else self.actor_chain,
+                violations=[],
+                reason=_INVALIDATED_REASON,
+                reason_code=DELEGATION_INVALIDATED,
+            )
         return _preview_child(
-            self, tools=tools, resources=resources, intents=intents,
+            lim, tools=tools, resources=resources, intents=intents,
             time_budget_seconds=time_budget_seconds, agent=agent,
-            available=self.remaining_seconds(),
+            available=lim._available_at(time.time()),
         )
+
+    def _deny_invalidated(self, requested_tools: Sequence[str], agent: str | None) -> NoReturn:
+        """Refuse an attenuation or a token under an invalidated lineage: record
+        the deny, then raise :class:`AttenuationDenied` with no violations and
+        the reason ``delegation_invalidated``."""
+        self._record(
+            node_id=uuid.uuid4().hex[:8],
+            parent_id=self.node_id,
+            tools=requested_tools,
+            resource=_scope_label(self.depth + 1, agent),
+            decision="Deny",
+            depth=self.depth + 1,
+            reason=_INVALIDATED_REASON,
+            actor_chain=(*self.actor_chain, agent) if agent else None,
+        )
+        raise AttenuationDenied([], _INVALIDATED_REASON)
 
     def _deny_depth(self, requested_tools: Sequence[str], child_depth: int, agent: str | None = None) -> NoReturn:
         """Refuse a hop past :attr:`max_delegation_depth`: record the deny — the
@@ -678,6 +1301,28 @@ class Scope:
         )
 
 
+def _attenuate_scope(scope: Scope, **kw: Any) -> Scope:
+    """Attenuate ``scope`` through :class:`Scope`'s own method, never through
+    the object: what the SDK calls on a scope it was handed."""
+    return Scope._attenuate(scope, now=None, **kw)
+
+
+def _deny_invalidated_scope(scope: Scope, tools: Sequence[str], agent: Optional[str]) -> NoReturn:
+    """Refuse a grant from an invalidated lineage (recorded, raises)."""
+    Scope._deny_invalidated(scope, tools, agent)
+
+
+def _minted_child_of(child: Any, parent: Scope, agent: str) -> bool:
+    """``True`` when ``child`` was minted directly under ``parent`` for the
+    sub-agent ``agent``: its record's parent is ``parent``'s record, and the
+    last name in its recorded chain is ``agent``."""
+    c = _MINTED.get(child)
+    p = _MINTED.get(parent)
+    if c is None or p is None or c.parent is not p:
+        return False
+    return bool(c.actor_chain) and c.actor_chain[-1] == agent
+
+
 class ScopePreview:
     """What a scope would be granted — the engine's answer, as data, with nothing
     recorded.
@@ -691,7 +1336,8 @@ class ScopePreview:
 
     ``allowed`` says whether the scope would be granted. When it would not,
     ``violations`` and ``reason`` say why (``reason_code`` is
-    ``DELEGATION_DEPTH_EXCEEDED`` for a hop past the depth limit) and ``tools``
+    ``DELEGATION_DEPTH_EXCEEDED`` for a hop past the depth limit, and
+    ``delegation_invalidated`` under an invalidated lineage) and ``tools``
     is the requested set.
     """
 

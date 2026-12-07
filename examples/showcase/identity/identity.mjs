@@ -121,7 +121,7 @@ async function decide(gov, action, resource, { principal, context, agent } = {})
 
 /** Assert that a call the SDK must refuse throws the RIGHT error with the RIGHT
  *  message, and writes nothing. */
-async function refused(what, thunk, expected, message) {
+async function refused(what, thunk, expected, message, recorded = false) {
   const before = records.length;
   try {
     await thunk();
@@ -132,6 +132,11 @@ async function refused(what, thunk, expected, message) {
     if (!(error instanceof expected)) throw error;
     console.log(`    ${what}\n      -> ${error.name}: ${error.message}`);
     check(error.message.includes(message), `${what} — refused with the guard's own message`);
+  }
+  if (recorded) {
+    check(records.length === before + 1 && records.at(-1).reason_code === "authority_refused" &&
+      records.at(-1).decision === "Deny", `${what} — refused before the engine, and recorded as authority_refused`);
+    return;
   }
   check(records.length === before, `${what} — refused before the engine, so no record was written`);
 }
@@ -195,16 +200,16 @@ async function threeCases() {
   // `scope` is the parent's authority; `delegate` narrows it AND appends the
   // sub-agent to the actor chain, so one call produces both the confined
   // authority and the delegated identity.
-  const root = await booker.scope({ tools: ["search", "book", "pick_seat", "trace"] });
-  const picker = booker.delegate(root, "seat-picker", { tools: ["search", "pick_seat", "trace"] });
+  const root = await booker.scope({ tools: ["search", "book", "pick_seat", "trace", "cache"] });
+  const picker = booker.delegate(root, "seat-picker", { tools: ["search", "book", "pick_seat", "trace", "cache"] });
   const { result: sub, record: subRecord } =
     await decide(picker, "pick_seat", SEAT, { principal: traveller });
   // Two denials for the delegate, for two different reasons. The booking permit
   // names the LEAF ACTOR, and the leaf here is seat-picker...
   const { result: subBook } = await decide(picker, "book", TRIP, { principal: traveller });
   // ...while the cache permit names an AGENT SUBJECT, and the subject here is a
-  // person. Neither denial comes from the narrowed scope: a scope is checked
-  // when you delegate, never when a call is authorized.
+  // person. Neither denial comes from the delegated scope, which holds both
+  // tools: each one is the policy's answer.
   const { result: subCache } = await decide(picker, "cache", ROUTE, { principal: traveller });
 
   check(alone.decision === "Allow", "case 1: the agent alone may warm the cache");
@@ -346,11 +351,11 @@ async function callerCannot(picker) {
     ReservedContextError, RESERVED_CONTEXT_MESSAGE);
 
   console.log("\nrenaming a delegate");
-  await refused('picker.as("row-checker")', () => picker.as("row-checker"), TypeError, RENAME);
+  await refused('picker.as("row-checker")', () => picker.as("row-checker"), TypeError, RENAME, true);
   await refused("the same rename through the per-call agent override",
     () => picker.authorize({ action: "trace", resource: TRACE, principal: traveller,
       agent: "row-checker" }),
-    TypeError, RENAME);
+    TypeError, RENAME, true);
 
   console.log("\nboth halves of the rule: a value that DISAGREES raises, one that AGREES is accepted");
   const { result: same } =
