@@ -73,7 +73,7 @@ The translator only records what happened. Authorization is something your code 
 
 ```python
 import asyncio
-from watchlight_core import InProcessClient
+from watchlight_core import InProcessClient, WatchlightOtlpExporter, publish_and_export
 from watchlight_msaf import translate_msaf_events
 
 # A Cedar policy: the research agent may read, nothing else.
@@ -85,6 +85,10 @@ POLICIES = [
 ]
 
 async def main():
+    # Read the OpenTelemetry settings first: a set WL_OTLP_PROFILE with a
+    # missing or malformed WL_OTLP_ENDPOINT raises here, before anything runs.
+    exporter = WatchlightOtlpExporter.from_env()
+
     # Developer Edition: decisions run in-process — no server, no network.
     client = InProcessClient(POLICIES)
 
@@ -108,18 +112,29 @@ async def main():
     # captures into canonical events and publish them as lineage ...
     captures = [
         {"hook": "tool_invocation_start", "tool_name": "fetch_news", "tool_args": {"q": "Q3 revenue"}},
+        {"hook": "tool_invocation_complete", "tool_name": "fetch_news", "action_verb": "read",
+         "decision": decision["decision"], "tool_args": {"q": "Q3 revenue"}, "duration_ms": 120},
     ]
     events = translate_msaf_events(
         captures=captures,
         execution_id=session.execution_id,
         agent_id=agent["id"],
     )
-    await client.publish_events(session.run, events)
+    # Publishes the events as lineage, then exports them to OpenTelemetry
+    # (nothing is exported when WL_OTLP_PROFILE is unset or "off").
+    if not await publish_and_export(client, session.run, events, exporter):
+        raise RuntimeError("The backend did not accept the lineage events")
 
 asyncio.run(main())
 ```
 
-In this sample, `authorize` answers `Deny` for a denial and for a server it cannot reach, and the sample raises `PermissionError` for any answer that is not `Allow`, so the action does not run. `create_session` returns `None` when the backend does not open a session, and the sample stops there. That guarantee comes from your code calling `authorize`, checking the answer and not swallowing the exception; an action your code does not check is not authorized. Under `InProcessClient`, `publish_events` appends the events to `.watchlight/audit.jsonl` in the current directory. For an ergonomic run handle (`submit_plan`, `preflight_step`, `authorize_action`, `complete` / `terminate`) over the same backend, see the [`watchlight-agent-sdk`](https://pypi.org/project/watchlight-agent-sdk/) docs.
+In this sample, `authorize` answers `Deny` for a denial and for a server it cannot reach, and the sample raises `PermissionError` for any answer that is not `Allow`, so the action does not run. `create_session` returns `None` when the backend does not open a session, and the sample stops there. That guarantee comes from your code calling `authorize`, checking the answer and not swallowing the exception; an action your code does not check is not authorized. Under `InProcessClient`, publishing appends the events to `.watchlight/audit.jsonl` in the current directory.
+
+### OpenTelemetry export
+
+`publish_and_export` (from `watchlight-agent-sdk`) publishes the events through the backend and, once the backend has accepted them, exports them to OTLP through the exporter you pass. `WatchlightOtlpExporter.from_env()` is the process's exporter for the `WL_OTLP_*` variables: with `WL_OTLP_PROFILE` unset or `off` it exports nothing, and a set profile with a missing or malformed `WL_OTLP_ENDPOINT` raises `OtlpConfigurationError`. Build the exporter before the run starts, as the sample does, so a configuration error stops the program before any action runs and can never cost a run its lineage. Export needs the `[otlp]` extra of `watchlight-agent-sdk` (`pip install "watchlight-agent-sdk[otlp]"`); the variables, the profiles and what is never exported are listed in the `watchlight-agent-sdk` README. Calling `client.publish_events(...)` yourself publishes lineage only and exports nothing.
+
+Tool decisions are counted in `wl.authz.requests` from 0.1.2 on. Each tool call has one `tool_call_observed` record, from `tool_invocation_complete`, with no `metadata.phase`, so OpenTelemetry export (`watchlight-agent-sdk` 0.12.4 or later) counts its `Allow` or `Deny` once in `wl.authz.requests` and the call once in `wl.tool.calls`. Earlier releases tagged the record `completed`, so its decision was not counted. The `plan_observed` event names the tool only and has no `rationale`. For an ergonomic run handle (`submit_plan`, `preflight_step`, `authorize_action`, `complete` / `terminate`) over the same backend, see the [`watchlight-agent-sdk`](https://pypi.org/project/watchlight-agent-sdk/) docs.
 
 ### Attributing runs to an AI application
 

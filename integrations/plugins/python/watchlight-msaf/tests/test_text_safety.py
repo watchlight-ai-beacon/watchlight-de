@@ -102,7 +102,8 @@ def test_tool_call_text_and_argument_keys_are_cleaned():
 def test_a_surrogate_argument_key_keeps_the_plan():
     event = _one({"hook": "tool_invocation_start", "tool_name": "calc", "tool_args": {TEXT: 1, "\ud800": 2}})
     assert event["event_type"] == "plan_observed"
-    assert "ab(int)" in event["payload"]["rationale"]
+    assert event["payload"]["intended_tools"] == ["calc"]
+    assert "rationale" not in event["payload"]
 
 
 def test_a_tool_name_with_a_surrogate_withholds_the_plan_and_flags_the_call():
