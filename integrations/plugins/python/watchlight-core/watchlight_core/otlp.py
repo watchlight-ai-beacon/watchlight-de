@@ -50,13 +50,21 @@ The full partitioning table lives in the Watchlight documentation. Summary:
   plan kind, the tool count and at most 32 tool names (STANDARD+)
 - ``ExecutionQuarantined`` → an ``agent.quarantine`` span (STANDARD+) and a
   log (GOVERNANCE), with the trigger and severity only
-- Customer-visible anomalies (revoked/expired/tenant-mismatch/cross-tenant) → OTel logs (GOVERNANCE).
+- Customer-visible anomalies → OTel logs (GOVERNANCE). Only the closed
+  set of known kinds becomes a log: ``token.revoked_use_attempt``,
+  ``token.expired_use_attempt``, ``token.tenant_mismatch``,
+  ``token.cross_tenant_session``, ``token.geo_shift``,
+  ``agent.goal_drift``, ``agent.behavior_outlier``,
+  ``agent.subagent_intent_drift`` and ``agent.plan_act_mismatch``; any
+  other ``token.``, ``agent.`` or ``policy.`` event type exports nothing.
+  An ``agent.`` log carries only the common attributes, its kind and its
+  severity (never a score, threshold, feature, goal hash or plan).
   A log's body is its event type, and its severity one of the known levels
   (any other value becomes the kind's default); a ``description`` is never
   exported. It carries ``wl.anomaly.credential_id``,
   ``wl.anomaly.credential_kind``, ``wl.anomaly.asn``,
-  ``wl.anomaly.prior_asn`` and ``wl.anomaly.failure_count``, each only
-  when well-formed; never the client IP, the user agent or the ASN's
+  ``wl.anomaly.prior_asn`` and ``wl.anomaly.failure_count`` (each an int
+  in 0..4294967295), each only when well-formed; never the client IP, the user agent or the ASN's
   organisation.
 - Counters: governance decisions on tool and model calls, tool calls,
   lineage emissions — labeled by tenant + authority class (METRICS+)
@@ -91,14 +99,27 @@ The full partitioning table lives in the Watchlight documentation. Summary:
   context and ended at once, so none becomes current, none is parented to
   a span the process has open (the customer's own), and none adds events
   to one. Logs carry the trace id and span id of their span or run root.
-- **Decision label.** ``decision`` is ``Allow``, ``Deny`` or ``none``.
+- **Decisions.** The ``decision`` label, ``wl.tool.decision`` and
+  ``wl.policy.decision`` are ``Allow``, ``Deny``, ``needs_approval`` or
+  ``none`` (matching ignores case and ``_``); any other value is ``none``.
   ``wl.authz.requests``: governance decisions on tool and model calls,
   counted from each call's decision record (an unphased or ``started``
   event): tool (``payload.decision``) and model (``metadata.decision``).
   A ``completed`` record is not counted, and ``policy_decision_made`` is
   not counted.
 - **Failures.** An ``agent.failed`` span's status description is the fixed
-  text ``execution_failed``; ``wl.error.code`` carries the error type.
+  text ``execution_failed``; ``wl.error.code`` carries the error type when
+  it is an identifier of at most 128 characters, else ``unknown_error``.
+- **Run attributes.** ``wl.agent_id``, ``wl.execution_id``,
+  ``wl.tenant_id``, ``wl.session_id``, ``wl.parent_execution_id``,
+  ``wl.source`` and ``wl.authority_class`` are exported only when they
+  fullmatch ``[A-Za-z0-9_.:@/-]{1,128}``; any other value is dropped, never
+  cut. The ``source`` label is ``other`` when it fails that check, and the
+  ``authority_class`` label (and the ``wl.authority_class`` attribute) is
+  ``other`` (left out) unless it is a known authority class. A number
+  attribute or histogram value is exported only as an int (or finite
+  float) in 0..2**63-1. A resource, API path, principal or model name is exported only as
+  printable ASCII with no space (at most 512 characters).
 
 **Never exported** (stays in Watchlight lineage):
 - Raw ``ExecutionEvent`` stream with all metadata
@@ -140,10 +161,12 @@ from __future__ import annotations
 import asyncio
 import enum
 import hashlib
+import math
 import os
 import re
 import threading
 import time
+import uuid
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -540,30 +563,181 @@ _SEVERITY_ORDER: Dict[str, int] = {
 }
 
 
-#: A credential id the exporter accepts.
-_CREDENTIAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+#: A credential id the exporter accepts. Every pattern here is used with
+#: ``fullmatch``: ``$`` would also accept a value ending in ``\n``.
+_CREDENTIAL_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 #: The credential kinds (the server's ``CredentialKind`` wire values).
 _CREDENTIAL_KINDS = frozenset({"plugin", "service"})
 _ASN_MAX = 4_294_967_295
+#: ``failure_count`` is a u32 on the server.
+_FAILURE_COUNT_MAX = 4_294_967_295
+
+#: The EXPORTABLE anomaly kinds: the only event types that become a log.
+#: The server's customer-visible credential anomaly kinds and its agent
+#: drift kinds. Its other two credential kinds
+#: (:data:`_NEVER_EXPORT_ANOMALY_KINDS`) and any other ``token.``,
+#: ``agent.`` or ``policy.`` event type export nothing.
+_ANOMALY_LOG_KINDS: frozenset = frozenset(
+    {
+        "token.geo_shift",
+        "token.revoked_use_attempt",
+        "token.expired_use_attempt",
+        "token.tenant_mismatch",
+        "token.cross_tenant_session",
+        "agent.goal_drift",
+        "agent.behavior_outlier",
+        "agent.subagent_intent_drift",
+        "agent.plan_act_mismatch",
+    }
+)
+
+#: A run attribute (an id, ``source`` or ``authority_class``) the exporter
+#: accepts. A value that fails is dropped, never cut.
+_RUN_ATTR_RE = re.compile(r"[A-Za-z0-9_.:@/-]{1,128}", re.ASCII)
+#: An error code (``wl.error.code``) the exporter accepts; any other value
+#: is exported as :data:`_UNKNOWN_ERROR_CODE`.
+_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
+_UNKNOWN_ERROR_CODE = "unknown_error"
+#: A resource, path, principal or model name: printable ASCII with no
+#: space, at most 512 characters. Any other value is dropped.
+_TOKEN_RE = re.compile(r"[\x21-\x7e]{1,512}", re.ASCII)
+#: An HTTP method.
+_HTTP_METHOD_RE = re.compile(r"[A-Za-z]{1,16}", re.ASCII)
+#: The server's authority classes: the ``authority_class`` metric label
+#: takes one of these, else :data:`_OTHER_LABEL`.
+_AUTHORITY_CLASSES = frozenset({"Constrained", "Standard", "Elevated", "Custodial"})
+_OTHER_LABEL = "other"
+
+
+#: The largest integer the exporter exports (a signed 64-bit attribute).
+_INT_MAX = 2**63 - 1
+
+
+def _plain_str(value: Any) -> Optional[str]:
+    """``value`` as a plain ``str`` (through ``str.__str__``, so a
+    subclass's own methods never run), or None when it is not a str.
+    Never raises."""
+    try:
+        if isinstance(value, str):
+            return str.__str__(value)
+    except Exception:  # noqa: BLE001 - a hostile value is dropped
+        pass
+    return None
+
+
+def _run_attr(value: Any) -> Optional[str]:
+    """``value`` as a run attribute when it is an identifier that matches
+    :data:`_RUN_ATTR_RE`, else None. Accepted: a str (read as a plain
+    str), a plain ``int`` in 0..2**63-1, and a plain ``uuid.UUID``; any
+    other type (an int or UUID subclass included) is dropped. Never
+    raises."""
+    try:
+        if type(value) is int:
+            text = int.__repr__(value) if 0 <= value <= _INT_MAX else None
+        elif type(value) is uuid.UUID:
+            text = str(value)
+        else:
+            text = _plain_str(value)
+        if text is not None and _RUN_ATTR_RE.fullmatch(text):
+            return text
+    except Exception:  # noqa: BLE001 - a hostile value is dropped
+        pass
+    return None
+
+
+def _bounded_int(value: Any) -> Optional[int]:
+    """``value`` as an int when it is a plain ``int``, or a finite
+    ``float``, in 0..2**63-1; else None (a bool, a str, NaN, infinity and
+    any subclass included). Never raises."""
+    try:
+        if type(value) is int:
+            return value if 0 <= value <= _INT_MAX else None
+        if type(value) is float and math.isfinite(value) and 0 <= value <= _INT_MAX:
+            return int(value)
+    except Exception:  # noqa: BLE001 - a hostile value is dropped
+        pass
+    return None
+
+
+def _token(value: Any) -> Optional[str]:
+    """``value`` (as a plain str) when it matches :data:`_TOKEN_RE`, else
+    None."""
+    text = _plain_str(value)
+    if text is not None and _TOKEN_RE.fullmatch(text):
+        return text
+    return None
+
+
+def _is_child_label(value: Any) -> bool:
+    """True when ``value`` is a valid sub-agent label (the rule
+    ``spawn_subagent`` enforces)."""
+    from .root_identity import validate_child_label
+
+    text = _plain_str(value)
+    if text is None:
+        return False
+    try:
+        validate_child_label(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _error_code(value: Any) -> str:
+    """``value`` when it is an identifier of at most 128 characters,
+    else :data:`_UNKNOWN_ERROR_CODE`."""
+    text = _plain_str(value)
+    if text is not None and _ERROR_CODE_RE.fullmatch(text):
+        return text
+    return _UNKNOWN_ERROR_CODE
+
+
+def _present(value: Any) -> bool:
+    """True unless ``value`` is None, False or empty (an empty str, a
+    zero). Calls none of the value's own methods, so it never raises."""
+    if value is None or value is False:
+        return False
+    if type(value) is int:
+        return value != 0
+    if isinstance(value, str):
+        return str.__len__(value) > 0
+    return True
+
+
+def _source_label(value: Any) -> str:
+    """The ``source`` metric label: the value when it is an identifier,
+    else :data:`_OTHER_LABEL`."""
+    return _run_attr(value) or _OTHER_LABEL
+
+
+def _authority_class_label(value: Any) -> str:
+    """The ``authority_class`` metric label: a known authority class,
+    else :data:`_OTHER_LABEL`."""
+    return _authority_class(value) or _OTHER_LABEL
+
+
+def _authority_class(value: Any) -> Optional[str]:
+    """``value`` when it is one of :data:`_AUTHORITY_CLASSES`, else None."""
+    text = _plain_str(value)
+    return text if text is not None and text in _AUTHORITY_CLASSES else None
 
 
 def _plain_int(value: Any) -> Optional[int]:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
+    """``value`` when it is a plain ``int`` (not a bool or a subclass)."""
+    return value if type(value) is int else None
 
 
 def _anomaly_identifier_attrs(payload: Dict[str, Any]) -> Dict[str, str]:
     """The identifiers an anomaly log exports, each only when well-formed:
     ``credential_id`` (an identifier of at most 128 characters),
     ``credential_kind`` (a known kind), ``asn`` and ``prior_asn`` (an int
-    in 0..4294967295) and ``failure_count`` (an int of 0 or more). A value
+    in 0..4294967295) and ``failure_count`` (an int in 0..4294967295). A value
     that fails its check is dropped, never cut or replaced. The client IP,
     the user agent, the ASN's organisation, the description and any other
     key are never exported."""
     attrs: Dict[str, str] = {}
     credential_id = payload.get("credential_id")
-    if isinstance(credential_id, str) and _CREDENTIAL_ID_RE.match(credential_id):
+    if isinstance(credential_id, str) and _CREDENTIAL_ID_RE.fullmatch(credential_id):
         attrs["wl.anomaly.credential_id"] = credential_id
     credential_kind = payload.get("credential_kind")
     if isinstance(credential_kind, str) and credential_kind in _CREDENTIAL_KINDS:
@@ -573,7 +747,7 @@ def _anomaly_identifier_attrs(payload: Dict[str, Any]) -> Dict[str, str]:
         if asn is not None and 0 <= asn <= _ASN_MAX:
             attrs[f"wl.anomaly.{key}"] = str(asn)
     failure_count = _plain_int(payload.get("failure_count"))
-    if failure_count is not None and failure_count >= 0:
+    if failure_count is not None and 0 <= failure_count <= _FAILURE_COUNT_MAX:
         attrs["wl.anomaly.failure_count"] = str(failure_count)
     return attrs
 
@@ -581,8 +755,9 @@ def _anomaly_identifier_attrs(payload: Dict[str, Any]) -> Dict[str, str]:
 def _known_severity(value: Any) -> Optional[str]:
     """``value`` as one of the known levels (the keys of
     :data:`_SEVERITY_ORDER`, any case), else None."""
-    if isinstance(value, str):
-        folded = value.strip().lower()
+    text = _plain_str(value)
+    if text is not None and len(text) <= 32:
+        folded = text.strip().lower()
         if folded in _SEVERITY_ORDER:
             return folded
     return None
@@ -613,7 +788,8 @@ def _event_otel_kind(event: Dict[str, Any]) -> str:
       * ``"plan"``          — plan_observed (a ``plan.observed`` span)
       * ``"span_and_log"``  — execution_quarantined (a span, plus a log
                               under GOVERNANCE)
-      * ``"log"``           — anomaly events (severity-gated)
+      * ``"log"``           — anomaly events of a known kind
+                              (:data:`_ANOMALY_LOG_KINDS`, severity-gated)
       * ``"none"``          — emitted by lineage but NOT by OTLP
                               (e.g. internal drift signals)
     """
@@ -628,7 +804,7 @@ def _event_otel_kind(event: Dict[str, Any]) -> str:
         return "plan"
     if event_type == "execution_quarantined":
         return "span_and_log"
-    if event_type.startswith("token.") or event_type.startswith("agent.") or event_type.startswith("policy."):
+    if event_type in _ANOMALY_LOG_KINDS:
         return "log"
     return "none"
 
@@ -639,13 +815,13 @@ def _event_otel_kind(event: Dict[str, Any]) -> str:
 # copied, so a field added to the wire later is never exported by accident.
 
 #: A plan tool name the exporter accepts (the plan_observed wire rule).
-_PLAN_TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_PLAN_TOOL_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}", re.ASCII)
 #: At most this many plan tool names are exported, each at most
 #: :data:`PLAN_TOOL_EXPORT_MAX_CHARS` characters.
 PLAN_TOOLS_EXPORT_MAX: int = 32
 PLAN_TOOL_EXPORT_MAX_CHARS: int = 64
 #: ``goal_id`` is exported only when it looks like an identifier.
-_GOAL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_GOAL_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 
 _PLAN_KINDS = frozenset(k.value for k in PlanKind)
 _INTENT_PROVENANCES = frozenset(p.value for p in IntentProvenance)
@@ -681,9 +857,38 @@ def _intent_attrs(payload: Dict[str, Any]) -> Dict[str, Any]:
         "wl.intent.provenance": provenance if provenance in _INTENT_PROVENANCES else "unknown",
     }
     goal_id = payload.get("goal_id")
-    if isinstance(goal_id, str) and _GOAL_ID_RE.match(goal_id):
+    if isinstance(goal_id, str) and _GOAL_ID_RE.fullmatch(goal_id):
         attrs["wl.goal_id"] = goal_id
     return attrs
+
+
+#: The event types the exporter knows; any other is ``<other>`` in its
+#: own debug log.
+_KNOWN_EVENT_TYPES: frozenset = frozenset(
+    {
+        "execution_started",
+        "execution_completed",
+        "execution_failed",
+        "tool_call_observed",
+        "api_request_observed",
+        _wire.EVENT_SPAWN_OBSERVED,
+        "policy_decision_made",
+        "plan_observed",
+        "execution_quarantined",
+    }
+) | _ANOMALY_LOG_KINDS | _NEVER_EXPORT_ANOMALY_KINDS
+
+
+def _event_type_for_log(event: Any) -> str:
+    """The event's type when it is a known one, else ``<other>``. Never
+    raises."""
+    try:
+        event_type = _plain_str(event.get("event_type")) if isinstance(event, dict) else None
+        if event_type is not None and event_type in _KNOWN_EVENT_TYPES:
+            return event_type
+    except Exception:  # noqa: BLE001
+        pass
+    return "<other>"
 
 
 def _plan_kind(payload: Dict[str, Any]) -> str:
@@ -706,7 +911,7 @@ def _plan_attrs(payload: Dict[str, Any]) -> Dict[str, Any]:
     seen = set()
     tools: List[str] = []
     for name in names:
-        if not isinstance(name, str) or not _PLAN_TOOL_RE.match(name):
+        if not isinstance(name, str) or not _PLAN_TOOL_RE.fullmatch(name):
             truncated = True
             continue
         if name in seen:
@@ -805,8 +1010,11 @@ def _timestamp_ns(value: Any) -> Optional[int]:
 
 
 def _duration_ms(value: Any) -> Optional[int]:
-    """``value`` when it is an int of 0 or more (not a bool), else None."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    """A span's length: ``value`` when it is a plain ``int`` of 0 or more
+    (not a bool or a subclass), else None. :func:`_span_times` clamps it;
+    it is never exported as a number (attributes and histogram points use
+    :func:`_bounded_int`)."""
+    if type(value) is not int or value < 0:
         return None
     return value
 
@@ -827,21 +1035,33 @@ def _span_times(event: Dict[str, Any], duration_ms: Optional[int]) -> Tuple[int,
     return max(0, end - length), end
 
 
-#: The values the ``decision`` metric label takes.
-_DECISION_LABELS = ("Allow", "Deny")
+#: The decisions ``wl.authz.requests`` counts.
+_DECISION_LABELS = ("Allow", "Deny", "needs_approval")
+#: The decision of a call with no readable decision.
+_NO_DECISION = "none"
 
 
 def _decision_label(value: Any) -> str:
-    """``Allow``, ``Deny`` or ``none``: the label's closed set."""
-    if isinstance(value, enum.Enum):
-        value = value.value
-    if isinstance(value, str):
-        folded = value.strip().lower()
+    """``Allow``, ``Deny``, ``needs_approval`` or ``none``: the closed set
+    of the ``decision`` metric label, ``wl.tool.decision`` and
+    ``wl.policy.decision``. Matching ignores case, surrounding space and
+    ``_``: ``needs_approval``, ``NeedsApproval`` and ``needsapproval`` are
+    all ``needs_approval``. Any other value is ``none``."""
+    try:
+        if isinstance(value, enum.Enum):
+            value = value.value
+    except Exception:  # noqa: BLE001 - a hostile value is no decision
+        return _NO_DECISION
+    text = _plain_str(value)
+    if text is not None and len(text) <= 32:
+        folded = text.strip().lower().replace("_", "")
         if folded == "allow":
             return "Allow"
         if folded == "deny":
             return "Deny"
-    return "none"
+        if folded == "needsapproval":
+            return "needs_approval"
+    return _NO_DECISION
 
 
 def _phase(event: Dict[str, Any]) -> Optional[str]:
@@ -1203,11 +1423,12 @@ class WatchlightOtlpExporter:
                     emitted += 1
                     self._flush_dirty = True
             except Exception as exc:  # noqa: BLE001 — best-effort
+                # Never the exception text or a raw event type: either
+                # could carry free text from the event.
                 logger.debug(
-                    "OTLP export skipped event %s due to %s: %s",
-                    raw_event.get("event_type"),
+                    "OTLP export skipped event %s due to %s",
+                    _event_type_for_log(raw_event),
                     type(exc).__name__,
-                    exc,
                 )
         return emitted
 
@@ -1539,9 +1760,13 @@ class WatchlightOtlpExporter:
 
         status = None
         if event_type == "execution_completed":
-            attrs["wl.execution.duration_ms"] = int(payload.get("duration_ms", 0) or 0)
-            attrs["wl.execution.actions_taken"] = int(payload.get("actions_taken", 0) or 0)
-            attrs["wl.execution.actions_denied"] = int(payload.get("actions_denied", 0) or 0)
+            # A missing count is 0; one that is not an int (or finite
+            # float) in 0..2**63-1 is left out.
+            for key in ("duration_ms", "actions_taken", "actions_denied"):
+                raw = payload.get(key)
+                count = _bounded_int(0 if raw is None else raw)
+                if count is not None:
+                    attrs[f"wl.execution.{key}"] = count
             status = Status(StatusCode.OK)
         elif event_type == "execution_failed":
             # ``error_type`` is the canonical field; ``error_code`` is
@@ -1550,9 +1775,11 @@ class WatchlightOtlpExporter:
             # flight from an older plugin still carry the category.
             # The status description is fixed text: ``payload.error`` is
             # free text (an exception message, say) and is never exported.
+            # A code that is not an identifier of at most 128 characters
+            # is exported as ``unknown_error``.
             error_code = payload.get("error_type") or payload.get("error_code")
             if error_code:
-                attrs["wl.error.code"] = str(error_code)
+                attrs["wl.error.code"] = _error_code(error_code)
             status = Status(StatusCode.ERROR, description=_FAILED_STATUS_DESCRIPTION)
 
         duration = _duration_ms(payload.get("duration_ms"))
@@ -1605,16 +1832,20 @@ class WatchlightOtlpExporter:
                 if isinstance(tool, dict)
                 else None
             )
-            attrs["wl.tool.resource"] = str(resource or "unknown")
+            attrs["wl.tool.resource"] = _token(resource) or "unknown"
             action = payload.get("action", {})
+            action_name = (
+                _run_attr(action.get("action")) if isinstance(action, dict) else None
+            )
             if isinstance(action, dict):
-                attrs["wl.tool.action"] = str(action.get("action", ""))
+                attrs["wl.tool.action"] = action_name or ""
             if payload.get("decision"):
-                attrs["wl.tool.decision"] = str(payload["decision"])
-            if isinstance(payload.get("duration_ms"), (int, float)):
-                attrs["wl.tool.duration_ms"] = int(payload["duration_ms"])
+                attrs["wl.tool.decision"] = _decision_label(payload["decision"])
+            tool_ms = _bounded_int(payload.get("duration_ms"))
+            if tool_ms is not None:
+                attrs["wl.tool.duration_ms"] = tool_ms
             duration = _duration_ms(payload.get("duration_ms"))
-            span_name = f"tool.{action.get('action', 'invoke') if isinstance(action, dict) else 'invoke'}"
+            span_name = f"tool.{action_name or 'invoke'}"
         elif event_type == "api_request_observed":
             resource_obj = payload.get("resource", {})
             resource = (
@@ -1622,22 +1853,28 @@ class WatchlightOtlpExporter:
                 if isinstance(resource_obj, dict)
                 else None
             )
-            attrs["wl.api.resource"] = str(resource or "unknown")
-            attrs["wl.api.method"] = str(payload.get("method", "POST"))
-            attrs["wl.api.path"] = str(payload.get("path", ""))
+            attrs["wl.api.resource"] = _token(resource) or "unknown"
+            method = payload.get("method", "POST")
+            if isinstance(method, str) and _HTTP_METHOD_RE.fullmatch(method):
+                attrs["wl.api.method"] = method
+            path = payload.get("path", "")
+            attrs["wl.api.path"] = _token(path) or ""
             # OTel semantic convention for LLM calls
             metadata = event.get("metadata", {})
-            if isinstance(metadata, dict) and metadata.get("model"):
-                attrs["gen_ai.request.model"] = str(metadata["model"])
+            model = _token(metadata.get("model")) if isinstance(metadata, dict) else None
+            if model:
+                attrs["gen_ai.request.model"] = model
                 attrs["gen_ai.system"] = "watchlight"
             duration = _duration_ms(payload.get("duration_ms"))
             span_name = "api.request"
         elif event_type == _wire.EVENT_SPAWN_OBSERVED:
-            attrs["wl.spawn.agent_id"] = str(payload.get("spawned_agent_id", ""))
-            attrs["wl.spawn.principal"] = str(payload.get("spawned_principal", ""))
+            attrs["wl.spawn.agent_id"] = _run_attr(payload.get("spawned_agent_id")) or ""
+            attrs["wl.spawn.principal"] = _token(payload.get("spawned_principal")) or ""
             # A labelled sub-agent's label: evidence, set by the server.
-            if isinstance(payload.get("spawned_label"), str):
-                attrs["wl.spawn.label"] = payload["spawned_label"]
+            # Exported only when it is a valid child label.
+            label = payload.get("spawned_label")
+            if isinstance(label, str) and _is_child_label(label):
+                attrs["wl.spawn.label"] = label
             span_name = "agent.spawn"
         else:
             return False
@@ -1654,9 +1891,9 @@ class WatchlightOtlpExporter:
         payload = event.get("payload")
         payload = payload if isinstance(payload, dict) else {}
         attrs = {
-            "wl.policy.action": str(payload.get("action", "")),
-            "wl.policy.resource": str(payload.get("resource", "")),
-            "wl.policy.decision": str(payload.get("decision", "")),
+            "wl.policy.action": _token(payload.get("action")) or "",
+            "wl.policy.resource": _token(payload.get("resource")) or "",
+            "wl.policy.decision": _decision_label(payload.get("decision")),
         }
         # The decision's reason is free text and is never exported.
         span_attrs = {**self._common_span_attrs(event), **attrs}
@@ -1763,6 +2000,10 @@ class WatchlightOtlpExporter:
         # classifier didn't catch it. Defense in depth.
         if event_type in _NEVER_EXPORT_ANOMALY_KINDS:
             return False
+        # Only a known anomaly kind becomes a log (the quarantine path
+        # passes its own fixed body).
+        if not fixed and event_type not in _ANOMALY_LOG_KINDS:
+            return False
 
         # Severity filter against the configured floor.
         metadata = event.get("metadata") or {}
@@ -1802,7 +2043,11 @@ class WatchlightOtlpExporter:
         attrs["wl.anomaly.kind"] = event_type
         attrs["wl.anomaly.severity"] = severity
         if not fixed:
-            attrs.update(_anomaly_identifier_attrs(payload))
+            # The credential identifiers belong to the credential kinds
+            # only: a drift log carries the common attributes, its kind
+            # and its severity, never a score, threshold or feature.
+            if event_type.startswith("token."):
+                attrs.update(_anomaly_identifier_attrs(payload))
             # The body is the event type: ``description`` is free text and
             # is never exported.
             body = event_type
@@ -1829,13 +2074,20 @@ class WatchlightOtlpExporter:
         * ``wl.authz.requests``: governance decisions on tool and model
           calls, counted from each call's decision record (an unphased or
           ``started`` event): a tool call (``payload.decision``) or a model
-          call (``metadata.decision``) that carries ``Allow`` or ``Deny``.
+          call (``metadata.decision``) that carries ``Allow``, ``Deny`` or
+          ``needs_approval``. ``needs_approval`` is now its own
+          ``decision`` value; it used to be ``none``. A later resolution
+          of the approval (``Allow`` or ``Deny``) is counted again, because
+          two decisions happened.
           A ``completed`` record is not counted.
         * ``wl.tool.calls`` and ``wl.tool.duration_ms``: a tool call whose
           ``metadata.phase`` is not ``started`` (one record per call); the
           duration only when ``payload.duration_ms`` is an int of 0 or
           more.
-        * The ``decision`` label is ``Allow``, ``Deny`` or ``none``.
+        * The ``decision`` label is ``Allow``, ``Deny``, ``needs_approval``
+          or ``none``.
+        * The ``source`` label is an identifier or ``other``; the
+          ``authority_class`` label a known class or ``other``.
         * ``policy_decision_made`` records no metric: plugins cannot
           publish it, and counting it as well would count a decision twice.
         * ``wl.authz.duration_ms`` is never recorded.
@@ -1860,7 +2112,7 @@ class WatchlightOtlpExporter:
                 recorded = True
             if event_type == "tool_call_observed" and phase != "started":
                 self._counters["tool_calls"].add(1, {**labels, "decision": decision})
-                duration = _duration_ms(payload.get("duration_ms"))
+                duration = _bounded_int(payload.get("duration_ms"))
                 if duration is not None:
                     self._histograms["tool_duration_ms"].record(float(duration), labels)
                 recorded = True
@@ -1887,22 +2139,19 @@ class WatchlightOtlpExporter:
         """Build the cross-event attribute set every span/log
         carries. Source + identity attribution."""
         attrs: Dict[str, Any] = {}
-        if event.get("agent_id"):
-            attrs["wl.agent_id"] = str(event["agent_id"])
-        if event.get("execution_id"):
-            attrs["wl.execution_id"] = str(event["execution_id"])
-        if event.get("tenant_id"):
-            attrs["wl.tenant_id"] = str(event["tenant_id"])
-        if event.get("session_id"):
-            attrs["wl.session_id"] = str(event["session_id"])
-        if event.get("parent_execution_id"):
-            attrs["wl.parent_execution_id"] = str(event["parent_execution_id"])
+        for key in ("agent_id", "execution_id", "tenant_id", "session_id", "parent_execution_id"):
+            value = _run_attr(event.get(key))
+            if value is not None:
+                attrs[f"wl.{key}"] = value
         metadata = event.get("metadata") or {}
         if isinstance(metadata, dict):
-            if metadata.get("source"):
-                attrs["wl.source"] = str(metadata["source"])
-            if metadata.get("authority_class"):
-                attrs["wl.authority_class"] = str(metadata["authority_class"])
+            source = _run_attr(metadata.get("source"))
+            if source is not None:
+                attrs["wl.source"] = source
+            # The same closed set as the ``authority_class`` metric label.
+            authority_class = _authority_class(metadata.get("authority_class"))
+            if authority_class is not None:
+                attrs["wl.authority_class"] = authority_class
         return attrs
 
     def _common_metric_labels(self, event: Dict[str, Any]) -> Dict[str, str]:
@@ -1910,14 +2159,17 @@ class WatchlightOtlpExporter:
         cardinality matters. We label by tenant + authority class +
         source plugin; no per-execution id, no per-credential id."""
         labels: Dict[str, str] = {}
-        if event.get("tenant_id"):
-            labels["tenant_id"] = str(event["tenant_id"])
+        tenant_id = _run_attr(event.get("tenant_id"))
+        if tenant_id is not None:
+            labels["tenant_id"] = tenant_id
         metadata = event.get("metadata") or {}
         if isinstance(metadata, dict):
-            if metadata.get("source"):
-                labels["source"] = str(metadata["source"])
-            if metadata.get("authority_class"):
-                labels["authority_class"] = str(metadata["authority_class"])
+            # Present but not well-formed: ``other``, so the label's
+            # values stay bounded.
+            if _present(metadata.get("source")):
+                labels["source"] = _source_label(metadata["source"])
+            if _present(metadata.get("authority_class")):
+                labels["authority_class"] = _authority_class_label(metadata["authority_class"])
         return labels
 
 
@@ -1936,6 +2188,9 @@ def _default_severity_for_anomaly(event_type: str) -> str:
         "token.cross_tenant_session": "high",
         "token.kind_mismatch": "high",
         "agent.goal_drift": "warn",
+        "agent.behavior_outlier": "warn",
+        "agent.subagent_intent_drift": "warn",
+        "agent.plan_act_mismatch": "warn",
     }
     return severity_map.get(event_type, "info")
 

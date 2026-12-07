@@ -272,7 +272,11 @@ class TestEventKind:
     def test_anomaly_events_are_logs(self):
         assert _event_otel_kind({"event_type": "token.revoked_use_attempt"}) == "log"
         assert _event_otel_kind({"event_type": "agent.goal_drift"}) == "log"
-        assert _event_otel_kind({"event_type": "policy.violation"}) == "log"
+
+    def test_an_unknown_anomaly_kind_is_not_a_log(self):
+        """Only the closed set of anomaly kinds becomes a log."""
+        assert _event_otel_kind({"event_type": "policy.violation"}) == "none"
+        assert _event_otel_kind({"event_type": "token.not_a_kind"}) == "none"
 
     def test_unknown_event_type_emits_nothing(self):
         """Defense in depth: unknown event types don't accidentally

@@ -12,6 +12,86 @@ fail-closed sentinel.
 
 from typing import Any, Dict, List, Optional
 
+#: ``AuthorizeResult.refusal`` for a Deny the server's policy decided.
+REFUSAL_POLICY = "policy"
+#: ``AuthorizeResult.refusal`` for a fail-closed Deny: no decision was
+#: made (the server or connector could not be reached, timed out, or gave
+#: an answer that could not be read).
+REFUSAL_UNREACHABLE = "unreachable"
+#: ``AuthorizeResult.refusal`` for a request refused before any evaluation
+#: (an unknown, ended or uncredentialed run; a malformed intent).
+REFUSAL_INVALID_REQUEST = "invalid_request"
+_REFUSALS = frozenset({REFUSAL_POLICY, REFUSAL_UNREACHABLE, REFUSAL_INVALID_REQUEST})
+
+
+# The Denies a backend builds itself are marked by their TYPE, never by
+# their text: a server's JSON body is a plain ``dict`` and can never be
+# one of these, so a body cannot claim a cause.
+class _MarkedDeny(dict):
+    refusal: Optional[str] = None
+
+
+class _UnreachableDeny(_MarkedDeny):
+    """No decision was made: the server or connector could not be reached,
+    timed out, or gave an answer that could not be read."""
+
+    refusal = REFUSAL_UNREACHABLE
+
+
+class _InvalidRequestDeny(_MarkedDeny):
+    """Refused before any evaluation: an unknown, ended or uncredentialed
+    run."""
+
+    refusal = REFUSAL_INVALID_REQUEST
+
+
+class _PolicyDeny(_MarkedDeny):
+    """A governance or trust refusal core knows by its typed code."""
+
+    refusal = REFUSAL_POLICY
+
+
+class _UnknownCauseDeny(_MarkedDeny):
+    """A refusal whose typed code core does not know: the cause is not
+    stated (``refusal`` None)."""
+
+    refusal = None
+
+
+_MARKED_DENIES = (_UnreachableDeny, _InvalidRequestDeny, _PolicyDeny, _UnknownCauseDeny)
+
+
+def unreachable_deny(reason: str) -> Dict[str, Any]:
+    """A fail-closed ``{"decision": "Deny", "reason": reason}`` that
+    :meth:`AuthorizeResult.from_apdp` reads as ``refusal="unreachable"``."""
+    return _UnreachableDeny(decision="Deny", reason=reason)
+
+
+def invalid_request_deny(reason: str, **extra: Any) -> Dict[str, Any]:
+    """A Deny refused before any evaluation, read as
+    ``refusal="invalid_request"``."""
+    return _InvalidRequestDeny(decision="Deny", reason=reason, **extra)
+
+
+def policy_deny(reason: str) -> Dict[str, Any]:
+    """A Deny for a governance or trust code core knows, read as
+    ``refusal="policy"``."""
+    return _PolicyDeny(decision="Deny", reason=reason)
+
+
+def unknown_cause_deny(reason: str) -> Dict[str, Any]:
+    """A Deny whose cause core cannot state, read as ``refusal=None``."""
+    return _UnknownCauseDeny(decision="Deny", reason=reason)
+
+
+def refusal_of(payload: Any) -> Optional[str]:
+    """The refusal a backend's own Deny carries by its type; ``policy``
+    for any other (a server answer). Never read from the payload's text or
+    fields."""
+    if type(payload) in _MARKED_DENIES:
+        return type(payload).refusal
+    return REFUSAL_POLICY
+
 
 class PlanResult:
     """Outcome of ``ApdpClient.submit_plan``.
@@ -137,9 +217,24 @@ class AuthorizeResult:
     single-use and bound to the request it was minted for; the server
     does not expire it on a TTL, so do not keep it longer than the
     retry needs.
+
+    ``refusal`` says why a Deny happened, from a closed set:
+
+    * ``policy``: a decision denied it (a server answer that parses as a
+      decision, an in-process governance check, or a governance or trust
+      refusal code core knows);
+    * ``unreachable``: a fail-closed Deny, no decision was made (transport
+      failure, timeout, an unreadable answer, an HTTP error with no code);
+    * ``invalid_request``: refused before any evaluation (an unknown, ended
+      or uncredentialed run, a malformed intent, an invalid execution id,
+      or a request the connector protocol rejects);
+    * ``None``: on Allow and ``needs_approval``, and on a Deny whose cause
+      core cannot state (a refusal code it does not know).
+
+    It comes from the code path or a typed code, never from reason text.
     """
 
-    __slots__ = ("decision", "reason", "approval_request_id", "escalation_required")
+    __slots__ = ("decision", "reason", "approval_request_id", "escalation_required", "refusal")
 
     def __init__(
         self,
@@ -147,6 +242,7 @@ class AuthorizeResult:
         reason: str = "",
         approval_request_id: Optional[str] = None,
         escalation_required: bool = False,
+        refusal: Optional[str] = None,
     ):
         # Decision is canonicalized to one of the three states; any
         # unknown response from the server fails closed to ``deny`` rather
@@ -158,6 +254,12 @@ class AuthorizeResult:
         self.reason: str = reason
         self.approval_request_id: Optional[str] = approval_request_id
         self.escalation_required: bool = escalation_required
+        # Only a Deny has a refusal, and only one of the closed set.
+        self.refusal: Optional[str] = (
+            refusal
+            if canonical == "deny" and type(refusal) is str and refusal in _REFUSALS
+            else None
+        )
 
     @classmethod
     def from_apdp(cls, payload: Dict[str, Any]) -> "AuthorizeResult":
@@ -169,6 +271,10 @@ class AuthorizeResult:
         the server's request evaluation). We pluck both
         here and synthesize the ``needs_approval`` decision so the
         caller doesn't have to introspect the JSON shape.
+
+        ``refusal`` is ``unreachable`` when the backend built the Deny
+        itself because it got no decision (:func:`unreachable_deny`), and
+        ``policy`` for any other Deny.
         """
         decision_str = (payload.get("decision") or "").lower()
         reason = payload.get("reason") or ""
@@ -191,12 +297,17 @@ class AuthorizeResult:
             reason=reason,
             approval_request_id=approval_request_id if isinstance(approval_request_id, str) else None,
             escalation_required=escalation_required,
+            refusal=refusal_of(payload),
         )
 
     @classmethod
     def deny_transport_failure(cls) -> "AuthorizeResult":
         """Fail-closed when the server is unreachable / returns malformed."""
-        return cls("deny", reason="server unreachable — authorize defaulted to deny")
+        return cls(
+            "deny",
+            reason="server unreachable — authorize defaulted to deny",
+            refusal=REFUSAL_UNREACHABLE,
+        )
 
     def is_allow(self) -> bool:
         return self.decision == "allow"

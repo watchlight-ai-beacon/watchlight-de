@@ -74,7 +74,14 @@ from .otlp import (
     run_exporter_for,
 )
 from .plan import normalize_plan
-from .results import AuthorizeResult, PlanResult, PreflightResult, authorize_response_problem
+from .results import (
+    REFUSAL_INVALID_REQUEST,
+    REFUSAL_UNREACHABLE,
+    AuthorizeResult,
+    PlanResult,
+    PreflightResult,
+    authorize_response_problem,
+)
 from .scope import (
     ChildIntent,
     GrantedScope,
@@ -1840,7 +1847,9 @@ class BaseRunHandle:
             # never replaced by none (that would skip intent validation).
             logger.warning("authorize refused locally: %s", exc)
             self._plugin.last_actions_denied += 1
-            return AuthorizeResult("deny", reason=f"intent_refused: {exc}")
+            return AuthorizeResult(
+                "deny", reason=f"intent_refused: {exc}", refusal=REFUSAL_INVALID_REQUEST
+            )
 
         # Contract enforcement: every Cedar evaluation
         # MUST attach to a real execution. The server emits
@@ -1919,6 +1928,7 @@ class BaseRunHandle:
             return AuthorizeResult(
                 "deny",
                 reason=f"governance backend failed ({type(exc).__name__}); authorize defaulted to deny",
+                refusal=REFUSAL_UNREACHABLE,
             )
         problem = authorize_response_problem(raw)
         if problem is not None:
@@ -1932,7 +1942,9 @@ class BaseRunHandle:
             )
             self._plugin.last_actions_denied += 1
             return AuthorizeResult(
-                "deny", reason="governance backend returned an unrecognised answer; denied"
+                "deny",
+                reason="governance backend returned an unrecognised answer; denied",
+                refusal=REFUSAL_UNREACHABLE,
             )
 
         # ── Quarantine detection ────────────────────────────
