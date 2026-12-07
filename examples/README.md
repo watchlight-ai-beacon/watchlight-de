@@ -25,7 +25,7 @@ These four examples cover the basics. Read them in order if you are new.
 |---|---|---|
 | [`agent.py`](agent.py) | **The DENY line.** The smallest governed agent, with one allowed tool and one denied tool. | `watchlight` |
 | [`governed_research_agent.py`](governed_research_agent.py) | **Realistic multi-tool agent.** The agent has 5 tools, and only `research` and `read` are permitted. The email, transfer and delete tools are **blocked before they run**. | `watchlight` |
-| [`context_governance.py`](context_governance.py) | **Fine-grained context gating.** The *same* tool call is allowed or denied depending on the runtime `context` passed with it. If the context is missing, the call fails closed (it is denied). | `watchlight[langgraph]` |
+| [`context_governance.py`](context_governance.py) | **Fine-grained context gating.** The *same* tool call is allowed or denied depending on the runtime `context` passed with it. If the context is missing, the call fails closed (it is denied). | `watchlight[langgraph]>=0.15.1` |
 | [`governed_subagents.py`](governed_subagents.py) | **Sub-agent scope attenuation.** Every child agent gets a *strict subset* of its parent's authority, and the real engine refuses any attempt to widen it. A delegation hop past `max_delegation_depth` (a governance control, default 8) is denied. | `watchlight` |
 
 ## Showcase — end-to-end setups, proven
@@ -95,10 +95,10 @@ variable (`WATCHLIGHT_APDP_URL`), never a rewrite.
 
 | Example | Framework | Install |
 |---|---|---|
-| [`governed_langgraph_agent.py`](governed_langgraph_agent.py) | LangGraph | `watchlight[langgraph]` |
-| [`governed_pydantic_ai_agent.py`](governed_pydantic_ai_agent.py) | Pydantic AI | `watchlight[pydantic-ai]` |
-| [`governed_claude_agent.py`](governed_claude_agent.py) | Claude Agent SDK | `watchlight[claude-agent]` |
-| [`governed_deepagents.py`](governed_deepagents.py) | deepagents, showing **sub-agent scope attenuation**: each sub-agent gets a strict subset of the parent's tools, bounded by `max_delegation_depth`. It runs without an API key. | `watchlight[deepagents]` |
+| [`governed_langgraph_agent.py`](governed_langgraph_agent.py) | LangGraph | `watchlight[langgraph]>=0.15.1` |
+| [`governed_pydantic_ai_agent.py`](governed_pydantic_ai_agent.py) | Pydantic AI | `watchlight[pydantic-ai]>=0.15.1` |
+| [`governed_claude_agent.py`](governed_claude_agent.py) | Claude Agent SDK | `watchlight[claude-agent]>=0.15.1` |
+| [`governed_deepagents.py`](governed_deepagents.py) | deepagents, showing **sub-agent scope attenuation**: each sub-agent gets a strict subset of the parent's tools, bounded by `max_delegation_depth`. It runs without an API key. | `watchlight[deepagents]>=0.15.1` |
 
 ## Govern an MCP server
 

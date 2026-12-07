@@ -13,7 +13,7 @@ in-process engine (local Cedar policies, local value-free audit). Set
 ``WATCHLIGHT_APDP_URL`` to a networked policy service and the same code runs
 against a remote APDP.
 
-Requires the LangGraph extra: ``pip install 'watchlight[langgraph]'``.
+Requires the LangGraph extra: ``pip install 'watchlight[langgraph]>=0.15.1'``.
 """
 
 from __future__ import annotations

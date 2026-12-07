@@ -194,15 +194,15 @@ FRAMEWORK_ALIAS_ATTRS = {"Any", "Optional", "Policies", "_select_backend_kwargs"
 # documentation: update the digest in the same change.
 FRAMEWORK_DOC_DIGESTS = {
     "watchlight.langgraph": (
-        "67f62afba0776228bb0c7d7add94d562e7800f601683fd1986a8f5a2d653fc74",
+        "c85bbf3bda60e564d8c667f8c70c89c79bc89626189e13abe0da81cab2ee010d",
         "4b30a9ea47bd652e1ee44f01b0343b2d7580fc0e4c05833e8fdae31fb77adcad",
     ),
     "watchlight.pydantic_ai": (
-        "0869072f0cfdb02798738ac45c5eaaa37b70c7184da69d0edf2c88f098d77759",
+        "27b5fcfd477b40abcc0773b260799d8353daf8bb2427a228b220afd3a4f85771",
         "725d297dba4cff8ddb8522cf94b169443789670ef745c8306e2a3203d8a230ad",
     ),
     "watchlight.claude_agent": (
-        "5312e2067be83a7b4e350dfee5f4e1fce7fd08822dec8925c18206223465c3a6",
+        "c7c85f4f7a175654e3648566ea36bc0e26211aa647247571435294ae5059cc1f",
         "cc5878b7832a0c57e12d5bb2f6f9afa66a35d7b6c480a9adf8f82574f3402324",
     ),
 }

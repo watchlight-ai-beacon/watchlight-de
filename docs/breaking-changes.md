@@ -8,7 +8,46 @@ different verdict. Only some announce themselves; the rest surface as a denial
 that looks exactly like a policy of yours doing its job. Read every entry
 between the version you are on and the one you are moving to.
 
-## Unreleased
+## 0.15.1
+
+**The framework extras install `watchlight-agent-sdk` 0.12 and the current
+plugins.** `[langgraph]`, `[pydantic-ai]`, `[claude-agent]`, `[deepagents]`,
+`[sdk]` and `[all]` move from SDK 0.10 to `watchlight-agent-sdk>=0.12.5,<0.13`,
+with `watchlight-langgraph` 0.6.0, `watchlight-pydantic-ai` 0.5.1,
+`watchlight-claude-agent` 0.3.2 and `watchlight-deepagents` 0.2.1. Read the
+plugin entries below for each plugin's own changes; these are the ones that
+reach `watchlight.<framework>.governed_plugin`:
+
+- *A newer Python.* The extras need Python 3.10 or later, and `[pydantic-ai]`,
+  `[deepagents]` and `[all]` 3.11 or later. With `>=0.15.1`, as every install
+  line here gives it, `pip` refuses the install on an older Python. Without a
+  version, `pip` may pick an older `watchlight` whose extras install older
+  plugins; always pin `>=0.15.1`. Fails at install.
+- *Every spawn declares the child's intent.* `spawn_subagent(...)` takes a
+  required `child_intent={"category": ..., "objective": ...}`, and the child is
+  granted exactly that category. Without it the run handle raises `TypeError`,
+  and a request sent to the backend without one is refused with
+  `ScopeAttenuationDenied`; the child never runs. Fails closed.
+- *Agent names are checked when the run opens.* The engine refuses an agent
+  name that is empty, longer than 256 bytes, holds a control character or
+  starts or ends with whitespace: `start_run` raises `ValueError` and no run
+  opens. Before, any name was accepted and recorded. Fails at run start.
+- *LangGraph `ToolNode` tools are decided.* `[langgraph]` now installs
+  `watchlight-langgraph` 0.6.0: see the 0.5.2 entry below. A `ToolNode` tool
+  your policy does not permit as `execute` on `Resource::"<tool name>"` raises
+  `ToolDenied`. Allow becomes Deny.
+- *LangGraph 0.6 changes.* The run's objective is no longer derived from
+  prompts, a callback handler's `otlp_exporter` must be a
+  `WatchlightOtlpExporter`, and tool records carry the decision and a phase:
+  see the `watchlight-langgraph` 0.6.0 entry below. A policy that reads the
+  objective now refuses until you declare one. Fails closed.
+- *One Pydantic AI plugin per process.* A second
+  `watchlight.pydantic_ai.governed_plugin()` in the same process raises
+  `GovernanceUnavailable` while the first one's instrumentation is installed.
+  Call `watchlight_pydantic_ai.uninstall_instrumentation()` first.
+- *`[deepagents]` installs the plugin.* It now installs `watchlight-deepagents`
+  with `deepagents`; nothing changes until you construct
+  `WatchlightDeepAgentsPlugin`.
 
 **`watchlight-langgraph` 0.6.0.** OpenTelemetry export is opt-in and off by
 default; with `WL_OTLP_PROFILE` unset or `off`, nothing is exported.

@@ -18,6 +18,12 @@
 # watchlight-bedrock is tested with the newest boto3 and botocore at the last
 # refresh of their own hash-pinned lock (the newest-boto3 job).
 #
+# The `watchlight` extras are checked here too (the extras job): each one is
+# resolved against PyPI, and the job fails when an extra would install a
+# watchlight-* release older than the newest of its line, or when a newer
+# minor is published outside the range the extra declares. It needs the
+# network, which is why it lives in this lane and not in preflight.
+#
 # The same rules as plugins.yml apply: `pull_request`, never
 # `pull_request_target`; the token is read-only and not persisted into the
 # checkout; every action is pinned to a full commit SHA.
@@ -42,6 +48,13 @@ on:
       - "integrations/plugins/python/watchlight-core/watchlight_core/langchain_backstop.py"
       - "integrations/plugins/python/ci/bedrock-newest.txt"
       - "integrations/plugins/python/watchlight-bedrock/watchlight_bedrock/sdk_model.py"
+      - "pyproject.toml"
+      - "scripts/check_extras.py"
+      - "scripts/test_check_extras.py"
+      - "src/watchlight/inprocess.py"
+      - "src/watchlight/integrations/**"
+      - "tests/conftest.py"
+      - "tests/integrations/**"
       - ".github/workflows/plugins-newest-sdks.yml"
 
 permissions:
@@ -204,3 +217,74 @@ jobs:
             (cd "$dir" && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider)
             echo "::endgroup::"
           done
+
+  # Every `watchlight` extra installs the current Watchlight packages. The
+  # check resolves each extra with `pip install --dry-run --report` (wheels
+  # only, nothing is built or run) and compares every watchlight-* package it
+  # resolves with the releases PyPI lists (scripts/check_extras.py). A plugin
+  # release the extras do not install yet fails here until pyproject.toml
+  # moves to it. Then the root package is installed with the framework extras
+  # it governs in-process, on top of the hash-pinned locks, and the root
+  # suite runs against them, including tests/integrations: the decision-audit
+  # guard classifies every SDK method and decision path the published releases
+  # have, so a release that adds one fails here before the extras move to it.
+  extras:
+    name: watchlight extras (current plugin releases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install the locks
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          pip=("$py" -m pip install --disable-pip-version-check --quiet)
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/plugins.txt"
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/engine.txt"
+
+      - name: Check every extra installs the current releases
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/venv/bin/python"
+          (cd scripts && "$py" -m unittest -v test_check_extras)
+          "$py" scripts/check_extras.py
+          # The Python floors the docs state: on 3.11 every extra resolves;
+          # on 3.10 the extras that need only 3.10 do. Every resolution is
+          # wheels only (--only-binary :all:), so --python-version never
+          # builds or runs anything.
+          "$py" scripts/check_extras.py --python-version 3.11
+          "$py" scripts/check_extras.py --python-version 3.10 \
+            --extra langgraph --extra claude-agent --extra sdk --extra mcp
+
+      # This lane installs the newest published releases on purpose (not from a lock).
+      - name: Install watchlight with the framework extras
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/venv/bin/python"
+          "$py" -m pip install --disable-pip-version-check --quiet --no-build-isolation \
+            --only-binary :all: -e ".[langgraph,pydantic-ai,claude-agent]"
+          "$py" -m pip check --disable-pip-version-check
+          "$py" -m pip list --disable-pip-version-check 2>/dev/null | grep -Ei '^watchlight'
+          # The framework tests skip a plugin that is not installed; here every
+          # one must be, so a missing one fails the job instead.
+          "$py" -c "import watchlight_engine, watchlight_core, watchlight_langgraph, watchlight_pydantic_ai, watchlight_claude_agent"
+
+      - name: Run the root suite against them
+        env:
+          OTEL_SDK_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests

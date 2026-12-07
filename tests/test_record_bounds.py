@@ -725,29 +725,30 @@ def test_plugin_refusals_after_a_quarantine_never_record_an_oversized_name(tmp_p
     assert count_audit_records(audit, 'User::"anyone"', outcome="all")["count"] == 0
 
 
-def test_a_plugin_agent_name_is_never_refused_and_never_written_oversized(tmp_path, monkeypatch, capsys):
-    """Agent names come from start_run, which must never raise for them (a
-    framework's instrumentation may swallow the error). One over the bound is
-    replaced by a marker in the record, which is marked oversized."""
+def test_a_plugin_agent_name_the_engine_refuses_opens_no_run(tmp_path, monkeypatch, capsys):
+    """Since watchlight-agent-sdk 0.11 the in-process engine holds a plugin
+    agent's name as a trusted attribute of at most 256 bytes, and start_run
+    refuses a longer one before the run opens. Nothing is decided, so nothing
+    is recorded, and the name never reaches the trail."""
     pytest.importorskip("watchlight_core")
     monkeypatch.delenv("WATCHLIGHT_APDP_URL", raising=False)
     modules = _plugin_modules()
     if not modules:
         pytest.skip("no framework plugin installed")
     audit = tmp_path / "audit.jsonl"
-    plugin = modules[0].governed_plugin(PLUGIN_POLICIES, audit_path=str(audit))
-    long_name = "n" * (MAX_AGENT_NAME_BYTES + 1)
+    long_name = "n" * 257
+    for module in modules:
+        plugin = module.governed_plugin(PLUGIN_POLICIES, audit_path=str(audit))
 
-    async def run():
-        async with await plugin.start_run(long_name) as handle:
-            assert await handle.authorize_action('Action::"read"', 'Tool::"x"')
+        async def run():
+            async with await plugin.start_run(long_name) as handle:
+                await handle.authorize_action('Action::"read"', 'Tool::"x"')
 
-    asyncio.run(run())
+        with pytest.raises(ValueError, match="trusted principal attribute"):
+            asyncio.run(run())
     capsys.readouterr()
-    [decision] = [json.loads(line) for line in trail_lines(tmp_path) if b'"event": "decision"' in line]
-    assert decision["oversized"] is True and decision["agent"]["omitted"] == "refused"
-    assert decision["agent"]["bytes"] == len(long_name) and "sha256" in decision["agent"]
-    assert long_name.encode() not in audit.read_bytes()
+    assert not audit.exists() or long_name.encode() not in audit.read_bytes()
+    assert [line for line in trail_lines(tmp_path) if b'"event": "decision"' in line] == []
 
 
 def test_the_shortened_line_is_checked_like_the_fast_path(monkeypatch):

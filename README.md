@@ -160,8 +160,10 @@ and `governTool()` for LangChain and LangGraph.js.
 | **A tool you wrote** | `watchlight` → `@govern.tool(intent=…)` | `@watchlight/sdk` → `govern.tool(fn, { intent })` |
 | **Your own app** | `govern.authorize(…)`, or `watchlight-agent-sdk` (imports as `watchlight_core`) for sessions, preflight and local lineage | `await govern.authorize({…})` |
 
-`pip install "watchlight[all]"` installs what the docs examples use. It pins an
-older SDK, so install the plugins above on their own, not alongside it.
+`pip install "watchlight[all]>=0.15.1"` installs what the docs examples use: the
+current releases of `watchlight-agent-sdk` (0.12), the LangGraph, Pydantic AI,
+Claude Agent SDK and DeepAgents plugins, and the MCP PEP. It needs Python 3.11
+or later. The plugins it does not include install on their own, alongside it.
 Both lanes write `.watchlight/audit.jsonl`, and `watchlight dev` shows it at
 `http://localhost:7000`.
 

@@ -6,7 +6,7 @@ a **strict subset** of the parent's — validated by the real engine — so a su
 can only ever *narrow* what it may do, never widen it. The tree is bounded by
 ``max_delegation_depth`` (default 8). Config-only: no deepagents source is touched.
 
-    pip install "watchlight[deepagents]"
+    pip install "watchlight[deepagents]>=0.15.1"
     python examples/governed_deepagents.py
     watchlight dev --audit .watchlight/audit.jsonl   # watch the sub-agent tree attenuate
 

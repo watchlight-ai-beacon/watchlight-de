@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Govern a Pydantic AI agent's tool calls in-process — zero infrastructure.
 
-    pip install 'watchlight[pydantic-ai]'
+    pip install 'watchlight[pydantic-ai]>=0.15.1'
     python examples/governed_pydantic_ai_agent.py
 
 Runs offline — no API key required (auto_instrument=False; the tool bodies are

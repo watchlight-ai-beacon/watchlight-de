@@ -61,6 +61,12 @@ _CLASS = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 BACKEND_KEYS: FrozenSet[str] = frozenset({"governance", "apdp_url"})
 
 
+#: The first `watchlight` release whose framework extras install the current
+#: plugin releases (watchlight-langgraph 0.6.0, watchlight-pydantic-ai 0.5.1,
+#: watchlight-claude-agent 0.3.2, watchlight-agent-sdk 0.12.5). Every install
+#: hint names it, so following a hint never installs an older plugin.
+MIN_EXTRAS_RELEASE = "0.15.1"
+
 @dataclass(frozen=True)
 class FrameworkIntegration:
     """One framework integration: which published plugin it builds, and how a
@@ -106,7 +112,9 @@ class FrameworkIntegration:
 
     @property
     def install_hint(self) -> str:
-        return f"pip install 'watchlight[{self.extra}]'"
+        # Names the first release whose extras install the current plugins:
+        # on an older `watchlight` the same extra resolves an older plugin.
+        return f"pip install 'watchlight[{self.extra}]>={MIN_EXTRAS_RELEASE}'"
 
 
 def _missing_extra(integration: FrameworkIntegration) -> ImportError:

@@ -114,7 +114,7 @@ def in_process_backend(
         writes one decision record (see the module docstring).
 
     Requires the Watchlight SDK (installed transitively by any framework extra,
-    e.g. ``pip install 'watchlight[langgraph]'``).
+    e.g. ``pip install 'watchlight[langgraph]>=0.15.1'``).
     """
     trail = AuditTrail(
         audit_path,
@@ -220,8 +220,8 @@ def _audited_client_class() -> Any:
     except ImportError as exc:  # pragma: no cover - import-guard message
         raise ImportError(
             "in_process_backend requires the Watchlight SDK. Install a framework "
-            "extra, e.g. `pip install 'watchlight[langgraph]'`, or the SDK "
-            "directly: `pip install watchlight-agent-sdk`."
+            "extra, e.g. `pip install 'watchlight[langgraph]>=0.15.1'`, or the SDK "
+            "directly: `pip install 'watchlight-agent-sdk>=0.12.5,<0.13'`."
         ) from exc
 
     class AuditedInProcessClient(InProcessClient):  # type: ignore[misc, valid-type]
@@ -265,14 +265,20 @@ def _audited_client_class() -> Any:
                 self._wl_agent_names[str(agent["id"])] = slug
             return agent
 
-        async def create_session(self, agent_id: str, *args: Any, **kwargs: Any) -> Any:
+        async def create_session(self, agent_id: Optional[str] = None, *args: Any, **kwargs: Any) -> Any:
             # The SDK returns a ``SessionInfo``: the run reference, the session
-            # id and a non-secret session record.
+            # id, the agent the run was opened as and a non-secret session
+            # record. Since SDK 0.11 ``agent_id`` may be omitted (the run then
+            # opens as the agent the backend is bound to); the record names
+            # the agent the backend reports, never only the caller's words.
             info = await super().create_session(agent_id, *args, **kwargs)
             try:
                 session_id = getattr(info, "session_id", None)
+                opened_as = getattr(info, "agent_id", None) or agent_id
+                if not opened_as:
+                    raise LookupError("the session's agent is unknown")
                 if session_id:
-                    self._wl_sessions[str(session_id)] = (str(agent_id),)
+                    self._wl_sessions[str(session_id)] = (str(opened_as),)
                     self._wl_runs[info.run] = str(session_id)
             except Exception as exc:  # noqa: BLE001 — observing never changes the run
                 self._wl_report_record_failure(exc)
@@ -289,7 +295,15 @@ def _audited_client_class() -> Any:
                 parent_chain = self._wl_chain_of(parent_session)
                 if not parent_chain:
                     raise LookupError("the parent run's chain is unknown")
-                chain = parent_chain + (str(request["child_agent_id"]),)
+                # The child's agent as the backend resolved it: since SDK 0.11
+                # a child can be spawned by its label alone, and it then runs
+                # as a mapped agent or as its parent's agent, which only the
+                # response names. The request's id is used only when the
+                # response names none (an older SDK).
+                child_agent = response.get("child_agent_id") or request.get("child_agent_id")
+                if not child_agent:
+                    raise LookupError("the child's agent is unknown")
+                chain = parent_chain + (str(child_agent),)
                 child_handle = str(response["child_run_handle_id"])
                 # The session the SDK's handle uses for the child: the one the
                 # backend returned, else `ses_<child run handle>` — the SDK's

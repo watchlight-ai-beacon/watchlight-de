@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight"
-version = "0.15.0"
+version = "0.15.1"
 description = "Watchlight Developer Edition — govern AI agents in-process, with zero infrastructure."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -41,28 +41,45 @@ dependencies = [
 # every decision by overriding the SDK client's public methods, and a release
 # that adds a decision method must be classified before it is installed (see
 # tests/integrations/test_plugin_decision_audit.py).
-langgraph = ["watchlight-langgraph>=0.5.1,<0.6", "watchlight-agent-sdk>=0.10.1,<0.11"]
-pydantic-ai = ["watchlight-pydantic-ai>=0.4.1,<0.5", "watchlight-agent-sdk>=0.10.1,<0.11"]
-claude-agent = ["watchlight-claude-agent>=0.3.1,<0.4", "watchlight-agent-sdk>=0.10.1,<0.11"]
+# Each floor is the current plugin release, and the SDK floor is the release
+# every plugin here installs with. scripts/check_extras.py (the scheduled
+# "Plugins (newest provider SDKs)" workflow) fails when an extra resolves a
+# watchlight-* release older than the newest of its line, or when a newer
+# minor is published outside a range declared here.
+# Python: the framework plugins need Python 3.10 or later, and
+# watchlight-pydantic-ai, watchlight-deepagents and deepagents need 3.11 or
+# later. There is deliberately no marker. With `>=0.15.1`, as every install
+# line in the docs gives it, pip refuses the install on an older Python.
+# Without a version, pip may pick an older `watchlight` whose extras install
+# older plugins; always pin `>=0.15.1`.
+langgraph = ["watchlight-langgraph>=0.6.0,<0.7", "watchlight-agent-sdk>=0.12.5,<0.13"]
+pydantic-ai = ["watchlight-pydantic-ai>=0.5.1,<0.6", "watchlight-agent-sdk>=0.12.5,<0.13"]
+claude-agent = ["watchlight-claude-agent>=0.3.2,<0.4", "watchlight-agent-sdk>=0.12.5,<0.13"]
 # Govern an MCP server: the Watchlight MCP Runtime PEP — a policy enforcement
 # point in front of any MCP (2026-07-28) server. See examples/governed_mcp_server.py.
 mcp = ["watchlight-mcp>=0.4.4"]
-# Govern a deepagents deep agent: every sub-agent gets a strict-subset of the
-# parent's tools (scope attenuation), bounded by max_delegation_depth. Config-only —
-# no deepagents source is touched. See examples/governed_deepagents.py.
-deepagents = ["deepagents>=0.7"]
+# Govern a deepagents deep agent. watchlight-deepagents is the governance
+# middleware (`create_governed_deep_agent`): every tool call, filesystem call
+# and sub-agent spawn is decided before it runs. Sub-agent scope attenuation
+# with the DE governor itself is config-only (examples/governed_deepagents.py).
+deepagents = [
+    "watchlight-deepagents>=0.2.1,<0.3",
+    "watchlight-agent-sdk>=0.12.5,<0.13",
+    "deepagents>=0.7",
+]
 # The lower-level lifecycle SDK — InProcessClient, sessions, preflight, local
 # lineage. NOTE: it installs as the module `watchlight_core` (there is no
-# `watchlight-core` distribution). See docs/developer-edition/governed-agents.
-sdk = ["watchlight-agent-sdk>=0.10.1,<0.11"]
-# Everything the DE docs use, in one install: `pip install "watchlight[all]"`.
+# `watchlight-core` distribution). See docs/integrations.md.
+sdk = ["watchlight-agent-sdk>=0.12.5,<0.13"]
+# Everything the DE docs use, in one install: `pip install "watchlight[all]>=0.15.1"`.
 # Pulls the SDK, every framework plugin, and the MCP PEP so every example on
 # docs.watchlight.ai/de runs without hunting for the right package.
 all = [
-    "watchlight-agent-sdk>=0.10.1,<0.11",
-    "watchlight-langgraph>=0.5.1,<0.6",
-    "watchlight-pydantic-ai>=0.4.1,<0.5",
-    "watchlight-claude-agent>=0.3.1,<0.4",
+    "watchlight-agent-sdk>=0.12.5,<0.13",
+    "watchlight-langgraph>=0.6.0,<0.7",
+    "watchlight-pydantic-ai>=0.5.1,<0.6",
+    "watchlight-claude-agent>=0.3.2,<0.4",
+    "watchlight-deepagents>=0.2.1,<0.3",
     "watchlight-mcp>=0.4.4",
     "deepagents>=0.7",
 ]
