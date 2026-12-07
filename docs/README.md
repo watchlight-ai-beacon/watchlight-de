@@ -17,6 +17,7 @@ pick up from there.
 | [The audit trail](audit-trail.md) | You want to watch decisions land, ship them to your own store, or count them for a quota. |
 | [Testing your policies](testing-policies.md) | You want to prove a policy behaves before it gates anything real, and fail a CI run when it does not. |
 | [The signing secret](signing-secret.md) | You need a scope or an approval to cross a process boundary, or you are rotating the secret. |
+| [Developer Edition and Enterprise](editions.md) | You want to know which capabilities the Developer Edition includes and what Enterprise adds. |
 | [Changelog](../CHANGELOG.md) | You want to know what a version added before deciding to upgrade. |
 | [Breaking changes](breaking-changes.md) | You are bumping the version and need to know what flips a verdict. |
 | [Extending Watchlight](extending.md) | You are plugging your own code in — a detector, a screening rule, an audit sink, a counter source. |

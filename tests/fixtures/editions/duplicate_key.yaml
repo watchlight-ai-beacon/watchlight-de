@@ -1,0 +1,14 @@
+# A mapping that repeats a key: YAML keeps the last value silently, so an edit
+# to the first one would vanish. The loader must refuse it.
+schema: watchlight.editions/v1
+editions: {de: "Developer Edition", enterprise: "Enterprise"}
+capabilities:
+  - id: local_authorization
+    capability: "Local authorization"
+    description: "Each governed tool call is decided inside your process."
+    de:
+      status: not_included
+      status: included
+      basis: ["src/watchlight/__init__.py::authorize"]
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null

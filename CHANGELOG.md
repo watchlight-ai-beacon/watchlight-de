@@ -16,6 +16,9 @@ Each entry links to its release, which carries the reasoning and the measurement
 **Changed**
 - `CONTRIBUTING.md` and the issue templates list the Enterprise offerings that ship today.
 
+**Added**
+- One Developer Edition and Enterprise capability table, [`docs/editions.md`](docs/editions.md), generated from [`docs/editions.yaml`](docs/editions.yaml) into the README and that page, and shipped as data in both packages: `watchlight/_editions.json` and `@watchlight/sdk`'s `dist/editions.json` (typed in `dist/editions.d.ts`). Each Developer Edition row names the code it rests on as `path::symbol` pointers. `scripts/gen_editions.py --check`, a new preflight step, fails when a copy differs from the YAML, when the YAML does not match [`schemas/editions-v1.json`](schemas/editions-v1.json), or when a pointer does not resolve. The preflight now needs PyYAML (`pip install -e . pytest pyyaml`).
+
 ## 0.15.1
 
 The framework extras now install the current framework plugin releases:

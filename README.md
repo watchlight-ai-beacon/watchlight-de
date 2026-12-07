@@ -210,16 +210,50 @@ with OIDC and mTLS, and your policies stay the same.
   run an unattended agent in CI behind a recording guard, with a verifiable
   evidence bundle.
 
-## Enterprise
+## Developer Edition and Enterprise
 
-The Developer Edition keeps every guarantee that fits in one process. These
-include fail-closed decisions, strict-subset sub-agent attenuation, explicit
-scopes and a value-free audit trail. **Watchlight Enterprise** points the same
-code at a control plane. It adds what needs state outside your process: fleet-wide
-revocation, quarantine and drift detection, signed lineage, attested identity
-and discovery. In the Developer Edition a containment policy (quarantine,
-terminate, sever, revoke) denies the call, but the containment action itself
-does not fire; see [enforcement effects](docs/enforcement-effects.md).
+The Developer Edition keeps every control that fits in one process: fail-closed
+decisions, delegation attenuation, explicit scopes and a value-free audit trail.
+Enterprise points the same code at a control plane and adds the controls that
+need state outside your process. [Editions](docs/editions.md) says what each row
+means; the table is generated from [`docs/editions.yaml`](docs/editions.yaml).
+
+<!-- editions:start -->
+<!-- Generated from docs/editions.yaml by scripts/gen_editions.py. Edit the YAML and re-run the script; do not edit this table by hand. -->
+
+| Capability | Developer Edition | Enterprise |
+|---|---|---|
+| Framework integration | Included | Included |
+| Local, in-process authorization | In-process (decided inside your process, with no server to run) | Included |
+| Cedar policies | Included | Included |
+| Delegation attenuation | Included | Included |
+| Human approval tokens | Included | Included |
+| Policy unit testing | Included | Included |
+| Local, value-free audit records | Included | Included |
+| MCP policy enforcement point | Included | Included |
+| OpenTelemetry export | Included | Included |
+| Sanitization and screening | Included | Included |
+| Quotas and counters | Included | Included |
+| Centralized policy management | Not included | Included |
+| Network egress enforcement proxy | Not included | Included |
+| Credential brokering | Not included | Included |
+| Fleet-wide revocation | Not included | Included |
+| Runtime quarantine | Not included | Included |
+| Delegation subtree containment | Not included | Included |
+| Behavioral drift detection | Not included | Included |
+| Hash-chained, signed audit log with verification | Not included | Included |
+| Signed run-lifecycle lineage | Not included | Included |
+| Workload identity | Not included | Included |
+| Centralized approval queue | Not included | Included |
+| Agent and MCP discovery and registry | Not included | Included |
+| Multi-tenant RBAC and SSO | Not included | Included |
+| Enterprise support and SLAs | Not included | Included |
+
+<!-- editions:end -->
+
+In the Developer Edition a containment policy (quarantine, terminate, sever,
+revoke) denies the call, but the containment action itself does not fire; see
+[enforcement effects](docs/enforcement-effects.md).
 
 → [watchlight.ai/platform](https://www.watchlight.ai/platform) ·
 [sales@watchlight.ai](mailto:sales@watchlight.ai?subject=Watchlight%20Enterprise)

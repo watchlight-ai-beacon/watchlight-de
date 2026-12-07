@@ -1,0 +1,38 @@
+# The smallest valid editions table: one Developer Edition row and the four
+# platform report rows. tests/test_editions.py breaks it one rule at a time.
+schema: watchlight.editions/v1
+editions: {de: "Developer Edition", enterprise: "Enterprise"}
+capabilities:
+  - id: local_authorization
+    capability: "Local authorization"
+    description: "Each governed tool call is decided inside your process."
+    de:
+      status: in_process
+      note: "decided inside your process"
+      basis: ["src/watchlight/__init__.py::authorize", "pyproject.toml::watchlight-mcp"]
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null
+  - id: egress_enforcement
+    capability: "Network egress enforcement"
+    description: "A proxy outside the agent process enforces policy on outbound requests."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["egress proxy"]}
+    report_row: independent_enforcement
+  - id: quarantine
+    capability: "Runtime quarantine"
+    description: "A running agent can be quarantined."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: runtime_containment
+  - id: revocation
+    capability: "Fleet-wide revocation"
+    description: "Revoking an agent takes effect across the fleet."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["registry"]}
+    report_row: fleet_wide_revocation
+  - id: lineage
+    capability: "Signed run-lifecycle lineage"
+    description: "Run lifecycle events are signed."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["lineage service"]}
+    report_row: signed_execution_evidence

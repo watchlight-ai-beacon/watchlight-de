@@ -20,7 +20,7 @@ The repository is laid out like this:
 | `tests/` | the Python suite for `watchlight` |
 | `examples/` | runnable examples, patterns and showcases |
 | `docs/` | the Developer Edition documentation |
-| `scripts/` | the preflight, the adversarial harness and the scope wording check |
+| `scripts/` | the preflight, the editions table generator, the adversarial harness and the scope wording check |
 
 Each package under `integrations/plugins/` is built, tested and released on its
 own, and none of them is part of the `watchlight` package. See
@@ -83,6 +83,7 @@ It runs, in order:
 | Step | What it covers |
 |---|---|
 | `tests/` | the Python suite |
+| [`scripts/gen_editions.py --check`](scripts/gen_editions.py) | every copy of the Developer Edition and Enterprise table matches [`docs/editions.yaml`](docs/editions.yaml) |
 | `ts/` | the TypeScript suite (it builds first) |
 | [`examples/patterns/check.sh`](examples/patterns/check.sh) | every pattern doc's policy suite and script |
 | [`examples/showcase/check.sh`](examples/showcase/check.sh) | every showcase, both lanes |
@@ -109,7 +110,7 @@ import `watchlight`, it stops and prints the exact commands:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e . pytest
+.venv/bin/pip install -e . pytest pyyaml
 ```
 
 Two of the steps have optional extras. `examples/showcase/web-backend` needs
