@@ -353,7 +353,9 @@ export function loadConfig(configPath: string | null, cwd: string): CiConfig {
   for (const k of ["scan", "exclude"]) {
     if (hasOwn(section, k)) strList(section[k], k, where).forEach((s) => insideRoot(s, k, where));
   }
-  if (hasOwn(section, "scan")) checkScanPaths(root, (section.scan as string[]).map((s) => insideRoot(s, "scan", where)));
+  const scans = hasOwn(section, "scan") ? (section.scan as string[]).map((s) => insideRoot(s, "scan", where)) : ["."];
+  if (hasOwn(section, "scan")) checkScanPaths(root, scans);
+  if (hasOwn(section, "exclude")) checkExcludes(root, scans, section.exclude as string[]);
   if (hasOwn(section, "out")) {
     if (typeof section.out !== "string" || !section.out.trim()) throw new ConfigError(`${where}: 'out' must be a non-empty string`);
     cfg.out = insideRoot(section.out, "out", where);
@@ -382,6 +384,43 @@ function checkScanPaths(root: string, entries: string[]): void {
       }
       if (st.isSymbolicLink()) {
         throw new ConfigError(`scan path '${entry}' goes through a symlink, which the scan never follows`);
+      }
+    }
+  }
+}
+
+function normRel(entry: string): string {
+  return entry.replace(/\\/g, "/").split("/").filter((p) => p && p !== ".").join("/");
+}
+
+/** Every `exclude` entry must match something, and none may remove a scan
+ *  path: the same rule as the Python lane. A bare name matches a directory of
+ *  that name directly under the project root or a scan path; a path matches
+ *  only that path from the root. */
+function checkExcludes(root: string, scanEntries: string[], excludes: string[]): void {
+  const scans = scanEntries.map(normRel);
+  for (const entry of excludes) {
+    const ex = normRel(entry);
+    const candidates = ex.includes("/") ? [ex] : [ex, ...scans.map((s) => (s ? `${s}/${ex}` : ex))];
+    const matched = [...new Set(candidates)].filter((rel) => {
+      try {
+        const st = fs.lstatSync(path.join(root, rel));
+        return !st.isSymbolicLink() && (st.isDirectory() || st.isFile());
+      } catch {
+        return false;
+      }
+    });
+    if (!matched.length) {
+      throw new ConfigError(
+        `exclude '${entry}' matches nothing (a bare name matches only directly under the project root or a scan path; ` +
+          "a path matches only that path from the root)"
+      );
+    }
+    for (const rel of matched) {
+      for (const s of scans) {
+        if (s && (s === rel || s.startsWith(rel + "/"))) {
+          throw new ConfigError(`exclude '${entry}' removes the scan path '${s}'`);
+        }
       }
     }
   }
@@ -742,9 +781,9 @@ export const STRICT_HELP = `strict mode (--strict):
   this lane has no scanner, so it refuses --strict and strict = true with
   exit 2. Run the Python CLI for strict mode (pip install watchlight). There,
   --strict fails the run on any failed item and on any unverified item:
-  parse_error, file_too_large, excluded_dir (default excludes only),
-  no_detector, no_tools, tool_dynamic, agent_unresolved, mcp_server_unlinked,
-  no_deny_case.`;
+  parse_error, file_too_large, excluded_dir (default excludes and code inside
+  a virtualenv outside its installation), no_detector, no_detector_ambiguous,
+  no_tools, tool_dynamic, agent_unresolved, mcp_server_unlinked, no_deny_case.`;
 
 interface Flags {
   ci: boolean;

@@ -239,7 +239,7 @@ def _scan_items(result: ScanResult, run: _Run) -> None:
             _unauthorized_tool_item(t.subject, t.source, run, result.project_policy_files)
     for f in result.findings:
         args: Dict[str, Any] = {}
-        if f.code == "no_detector":
+        if f.code in ("no_detector", "no_detector_ambiguous"):
             args = {"framework": f.framework}
         elif f.code == "file_too_large":
             args = {"limit": MAX_FILE_BYTES}
@@ -522,11 +522,11 @@ def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], 
             )
     if scan_result.excluded_unverified:
         lines.append(
-            f"  excluded: {scan_result.excluded_unverified} default-excluded director(ies) hold Python files"
+            f"  excluded: {scan_result.excluded_unverified} unverified excluded path(s) hold Python files"
         )
         if min_coverage is not None:
             reasons.append(
-                f"{scan_result.excluded_unverified} default-excluded director(ies) hold Python files, "
+                f"{scan_result.excluded_unverified} unverified excluded path(s) hold Python files, "
                 "so coverage is incomplete"
             )
     if configured:
@@ -692,7 +692,8 @@ def _cmd_test(args: argparse.Namespace) -> int:
 STRICT_HELP = """strict mode (--strict):
   fails the run on any failed item, and on any unverified item. The unverified
   detail codes: parse_error, file_too_large, excluded_dir (default excludes
-  only), no_detector, no_tools, tool_dynamic, agent_unresolved,
+  and code inside a virtualenv outside its installation), no_detector,
+  no_detector_ambiguous, no_tools, tool_dynamic, agent_unresolved,
   mcp_server_unlinked, no_deny_case. configured items (governance found in
   code or config, third-party code, excludes listed in watchlight.toml) never
   fail it."""

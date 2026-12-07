@@ -114,6 +114,7 @@
             "tool_dynamic",
             "no_detector",
             "no_tools",
+            "no_detector_ambiguous",
             "parse_error",
             "file_too_large",
             "excluded_dir",

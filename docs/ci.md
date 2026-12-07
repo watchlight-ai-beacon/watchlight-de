@@ -57,7 +57,7 @@ Put `watchlight.toml` at the root of the repository:
 [test]
 suites = ["policies/suite.json"]   # policy suites, in the `watchlight policy test` format
 scan = ["src"]                     # what the static scan reads (default ".")
-exclude = ["src/generated"]        # directory names, or paths from the root, to skip
+exclude = ["src/generated"]        # paths from the root, or names directly under the root or a scan path
 out = ".watchlight/ci"             # where the reports go
 min_coverage = 80                  # percent of found tools that must be governed
 strict = false                     # also fail on unverified items
@@ -89,7 +89,7 @@ Each check produces items in the evidence file. Every item has a category:
 | `policy_regression` | One item per fixture in each suite, run by the engine. |
 | `approval_requirement` | One item per fixture that expects `NeedsApproval`. |
 | `unauthorized_tool` | One item per governed tool the scan finds. When some fixture expects `Deny` for that tool's action, the item is the result of running those fixtures (`deny_case_passed` or `deny_case_failed`). A deny case proves that the suite's policies deny the call. When the suite does not load a policy file that the project's own code loads (a literal path given to `gov.load(...)`, `governed_plugin(policies=...)` or the PEP's `policy_files=[...]`), a passing item has `detail_code` `suite_policy_not_project`; it is still `tested`. When no fixture denies the tool, the item says `no_deny_case`. |
-| `governance_coverage` | One item per tool the scan finds: governed, not governed, or not resolvable. Also one item per file that imports a supported framework the scan has no detector for (`no_detector`), per file it cannot parse or whose path the evidence cannot hold (`parse_error`), per file larger than 2 MiB (`file_too_large`), and per skipped directory that holds Python files (`excluded_dir`). When the scan finds no tool at all, one `unverified` item with `detail_code` `no_tools`. |
+| `governance_coverage` | One item per tool the scan finds: governed, not governed, or not resolvable. Also one item per file that imports a supported framework the scan has no detector for (`no_detector`, or `no_detector_ambiguous` when a top-level project module has the same name), per file it cannot parse or whose path the evidence cannot hold (`parse_error`), per file larger than 2 MiB (`file_too_large`), per skipped directory that holds Python files, and per Python file placed inside a virtual environment outside its installation (`excluded_dir`). When the scan finds no tool at all, one `unverified` item with `detail_code` `no_tools`. |
 | `enforcement_point` | One item per place governance is wired or missing: an agent or `ToolNode` that is governed (`agent_governed`), ungoverned (`agent_ungoverned`), or that the scan cannot resolve (`agent_unresolved`); a Watchlight MCP PEP; an MCP server in a config file. |
 | `delegation_boundary` | Reserved. This release writes no items in this category. |
 
@@ -98,7 +98,7 @@ A tool whose name or wiring the scan cannot resolve counts as found and not
 governed. A file reported with `no_detector` never counts. With
 `--min-coverage`, a run in which the scan found no tool fails with the cause
 `no tools found in scan paths`, and a run in which any file was too large to scan,
-or a default-excluded directory holds Python files, fails too, because coverage
+or an `unverified` `excluded_dir` item exists, fails too, because coverage
 would rest on less than the scan paths.
 
 ### The static scan
@@ -115,14 +115,19 @@ skipped directory that holds Python files is one item with `detail_code`
 | Rule | What is skipped | Basis |
 |---|---|---|
 | `scan.third_party` | Third-party code, at any depth: a directory named `site-packages` or `node_modules`, and a confirmed virtual environment, one that holds `pyvenv.cfg` and `lib/python*/site-packages` (or `Lib/site-packages`). A `pyvenv.cfg` alone proves nothing, and that directory is scanned. | `configured` |
-| `scan.config_exclude` | A directory named in `exclude` (at any depth), or a path in `exclude` (from the root). | `configured` |
+| `scan.config_exclude` | An `exclude` entry. A bare name matches a directory directly under the project root or directly under a scan path, as the default excludes do, not deeper. A path matches only that path from the root. | `configured` |
+| `scan.virtualenv_extra` | A Python file inside a confirmed virtual environment but outside its installation (`lib*/python*/site-packages`, `Lib/site-packages`, `bin`, `Scripts` and `include`). Code placed there is the project's, so each file is reported. | `unverified` |
 | `scan.out_dir` | The report directory, at its path from the root only. | `configured` |
 | `scan.default_exclude` | Directly under the project root or a scan path, not deeper: `.git`, `.hg`, `.svn`, `.venv`, `venv`, `env`, `__pycache__`, `.tox`, `.nox`, tool caches, `build`, `dist`, `.eggs` and `.watchlight`. Python files inside third-party code there are not counted. | `unverified` |
 
 A `configured` exclude never fails `--strict` and never counts against
-`--min-coverage`. A `scan.default_exclude` item is `unverified`: it fails
-`--strict`, and with `--min-coverage` it fails the run, as a file too large to
-scan does.
+`--min-coverage`. A `scan.default_exclude` or `scan.virtualenv_extra` item is
+`unverified`: it fails `--strict`, and with `--min-coverage` it fails the run,
+as a file too large to scan does.
+
+Every `exclude` entry must match something: an entry that matches nothing is a
+config error (exit 2) that names it, and so is an entry that removes a scan
+path.
 
 It recognises:
 
@@ -150,13 +155,29 @@ An agent or `ToolNode` is governed when:
 - **it is built by a governed factory:** `create_governed_agent` or
   `create_governed_subagent` from `watchlight_langchain`, which add the gate
   themselves; or
-- **every call that runs it is inside a governed run:** every `invoke`,
-  `ainvoke`, `stream`, `astream`, `batch`, `abatch` or event-stream call on the
-  variable it is assigned to sits, in the same function, inside
-  `with`/`async with <plugin>.start_run(...)` (or `adopt_run`), where the
-  plugin is a `WatchlightLangGraphPlugin` from `watchlight_langgraph` or
-  `governed_plugin(...)` from `watchlight.langgraph`. The run gates every
-  `ToolNode` tool call while it is open.
+- **every call that runs it runs, and is consumed, inside a governed run:**
+  every `invoke`, `ainvoke`, `stream`, `astream`, `batch`, `abatch` or
+  event-stream call on the variable it is assigned to runs in the body of
+  `with`/`async with <plugin>.start_run(...)` (or `adopt_run`), in the same
+  function, where the plugin is a `WatchlightLangGraphPlugin` from
+  `watchlight_langgraph` or `governed_plugin(...)` from `watchlight.langgraph`.
+  The run gates every `ToolNode` tool call while it is open, so the call must
+  run while the run is open:
+  - only the `with` body counts, never its items;
+  - a call inside a nested function, lambda, class or generator expression
+    runs later, so it does not count;
+  - `ainvoke` and `abatch` must be awaited in place; wrapped in
+    `ensure_future`, `create_task`, `gather`, a task group or an executor,
+    the call is `unverified`;
+  - `stream`, `astream` and the event streams must be consumed in place, as
+    the iterator of a `for` or `async for` loop or of a list, set or dict
+    comprehension; a stream that is assigned, returned or passed on is
+    `unverified`.
+
+  A `ToolNode` added to a `StateGraph` builder (`builder.add_node(...)`) is
+  followed to every graph compiled from that builder (`graph =
+  builder.compile()`), and the same rules apply to the calls that run the
+  graph.
 
 `WatchlightLifecycleMiddleware`, `WatchlightChildLifecycleMiddleware` and the
 LangGraph callback handlers record a run and do not decide tool calls, so they
@@ -165,7 +186,33 @@ never make an agent governed. An agent built without the gate is ungoverned
 when nothing in the module runs it. It is `agent_unresolved` (`unverified`) when
 it is built with middleware the scan cannot resolve, or when its value leaves
 the scan's view: it is returned, passed as an argument, stored on an attribute
-or in a container, or not assigned to a plain name.
+or in a container, or not assigned to a plain name. Uses are matched by scope:
+a parameter or local of the same name in another function is a different
+variable.
+
+The common LangGraph layout is recognised as governed:
+
+```python
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+from watchlight.langgraph import governed_plugin
+
+plugin = governed_plugin("watchlight.policy.json")
+tool_node = ToolNode([refund])
+builder = StateGraph(MessagesState)
+builder.add_node("tools", tool_node)
+builder.add_edge(START, "tools")
+graph = builder.compile()
+
+
+async def handle(question):
+    async with await plugin.start_run("billing-agent"):
+        return await graph.ainvoke({"messages": [question]})
+```
+
+If `graph` were returned from a function or handed to a server instead of
+invoked here, the scan could not see where it runs, and the `ToolNode` would be
+`agent_unresolved`.
 
 A tool is linked to an agent or `ToolNode` only when it is defined in the same
 module or imported by name from a scanned module. A tool is governed only when
@@ -188,8 +235,11 @@ A file that imports an agent framework this release has no detector for gets
 one `unverified` item with `detail_code` `no_detector`: `agent_framework`,
 `agents` (openai-agents), `autogen`, `autogen_agentchat`, `claude_agent_sdk`,
 `crewai`, `deepagents`, `google.adk`, `llama_index`, `pydantic_ai`,
-`semantic_kernel` and `strands`. A scanned project module with one of those
-names is the project's own code, not the framework.
+`semantic_kernel` and `strands`. The item is always written, whatever other
+modules the project has. When a top-level project module has the same name
+(`<name>.py` or `<name>/__init__.py` directly under the project root, `src/`
+or a scan path), the import may be the project's own, and the item is
+`no_detector_ambiguous` instead, also `unverified`.
 
 ## Basis: what each item rests on
 
@@ -221,8 +271,9 @@ third-party code, excludes listed in `watchlight.toml`) never fail it. The
 |---|---|
 | `parse_error` | A file the scan cannot parse, or whose path the evidence cannot hold. |
 | `file_too_large` | A file larger than 2 MiB, which the scan does not read. |
-| `excluded_dir` | A default-excluded directory (rule `scan.default_exclude`) that holds Python files. |
+| `excluded_dir` | A default-excluded directory that holds Python files (rule `scan.default_exclude`), or a Python file inside a virtual environment outside its installation (rule `scan.virtualenv_extra`). |
 | `no_detector` | A file that imports a framework this release has no detector for. |
+| `no_detector_ambiguous` | The same, where a top-level project module has the framework's name. |
 | `no_tools` | The scan found no tool in the scan paths. |
 | `tool_dynamic` | A tool whose name or wiring the scan cannot resolve. |
 | `agent_unresolved` | An agent built with middleware the scan cannot resolve, or whose value leaves the scan's view. |

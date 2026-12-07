@@ -403,3 +403,36 @@ def check_scan_paths(cfg: CiConfig) -> None:
                 raise ConfigError(f"scan path '{entry}' goes through a symlink, which the scan never follows")
         if not parts and not cfg.root.is_dir():
             raise ConfigError(f"scan path '{entry}' does not exist")
+    check_excludes(cfg)
+
+
+def _norm(entry: str) -> str:
+    return "/".join(p for p in pathlib.PurePosixPath(entry.strip().strip("/")).parts if p != ".")
+
+
+def check_excludes(cfg: CiConfig) -> None:
+    """Every ``exclude`` entry must match something, and none may remove a
+    scan path. A bare name matches a directory of that name directly under
+    the project root or directly under a scan path; a path matches only that
+    path from the root."""
+    scans = [_norm(s) for s in cfg.scan]
+    for entry in cfg.exclude:
+        ex = _norm(entry)
+        if "/" in ex:
+            candidates = [ex]
+        else:
+            candidates = [ex] + [f"{s}/{ex}" if s else ex for s in scans]
+        matched = []
+        for rel in dict.fromkeys(candidates):
+            target = cfg.root / rel
+            if (target.is_dir() or target.is_file()) and not target.is_symlink():
+                matched.append(rel)
+        if not matched:
+            raise ConfigError(
+                f"exclude '{entry}' matches nothing (a bare name matches only directly under the "
+                "project root or a scan path; a path matches only that path from the root)"
+            )
+        for rel in matched:
+            for scan_rel in scans:
+                if scan_rel and (scan_rel == rel or scan_rel.startswith(rel + "/")):
+                    raise ConfigError(f"exclude '{entry}' removes the scan path '{scan_rel}'")

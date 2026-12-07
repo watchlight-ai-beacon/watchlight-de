@@ -164,6 +164,19 @@ console.log("review regressions");
   ok("symlinked scan path → 2", r2.code === 2 && r2.err.includes("symlink"), r2.err);
 }
 {
+  // Exclude entries must match, the same rule as the Python lane.
+  const dir = project();
+  fs.mkdirSync(join(dir, "src/agent/scripts"), { recursive: true });
+  fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nscan = ["src"]\nexclude = ["scripts"]\n');
+  const r = run(dir, ["--ci"]);
+  ok("bare exclude below the top → 2", r.code === 2 && r.err.includes("exclude 'scripts' matches nothing"), r.err);
+  fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nscan = ["src"]\nexclude = ["src"]\n');
+  const r2 = run(dir, ["--ci"]);
+  ok("exclude removing a scan path → 2", r2.code === 2 && r2.err.includes("removes the scan path 'src'"), r2.err);
+  fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nscan = ["src"]\nexclude = ["src/agent/scripts"]\n');
+  ok("path exclude that matches → 0", run(dir, ["--ci"]).code === 0);
+}
+{
   // strict = true in the config is refused too, and nothing is written.
   const dir = project();
   fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nstrict = true\n');

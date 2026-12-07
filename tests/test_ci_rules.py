@@ -235,6 +235,7 @@ def test_strict_help_lists_the_unverified_detail_codes(capsys):
     out = capsys.readouterr().out
     assert "strict mode (--strict)" in out
     unverified_codes = {"parse_error", "file_too_large", "excluded_dir", "no_detector", "no_tools",
+                        "no_detector_ambiguous",
                         "tool_dynamic",
                         "agent_unresolved", "mcp_server_unlinked", "no_deny_case"}
     for code in unverified_codes:
@@ -468,7 +469,7 @@ def test_default_excluded_dir_with_python_is_unverified_and_fails_min_coverage(p
         "src/build", "unverified", {"rule": "scan.default_exclude"})
     assert _run("--min-coverage", "100") == 1
     last = capsys.readouterr().out.splitlines()[-1]
-    assert "1 default-excluded director(ies) hold Python files, so coverage is incomplete" in last
+    assert "1 unverified excluded path(s) hold Python files, so coverage is incomplete" in last
 
 
 def test_a_default_excluded_dir_holding_only_a_virtualenv_is_not_reported(tmp_path):
@@ -651,11 +652,34 @@ def test_frameworks_without_a_detector(tmp_path, module, label):
     assert [(f.code, f.framework) for f in scan(tmp_path).findings] == [("no_detector", label)]
 
 
-def test_a_project_module_named_like_a_framework_is_not_one(tmp_path):
-    (tmp_path / "agents").mkdir()
-    (tmp_path / "agents" / "__init__.py").write_text("x = 1\n")
+def test_a_framework_import_is_always_reported(tmp_path):
+    # A deeper module named like the framework never hides it (repro p2).
+    (tmp_path / "src" / "myapp").mkdir(parents=True)
+    (tmp_path / "src" / "myapp" / "agents.py").write_text('"""helpers"""\n')
+    (tmp_path / "src" / "bot.py").write_text(
+        "from agents import Agent, function_tool\n@function_tool\ndef d(x: str) -> str:\n    return x\n"
+    )
+    assert [(f.code, f.framework) for f in scan(tmp_path, ["src"]).findings] == [
+        ("no_detector", "openai-agents")]
+
+
+@pytest.mark.parametrize("layout", ["agents.py", "agents/__init__.py", "src/agents.py", "src/agents/__init__.py"])
+def test_a_top_level_module_named_like_a_framework_is_ambiguous(tmp_path, layout):
+    target = tmp_path / layout
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x = 1\n")
     (tmp_path / "main.py").write_text("from agents import x\n")
-    assert scan(tmp_path).findings == []
+    assert [(f.code, f.framework, f.basis) for f in scan(tmp_path).findings] == [
+        ("no_detector_ambiguous", "openai-agents", "unverified")]
+
+
+def test_ambiguous_framework_item_is_unverified_in_the_evidence(project):
+    (project / "src" / "agents.py").write_text("x = 1\n")
+    (project / "src" / "bot.py").write_text("from agents import x\n")
+    assert _run() == 0
+    [item] = _by_code(_evidence(project), "no_detector_ambiguous")
+    assert (item["basis"], item["detail_args"]) == ("unverified", {"framework": "openai-agents"})
+    assert _run("--strict") == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -678,3 +702,218 @@ def test_line_scanner_reads_quoted_and_escaped_keys(text):
     from watchlight._ci_config import _pyproject_lines_have_watchlight
     assert _pyproject_lines_have_watchlight(text)
     assert pyproject_has_watchlight_table(text)
+
+
+# --------------------------------------------------------------------------- #
+# A governed run counts only calls that run, and are consumed, inside its body
+# --------------------------------------------------------------------------- #
+
+RUN_HEAD = (
+    "import asyncio\n"
+    "from langchain_core.tools import tool\n"
+    "from langgraph.prebuilt import create_react_agent\n"
+    "from watchlight_langgraph import WatchlightLangGraphPlugin\n"
+    "plugin = WatchlightLangGraphPlugin()\n" + TOOL
+    + "agent = create_react_agent('gpt', [delete_everything])\n"
+)
+
+
+@pytest.mark.parametrize("body,want", [
+    # q1: awaited in the body
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        return await agent.ainvoke(x)\n", True),
+    # q2: in the with items, not the body
+    ("async def main(x):\n    async with await plugin.start_run('a', goal_id=await agent.ainvoke(x)):\n"
+     + "        pass\n", False),
+    # q3: a list comprehension in the body runs there
+    ("async def main(x):\n    for _ in range(1):\n        async with await plugin.start_run('a'):\n"
+     + "            res = [await agent.ainvoke(x) for _ in range(1)]\n    return res\n", True),
+    # q4: a generator expression runs later
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        later = (agent.astream(x) for _ in range(1))\n"
+     + "    async for chunk in next(later):\n        print(chunk)\n", None),
+    ("def main(x):\n    with plugin.start_run('a'):\n        later = (agent.invoke(x) for _ in range(1))\n"
+     + "    return next(later)\n", False),
+    # q5: wrapped in a task, it runs later
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        t = asyncio.ensure_future(agent.ainvoke(x))\n    return await t\n", None),
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        await asyncio.gather(agent.ainvoke(x))\n", None),
+    # q6: a stream assigned in the block and consumed after it
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n        it = agent.astream(x)\n"
+     + "    async for c in it:\n        print(c)\n", None),
+    # consumed in place
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        async for c in agent.astream(x):\n            print(c)\n", True),
+    ("def main(x):\n    with plugin.start_run('a'):\n        return [c for c in agent.stream(x)]\n", True),
+    ("def main(x):\n    with plugin.start_run('a'):\n        agent.invoke(x)\n", True),
+    # r1: a run that is opened but not entered with `with`
+    ("async def main(x):\n    run = await plugin.start_run('a')\n    return await agent.ainvoke(x)\n", False),
+])
+def test_a_call_must_run_and_be_consumed_inside_the_run_body(tmp_path, body, want):
+    (tmp_path / "graph.py").write_text(RUN_HEAD + body)
+    assert [s.governed for s in scan(tmp_path).sites] == [want]
+
+
+def test_uses_are_matched_by_scope(tmp_path):
+    (tmp_path / "graph.py").write_text(
+        RUN_HEAD
+        + "async def main(x):\n    async with await plugin.start_run('a'):\n        return await agent.ainvoke(x)\n"
+        + "async def other(agent):\n    return await agent.ainvoke({})\n"      # a parameter, not the module agent
+        + "def build():\n    agent = object()\n    return agent\n"            # a local, not the module agent
+    )
+    assert [s.governed for s in scan(tmp_path).sites] == [True]
+    (tmp_path / "graph.py").write_text(
+        RUN_HEAD + "async def other():\n    return await agent.ainvoke({})\n"   # the module agent, ungoverned
+    )
+    assert [s.governed for s in scan(tmp_path).sites] == [False]
+
+
+STATEGRAPH = (
+    "from langchain_core.tools import tool\n"
+    "from langgraph.graph import StateGraph, MessagesState, START\n"
+    "from langgraph.prebuilt import ToolNode, tools_condition\n"
+    "from watchlight.langgraph import governed_plugin\n" + TOOL
+    + "plugin = governed_plugin('watchlight.policy.json')\n"
+    "tool_node = ToolNode([delete_everything])\n"
+    "builder = StateGraph(MessagesState)\n"
+    "builder.add_node('tools', tool_node)\n"
+    "builder.add_edge(START, 'tools')\n"
+    "graph = builder.compile()\n"
+)
+
+
+@pytest.mark.parametrize("tail,want", [
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n        return await graph.ainvoke(x)\n", True),
+    ("async def main(x):\n    return await graph.ainvoke(x)\n", False),
+    ("def export():\n    return graph\n", None),
+    ("", None),        # compiled and never run here: nothing to follow
+])
+def test_a_tool_node_in_a_compiled_state_graph(tmp_path, tail, want):
+    (tmp_path / "graph.py").write_text(STATEGRAPH + tail)
+    r = scan(tmp_path)
+    assert [s.governed for s in r.sites] == [want]
+    assert {t.subject: t.governed for t in r.tools} == {"delete_everything": want}
+
+
+# --------------------------------------------------------------------------- #
+# Parameters and rebinding resolve to nothing
+# --------------------------------------------------------------------------- #
+
+def test_a_parameter_shadowing_an_import_resolves_to_nothing(tmp_path):
+    # r4
+    tools, _ = _agent_file(
+        tmp_path,
+        "def build(WatchlightGateMiddleware):\n"
+        "    agent = create_agent('gpt', [delete_everything], middleware=[WatchlightGateMiddleware()])\n"
+        "    return agent\n",
+        "from watchlight_langchain import WatchlightGateMiddleware\n",
+    )
+    assert tools == {"delete_everything": None}
+    for shadow in ("def f(*WatchlightGateMiddleware): pass\n", "def f(**WatchlightGateMiddleware): pass\n",
+                   "def f(*, WatchlightGateMiddleware): pass\n", "def f(WatchlightGateMiddleware, /): pass\n",
+                   "for WatchlightGateMiddleware in []: pass\n", "[WatchlightGateMiddleware for WatchlightGateMiddleware in []]\n",
+                   "with open('x') as WatchlightGateMiddleware: pass\n",
+                   "try:\n    pass\nexcept Exception as WatchlightGateMiddleware:\n    pass\n",
+                   "(WatchlightGateMiddleware := 1)\n"):
+        tools, _ = _agent_file(
+            tmp_path,
+            shadow + "agent = create_agent('gpt', [delete_everything], middleware=[WatchlightGateMiddleware()])\n",
+            "from watchlight_langchain import WatchlightGateMiddleware\n",
+        )
+        assert tools == {"delete_everything": None}, shadow
+
+
+def test_a_name_rebound_to_something_else_has_no_kind(tmp_path):
+    # r5
+    head = "from watchlight_langchain import WatchlightGateMiddleware\n"
+    tools, _ = _agent_file(
+        tmp_path,
+        "mw = WatchlightGateMiddleware(plugin=None)\nmw = object()\n"
+        "agent = create_agent('gpt', [delete_everything], middleware=[mw])\n", head)
+    assert tools == {"delete_everything": None}
+    tools, _ = _agent_file(
+        tmp_path,
+        "mw = WatchlightGateMiddleware(plugin=None)\nfor mw in []: pass\n"
+        "agent = create_agent('gpt', [delete_everything], middleware=[mw])\n", head)
+    assert tools == {"delete_everything": None}
+    tools, _ = _agent_file(
+        tmp_path,
+        "mw = WatchlightGateMiddleware(plugin=None)\n"
+        "agent = create_agent('gpt', [delete_everything], middleware=[mw])\n", head)
+    assert tools == {"delete_everything": True}
+
+
+def test_controls_that_stay_as_they_are(tmp_path):
+    # r2: plugin constructed inline; r3: a factory named like ours from elsewhere;
+    # r6: an agent handed to a governed factory leaves the scan's view.
+    (tmp_path / "graph.py").write_text(
+        "from langchain_core.tools import tool\n"
+        "from langgraph.prebuilt import create_react_agent\n"
+        "from watchlight_langgraph import WatchlightLangGraphPlugin as P\n" + TOOL
+        + "agent = create_react_agent('gpt', [delete_everything])\n"
+        "async def main(x):\n    async with await P().start_run('a'):\n        return await agent.ainvoke(x)\n"
+    )
+    assert [t.governed for t in scan(tmp_path).tools] == [True]
+    (tmp_path / "graph.py").write_text(
+        "from langchain_core.tools import tool\nfrom mycompany.shim import create_governed_agent\n" + TOOL
+        + "agent = create_governed_agent('gpt', [delete_everything])\n"
+    )
+    assert [t.governed for t in scan(tmp_path).tools] == [False]
+    (tmp_path / "graph.py").write_text(
+        LC + "from watchlight_langchain import create_governed_agent\n" + TOOL
+        + "sub = create_agent('gpt', [delete_everything])\n"
+        "agent = create_governed_agent('gpt', [], subagents=[sub])\n"
+    )
+    assert [t.governed for t in scan(tmp_path).tools] == [None]
+
+
+# --------------------------------------------------------------------------- #
+# Code inside a virtualenv, outside its installation, and exclude matching
+# --------------------------------------------------------------------------- #
+
+def test_code_placed_inside_a_virtualenv_is_reported_unverified(project, capsys):
+    # p1: pyvenv.cfg plus an (empty) site-packages, and a tool beside them.
+    venv = project / "src" / "danger"
+    _venv(venv)
+    (venv / "tools.py").write_text(HIDDEN)
+    (venv / "bin").mkdir()
+    (venv / "bin" / "activate_this.py").write_text("x = 1\n")
+    (venv / "lib" / "python3.12" / "extra.py").write_text("x = 1\n")
+    assert _run() == 0
+    items = _by_code(_evidence(project), "excluded_dir")
+    assert sorted((i["source"], i["basis"], i["detail_args"]["rule"]) for i in items) == [
+        ("src/danger", "configured", "scan.third_party"),        # bin/ is the installation
+        ("src/danger/lib/python3.12/extra.py", "unverified", "scan.virtualenv_extra"),
+        ("src/danger/tools.py", "unverified", "scan.virtualenv_extra"),
+    ]
+    assert _run("--min-coverage", "100") == 1
+    assert "2 unverified excluded path(s) hold Python files" in capsys.readouterr().out
+
+
+def test_bare_exclude_matches_only_at_the_top_and_must_match(project, capsys):
+    # p3: "scripts" is not directly under the root or a scan path.
+    (project / "src" / "agent" / "scripts").mkdir(parents=True)
+    (project / "src" / "agent" / "scripts" / "t.py").write_text(HIDDEN)
+    _config(project, 'scan = ["src"]\nexclude = ["scripts"]\n')
+    assert _run() == 2
+    assert "exclude 'scripts' matches nothing" in capsys.readouterr().err
+    _config(project, 'scan = ["src"]\nexclude = ["src/agent/scripts"]\n')
+    assert _run() == 0
+    [item] = _by_code(_evidence(project), "excluded_dir")
+    assert (item["source"], item["basis"]) == ("src/agent/scripts", "configured")
+    # A bare name directly under a scan path matches there, and not deeper.
+    (project / "src" / "scripts").mkdir()
+    (project / "src" / "scripts" / "s.py").write_text("x = 1\n")
+    _config(project, 'scan = ["src"]\nexclude = ["scripts"]\n')
+    assert _run() == 0
+    doc = _evidence(project)
+    assert [i["source"] for i in _by_code(doc, "excluded_dir")] == ["src/scripts"]
+    assert any(i["subject"] == "hidden" for i in doc["items"])
+
+
+def test_an_exclude_that_removes_a_scan_path_is_refused(project, capsys):
+    # p3b
+    _config(project, 'scan = ["src"]\nexclude = ["src"]\n')
+    assert _run() == 2
+    assert "exclude 'src' removes the scan path 'src'" in capsys.readouterr().err

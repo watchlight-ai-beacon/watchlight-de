@@ -250,12 +250,56 @@ def _holds_python(directory: pathlib.Path, skip_third_party: bool) -> bool:
     return False
 
 
+#: Parts of a virtual environment that hold its own installation.
+_VENV_INSTALL_DIRS = {"bin", "Scripts", "include", "Include"}
+
+
+def virtualenv_extras(venv: pathlib.Path) -> List[pathlib.Path]:
+    """Python files in a confirmed virtual environment outside what an
+    installation puts there: ``lib*/python*/site-packages``,
+    ``Lib/site-packages``, ``bin``, ``Scripts`` and ``include``. Code placed
+    there is the project's, so each file is reported, not taken as
+    third-party."""
+    extras: List[pathlib.Path] = []
+    for dirpath, dirnames, filenames in os.walk(venv, followlinks=False):
+        d = pathlib.Path(dirpath)
+        rel = d.relative_to(venv).parts
+        keep = []
+        for n in sorted(dirnames):
+            child_rel = rel + (n,)
+            if (d / n).is_symlink():
+                continue
+            if len(child_rel) == 1 and n in _VENV_INSTALL_DIRS:
+                continue
+            if (
+                len(child_rel) == 3 and child_rel[0].lower().startswith("lib")
+                and child_rel[1].startswith("python") and n == "site-packages"
+            ) or (len(child_rel) == 2 and child_rel[0] == "Lib" and n == "site-packages"):
+                continue
+            keep.append(n)
+        dirnames[:] = keep
+        extras.extend(d / n for n in sorted(filenames) if n.endswith(".py") and not (d / n).is_symlink())
+    return extras
+
+
+def _holds_python_besides(directory: pathlib.Path, skip: Set[pathlib.Path]) -> bool:
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        seen += len(dirnames) + len(filenames)
+        d = pathlib.Path(dirpath)
+        if any(n.endswith(".py") and d / n not in skip for n in filenames) or seen > _EXCLUDED_PROBE_LIMIT:
+            return True
+    return False
+
+
 @dataclass
 class _Walk:
     py: List[pathlib.Path]
     cfg: List[pathlib.Path]
     #: (directory, rule, basis) for each skipped directory that holds Python files
     excluded: List[Tuple[pathlib.Path, str, str]]
+    #: Python files inside confirmed virtual environments, outside the installation
+    venv_extras: List[pathlib.Path] = field(default_factory=list)
 
 
 def iter_files(
@@ -271,8 +315,13 @@ def iter_files(
       ``site-packages`` or ``node_modules``, and a confirmed virtual
       environment (:func:`is_virtualenv`). Rule ``scan.third_party``, basis
       ``configured``.
-    * A configured exclude is a directory name (skipped at any depth) or a path
-      relative to ``root``. Rule ``scan.config_exclude``, basis ``configured``.
+    * A configured exclude is a directory name, skipped directly under the
+      project root or directly under a scan path (as the default excludes
+      are), or a path relative to ``root``, skipped only there. Rule
+      ``scan.config_exclude``, basis ``configured``.
+    * Python files inside a confirmed virtual environment but outside its
+      installation (:func:`virtualenv_extras`) are returned in
+      ``venv_extras``; the run reports each as unverified.
     * ``anchored`` paths (the report directory) are relative to ``root`` and
       skipped only there. Rule ``scan.out_dir``, basis ``configured``.
     * The default excludes (:data:`DEFAULT_EXCLUDES`) apply to directories
@@ -292,6 +341,7 @@ def iter_files(
     py: Set[pathlib.Path] = set()
     cfg: Set[pathlib.Path] = set()
     excluded: Dict[pathlib.Path, Tuple[str, str]] = {}
+    extras: Set[pathlib.Path] = set()
     tops = {root}
 
     def under(rel: str, prefixes: Set[str]) -> bool:
@@ -302,7 +352,7 @@ def iter_files(
         rel = _rel(child, root)
         if under(rel, pinned):
             return ("scan.out_dir", "configured")
-        if under(rel, rel_excludes) or name in names:
+        if under(rel, rel_excludes) or (name in names and d in tops):
             return ("scan.config_exclude", "configured")
         if _is_third_party(child):
             return ("scan.third_party", "configured")
@@ -328,6 +378,12 @@ def iter_files(
                 if (d / n).is_symlink():
                     continue
                 rule = skip_rule(d, n)
+                if rule is not None and rule[0] == "scan.third_party" and is_virtualenv(d / n):
+                    found = virtualenv_extras(d / n)
+                    extras.update(found)
+                    if _holds_python_besides(d / n, set(found)):
+                        excluded[d / n] = rule
+                    continue
                 if rule is None:
                     keep.append(n)
                 elif d / n not in excluded and _holds_python(
@@ -349,6 +405,7 @@ def iter_files(
     return _Walk(
         sorted(py), sorted(cfg),
         [(p, rule, basis) for p, (rule, basis) in sorted(excluded.items())],
+        sorted(extras),
     )
 
 
@@ -437,6 +494,11 @@ class _File:
     parents: Dict[int, ast.AST] = field(default_factory=dict)
     #: imported names the module binds again (class, def, assignment, import)
     shadowed: Set[str] = field(default_factory=set)
+    #: how many times each name is bound anywhere in the module
+    bind_count: Dict[str, int] = field(default_factory=dict)
+    #: id(function or lambda) -> the names local to it (bound there, not
+    #: declared global or nonlocal)
+    local_binds: Dict[int, Set[str]] = field(default_factory=dict)
 
 
 def _resolve_from(rel: str, level: int, module: Optional[str]) -> str:
@@ -450,9 +512,14 @@ def _resolve_from(rel: str, level: int, module: Optional[str]) -> str:
 
 
 def _bound_names(node: ast.AST) -> List[str]:
-    """Names ``node`` binds other than by import."""
+    """Names ``node`` binds other than by import: definitions, parameters
+    (positional-only, regular, keyword-only, ``*args``, ``**kwargs``), and
+    every name target (assignment, ``for``, ``with ... as``, comprehension,
+    walrus, ``del``), plus ``except ... as`` names."""
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         return [node.name]
+    if isinstance(node, ast.arg):
+        return [node.arg]
     if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
         return [node.id]
     if isinstance(node, ast.ExceptHandler) and node.name:
@@ -460,6 +527,36 @@ def _bound_names(node: ast.AST) -> List[str]:
     if isinstance(node, (ast.Global, ast.Nonlocal)):
         return list(node.names)
     return []
+
+
+def _collect_locals(f: _File) -> None:
+    """Fill ``f.local_binds``: for each function or lambda, the names it binds
+    itself (parameters, targets, nested definitions, imports)."""
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+    declared: Dict[int, Set[str]] = {}
+    for node in ast.walk(f.tree):
+        if isinstance(node, ast.arg):
+            # A parameter belongs to the function whose arguments hold it.
+            owner = f.parents.get(id(f.parents.get(id(node))))
+            if isinstance(owner, scopes):
+                f.local_binds.setdefault(id(owner), set()).add(node.arg)
+            continue
+        names = _bound_names(node)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.asname or a.name.split(".")[0] for a in node.names if a.name != "*"]
+        if not names:
+            continue
+        scope = f.parents.get(id(node))
+        while scope is not None and not isinstance(scope, scopes):
+            scope = f.parents.get(id(scope))
+        if scope is None:
+            continue
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            declared.setdefault(id(scope), set()).update(node.names)
+        else:
+            f.local_binds.setdefault(id(scope), set()).update(names)
+    for key, names in declared.items():
+        f.local_binds[key] = f.local_binds.get(key, set()) - names
 
 
 def _load(path: pathlib.Path, rel: str) -> _File:
@@ -471,7 +568,9 @@ def _load(path: pathlib.Path, rel: str) -> _File:
     for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
             f.parents[id(child)] = node
-        other_binds.update(_bound_names(node))
+        for name in _bound_names(node):
+            other_binds.add(name)
+            f.bind_count[name] = f.bind_count.get(name, 0) + 1
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 local = alias.asname or alias.name.split(".")[0]
@@ -501,7 +600,10 @@ def _load(path: pathlib.Path, rel: str) -> _File:
             f.module_level.add(name)
     # A name the module imports and binds again resolves to nothing: the scan
     # cannot tell which binding a use sees.
+    _collect_locals(f)
     f.shadowed = {n for n, c in import_binds.items() if c > 1 or n in other_binds}
+    for n, c in import_binds.items():
+        f.bind_count[n] = f.bind_count.get(n, 0) + c
     for name in f.shadowed:
         f.from_imports.pop(name, None)
         f.module_alias.pop(name, None)
@@ -633,12 +735,22 @@ class _Project:
         return None
 
     def resolve_kinds(self) -> None:
+        """A name has a kind only when every binding of it in the module is an
+        assignment of a value of that one kind. A name bound twice to
+        different kinds, or once to anything unresolved (or by a parameter,
+        loop or other target), has none."""
         for f in self.files:
+            values: Dict[str, List[ast.AST]] = {}
+            for name, value in f.assigns:
+                values.setdefault(name, []).append(value)
             changed = True
             while changed:
                 changed = False
-                for name, value in f.assigns:
-                    kind = self.kind_of(f, value)
+                for name, vals in values.items():
+                    if len(vals) != f.bind_count.get(name, 0):
+                        continue
+                    kinds = {self.kind_of(f, v) for v in vals}
+                    kind = kinds.pop() if len(kinds) == 1 else None
                     if kind and f.kinds.get(name) != kind:
                         f.kinds[name] = kind
                         changed = True
@@ -812,16 +924,29 @@ def _middleware_verdict(project: _Project, f: _File, node: Optional[ast.AST]) ->
     return False
 
 
-def _inside_governed_run(project: _Project, f: _File, call: ast.Call) -> bool:
-    """True when ``call`` sits, in the same function, inside ``with`` or
-    ``async with <plugin>.start_run(...)`` (or ``adopt_run``) of a known
-    LangGraph plugin, which gates every ``ToolNode`` tool call for the run."""
-    node: ast.AST = call
+_STREAM_METHODS = {"stream", "astream", "astream_events", "stream_events", "astream_log"}
+_ASYNC_INVOKES = {"ainvoke", "abatch"}
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+#: StateGraph builder methods that neither run the graph nor hand it on.
+_BUILDER_METHODS = {
+    "add_node", "add_edge", "add_conditional_edges", "add_sequence", "set_entry_point",
+    "set_finish_point", "set_conditional_entry_point", "compile",
+}
+
+
+def _inside_governed_run(project: _Project, f: _File, start: ast.AST) -> bool:
+    """True when ``start`` runs inside the body of ``with`` or ``async with
+    <plugin>.start_run(...)`` (or ``adopt_run``) of a known LangGraph plugin,
+    which gates every ``ToolNode`` tool call while the run is open. Only the
+    body counts, never the ``with`` items, and the walk stops at a function,
+    lambda, class or generator expression: code there runs later."""
+    prev: ast.AST = start
+    node: ast.AST = start
     while id(node) in f.parents:
-        node = f.parents[id(node)]
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+        prev, node = node, f.parents[id(node)]
+        if isinstance(node, _SCOPES + (ast.ClassDef, ast.GeneratorExp)):
             return False
-        if isinstance(node, (ast.With, ast.AsyncWith)):
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any(prev is b for b in node.body):
             for item in node.items:
                 expr = _unwrap(item.context_expr)
                 if (
@@ -834,17 +959,63 @@ def _inside_governed_run(project: _Project, f: _File, call: ast.Call) -> bool:
     return False
 
 
-def _use_verdict(project: _Project, f: _File, var: str) -> Optional[object]:
-    """How a module uses the agent bound to ``var``. Every ``invoke``,
-    ``ainvoke``, ``stream`` or ``astream`` (and the batch and event forms) must
-    run inside a governed run; one that does not makes it False. A use the scan
-    cannot follow (the value is returned, passed on, stored elsewhere, or a
-    method other than an invoke is called) makes it None. With no use at all,
+def _consumed(f: _File, call: ast.Call, method: str) -> Optional[ast.AST]:
+    """The node from which the call's run is placed, when the call runs where
+    it stands; None when its result is handed on to run later.
+
+    * stream methods: the iterator of a ``for``/``async for`` loop, or of a
+      list, set or dict comprehension (never a generator expression);
+    * ``ainvoke``/``abatch``: awaited directly (not wrapped in a task, a
+      ``gather`` or an executor);
+    * ``invoke``/``batch``: they run where they are called."""
+    parent = f.parents.get(id(call))
+    if method in _STREAM_METHODS:
+        if isinstance(parent, (ast.For, ast.AsyncFor)) and parent.iter is call:
+            return call
+        if isinstance(parent, ast.comprehension) and parent.iter is call:
+            comp = f.parents.get(id(parent))
+            if isinstance(comp, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                return call
+        return None
+    if method in _ASYNC_INVOKES:
+        return parent if isinstance(parent, ast.Await) else None
+    return call
+
+
+def _scope(f: _File, node: ast.AST) -> Optional[ast.AST]:
+    """The function or lambda ``node`` is in, or None for module level."""
+    while id(node) in f.parents:
+        node = f.parents[id(node)]
+        if isinstance(node, _SCOPES):
+            return node
+    return None
+
+
+def _resolves_to(f: _File, use: ast.AST, name: str, target: Optional[ast.AST]) -> bool:
+    """True when the name ``name`` read at ``use`` refers to the binding in
+    scope ``target`` (None = module level)."""
+    scope = _scope(f, use)
+    while scope is not None:
+        if name in f.local_binds.get(id(scope), ()):
+            return scope is target
+        scope = _scope(f, scope)
+    return target is None
+
+
+def _use_verdict(project: _Project, f: _File, var: str, scope: Optional[ast.AST]) -> Optional[object]:
+    """How the module uses the agent bound to ``var`` in ``scope``. Every call
+    that runs it must run inside a governed run: a call that runs outside one
+    makes it False. A call whose result is handed on (a stream not consumed in
+    place, an ``ainvoke`` not awaited in place), or a use the scan cannot
+    follow (the value is returned, passed on, stored elsewhere, or a method
+    other than a run is called) makes it None. A compiled ``StateGraph`` the
+    agent is added to as a node is followed the same way. With no use at all,
     the result is ``"unused"``."""
-    invokes: List[bool] = []
-    escapes = False
+    verdicts: List[Optional[bool]] = []
     for node in ast.walk(f.tree):
         if not (isinstance(node, ast.Name) and node.id == var and isinstance(node.ctx, ast.Load)):
+            continue
+        if not _resolves_to(f, node, var, scope):
             continue
         parent = f.parents.get(id(node))
         grand = f.parents.get(id(parent)) if parent is not None else None
@@ -853,14 +1024,68 @@ def _use_verdict(project: _Project, f: _File, var: str) -> Optional[object]:
             and isinstance(grand, ast.Call) and grand.func is parent
             and parent.attr in _INVOKE_METHODS
         ):
-            invokes.append(_inside_governed_run(project, f, grand))
-        else:
-            escapes = True
-    if any(ok is False for ok in invokes):
+            placed = _consumed(f, grand, parent.attr)
+            verdicts.append(None if placed is None else _inside_governed_run(project, f, placed))
+            continue
+        graph = _graph_node_use(project, f, node, parent, grand)
+        if graph is not None:
+            verdicts.append(graph)
+            continue
+        verdicts.append(None)
+    if any(v is False for v in verdicts):
         return False
-    if escapes:
+    if any(v is None for v in verdicts):
         return None
-    return True if invokes else "unused"
+    return True if verdicts else "unused"
+
+
+def _graph_node_use(
+    project: _Project, f: _File, node: ast.AST, parent: Optional[ast.AST], grand: Optional[ast.AST]
+) -> Optional[bool]:
+    """For ``builder.add_node(name, var)`` on a ``StateGraph`` builder: the
+    verdict of every graph compiled from that builder (a ``ToolNode`` inside a
+    compiled graph runs when the graph runs). None when the builder or graph
+    cannot be followed; also None when ``node`` is not such a use."""
+    if not (
+        isinstance(parent, ast.Call) and isinstance(parent.func, ast.Attribute)
+        and parent.func.attr == "add_node" and isinstance(parent.func.value, ast.Name)
+        and node in parent.args[1:2]
+    ):
+        return None
+    builder = parent.func.value.id
+    bscope = _scope(f, parent)
+    built = [
+        v for n, v in f.assigns
+        if n == builder and isinstance(v, ast.Call) and _terminal(v.func) == "StateGraph"
+        and any(_module_is(m, "langgraph") for m in f.modules)
+    ]
+    if len(built) != 1 or f.bind_count.get(builder) != 1:
+        return None
+    graphs: List[Tuple[str, Optional[ast.AST]]] = []
+    for use in ast.walk(f.tree):
+        if not (isinstance(use, ast.Name) and use.id == builder and isinstance(use.ctx, ast.Load)):
+            continue
+        if not _resolves_to(f, use, builder, bscope):
+            continue
+        attr = f.parents.get(id(use))
+        call = f.parents.get(id(attr)) if attr is not None else None
+        if not (isinstance(attr, ast.Attribute) and isinstance(call, ast.Call) and call.func is attr
+                and attr.attr in _BUILDER_METHODS):
+            return None
+        if attr.attr == "compile":
+            target = f.parents.get(id(call))
+            if not (isinstance(target, ast.Assign) and len(target.targets) == 1
+                    and isinstance(target.targets[0], ast.Name)):
+                return None
+            graphs.append((target.targets[0].id, _scope(f, target)))
+    if not graphs:
+        return None
+    results = [_use_verdict(project, f, name, scope) for name, scope in graphs]
+    if any(r is False for r in results):
+        return False
+    if all(r is True for r in results):
+        return True
+    return None
 
 
 def _agent_sites(project: _Project, f: _File, out: ScanResult) -> None:
@@ -895,7 +1120,7 @@ def _agent_sites(project: _Project, f: _File, out: ScanResult) -> None:
         else:
             governed = _middleware_verdict(project, f, _arg(node, -1, "middleware"))
             if governed is not True:
-                use = None if var is None else _use_verdict(project, f, var)
+                use = None if var is None else _use_verdict(project, f, var, _scope(f, node))
                 # An invoke outside a governed run makes the site ungoverned;
                 # every invoke inside one makes it governed (the run gates
                 # each ToolNode tool call). A use the scan cannot follow
@@ -988,16 +1213,35 @@ def _pep(f: _File, out: ScanResult, peps: List[_Pep]) -> None:
                                   subject=server or "watchlight_mcp", governed=True, kind="pep"))
 
 
-def _no_detector(project: _Project, f: _File, out: ScanResult) -> None:
+def _no_detector(f: _File, out: ScanResult, top_level: Set[str]) -> None:
+    """One ``no_detector`` item per framework a file imports. When the project
+    has a top-level module of the same name (``top_level``), the import may be
+    the project's own: the item is ``no_detector_ambiguous`` instead, still
+    unverified."""
     seen: Set[str] = set()
     for prefix, label in sorted(NO_DETECTOR_FRAMEWORKS.items()):
-        if prefix.split(".")[0] in project.by_module:
-            continue   # the project's own module of that name, not the framework
         lines = [ln for mod, ln in f.first_import.items() if _module_is(mod, prefix)]
         if lines and label not in seen:
             seen.add(label)
-            out.findings.append(Finding(code="no_detector", source=f"{f.rel}:{min(lines)}",
+            code = "no_detector_ambiguous" if prefix.split(".")[0] in top_level else "no_detector"
+            out.findings.append(Finding(code=code, source=f"{f.rel}:{min(lines)}",
                                         subject=label, framework=label, rule="scan.no_detector"))
+
+
+def _top_level_modules(root: pathlib.Path, paths: Sequence[str]) -> Set[str]:
+    """Names importable as a top-level project module: ``<name>.py`` or
+    ``<name>/__init__.py`` directly under the root, ``src/`` or a scan path."""
+    names: Set[str] = set()
+    bases = {root, root / "src"} | {root / p for p in paths}
+    for base in bases:
+        if base.is_symlink() or not base.is_dir():
+            continue
+        for prefix in NO_DETECTOR_FRAMEWORKS:
+            top = prefix.split(".")[0]
+            for cand in (base / f"{top}.py", base / top / "__init__.py"):
+                if cand.is_file() and not cand.is_symlink():
+                    names.add(top)
+    return names
 
 
 def _pep_launch(spec: dict, cfg_dir: pathlib.Path, root: pathlib.Path, peps: List[_Pep]) -> bool:
@@ -1084,6 +1328,12 @@ def scan(
                                     subject=directory.name, rule=rule, basis=basis))
         if basis == "unverified":
             out.excluded_unverified += 1
+    for path in walk.venv_extras:
+        rel = _rel(path, root)
+        out.findings.append(Finding(code="excluded_dir", source=safe_path(rel),
+                                    subject=path.name, rule="scan.virtualenv_extra",
+                                    basis="unverified"))
+        out.excluded_unverified += 1
     project = _Project()
 
     def readable(path: pathlib.Path, rel: str) -> bool:
@@ -1119,6 +1369,7 @@ def scan(
     project.resolve_govs()
     project.resolve_kinds()
 
+    top_level = _top_level_modules(root, paths)
     lc_tools: List[Tool] = []
     mcp_tools: List[Tool] = []
     peps: List[_Pep] = []
@@ -1131,7 +1382,7 @@ def scan(
         _agent_sites(project, f, out)
         mcp_tools += _fastmcp(project, f, out, claims[id(f)])
         _pep(f, out, peps)
-        _no_detector(project, f, out)
+        _no_detector(f, out, top_level)
     for path in walk.cfg:
         rel = _rel(path, root)
         if not readable(path, rel):

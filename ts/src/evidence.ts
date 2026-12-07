@@ -40,8 +40,10 @@ export const DETAIL_TEMPLATES: Readonly<Record<string, string>> = {
   no_detector: "{framework} is imported, and this release has no detector for it",
   parse_error: "the static scan could not parse this file",
   no_tools: "the static scan found no tools in the scan paths",
+  no_detector_ambiguous:
+    "{framework} is imported, a project module has the same name, and this release has no detector for {framework}",
   file_too_large: "the static scan skipped this file: it is larger than {limit} bytes",
-  excluded_dir: "the static scan skipped this directory, which holds Python files ({rule})",
+  excluded_dir: "the static scan skipped this path, which holds Python files ({rule})",
   agent_governed: "agent built with Watchlight governance ({rule})",
   agent_ungoverned: "agent built without the Watchlight middleware or handler ({rule})",
   agent_unresolved:
