@@ -3047,7 +3047,8 @@ class Watchlight:
 
     def flush_audit(self, timeout: float = 5.0) -> None:
         """Deliver every audit record still queued for a batching
-        ``audit_sink``, waiting up to ``timeout`` seconds. Call it before a
+        ``audit_sink``; no new delivery starts after ``timeout`` seconds, and a
+        delivery already started runs to completion. Call it before a
         deliberate shutdown (queued records are also flushed at interpreter
         exit). Without batching there is no queue and it returns at once.
         Allowed on a delegated governor: it flushes the trail it shares with

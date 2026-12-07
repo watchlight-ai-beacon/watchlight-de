@@ -369,7 +369,7 @@ async function main() {
     await slow.authorize({ action: "read" });
     const t0 = Date.now();
     await slow.flushAudit(50);
-    ok("flushAudit waits no longer than its timeout for an async sink", Date.now() - t0 < 1000);
+    ok("flushAudit returns within its timeout for an async sink", Date.now() - t0 < 1000);
     release();
     fs.rmSync(dir, { recursive: true, force: true });
   }
