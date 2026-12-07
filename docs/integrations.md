@@ -35,56 +35,6 @@ The gate asks for `execute` on the tool's name, which the engine reads as
 permit(principal, action == Action::"execute", resource == Resource::"web_search");
 ```
 
-**LangGraph: declare the run's objective before the first call.**
-
-With `watchlight-langgraph` 0.7, declare the run's objective before the run's
-first call. The objective is one sentence that says what the run is for, such
-as "Collect the Q3 filings" (see [the glossary](glossary.md)). You, the
-operator, set it. The agent does not.
-
-Do it on the first line of the `async with` block:
-
-```python
-import asyncio
-
-from watchlight.langgraph import governed_plugin
-
-plugin = governed_plugin("watchlight.policy.json")
-
-
-async def main() -> None:
-    async with await plugin.start_run("research-agent") as handle:
-        # First: declare the objective.
-        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
-        # Then: make calls and run the graph.
-        if await handle.authorize_action("read", "tool/web_search"):
-            ...  # run the tool
-
-
-asyncio.run(main())
-```
-
-The run's first call writes the run's start record, `execution_started`. That
-record carries the objective. Each run writes one.
-
-If you declare the objective after the first call, `callback_handler` raises
-this error, and nothing is recorded:
-
-```text
-watchlight_core.errors.WatchlightContractError: the run's execution_started was already written; declare the run's objective before the run's first call
-```
-
-If you declare a second, different objective in the same run, it raises:
-
-```text
-watchlight_core.errors.WatchlightContractError: the run already holds a different declared objective; a run declares one objective
-```
-
-The same objective twice is accepted. If you declare no objective, the run
-has none. Watchlight never guesses one from the graph's input. To move code
-written for `watchlight-langgraph` 0.6, see
-[breaking changes, 0.16.0](breaking-changes.md#0160).
-
 `watchlight-pydantic-ai` 0.5 instruments `pydantic_ai.Agent` for one plugin per
 process: a second `governed_plugin()` in the same process raises
 `GovernanceUnavailable` until you call
@@ -106,6 +56,108 @@ environment variable: set `WATCHLIGHT_APDP_URL`, and the same code authorizes
 against a running policy service instead of in-process.
 
 Runnable agents for all three frameworks are in [`examples/`](../examples/).
+
+### LangGraph: declare the run's objective first
+
+With `watchlight-langgraph` 0.7, declare the run's objective before the run's
+first call. The objective is one sentence that says what the run is for, such
+as "Collect the Q3 filings" (see [the glossary](glossary.md#terms)). You, the
+operator, set it. The agent does not.
+
+Do it on the first line of the `async with` block. This program runs as it
+is. It has one tool the policy allows and one it does not:
+
+```python
+import asyncio
+
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+from watchlight.langgraph import governed_plugin
+from watchlight_langgraph.governance import ToolDenied
+
+# The ToolNode gate asks for `execute` on `Resource::"<tool name>"`.
+POLICIES = [
+    {
+        "name": "allow-web-search",
+        "code": 'permit(principal, action == Action::"execute", resource == Resource::"web_search");',
+    },
+]
+
+
+@tool
+def web_search(q: str) -> str:
+    """Search the web."""
+    return f"results for: {q}"
+
+
+@tool
+def wipe_disk(q: str) -> str:
+    """Delete everything."""
+    return "wiped"
+
+
+builder = StateGraph(MessagesState)
+builder.add_node("tools", ToolNode([web_search, wipe_disk]))
+builder.add_edge(START, "tools")
+builder.add_edge("tools", END)
+graph = builder.compile()
+
+
+def ask_for(tool_name: str) -> dict:
+    # Stands in for a model message that asks for one tool call.
+    call = {"name": tool_name, "args": {"q": "Q3 filings"}, "id": f"call-{tool_name}"}
+    return {"messages": [AIMessage(content="", tool_calls=[call])]}
+
+
+plugin = governed_plugin(POLICIES)
+
+
+async def main() -> None:
+    async with await plugin.start_run("research-agent") as handle:
+        # First: declare the objective.
+        cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+        # Then: run the graph.
+        result = await graph.ainvoke(ask_for("web_search"), config={"callbacks": [cb]})
+        print("ALLOW web_search:", result["messages"][-1].content)
+        try:
+            await graph.ainvoke(ask_for("wipe_disk"), config={"callbacks": [cb]})
+        except ToolDenied:
+            print("DENY  wipe_disk: refused before it ran")
+
+
+asyncio.run(main())
+```
+
+It prints:
+
+```text
+ALLOW web_search: results for: Q3 filings
+DENY  wipe_disk: refused before it ran
+```
+
+The run's first call writes the run's start record, `execution_started`: the
+record that says the run began. That record carries the objective. Each run
+writes one.
+
+If you declare the objective after the first call, `callback_handler` raises
+this error, and nothing is recorded:
+
+```text
+watchlight_core.errors.WatchlightContractError: the run's execution_started was already written; declare the run's objective before the run's first call
+```
+
+If you declare a second, different objective in the same run, it raises:
+
+```text
+watchlight_core.errors.WatchlightContractError: the run already holds a different declared objective; a run declares one objective
+```
+
+The same objective twice is accepted. If you declare no objective, the run
+has none. Watchlight never guesses one from the graph's input. To move code
+written for `watchlight-langgraph` 0.6, see
+[breaking changes, 0.16.0](breaking-changes.md#0160).
 
 ### What the plugin records
 

@@ -38,12 +38,15 @@ name, so a policy that permits only `read` denies those tools. Enter the run
 with `async with`. See [breaking changes](breaking-changes.md).
 
 With `watchlight-langgraph` 0.7, declare the run's objective before the run's
-first call. The objective is one sentence that says what the run is for. Put
+first call. The objective is one sentence that says what the run is for (see
+[the glossary](glossary.md#terms)). Put
 `handle.callback_handler(declared_intent_objective="Collect the Q3 filings")`
-on the first line of the `async with` block. Declared later, it raises
+on the first line of the `async with` block. The run's first call writes
+`execution_started`, the record that says the run began, and that record
+carries the objective. Declared later, `callback_handler` raises
 `WatchlightContractError`. See
-[governing an agent you already have](integrations.md) for a full example and
-the exact error.
+[LangGraph: declare the run's objective first](integrations.md#langgraph-declare-the-runs-objective-first)
+for a complete program and the exact error.
 
 For the full reference (what the plugin records, how a sub-agent's grant is
 enforced, how to declare an intent), see

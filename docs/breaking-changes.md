@@ -10,99 +10,76 @@ between the version you are on and the one you are moving to.
 
 ## 0.16.0
 
-**`watchlight-langgraph` 0.7.0.** Each run writes one `execution_started`.
+**`watchlight-langgraph` 0.7.0: declare the run's objective before the run's
+first call.**
 
-- *Declare the objective before the run's first call.*
-  `handle.callback_handler(declared_intent_objective=...)` records the
-  objective on the run handle, and the run's one `execution_started` (from the
-  run handle, `metadata.source` `langgraph.workload`) carries it with
-  provenance `declared`. The start is written at the first of the run's first
-  authorize, preflight, plan or spawn, its first published event, the graph's
-  top-level chain start, or the run's close. A handler built with an objective
-  after that raises `WatchlightContractError`, and so does one whose objective
-  differs from the run's declared objective (`watchlight.declare_intent` or an
-  earlier handler); nothing is recorded or sent. So does a handler that names
-  another `execution_id` with an objective: a sub-agent's intent comes from
-  its spawn. Build the handler first, at the top of the `async with` block.
-  Fails at the call.
-- *The agent cannot replace the operator's objective.* With an objective from
-  the handler, the agent's `watchlight.declare_intent` with a different
-  objective returns `rejected` and is recorded as intent drift; the same
-  objective is accepted. An agent that declares an objective when the operator
-  declared none is accepted, as before.
-- *No `execution_started` from the callback handler for its run.* A consumer
-  that read the run's start with `metadata.source` `langgraph.callback` reads
-  the one with `langgraph.workload`. A handler writes no start for an
-  execution the run's tree already started (a spawned sub-agent's), so each
-  execution has one.
-- *Versions move together.* It requires `watchlight-agent-sdk` 0.12.6 or later,
-  below 0.13.
-
-**`watchlight[langgraph]` installs `watchlight-langgraph` 0.7: declare the
-run's objective before the run's first call.** The objective is one sentence
-that says what the run is for (see [the glossary](glossary.md)). Build the
-callback handler with it on the first line of the `async with` block. Fails at
-the call.
-
-What changes. `pip install "watchlight[langgraph]>=0.16"` installs
+If you install `watchlight[langgraph]` or `watchlight[all]` from 0.16.0, or use
+`watchlight-langgraph` 0.7.0 directly, this applies to you.
+`pip install "watchlight[langgraph]>=0.16"` installs
 `watchlight-langgraph>=0.7.0,<0.8` and `watchlight-agent-sdk>=0.12.6,<0.13`.
 In 0.15.1 it installed `watchlight-langgraph>=0.6.0,<0.7` and
-`watchlight-agent-sdk>=0.12.5,<0.13`. `[all]` installs the same two ranges. A
-run of `watchlight.langgraph.governed_plugin` gets every `watchlight-langgraph`
-0.7.0 change above. Its one start record, `execution_started`, is written at
-its first call, and the objective must be declared before then.
+`watchlight-agent-sdk>=0.12.5,<0.13`. `[all]` installs the same two ranges.
 
-Before (0.15.1, `watchlight-langgraph` 0.6). This worked:
+The objective is one sentence that says what the run is for (see
+[the glossary](glossary.md#terms)). Build the callback handler with it on the
+first line of the `async with` block.
+
+Before (`watchlight-langgraph` 0.6), this worked:
 
 ```python
-import asyncio
-
-from watchlight.langgraph import governed_plugin
-
-plugin = governed_plugin("watchlight.policy.json")
-
-
-async def main() -> None:
-    async with await plugin.start_run("research-agent") as handle:
-        await handle.authorize_action("read", "tool/web_search")
-        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
-
-
-asyncio.run(main())
+async with await plugin.start_run("research-agent") as handle:
+    await handle.authorize_action("read", "tool/web_search")
+    cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+    await graph.ainvoke(inputs, config={"callbacks": [cb]})
 ```
 
-In 0.16.0 the same code raises at `callback_handler`, and nothing is
-recorded:
+After (`watchlight-langgraph` 0.7), build the handler first:
+
+```python
+async with await plugin.start_run("research-agent") as handle:
+    cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+    await handle.authorize_action("read", "tool/web_search")
+    await graph.ainvoke(inputs, config={"callbacks": [cb]})
+```
+
+With the "before" code, `callback_handler` raises this error, and nothing is
+recorded or sent:
 
 ```text
 watchlight_core.errors.WatchlightContractError: the run's execution_started was already written; declare the run's objective before the run's first call
 ```
 
-After (0.16.0, `watchlight-langgraph` 0.7). Declare the objective first:
+You see the error the first time the code runs. Nothing changes silently. A
+complete program is in
+[governing an agent you already have](integrations.md#langgraph-declare-the-runs-objective-first).
 
-```python
-import asyncio
-
-from watchlight.langgraph import governed_plugin
-
-plugin = governed_plugin("watchlight.policy.json")
-
-
-async def main() -> None:
-    async with await plugin.start_run("research-agent") as handle:
-        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
-        await handle.authorize_action("read", "tool/web_search")
-
-
-asyncio.run(main())
-```
-
-- *One objective per run.* A second, different objective raises
-  `WatchlightContractError: the run already holds a different declared
+- *One objective per run.* A handler whose objective differs from the one the
+  run already declared (with `watchlight.declare_intent` or an earlier handler)
+  raises `WatchlightContractError: the run already holds a different declared
   objective; a run declares one objective`. The same objective again is
   accepted.
-- *No objective is still allowed.* If you declare none, the run has none, as
-  in 0.15.1. Watchlight never guesses one from the graph's input.
+- *A sub-agent's objective comes from its spawn.* A handler that names another
+  `execution_id` and an objective raises `WatchlightContractError`.
+- *No objective is still allowed.* If you declare none, the run has none, as in
+  0.6. Watchlight never guesses one from the graph's input.
+- *The agent cannot replace your objective.* Once the handler declared an
+  objective, the agent's `watchlight.declare_intent` with a different objective
+  returns `rejected` and is recorded as intent drift. The same objective is
+  accepted. An agent that declares an objective when you declared none is
+  accepted, as before.
+- *One start record per run.* `execution_started` is the record that says a run
+  began, and it carries the objective with provenance `declared`. Each run
+  writes one, at the first of: its first authorize, preflight, plan or spawn;
+  its first published event; the graph's top-level chain start; or the run's
+  close.
+  - The run handle writes it, with `metadata.source` `langgraph.workload`. The
+    callback handler writes none for its run. A consumer that read the run's
+    start with `metadata.source` `langgraph.callback` reads the one with
+    `langgraph.workload`.
+  - A handler writes no start for an execution the run's tree already started
+    (a spawned sub-agent's), so each execution has one.
+- *Versions move together.* `watchlight-langgraph` 0.7.0 requires
+  `watchlight-agent-sdk` 0.12.6 or later, below 0.13.
 
 ## 0.15.1
 
