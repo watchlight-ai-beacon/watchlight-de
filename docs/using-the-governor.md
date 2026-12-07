@@ -122,6 +122,7 @@ governor, limited to a part of that scope. Here the policy allows both
 from watchlight import Watchlight
 
 govern = Watchlight(agent="travel-agent")
+# Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action in [Action::"search", Action::"book"], resource);')  # the policy allows both
 
 root = govern.scope(tools=["search", "book"])
@@ -139,6 +140,7 @@ print(fresh.authorize(action="book", resource="tool/search")["decision"])  # Den
 import { Watchlight } from "@watchlight/sdk";
 
 const govern = new Watchlight({ agent: "travel-agent" });
+// Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action in [Action::"search", Action::"book"], resource);');  // the policy allows both
 
 const root = await govern.scope({ tools: ["search", "book"] });
@@ -167,8 +169,9 @@ watchlight: DENY   book      tool/search     not authorized
 Deny
 ```
 
-The second call asks for `book`, which is outside the scope, so it is denied
-even though the policy allows it. That call also invalidates `picker`, so the
+On `authorize`, the action is checked as a tool name: `action="book"` needs
+`book` in the scope's tools. The second call asks for `book`, which is
+outside the scope, so it is denied even though the policy allows it. That call also invalidates `picker`, so the
 third call is denied too, although `search` is in scope. Each denied call's
 record in `.watchlight/audit.jsonl` carries its `reason_code`:
 `scope_violation`, then `delegation_invalidated`. The last call uses a fresh

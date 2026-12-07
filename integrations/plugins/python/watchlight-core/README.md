@@ -875,19 +875,26 @@ built from these variables, and exports what the handle publishes: the run's
 `execution_started`, `execution_completed` or `execution_failed`, the
 observations you publish with `publish_observation`, and quarantine events.
 
-Some plugins also publish events of their own, such as plans and tool spans.
-Whether the variables cover those events depends on the plugin:
+Some plugins also publish events of their own, outside the run handle, such
+as plans, tool spans and a sub-agent's start and end. Whether those events
+are exported depends on the plugin. This table covers every plugin in this
+repository:
 
-| Plugin | Its own events are exported |
+| Plugin | Its own events |
 |---|---|
-| `watchlight-langgraph` 0.6.0 or later | From the environment. With no `otlp_exporter=`, the callback handler uses the run's exporter, which is built from `WL_OTLP_*`. |
-| `watchlight-langchain` 0.2.0 or later | From the environment. With no `otlp_exporter=`, its events use the exporter built from `WL_OTLP_*`. |
-| `watchlight-adk` | Only when you pass `otlp_exporter=`. Its `LineageEmitter` does not read the environment. |
-| `watchlight-bedrock` | Only when you pass `otlp_exporter=`. |
+| `watchlight-langgraph` 0.6.0 or later | Exported from the environment. With no `otlp_exporter=`, the callback handler uses the run's exporter, which is built from `WL_OTLP_*`. |
+| `watchlight-langchain` 0.2.0 or later | Exported from the environment. With no `otlp_exporter=`, its events use the exporter built from `WL_OTLP_*`. |
+| `watchlight-adk` | Exported only when you pass `otlp_exporter=`. Its `LineageEmitter` does not read the environment. |
+| `watchlight-bedrock` | The trace events it publishes are exported only when you pass `otlp_exporter=`. The `execution_started` it publishes with the run's declared intent is never exported. |
+| `watchlight-deepagents` | A sub-agent's start and end are never exported. They go straight to the backend, and the plugin takes no `otlp_exporter=`. Its tool and model events go through the run handle, so they are exported. |
+| `watchlight-pydantic-ai` | A sub-agent's start, completion and failure are never exported, for the same reason. |
+| `watchlight-claude-agent` | A sub-agent's own events (its start and its tool calls) are never exported, for the same reason. The root run's tool events go through the run handle, so they are exported. |
+| `watchlight-strands` | None of its own: everything it records goes through the run handle. |
+| `watchlight-msaf` | None of its own: it translates events, and your code publishes them (see its README). |
 
-For ADK and Bedrock, pass the exporter explicitly (see below). The run's start
-and end are still exported from the environment, because the run handle
-publishes them.
+For ADK and Bedrock, pass the exporter explicitly (see below). In every plugin,
+the events the run handle publishes, such as the run's start and end, are
+exported from the environment.
 
 When the variables cannot be used and the backend did not check them when it
 was built (a custom backend), the first run logs an error and the process

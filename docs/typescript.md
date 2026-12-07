@@ -60,7 +60,9 @@ denied: watchlight denied intent 'research' on tool/webSearch: not authorized
 ```
 
 (The one-time audit-sink note is left out here.) A deny throws `Denied`
-before `webSearch` runs. The message says only *not authorized*; the reason
+before `webSearch` runs. The `Denied` message names the function
+(`tool/webSearch`), while the log line and the audit record name the resource
+(`index/web`). The message says only *not authorized*; the reason
 stays in the audit trail. Catch `Denied` to tell the user, and let any other
 error through. Do not retry a denied call or reach the function another
 way.

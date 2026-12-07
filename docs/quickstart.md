@@ -150,6 +150,9 @@ watchlight: DENY   transfer  tool/transfer_funds     not authorized
 watchlight denied intent 'transfer' on tool/transfer_funds: not authorized
 ```
 
+`agent.mts` prints the same decisions with the TypeScript tool names,
+`tool/webSearch` and `tool/transferFunds`, as in step 2.
+
 `load` raises if the file is missing, is not valid JSON or holds no
 policies, so a bad file stops the program at start-up. The check after it is a
 guard for the case where loading was skipped: with no policies, every call is
