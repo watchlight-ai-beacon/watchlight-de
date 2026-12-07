@@ -1,0 +1,248 @@
+# The one source for the Developer Edition and Enterprise capability table.
+#
+# scripts/gen_editions.py renders it into README.md and docs/editions.md
+# (between the editions:start and editions:end markers) and writes it, as JSON,
+# into the Python package (src/watchlight/_editions.json) and the TypeScript
+# package (ts/src/editions.json). Edit this file, then run:
+#
+#     python3 scripts/gen_editions.py
+#
+# `python3 scripts/gen_editions.py --check` (run by scripts/preflight.sh) fails
+# when a rendered copy differs from this file, when this file does not match
+# schemas/editions-v1.json, or when a Developer Edition basis pointer
+# (path::symbol) does not resolve in this repository.
+#
+# A row is listed here only when the capability is merged and running. There
+# are no roadmap values. List order is render order.
+schema: watchlight.editions/v1
+editions: {de: "Developer Edition", enterprise: "Enterprise"}
+capabilities:
+  - id: framework_integration
+    capability: "Framework integration"
+    description: "Governs agents built with LangGraph, LangChain, Deep Agents, Pydantic AI, Claude Agent SDK, ADK, Strands and Bedrock."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/inprocess.py::in_process_backend"
+        - "integrations/plugins/python/watchlight-langgraph/watchlight_langgraph/plugin.py::WatchlightLangGraphPlugin"
+        - "integrations/plugins/python/watchlight-langchain/watchlight_langchain/plugin.py::WatchlightLangChainPlugin"
+        - "integrations/plugins/python/watchlight-deepagents/watchlight_deepagents/plugin.py::WatchlightDeepAgentsPlugin"
+        - "integrations/plugins/python/watchlight-pydantic-ai/watchlight_pydantic_ai/plugin.py::WatchlightPydanticAIPlugin"
+        - "integrations/plugins/python/watchlight-claude-agent/watchlight_claude_agent/plugin.py::WatchlightClaudeAgentSDKPlugin"
+        - "integrations/plugins/python/watchlight-adk/watchlight_adk/plugin.py::WatchlightPlugin"
+        - "integrations/plugins/python/watchlight-strands/watchlight_strands/plugin.py::WatchlightStrandsPlugin"
+        - "integrations/plugins/python/watchlight-bedrock/watchlight_bedrock/plugin.py::WatchlightBedrockPlugin"
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null
+
+  - id: local_authorization
+    capability: "Local, in-process authorization"
+    description: "Each governed tool call is decided by the policy engine inside your process, and an error is a denial."
+    de:
+      status: in_process
+      note: "decided inside your process, with no server to run"
+      basis:
+        - "src/watchlight/__init__.py::authorize"
+        - "src/watchlight/__init__.py::tool"
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null
+
+  - id: cedar_policies
+    capability: "Cedar policies"
+    description: "Policies are written in Cedar, and can be added in code, loaded from files and reloaded at runtime."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/__init__.py::allow"
+        - "src/watchlight/__init__.py::load"
+        - "src/watchlight/__init__.py::reload"
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null
+
+  - id: delegation_attenuation
+    capability: "Delegation attenuation"
+    description: "A sub-agent holds a strict subset of its parent's authority, and each of its calls is checked against that scope."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/__init__.py::delegate"
+        - "integrations/plugins/python/watchlight-core/watchlight_core/run_handle.py::spawn_subagent"
+        - "integrations/plugins/python/watchlight-core/watchlight_core/in_process_client.py::_scope_refusal"
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: delegation_restrictions
+
+  - id: human_approval_tokens
+    capability: "Human approval tokens"
+    description: "An action that needs a person's approval is refused until it is retried with a token that is single use and bound to that call."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/__init__.py::NeedsApproval"
+        - "src/watchlight/__init__.py::mint_approval"
+        - "src/watchlight/_approval.py::ApprovalStore"
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: approval_requirements
+
+  - id: policy_unit_testing
+    capability: "Policy unit testing"
+    description: "Policy test cases run from code or the command line, and fail a CI run when a decision changes."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/__init__.py::test"
+        - "src/watchlight/cli.py::_cmd_policy_test"
+    enterprise: {status: included, basis: ["SDK and command line"]}
+    report_row: null
+
+  - id: local_audit_records
+    capability: "Local, value-free audit records"
+    description: "Each decision is written to a local audit trail that records the decision without argument values."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/_audit.py::AuditTrail"
+        - "src/watchlight/cli.py::_cmd_dev"
+    enterprise: {status: included, basis: ["audit service"]}
+    report_row: null
+
+  - id: mcp_enforcement_point
+    capability: "MCP policy enforcement point"
+    description: "An enforcement point in front of an MCP server decides each tool call against your policies."
+    de:
+      status: included
+      basis:
+        - "pyproject.toml::watchlight-mcp"
+        - "examples/governed_mcp_server.py::main"
+    enterprise: {status: included, basis: ["MCP enforcement point"]}
+    report_row: null
+
+  - id: opentelemetry_export
+    capability: "OpenTelemetry export"
+    description: "Runs governed through the framework plugins can export value-free events over OTLP to a collector you choose, when you configure it."
+    de:
+      status: included
+      basis:
+        - "integrations/plugins/python/watchlight-core/watchlight_core/otlp.py::WatchlightOtlpExporter"
+        - "integrations/plugins/python/watchlight-core/watchlight_core/otlp.py::run_exporter_for"
+        - "integrations/plugins/python/watchlight-langchain/README.md::otlp_exporter"
+    enterprise: {status: included, basis: ["SDK"]}
+    report_row: null
+
+  - id: sanitization_and_screening
+    capability: "Sanitization and screening"
+    description: "Personal data is tagged or redacted, and text is screened for prompt-injection and output-leak patterns, with value-free reports."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/__init__.py::sanitize"
+        - "src/watchlight/__init__.py::screen"
+    enterprise: {status: included, basis: ["guardrail service"]}
+    report_row: null
+
+  - id: quotas_and_counters
+    capability: "Quotas and counters"
+    description: "Decision counts from the local audit trail feed quota policies, such as a limit on reads per hour."
+    de:
+      status: included
+      basis:
+        - "src/watchlight/__init__.py::counters"
+    enterprise: {status: included, basis: ["rate-limit service"]}
+    report_row: null
+
+  - id: centralized_policy_management
+    capability: "Centralized policy management"
+    description: "Policies for every agent are managed from a central API and dashboard."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["policy API", "dashboard"]}
+    report_row: null
+
+  - id: network_egress_enforcement
+    capability: "Network egress enforcement proxy"
+    description: "A network proxy outside the agent process enforces policy on the agent's outbound requests."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["egress proxy"]}
+    report_row: independent_enforcement
+
+  - id: credential_brokering
+    capability: "Credential brokering"
+    description: "Agents receive credentials for an allowed call from a broker instead of holding them."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["secrets broker"]}
+    report_row: null
+
+  - id: fleet_wide_revocation
+    capability: "Fleet-wide revocation"
+    description: "Revoking an agent's trust takes effect across the fleet."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["registry", "policy service"]}
+    report_row: fleet_wide_revocation
+
+  - id: runtime_quarantine
+    capability: "Runtime quarantine"
+    description: "A containment policy quarantines a running agent, and its later calls are refused."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: runtime_containment
+
+  - id: delegation_subtree_containment
+    capability: "Delegation subtree containment"
+    description: "Containment can sever a delegating agent together with the sub-agents it started."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null
+
+  - id: behavioral_drift_detection
+    capability: "Behavioral drift detection"
+    description: "Changes in an agent's behavior over time are detected and reported."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["drift detection service"]}
+    report_row: null
+
+  - id: signed_audit_log
+    capability: "Hash-chained, signed audit log with verification"
+    description: "Audit records are hash-chained and signed, and the chain can be verified for tampering."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["audit service"]}
+    report_row: null
+
+  - id: signed_run_lineage
+    capability: "Signed run-lifecycle lineage"
+    description: "Run start, completion and failure events are signed and recorded as the run's lineage."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["lineage service"]}
+    report_row: signed_execution_evidence
+
+  - id: workload_identity
+    capability: "Workload identity"
+    description: "Agents authenticate with workload identity: SPIFFE, AWS STS web identity, mTLS or OIDC."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null
+
+  - id: centralized_approval_queue
+    capability: "Centralized approval queue"
+    description: "Pending approvals are collected in a central queue that reviewers act on from an API or dashboard."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["approvals API", "dashboard"]}
+    report_row: null
+
+  - id: discovery_and_registry
+    capability: "Agent and MCP discovery and registry"
+    description: "Agents and MCP servers are discovered and recorded in a central registry."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["discovery service", "registry"]}
+    report_row: null
+
+  - id: multi_tenant_rbac_and_sso
+    capability: "Multi-tenant RBAC and SSO"
+    description: "Operators are organized by tenant, with role-based access and single sign-on."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["dashboard"]}
+    report_row: null
+
+  - id: enterprise_support
+    capability: "Enterprise support and SLAs"
+    description: "Commercial support with agreed response times."
+    de: {status: not_included}
+    enterprise: {status: included, basis: ["support agreement"]}
+    report_row: null

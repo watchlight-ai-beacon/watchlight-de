@@ -97,3 +97,8 @@ Changelog = "https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHA
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# The Developer Edition and Enterprise capability table, rendered from
+# docs/editions.yaml by scripts/gen_editions.py.
+watchlight = ["_editions.json"]

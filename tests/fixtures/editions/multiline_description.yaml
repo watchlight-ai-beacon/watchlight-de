@@ -1,0 +1,14 @@
+# A description written as a YAML block scalar spans two lines.
+schema: watchlight.editions/v1
+editions: {de: "Developer Edition", enterprise: "Enterprise"}
+capabilities:
+  - id: local_authorization
+    capability: "Local authorization"
+    description: |
+      Each governed tool call is decided
+      inside your process.
+    de:
+      status: included
+      basis: ["src/watchlight/__init__.py::authorize"]
+    enterprise: {status: included, basis: ["policy service"]}
+    report_row: null

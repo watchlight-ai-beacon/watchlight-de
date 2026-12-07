@@ -80,11 +80,11 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install -e . pytest
+          .venv/bin/python -m pip install -e . pytest pyyaml==6.0.3
 
-      # The whole gate, in one line: the Python suite, the TypeScript suite, the
-      # patterns check, the showcase check, the adversarial harness and the
-      # scope wording check. The
+      # The whole gate, in one line: the Python suite, the editions check, the
+      # TypeScript suite, the patterns check, the showcase check, the
+      # adversarial harness and the scope wording check. The
       # script continues through a failing step and reports every lane, so one
       # run tells a contributor everything that needs fixing rather than the
       # first thing.

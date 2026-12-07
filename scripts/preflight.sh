@@ -3,18 +3,20 @@
 #
 #   scripts/preflight.sh
 #
-# It runs six things, in this order:
+# It runs seven things, in this order:
 #
 #   1. the Python suite            tests/                       — the fastest
-#   2. the TypeScript suite        ts/ (builds first)              signal, and
-#   3. the patterns check          examples/patterns/check.sh      the rest need
-#   4. the showcase check          examples/showcase/check.sh      the build
-#   5. the adversarial harness     scripts/adversarial-harness.mjs
-#   6. the scope wording check     scripts/check-scope-wording.sh
+#   2. the editions check          scripts/gen_editions.py --check  signal, and
+#   3. the TypeScript suite        ts/ (builds first)              the rest need
+#   4. the patterns check          examples/patterns/check.sh      the build
+#   5. the showcase check          examples/showcase/check.sh
+#   6. the adversarial harness     scripts/adversarial-harness.mjs
+#   7. the scope wording check     scripts/check-scope-wording.sh
 #
 # Cheapest and most fundamental first: the two unit suites tell you what broke
-# in the smallest terms, and steps 3 to 5 all run against the TypeScript build
-# that step 2 produces. It does NOT stop at the first failure. A preflight is
+# in the smallest terms, the editions check proves every copy of the Developer
+# Edition and Enterprise table matches docs/editions.yaml, and steps 4 to 6 all
+# run against the TypeScript build that step 3 produces. It does NOT stop at the first failure. A preflight is
 # something you run to find out everything that is wrong before you push, not
 # something you run five times to be told about one problem at a time. Every
 # step runs, every step's output is printed, and the summary at the end names
@@ -77,6 +79,11 @@ PYVER
 
     $PY -m pip install pytest"
 
+# scripts/gen_editions.py reads docs/editions.yaml.
+"$PY" -c 'import yaml' >/dev/null 2>&1 || die "PyYAML is missing. Install it:
+
+    $PY -m pip install pyyaml"
+
 wl_require_node || exit 3
 command -v npm >/dev/null 2>&1 || die "no 'npm' on PATH. Install Node >= 22 (npm ships with it)."
 echo "  node     $(node -v)"
@@ -120,6 +127,7 @@ step() {
 }
 
 step "python suite"        "$PY" -m pytest "$repo/tests" -q
+step "editions check"      "$PY" "$repo/scripts/gen_editions.py" --check
 step "typescript suite"    bash -c "cd '$repo/ts' && npm test"
 step "patterns check"      "$repo/examples/patterns/check.sh"
 step "showcase check"      "$repo/examples/showcase/check.sh"

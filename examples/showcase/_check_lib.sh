@@ -86,7 +86,7 @@ wl_require_python() {
       echo "error: no interpreter on hand can import 'watchlight'. Set one up:"
       echo
       echo "    python3 -m venv .venv"
-      echo "    .venv/bin/pip install -e . pytest"
+      echo "    .venv/bin/pip install -e . pytest pyyaml"
       echo
       echo "  (or install into your own environment and re-run, or point WL_PYTHON at it)"
     } >&2
