@@ -119,9 +119,9 @@ try {
   fs.rmSync(auditDir, { recursive: true, force: true });
 }
 // ── the policy half ────────────────────────────────────────────────────────
-// A scope is checked at delegate, never at authorize, so the policy is what
-// stops a confined child asking for something else. These are the four verdicts
-// the pattern prints.
+// A delegated governor's calls are checked against its scope before the
+// policy, and a policy that reads the chain bounds everything below it. These
+// are the four verdicts the pattern prints.
 {
   const g = new Watchlight({ agent: "orchestrator", auditFile: false, auditSink: () => {} });
   g.allow("permit(principal, action, resource);", "baseline");

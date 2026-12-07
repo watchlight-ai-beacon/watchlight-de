@@ -20,7 +20,7 @@ verifier — it authorizes the identity your application asserts.
 |---|---|---|
 | **Subject vs actor** | The subject is *for whom* the call runs, and one person can be the subject of calls from many runtimes. | The actor is *who is running*, and one runtime can act for many people. |
 | **Renaming vs delegating** | `as("name")` returns another governor under a different name, acting alone. | `delegate(scope, "name")` narrows authority *and* appends to the chain. |
-| **Scope vs policy** | A scope is what `delegate` may hand a sub-agent, and it is checked when you delegate. | A policy decides each call. Confining a sub-agent means narrowing the scope *and* writing the policy. |
+| **Scope vs policy** | A scope is what `delegate` may hand a sub-agent. A delegated governor's calls are checked against its scope (tool, resource, intent and time budget) before the policy; see [using the governor](using-the-governor.md#a-delegated-governor-checks-its-scope). | A policy decides each call inside the scope. Confining a sub-agent means narrowing the scope *and* writing the policy. |
 | **Scope vs goal** | A scope bounds what a delegated agent may *hold*. | A goal bounds what a *run* may do: its actions, its spend, its progress. Goals are Enterprise. |
 | **Sanitizing vs screening** | Sanitizing strips personal data out of what leaves. | Screening decides whether what arrives is safe to act on. |
 | **Approval token vs scope token** | An approval token records that a human confirmed one action, once. | A scope token carries a sub-agent's narrowed authority. |

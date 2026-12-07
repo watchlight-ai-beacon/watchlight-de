@@ -411,11 +411,11 @@ async function main() {
       MAX_ACTOR_CHAIN === require("../dist/scope-token.js").MAX_CHAIN_LENGTH + 1);
 
     const alice = principals.user("alice");
-    const root = await g.scope({ tools: ["search", "book"], timeBudgetSeconds: 600 });
+    const root = await g.scope({ tools: ["search", "book", "pick_seat", "trace"], timeBudgetSeconds: 600 });
     ok("a root scope's chain is the governor's agent",
       JSON.stringify(root.actorChain) === JSON.stringify(["flight-booker"]));
 
-    const picker = g.delegate(root, "seat-picker", { tools: ["search"] });
+    const picker = g.delegate(root, "seat-picker", { tools: ["search", "pick_seat", "trace"] });
     ok("a delegate is a Watchlight sharing the engine",
       picker instanceof Watchlight && picker.policyCount === g.policyCount);
     ok("the delegate's chain is ordered, root first",

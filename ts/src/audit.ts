@@ -96,6 +96,22 @@ export type DecisionRecord = AuditRecordBase &
      *  holds a value-free marker. The counters count it as a denied decision
      *  of every principal, inside its window, and never as allowed. */
     readonly refused_principal?: true;
+    /** Present only on a `Deny` a delegated governor recorded for a call it
+     *  refused against its delegated scope, before the policy was consulted, or
+     *  (`authority_refused`) for new authority it was refused: a root scope, a
+     *  scope from a token, an approval token, or a foreign parent scope.
+     *  The counters count it as a denied decision like any other `Deny`. */
+    readonly reason_code?:
+      | "scope_violation"
+      | "intent_required"
+      | "time_budget_exceeded"
+      | "delegation_invalidated"
+      | "scope_missing"
+      | "authority_refused";
+    /** Present with `reason_code` when the scope named the dimensions that
+     *  refused the call. Names only, never the scope's contents or the call's
+     *  values. */
+    readonly violations?: readonly ("AllowedTools" | "AllowedResources" | "AllowedIntents" | "TimeBudget")[];
   };
 
 /** A PII redaction pass — written by `sanitize()`. Value-free: counts per type

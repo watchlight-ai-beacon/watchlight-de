@@ -101,7 +101,11 @@ def deepest_governor(tmp_path, ch):
                    signing_secret=SECRET)
     g.allow("permit(principal, action, resource);")
     tools = [fill(ch, MAX_NAME_BYTES - 2) + f"{i:02d}" for i in range(MAX_SCOPE_LIST_BYTES // MAX_NAME_BYTES)]
-    gov = g.delegate(g.scope(tools=tools, resources=tools, intents=tools), names[1])
+    # The calls the worst case makes are inside the delegated scope, so each one
+    # reaches the policy: its longest action and resource, and the tool `body`.
+    tools[0], tools[1] = longest_name("Action", ch), "body"
+    resources = [longest_name("Resource", ch), *tools[1:]]
+    gov = g.delegate(g.scope(tools=tools, resources=resources, intents=tools), names[1])
     for name in names[2:]:
         gov = g.delegate(gov, name)
     assert len(gov.actor_chain) == 65
@@ -138,6 +142,9 @@ def test_the_worst_case_of_every_record_kind_fits_the_line_limit(tmp_path, ch):
     outside = [fill(ch, MAX_NAME_BYTES - 3) + f"z{i:02d}" for i in range(MAX_SCOPE_LIST_BYTES // MAX_NAME_BYTES)]
     with pytest.raises(Exception):
         scope.attenuate(tools=outside, resources=outside, intents=outside, time_budget_seconds=10**9)
+    # decision refused by the delegated scope, naming every dimension
+    refused = gov.authorize(action=outside[0], principal=principal, resource=outside[0])
+    assert refused["decision"] == "Deny"
     longest = assert_every_line_readable(tmp_path)
     # The margin, for the record: well inside the limit.
     assert longest < 0.5 * MAX_COUNTERS_LINE_BYTES, longest

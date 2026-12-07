@@ -83,7 +83,8 @@ jobs:
           .venv/bin/python -m pip install -e . pytest
 
       # The whole gate, in one line: the Python suite, the TypeScript suite, the
-      # patterns check, the showcase check and the adversarial harness. The
+      # patterns check, the showcase check, the adversarial harness and the
+      # scope wording check. The
       # script continues through a failing step and reports every lane, so one
       # run tells a contributor everything that needs fixing rather than the
       # first thing.

@@ -18,6 +18,7 @@ from watchlight.scope_token import MAX_CHAIN_LENGTH
 
 pytest.importorskip("watchlight_engine")
 
+import watchlight  # noqa: E402
 from watchlight import (  # noqa: E402
     ACTOR_CHAIN_CONTEXT_KEY,
     ACTOR_CONTEXT_KEY,
@@ -67,7 +68,7 @@ def test_view_shares_the_engine_policies_and_trail(tmp_path):
     view.allow('permit(principal, action == Action::"summarize", resource);')
     assert g.policy_count == 2
     assert g.authorize(action="summarize", principal=principals.user("alice"))["allowed"]
-    assert view._shared is g._shared and view._engine is g._engine and view._trail is g._trail
+    assert watchlight._shared_of(view) is watchlight._shared_of(g) and view._engine is g._engine and view._trail is g._trail
 
     stamped = {(r["agent"], r["intent"]) for r in records(tmp_path)}
     assert ("child", "research") in stamped and ("parent", "summarize") in stamped
@@ -421,10 +422,10 @@ def test_delegation_records_the_ordered_chain_and_the_leaf(tmp_path):
     assert MAX_ACTOR_CHAIN == MAX_CHAIN_LENGTH + 1
     alice = principals.user("alice")
 
-    root = g.scope(tools=["search", "book"], time_budget_seconds=600)
+    root = g.scope(tools=["search", "book", "pick_seat", "trace"], time_budget_seconds=600)
     assert root.actor_chain == ("flight-booker",)
 
-    picker = g.delegate(root, "seat-picker", tools=["search"])
+    picker = g.delegate(root, "seat-picker", tools=["search", "pick_seat", "trace"])
     assert isinstance(picker, Watchlight) and picker.policy_count == g.policy_count
     assert picker.actor_chain == ("flight-booker", "seat-picker")
     assert picker.agent == "seat-picker"
@@ -457,7 +458,7 @@ def test_a_caller_can_neither_supply_nor_extend_the_chain(tmp_path):
         'when { context.actor_chain.contains("flight-booker") };'
     )
     alice = principals.user("alice")
-    root = g.scope(tools=["search"])
+    root = g.scope(tools=["search", "trace"])
     picker = g.delegate(root, "seat-picker")
 
     # claiming a delegation this governor does not have

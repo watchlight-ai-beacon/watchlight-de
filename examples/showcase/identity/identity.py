@@ -120,9 +120,10 @@ def decide(gov: Watchlight, action: str, resource: str, *, principal: str | None
     return result, record
 
 
-def refused(what: str, thunk, expected: type, message: str) -> None:
+def refused(what: str, thunk, expected: type, message: str, *, recorded: bool = False) -> None:
     """Assert that a call the SDK must refuse raises the RIGHT error with the
-    RIGHT message, and writes nothing."""
+    RIGHT message, and writes nothing — or, for a refusal of authority
+    (``recorded``), exactly one value-free ``authority_refused`` Deny."""
     before = len(records)
     try:
         thunk()
@@ -132,6 +133,11 @@ def refused(what: str, thunk, expected: type, message: str) -> None:
     except expected as error:
         print(f"    {what}\n      -> {type(error).__name__}: {error}")
         check(message in str(error), f"{what} — refused with the guard's own message")
+    if recorded:
+        check(len(records) == before + 1 and records[-1].get("reason_code") == "authority_refused"
+              and records[-1]["decision"] == "Deny",
+              f"{what} — refused before the engine, and recorded as authority_refused")
+        return
     check(len(records) == before, f"{what} — refused before the engine, so no record was written")
 
 
@@ -193,15 +199,15 @@ def three_cases() -> tuple[Watchlight, dict[str, dict]]:
     # `scope` is the parent's authority; `delegate` narrows it AND appends the
     # sub-agent to the actor chain, so one call produces both the confined
     # authority and the delegated identity.
-    root = booker.scope(tools=["search", "book", "pick_seat", "trace"])
-    picker = booker.delegate(root, "seat-picker", tools=["search", "pick_seat", "trace"])
+    root = booker.scope(tools=["search", "book", "pick_seat", "trace", "cache"])
+    picker = booker.delegate(root, "seat-picker", tools=["search", "book", "pick_seat", "trace", "cache"])
     sub, sub_record = decide(picker, "pick_seat", SEAT, principal=traveller)
     # Two denials for the delegate, for two different reasons. The booking
     # permit names the LEAF ACTOR, and the leaf here is seat-picker...
     sub_book, _ = decide(picker, "book", TRIP, principal=traveller)
     # ...while the cache permit names an AGENT SUBJECT, and the subject here is
-    # a person. Neither denial comes from the narrowed scope: a scope is checked
-    # when you delegate, never when a call is authorized.
+    # a person. Neither denial comes from the delegated scope, which holds both
+    # tools: each one is the policy's answer.
     sub_cache, _ = decide(picker, "cache", ROUTE, principal=traveller)
 
     check(alone["decision"] == "Allow", "case 1: the agent alone may warm the cache")
@@ -342,11 +348,12 @@ def caller_cannot(picker: Watchlight) -> None:
             ReservedContextError, RESERVED_CONTEXT_MESSAGE)
 
     print("\nrenaming a delegate")
-    refused("picker.as_('row-checker')", lambda: picker.as_("row-checker"), TypeError, RENAME)
+    refused("picker.as_('row-checker')", lambda: picker.as_("row-checker"), TypeError, RENAME,
+            recorded=True)
     refused("the same rename through the per-call agent override",
             lambda: picker.authorize(action="trace", resource=TRACE, principal=traveller,
                                      agent="row-checker"),
-            TypeError, RENAME)
+            TypeError, RENAME, recorded=True)
 
     print("\nboth halves of the rule: a value that DISAGREES raises, one that AGREES is accepted")
     same, _ = decide(booker, "book", TRIP, principal=traveller, context={"actor": "flight-booker"})

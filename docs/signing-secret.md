@@ -104,6 +104,9 @@ Here is what the library does with the value you give it:
   secret guarantees that tokens passed between your own processes were not
   tampered with. It does not prove which process or person issued a token
   (attestation), and it does not sign the Developer Edition's audit trail.
+- A delegated scope that a call outside it has invalidated mints no token
+  (`AttenuationDenied`, `delegation_invalidated`). Invalidation is local to the
+  process; keep `ttl_seconds` short for scopes handed to other processes.
 
 Enterprise replaces the shared secret with KMS-held keys and signed lineage, so
 a token names who issued it and can be verified without the power to mint one.

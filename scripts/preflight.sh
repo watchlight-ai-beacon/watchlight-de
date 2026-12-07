@@ -3,13 +3,14 @@
 #
 #   scripts/preflight.sh
 #
-# It runs five things, in this order:
+# It runs six things, in this order:
 #
 #   1. the Python suite            tests/                       — the fastest
 #   2. the TypeScript suite        ts/ (builds first)              signal, and
 #   3. the patterns check          examples/patterns/check.sh      the rest need
 #   4. the showcase check          examples/showcase/check.sh      the build
 #   5. the adversarial harness     scripts/adversarial-harness.mjs
+#   6. the scope wording check     scripts/check-scope-wording.sh
 #
 # Cheapest and most fundamental first: the two unit suites tell you what broke
 # in the smallest terms, and steps 3 to 5 all run against the TypeScript build
@@ -123,6 +124,7 @@ step "typescript suite"    bash -c "cd '$repo/ts' && npm test"
 step "patterns check"      "$repo/examples/patterns/check.sh"
 step "showcase check"      "$repo/examples/showcase/check.sh"
 step "adversarial harness" node "$repo/scripts/adversarial-harness.mjs"
+step "scope wording check" "$repo/scripts/check-scope-wording.sh"
 
 # ── summary ──────────────────────────────────────────────────────────────────
 

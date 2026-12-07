@@ -1,0 +1,475 @@
+{
+  "_comment": "Resource containment when a scope is attenuated: the child's resource matchers held against the parent's (granted, refused). Run by tests/test_delegated_scope.py and ts/test/delegated-scope.test.mjs; both lanes must decide every case identically.",
+  "cases": [
+    {
+      "name": "an unrestricted parent grants any child list",
+      "parent": [],
+      "child": [
+        "secret/*"
+      ],
+      "expect": {
+        "granted": [
+          "secret/*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "a parent holding * grants any child list",
+      "parent": [
+        "*"
+      ],
+      "child": [
+        "x"
+      ],
+      "expect": {
+        "granted": [
+          "x"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "an unrestricted child inherits the parent's matchers",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [],
+      "expect": {
+        "granted": [
+          "docs/*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "a child holding * inherits the parent's matchers",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "an equal prefix is within",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "a narrower prefix is within",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a/*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a/*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "an exact resource under the prefix is within",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "a prefix outside the parent is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "secret/*"
+      ],
+      "expect": {
+        "granted": [
+          "secret/*"
+        ],
+        "refused": [
+          "secret/*"
+        ]
+      }
+    },
+    {
+      "name": "a wider prefix is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "doc*"
+      ],
+      "expect": {
+        "granted": [
+          "doc*"
+        ],
+        "refused": [
+          "doc*"
+        ]
+      }
+    },
+    {
+      "name": "a prefix climbing out with .. is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/../*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/../*"
+        ],
+        "refused": [
+          "docs/../*"
+        ]
+      }
+    },
+    {
+      "name": "an encoded prefix is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/%2e%2e/*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/%2e%2e/*"
+        ],
+        "refused": [
+          "docs/%2e%2e/*"
+        ]
+      }
+    },
+    {
+      "name": "a control character in a prefix is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a\u0000/*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a\u0000/*"
+        ],
+        "refused": [
+          "docs/a\u0000/*"
+        ]
+      }
+    },
+    {
+      "name": "a matcher of another form is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a*b"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a*b"
+        ],
+        "refused": [
+          "docs/a*b"
+        ]
+      }
+    },
+    {
+      "name": "an empty matcher is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/x",
+        ""
+      ],
+      "expect": {
+        "granted": [
+          "docs/x",
+          ""
+        ],
+        "refused": [
+          ""
+        ]
+      }
+    },
+    {
+      "name": "an exact parent admits only itself",
+      "parent": [
+        "docs/a"
+      ],
+      "child": [
+        "docs/a"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "an exact parent refuses a prefix under it",
+      "parent": [
+        "docs/a"
+      ],
+      "child": [
+        "docs/a/*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a/*"
+        ],
+        "refused": [
+          "docs/a/*"
+        ]
+      }
+    },
+    {
+      "name": "each child matcher may sit under a different parent matcher",
+      "parent": [
+        "docs/a",
+        "img/*"
+      ],
+      "child": [
+        "img/x",
+        "docs/a"
+      ],
+      "expect": {
+        "granted": [
+          "img/x",
+          "docs/a"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "only the matchers outside the parent are refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a",
+        "secret/b"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a",
+          "secret/b"
+        ],
+        "refused": [
+          "secret/b"
+        ]
+      }
+    },
+    {
+      "name": "an equal matcher of another form is within",
+      "parent": [
+        "a*b"
+      ],
+      "child": [
+        "a*b"
+      ],
+      "expect": {
+        "granted": [
+          "a*b"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "a child prefix ending in a dot is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/.*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/.*"
+        ],
+        "refused": [
+          "docs/.*"
+        ]
+      }
+    },
+    {
+      "name": "a child prefix ending in a fullwidth dot is refused (NFKC)",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/\uff0e*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/\uff0e*"
+        ],
+        "refused": [
+          "docs/\uff0e*"
+        ]
+      }
+    },
+    {
+      "name": "a child prefix adding only a dot is refused",
+      "parent": [
+        "docs*"
+      ],
+      "child": [
+        "docs.*"
+      ],
+      "expect": {
+        "granted": [
+          "docs.*"
+        ],
+        "refused": [
+          "docs.*"
+        ]
+      }
+    },
+    {
+      "name": "a child prefix ending in two dots is refused",
+      "parent": [
+        "docs/a*"
+      ],
+      "child": [
+        "docs/a..*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a..*"
+        ],
+        "refused": [
+          "docs/a..*"
+        ]
+      }
+    },
+    {
+      "name": "a child prefix adding a ..; segment is refused",
+      "parent": [
+        "docs/a*"
+      ],
+      "child": [
+        "docs/a..;/x*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a..;/x*"
+        ],
+        "refused": [
+          "docs/a..;/x*"
+        ]
+      }
+    },
+    {
+      "name": "a child prefix holding a .. segment is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a/../*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a/../*"
+        ],
+        "refused": [
+          "docs/a/../*"
+        ]
+      }
+    },
+    {
+      "name": "a child prefix ending in a dot after a name is within",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a.*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a.*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "a child prefix starting with dots then a name is within",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/..a*"
+      ],
+      "expect": {
+        "granted": [
+          "docs/..a*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "a child prefix adding a dot and a name is within",
+      "parent": [
+        "docs*"
+      ],
+      "child": [
+        "docs.x*"
+      ],
+      "expect": {
+        "granted": [
+          "docs.x*"
+        ],
+        "refused": []
+      }
+    },
+    {
+      "name": "an exact child with a .. segment is refused",
+      "parent": [
+        "docs/*"
+      ],
+      "child": [
+        "docs/a/../b"
+      ],
+      "expect": {
+        "granted": [
+          "docs/a/../b"
+        ],
+        "refused": [
+          "docs/a/../b"
+        ]
+      }
+    }
+  ]
+}

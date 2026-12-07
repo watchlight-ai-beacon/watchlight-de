@@ -93,7 +93,9 @@ granted something — delete one and the script goes red.
 ## What a caller cannot do
 
 The SDK owns `context.actor` and `context.actor_chain`. Four attempts are
-refused before anything reaches the engine, so none writes a record:
+refused before anything reaches the engine. The first two write no record; the
+two renames are refusals of authority, each recorded as a value-free `Deny`
+with the `reason_code` `authority_refused`:
 
 - Passing `context={"actor": "memory-writer"}` on a `flight-booker` call
   raises `ReservedContextError`.
@@ -109,9 +111,10 @@ invent a delegation nor extend one.
 
 ## Worth knowing
 
-- **A scope is not consulted when a call is authorized.** It limits what
-  `delegate` may hand a sub-agent, and it is checked there. Confining a
-  sub-agent means narrowing the scope *and* writing the policy.
+- **A delegated governor's calls are checked against its scope (tool,
+  resource, intent and time budget) before the policy**; see
+  `docs/using-the-governor.md`. Confining a sub-agent means narrowing the scope
+  *and* writing the policy.
 - **`actor_chain` is recorded only under a delegation.** Outside one, the
   chain in the policy context is the single-element `[agent]`, so policies
   written against `context.actor` and against `context.actor_chain` both still

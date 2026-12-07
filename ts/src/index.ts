@@ -17,13 +17,25 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { randomBytes, createHmac, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, createHmac, timingSafeEqual } from "node:crypto";
 import {
   Scope,
   DEFAULT_MAX_DELEGATION_DEPTH,
   type AttenuateOptions,
   ScopePreview,
   checkRootTimeBudget,
+  attenuateScope,
+  denyInvalidatedScope,
+  mintedChildOf,
+  isMinted,
+  mintRoot,
+  mintedChain,
+  mintedMembership,
+  invalidateScope,
+  scopeInLineage,
+  scopeLineageInvalidated,
+  type ScopeDimension,
+  type ScopeReasonCode,
 } from "./attenuation";
 import { MAX_CHAIN_LENGTH as DEPTH_BOUND, nowSeconds } from "./scope-token";
 import {
@@ -217,6 +229,27 @@ export type {
 // lineage / the decisionId (Enterprise), never from this string.
 export const DENY_REASON = "not authorized";
 const APPROVAL_REASON = "approval required";
+
+/** The `decision_id` of a Deny decided against a delegated scope, which the
+ *  engine never sees: a random UUID in the same hyphenated form as the
+ *  engine's own decision ids. */
+function scopeDenyId(): string {
+  return randomUUID();
+}
+
+/** The tools a plain {@link Watchlight.authorize} call names, for a delegated
+ *  scope: `action`, and the `<name>` of a `tool/<name>` resource. Every one must
+ *  be in the scope's tools. */
+function toolsOf(resource: string, action: string): string[] {
+  if (resource.startsWith("tool/") && resource.length > "tool/".length) {
+    const label = resource.slice("tool/".length);
+    if (label !== action) return [action, label];
+  }
+  return [action];
+}
+
+/** A delegated governor's refusal of a call outside its scope. */
+type ScopeGate = { reasonCode: ScopeReasonCode; violations: ScopeDimension[] };
 
 function reasonForVerdict(verdict: "Allow" | "Deny" | "NeedsApproval"): string {
   if (verdict === "Deny") return DENY_REASON;
@@ -991,49 +1024,123 @@ export interface ScopeOptions {
  * each governed call is authorized against them. Fail-closed: with no matching
  * policy, every call is denied.
  */
+/** A root or renamed governor's own name — held in {@link GOVERNORS}. */
+type Identity = { agent: string; unconfigured: boolean };
+/** What {@link Watchlight.delegate} granted a governor: the minted scope and
+ *  the actor chain recorded when it was minted. */
+type Delegation = { readonly scope: Scope | undefined; readonly chain: readonly string[] };
+
+const weakMapGetG = Function.prototype.call.bind(WeakMap.prototype.get) as unknown as <K extends object, V>(
+  m: WeakMap<K, V>,
+  k: K
+) => V | undefined;
+const weakMapSetG = Function.prototype.call.bind(WeakMap.prototype.set) as unknown as <K extends object, V>(
+  m: WeakMap<K, V>,
+  k: K,
+  v: V
+) => WeakMap<K, V>;
+
+/** Governor → its shared state and identity, for every governor the SDK made
+ *  (`new Watchlight`, `as`, `delegate`). Module-private: never exported. */
+const GOVERNORS = new WeakMap<object, { shared: GovernorState; identity: Identity | undefined }>();
+/** Governor → its {@link Delegation}, for every governor `delegate` made.
+ *  "Delegated" means present here — never the length of a public field. */
+const DELEGATIONS = new WeakMap<object, Delegation>();
+
+const NOT_MADE_BY_SDK =
+  "this governor was not made by watchlight (new Watchlight, as or delegate): a copy has no " +
+  "engine and cannot decide";
+
+/** The state a governor the SDK made shares with its renames and delegates —
+ *  read from the registry, never from the object, so a copy has none. */
+function sharedOf(gov: object): GovernorState {
+  const g = weakMapGetG(GOVERNORS, gov);
+  if (g === undefined) throw new TypeError(NOT_MADE_BY_SDK);
+  return g.shared;
+}
+
+function identityOf(gov: object): Identity {
+  const g = weakMapGetG(GOVERNORS, gov);
+  if (g === undefined || g.identity === undefined) throw new TypeError(NOT_MADE_BY_SDK);
+  return g.identity;
+}
+
 export class Watchlight {
-  readonly agent: string;
+  // Who a governor is, and what it may do, lives in module-private registries
+  // the SDK alone writes (GOVERNORS, DELEGATIONS) — never on the object. A copy
+  // of a governor (`Object.assign(Object.create(proto), gov)`) is in neither:
+  // it has no engine and cannot decide.
+
+  /** This governor's agent name: what decisions and records carry. */
+  get agent(): string {
+    const d = weakMapGetG(DELEGATIONS, this);
+    if (d !== undefined) return d.chain[d.chain.length - 1];
+    return identityOf(this).agent;
+  }
+  set agent(value: string) {
+    if (weakMapGetG(DELEGATIONS, this) !== undefined) this._refuseAuthority("set", "governor attribute");
+    identityOf(this).agent = value;
+  }
   /** `true` when NO agent name was configured — neither the `agent` option nor
    *  {@link AGENT_ENV} — so {@link agent} is the reserved
    *  {@link UNCONFIGURED_AGENT} placeholder and this governor asserts no actor.
    *  `as`, `delegate` and `configureDefault({ agent })` all name it, and clear
    *  this. */
-  readonly unconfigured: boolean;
+  get unconfigured(): boolean {
+    if (weakMapGetG(DELEGATIONS, this) !== undefined) return false;
+    return identityOf(this).unconfigured;
+  }
+  set unconfigured(value: boolean) {
+    if (weakMapGetG(DELEGATIONS, this) !== undefined) this._refuseAuthority("set", "governor attribute");
+    identityOf(this).unconfigured = value;
+  }
   /** The delegation chain this governor acts under, root first; the last entry
    *  is {@link agent}. A governor that was not delegated to acts alone, so its
    *  chain is just its own name. Set by {@link delegate} from the scope the
    *  sub-agent was spawned under — never by a caller. */
-  readonly actorChain: readonly string[];
+  get actorChain(): readonly string[] {
+    const d = weakMapGetG(DELEGATIONS, this);
+    if (d !== undefined) return d.chain;
+    return Object.freeze([identityOf(this).agent]);
+  }
+  set actorChain(_value: readonly string[]) {
+    this._refuseAuthority("set", "governor attribute");
+  }
   /** The scope a delegated governor acts under — the one {@link delegate}
    *  derived. Pass this governor (or this scope) to {@link delegate} again to
    *  go one level deeper. Undefined on a governor that is not a delegate. */
-  readonly delegatedScope?: Scope;
-  /** Shared with every governor made by {@link as} — see {@link GovernorState}. */
-  private readonly _shared: GovernorState;
+  get delegatedScope(): Scope | undefined {
+    return weakMapGetG(DELEGATIONS, this)?.scope;
+  }
+  set delegatedScope(_value: Scope | undefined) {
+    this._refuseAuthority("set", "governor attribute");
+  }
+  /** @internal What {@link delegate} granted this governor; `undefined` for a
+   *  governor that was not delegated. The only test of "delegated". */
+  _delegation(): Delegation | undefined {
+    return weakMapGetG(DELEGATIONS, this);
+  }
 
   // The state below is reached through accessors so that a renamed governor and the
   // governor it came from read and write ONE copy of it.
   private get _trail(): AuditTrail {
     this._applyEnvDefaults();
-    return this._shared.trail;
-  }
-  private get _backend(): GovernanceBackend {
-    return this._shared.backend;
+    return sharedOf(this).trail;
   }
   private get _signingSecrets(): Uint8Array[] | undefined {
-    return this._shared.signingSecrets;
+    return sharedOf(this).signingSecrets;
   }
   private get _approval(): ApprovalTokens {
-    return this._shared.approval;
+    return sharedOf(this).approval;
   }
   private get _counterSource(): CounterSource | undefined {
-    return this._shared.counterSource;
+    return sharedOf(this).counterSource;
   }
   private get _announced(): boolean {
-    return this._shared.announced;
+    return sharedOf(this).announced;
   }
   private set _announced(v: boolean) {
-    this._shared.announced = v;
+    sharedOf(this).announced = v;
   }
 
   constructor(opts: WatchlightOptions = {}) {
@@ -1041,10 +1148,10 @@ export class Watchlight {
     // No name anywhere is not an error — the first five minutes must work with
     // no configuration — but it is not a name either: the governor carries the
     // reserved placeholder, asserts no actor, and says so once.
-    this.unconfigured = configured === undefined;
-    this.agent = configured ?? UNCONFIGURED_AGENT;
-    this.actorChain = Object.freeze([this.agent]);
-    this._shared = newState(opts);
+    weakMapSetG(GOVERNORS, this, {
+      shared: newState(opts),
+      identity: { agent: configured ?? UNCONFIGURED_AGENT, unconfigured: configured === undefined },
+    });
   }
 
   /**
@@ -1065,23 +1172,20 @@ export class Watchlight {
     // or through a per-call `agent` override, which lands here — would drop the
     // actor chain from the context and the record, so it is refused rather than
     // silently losing the delegation.
-    if (this.actorChain.length > 1) {
-      throw new TypeError(
+    if (this._delegation() !== undefined) {
+      this._refuseAuthority(
+        "as",
+        "governor name",
         "as(agent): a delegated governor cannot be renamed — its name is part of the " +
           "actor chain. Use delegate(from, agent) to spawn a sub-agent under it."
       );
     }
     const renamed = Object.create(Watchlight.prototype) as Watchlight;
     // Shared BY REFERENCE — the whole point of the rename. Renaming is not
-    // delegating: it acts alone under its own name.
-    Object.assign(renamed, {
-      agent,
-      // A rename NAMES it: the renamed governor is configured even when the one
-      // it came from never was.
-      unconfigured: false,
-      actorChain: Object.freeze([agent]),
-      _shared: this._shared,
-    });
+    // delegating: it acts alone under its own name. A rename NAMES it: the
+    // renamed governor is configured even when the one it came from never was.
+    weakMapSetG(GOVERNORS, renamed, { shared: sharedOf(this), identity: { agent, unconfigured: false } });
+    Object.preventExtensions(renamed);
     return renamed;
   }
 
@@ -1098,7 +1202,7 @@ export class Watchlight {
    *
    *     const root = await govern.scope({ tools: ["search", "book"] });
    *     const picker = govern.delegate(root, "seat-picker", { tools: ["search"] });
-   *     await picker.authorize({ action: "pick_seat", principal: principals.user("alice") });
+   *     await picker.authorize({ action: "search", principal: principals.user("alice") });
    *     govern.delegate(picker, "row-checker");          // one level deeper
    *
    * The engine, the compiled policies, the audit trail and the sink are shared
@@ -1106,33 +1210,86 @@ export class Watchlight {
    * {@link AttenuationDenied} if `opts` widens the scope and
    * {@link DelegationDepthExceeded} past `maxDelegationDepth` — which also
    * bounds the chain at `maxDelegationDepth + 1` entries.
+   *
+   * The returned governor checks every {@link authorize} and {@link tool} call
+   * against its scope before the policy is consulted: the tool, the resource,
+   * the intent and the time budget. A call outside the scope is a `Deny`,
+   * recorded with a `reason_code` and the dimension names that refused it, and
+   * never reaches the engine. A tool, resource or intent outside the scope also
+   * invalidates the governor: every later call through it, or through any
+   * governor delegated from it, is denied, and {@link delegate} from it throws
+   * {@link AttenuationDenied}. The time budget is checked when a call is
+   * decided; a body already running is not interrupted. Invalidation is
+   * process-local: a scope rebuilt with {@link scopeFromToken} does not carry
+   * it.
+   *
+   * `from` must be a scope the SDK minted ({@link scope}, `attenuate`,
+   * `delegate`, {@link scopeFromToken}); a scope built by hand throws
+   * `TypeError` and the refusal is recorded. On a delegated governor, `from`
+   * must also be its own scope or a scope minted under it.
+   * Nor can a delegated governor make new authority — {@link scope},
+   * {@link previewScope}, {@link scopeFromToken}, {@link mintApproval} and
+   * {@link as} all throw `TypeError`. Nor can it change shared state:
+   * {@link allow}, {@link load} and {@link reload} throw `TypeError`, and so
+   * does setting its `agent`, `actorChain`, `delegatedScope` or
+   * `unconfigured`. Each refusal is recorded.
    */
   delegate(from: Scope | Watchlight, agent: string, opts: AttenuateOptions = {}): Watchlight {
     assertAgentName(agent, "delegate(from, agent)");
-    const parent = from instanceof Watchlight ? from.delegatedScope : from;
+    const parent = from instanceof Watchlight ? weakMapGetG(DELEGATIONS, from)?.scope : from;
     // A ScopePreview is data, never authority: only a real scope can delegate.
     if (!(parent instanceof Scope)) {
       throw new TypeError(
         "delegate(from, agent): `from` must be a scope, or a governor that was itself delegated"
       );
     }
-    const child = parent.attenuate({ ...opts, agent });
+    // Only a scope the SDK minted is authority. A scope built by hand — whatever
+    // its fields or its parent say — is refused and recorded.
+    if (!isMinted(parent)) {
+      this._refuseAuthority(
+        "delegate",
+        `scope for ${agent}`,
+        "delegate(from, agent): the scope was not minted by watchlight " +
+          "(scope, attenuate, delegate or scopeFromToken)"
+      );
+    }
+    const ownGrant = this._delegation();
+    if (ownGrant !== undefined) {
+      // A delegated governor delegates only what it was delegated: its own scope
+      // or a scope minted under it. An invalidated lineage is refused first,
+      // through the scope's own recorded deny.
+      const own = ownGrant.scope;
+      if (own === undefined || !isMinted(own)) this._refuseAuthority("delegate", `scope for ${agent}`);
+      if (scopeLineageInvalidated(own)) {
+        denyInvalidatedScope(own, assertNameList(opts.tools, "tools") ?? [...own.allowedTools], agent);
+      }
+      if (!scopeInLineage(parent, own)) this._refuseAuthority("delegate", `scope for ${agent}`);
+    }
+    // Attenuated through the SDK's own captured method, never the object's; and
+    // the result is accepted only when the SDK minted it directly under
+    // `parent`, for this agent.
+    const child = attenuateScope(parent, { ...opts, agent });
+    const chain = mintedChain(child);
+    if (chain === undefined || !mintedChildOf(child, parent, agent)) {
+      this._refuseAuthority(
+        "delegate",
+        `scope for ${agent}`,
+        "delegate(from, agent): the granted scope was not minted under `from` for this agent"
+      );
+    }
     const sub = Object.create(Watchlight.prototype) as Watchlight;
-    Object.assign(sub, {
-      agent,
-      // `delegate(from, agent)` names the sub-agent explicitly.
-      unconfigured: false,
-      actorChain: child.actorChain,
-      delegatedScope: child,
-      _shared: this._shared,
-    });
+    // `delegate(from, agent)` names the sub-agent explicitly; its name and chain
+    // are the minted scope's, captured when it was granted.
+    weakMapSetG(GOVERNORS, sub, { shared: sharedOf(this), identity: undefined });
+    weakMapSetG(DELEGATIONS, sub, Object.freeze({ scope: child, chain }));
+    Object.preventExtensions(sub);
     return sub;
   }
 
   /** `"in-process"` (Developer Edition) or `"networked"` (graduated to the
    *  control plane via WATCHLIGHT_APDP_URL). */
   get mode(): "in-process" | "networked" {
-    return this._backend.kind;
+    return sharedOf(this).backend.kind;
   }
 
   // ── policy loading ────────────────────────────────────────────────
@@ -1140,14 +1297,14 @@ export class Watchlight {
   /** How many policies this governor holds — the count shared with every governor
    *  from {@link as}. Counts what was added, not what the engine merged. */
   get policyCount(): number {
-    return this._shared.policyCount;
+    return sharedOf(this).policyCount;
   }
 
   /** Whether any policy is loaded. `false` means every call is denied
    *  (fail-closed), which is a configuration mistake worth asserting on at
    *  start-up. */
   get hasPolicies(): boolean {
-    return this._shared.policyCount > 0;
+    return sharedOf(this).policyCount > 0;
   }
 
   /** Add one Cedar policy inline. Chainable. Always additive: calling it twice
@@ -1168,15 +1325,19 @@ export class Watchlight {
    *  asynchronously, so a Cedar syntax error surfaces at {@link ready} or the
    *  first decision as {@link PolicyCompileError} — and from then on every
    *  decision throws it until {@link reload} replaces the set. A policy that
-   *  does not compile is never left out of a set that goes on deciding. */
+   *  does not compile is never left out of a set that goes on deciding.
+   *
+   *  A delegated governor cannot add a policy (`TypeError`, recorded): the
+   *  policy set is shared, and only the root governor changes it. */
   allow(cedarCode: string, name?: string): this {
+    this._refuseOnDelegate("allow", "policies");
     return this._add(cedarCode, name);
   }
 
   private _add(cedarCode: string, name?: string, source?: string): this {
-    const policyName = name ?? `policy-${this._shared.policyCount}`;
-    this._backend.addPolicy({ name: policyName, code: cedarCode, source });
-    this._shared.policyCount += 1;
+    const policyName = name ?? `policy-${sharedOf(this).policyCount}`;
+    sharedOf(this).backend.addPolicy({ name: policyName, code: cedarCode, source });
+    sharedOf(this).policyCount += 1;
     return this;
   }
 
@@ -1186,7 +1347,7 @@ export class Watchlight {
    *  Cedar error at start-up instead of at the first decision. On a networked
    *  backend the control plane holds the policies, and this resolves at once. */
   async ready(): Promise<this> {
-    const engine = this._backend.engine();
+    const engine = sharedOf(this).backend.engine();
     if (engine) await engine;
     return this;
   }
@@ -1222,16 +1383,20 @@ export class Watchlight {
    *  `@enforcement_effect` it cannot honour, surfaces at {@link ready} or the
    *  next decision as {@link PolicyCompileError} or {@link PolicyError}, and
    *  every decision throws it until {@link reload} replaces the set. See
-   *  {@link allow}. */
+   *  {@link allow}.
+   *
+   *  A delegated governor cannot load policies (`TypeError`, recorded): the
+   *  policy set is shared, and only the root governor changes it. */
   load(
     file: string,
     opts: { sourceId?: string; force?: boolean; allowEmpty?: boolean } = {}
   ): this {
+    this._refuseOnDelegate("load", "policies");
     const key = opts.sourceId ?? resolveSource(file);
-    if (!opts.force && this._shared.sources.has(key)) return this;
+    if (!opts.force && sharedOf(this).sources.has(key)) return this;
     const entries = readPolicyFile(file, { op: "load", allowEmpty: opts.allowEmpty });
     for (const e of entries) this._add(e.code, e.name, file);
-    this._shared.sources.add(key);
+    sharedOf(this).sources.add(key);
     return this;
   }
 
@@ -1272,9 +1437,13 @@ export class Watchlight {
    * Governors made by {@link as} share the state and so share the reload. The
    * {@link load} memo is cleared, so a file loaded before can be loaded again
    * without `force`.
+   *
+   * A delegated governor cannot replace the policy set (`TypeError`,
+   * recorded): only the root governor changes it.
    */
   reload(source: string | { policies: { name?: string; code: string }[]; sourceId?: string }): this {
-    if (this._shared.backend.kind !== "in-process") {
+    this._refuseOnDelegate("reload", "policies");
+    if (sharedOf(this).backend.kind !== "in-process") {
       // On a networked backend the plane owns the policy set; addPolicy is a
       // no-op there, so a "reload" would look like it worked and change nothing.
       throw new Error(
@@ -1295,7 +1464,7 @@ export class Watchlight {
       entries = policyEntries(source.policies, "the policies given", { op: "reload" });
       key = source.sourceId;
     }
-    const backend = selectBackend(this._shared.backendOptions);
+    const backend = selectBackend(sharedOf(this).backendOptions);
     entries.forEach((e, offset) =>
       backend.addPolicy({
         name: e.name ?? `policy-${offset}`,
@@ -1303,10 +1472,10 @@ export class Watchlight {
         source: typeof source === "string" ? source : undefined,
       })
     );
-    this._shared.backend = backend;
-    this._shared.policyCount = entries.length;
-    this._shared.sources = new Set<string>();
-    if (key !== undefined) this._shared.sources.add(key);
+    sharedOf(this).backend = backend;
+    sharedOf(this).policyCount = entries.length;
+    sharedOf(this).sources = new Set<string>();
+    if (key !== undefined) sharedOf(this).sources.add(key);
     return this;
   }
 
@@ -1334,15 +1503,17 @@ export class Watchlight {
   /** The sub-agent depth limit in force for this governor — shared with every
    *  name made by {@link as} or {@link delegate}. */
   get maxDelegationDepth(): number {
-    return this._shared.maxDelegationDepth;
+    return sharedOf(this).maxDelegationDepth;
   }
 
   async scope(opts: ScopeOptions = {}): Promise<Scope> {
+    this._refuseOnDelegate("scope", "root scope");
     return this._newRoot(opts, undefined);
   }
 
   /** {@link scope}, issued at `issuedAt` (epoch seconds; `undefined`: now). */
   private async _newRoot(opts: ScopeOptions, issuedAt: number | undefined): Promise<Scope> {
+    this._refuseOnDelegate("scope", "root scope");
     // Bounded before the engine: the root's tools are recorded. The checked
     // arrays are the ones used — each iterable is read exactly once.
     opts = {
@@ -1353,7 +1524,7 @@ export class Watchlight {
     };
     const budget = this._rootBudget(opts.maxDepth);
     const timeBudgetSeconds = checkRootTimeBudget(opts.timeBudgetSeconds === undefined ? 3600 : opts.timeBudgetSeconds);
-    const eng = this._backend.engine();
+    const eng = sharedOf(this).backend.engine();
     if (!eng) {
       throw new Error(
         "sub-agent attenuation runs in-process; with WATCHLIGHT_APDP_URL set it is " +
@@ -1361,19 +1532,36 @@ export class Watchlight {
       );
     }
     const engine = await eng;
+    const issued = issuedAt ?? nowSeconds();
+    const agent = this.agent;
+    const tools = norm(opts.tools);
+    const resources = norm(opts.resources);
+    const intents = norm(opts.intents);
     const root = new Scope({
       engine,
       audit: this._trail,
-      agent: this.agent,
-      allowedTools: norm(opts.tools),
-      allowedResources: norm(opts.resources),
-      allowedIntents: norm(opts.intents),
+      agent,
+      allowedTools: tools,
+      allowedResources: resources,
+      allowedIntents: intents,
       maxDepth: budget,
       maxDelegationDepth: budget,
       timeBudgetSeconds,
       depth: 0,
       signingSecrets: this._signingSecrets,
-      issuedAt,
+      issuedAt: issued,
+    });
+    // Minted by the SDK, from the limits checked above — never read back from
+    // the scope object: authority a delegate can be granted from.
+    mintRoot(root, {
+      agent,
+      allowedTools: tools,
+      allowedResources: resources,
+      allowedIntents: intents,
+      expiresAt: issued + timeBudgetSeconds,
+      maxDepth: budget,
+      timeBudgetSeconds,
+      maxDelegationDepth: budget,
     });
     root.emitRoot();
     return root;
@@ -1385,9 +1573,11 @@ export class Watchlight {
    * {@link ScopePreview.previewAttenuate} on the result to preview each
    * sub-agent's scope, decided by the same engine check as
    * {@link Scope.attenuate}. A preview is data, never a scope: it cannot
-   * authorize, delegate, or mint a token.
+   * authorize, delegate, or mint a token. A delegated governor cannot preview a
+   * root scope (`TypeError`, recorded).
    */
   async previewScope(opts: ScopeOptions = {}): Promise<ScopePreview> {
+    this._refuseOnDelegate("previewScope", "root scope");
     // Bounded before the engine: the root's tools are recorded. The checked
     // arrays are the ones used — each iterable is read exactly once.
     opts = {
@@ -1398,7 +1588,7 @@ export class Watchlight {
     };
     const budget = this._rootBudget(opts.maxDepth);
     const timeBudgetSeconds = checkRootTimeBudget(opts.timeBudgetSeconds === undefined ? 3600 : opts.timeBudgetSeconds);
-    const eng = this._backend.engine();
+    const eng = sharedOf(this).backend.engine();
     if (!eng) {
       throw new Error(
         "sub-agent attenuation runs in-process; with WATCHLIGHT_APDP_URL set it is " +
@@ -1422,7 +1612,7 @@ export class Watchlight {
   /** A root scope's depth budget: the governor's limit, lowered (never raised)
    *  by `maxDepth`. */
   private _rootBudget(maxDepth: number | undefined): number {
-    const limit = this._shared.maxDelegationDepth;
+    const limit = sharedOf(this).maxDelegationDepth;
     if (maxDepth === undefined) return limit;
     if (typeof maxDepth !== "number" || !Number.isInteger(maxDepth)) {
       throw new TypeError("maxDepth must be an integer");
@@ -1450,15 +1640,19 @@ export class Watchlight {
    * time, so each level's budget is checked against the level above it exactly
    * as granted, and a second ticking over mid-replay cannot refuse a valid
    * token.
+   *
+   * A delegated governor cannot re-establish a scope from a token (`TypeError`,
+   * recorded): its authority is the scope it was delegated.
    */
   async scopeFromToken(token: string): Promise<Scope> {
+    this._refuseOnDelegate("scopeFromToken", "scope token");
     // Any configured secret may have signed it — a rotation is two deploys, not
     // a cutover. Which one verified is never reported.
     const secrets = requireSecrets(this._signingSecrets);
     const claims = verifyScopeTokenAny(token, secrets, { agent: this.agent });
     // The receiving governor's own maxDelegationDepth still applies: a token
     // cannot carry a deeper tree than this governor permits.
-    const rootBudget = Math.min(claims.root.max_depth, this._shared.maxDelegationDepth);
+    const rootBudget = Math.min(claims.root.max_depth, sharedOf(this).maxDelegationDepth);
     // Every level's budget is a whole number of seconds from 1 to 2**32 - 1,
     // checked before anything is replayed.
     try {
@@ -1541,7 +1735,10 @@ export class Watchlight {
       context?: ContextBinding<A>;
       /** Human-in-the-loop hook. Called when the decision is `NeedsApproval`;
        *  return `true` to proceed (records an approval), `false`/absent to hold
-       *  (throws `NeedsApproval`). */
+       *  (throws `NeedsApproval`). Refused on a delegated governor when the tool
+       *  is wrapped (`TypeError`, recorded): a sub-agent never approves its own
+       *  call — approve through the root governor ({@link mintApproval} there,
+       *  then {@link authorize} with the token). */
       onNeedsApproval?: OnNeedsApproval;
       /** Egress hook. Awaited AFTER the body returns and BEFORE the result is
        *  handed back, with `{ intent, resource, principal, decisionId,
@@ -1564,6 +1761,17 @@ export class Watchlight {
     }
   ): Governed<A, R> {
     const intent = opts.intent;
+    // A sub-agent never approves its own call: a delegate's NeedsApproval is
+    // approved through the root governor.
+    if (opts.onNeedsApproval) this._refuseApprovalHook("tool");
+    // A delegated governor checks the tool's name against its scope: an unnamed
+    // function has none to check, so it is refused rather than checked as
+    // `anonymous`.
+    if (this._delegation() !== undefined && !fn.name) {
+      throw new TypeError(
+        "tool(): a delegated governor checks the tool's name against its scope; wrap a named function"
+      );
+    }
     const name = fn.name || "anonymous";
     // Eager: a bad deadline is a wiring mistake, and it should not wait for the
     // first call — let alone the first payload it fails to bound — to say so.
@@ -1571,9 +1779,30 @@ export class Watchlight {
     // A per-tool `agent` is exactly a rename of this governor (same engine, same
     // policies, same trail) with a different name on it.
     const gov = opts.agent ? this.as(opts.agent) : this;
+    // The delegated scope, checked before the binding the next step evaluates:
+    // an out-of-scope call never runs one. Recorded like any other decision,
+    // then thrown.
+    const refuseOutOfScope = (resource: string | undefined): void => {
+      const gate = gov._scopeGate(name, resource, intent);
+      if (!gate) return;
+      const label =
+        resource ?? (typeof opts.resource === "string" ? opts.resource : `tool/${name}`);
+      gov._audit(intent, label, "Deny", DENY_REASON, {
+        principal: typeof opts.principal === "string" ? opts.principal : undefined,
+        decisionId: scopeDenyId(),
+        reasonCode: gate.reasonCode,
+        violations: gate.violations,
+      });
+      throw new Denied(name, intent, DENY_REASON);
+    };
     return async (...args: A): Promise<Awaited<R>> => {
-      const principal = gov._principal(resolveBinding(opts.principal, args));
+      // 1. tool, intent and time budget, before any binding runs.
+      refuseOutOfScope(undefined);
+      // 2. the resource, before the principal and context bindings.
       const resource = resolveBinding(opts.resource, args) ?? `tool/${name}`;
+      refuseOutOfScope(resource);
+      const principal = gov._principal(resolveBinding(opts.principal, args));
+      // 3. the context; 4. the policy (authorize).
       // Awaited before the decision: an async binding (a durable counter, a
       // lookup) is part of the context the policy evaluates, never dropped.
       const context = await resolveContext(opts.context, args);
@@ -1588,7 +1817,7 @@ export class Watchlight {
         return value;
       };
 
-      const d = await gov.authorize({ principal, action: intent, resource, context });
+      const d = await gov._authorize({ principal, action: intent, resource, context }, name);
       if (d.allowed) return run(d);
       if (d.needsApproval) {
         if (opts.onNeedsApproval) {
@@ -1600,8 +1829,11 @@ export class Watchlight {
             reason: d.reason,
           });
           if (ok) {
-            const token = gov.mintApproval({ principal, action: intent, resource });
-            const d2 = await gov.authorize({ principal, action: intent, resource, context, approval: token });
+            const token = gov._mintApproval({ principal, action: intent, resource });
+            const d2 = await gov._authorize(
+              { principal, action: intent, resource, context, approval: token },
+              name
+            );
             if (d2.allowed) return run(d2);
           }
         }
@@ -1622,7 +1854,9 @@ export class Watchlight {
     intent: string,
     toolName: string
   ): Promise<{ allowed: boolean; decision: string; reason: string; principal: string; decisionId?: string; obligations?: Obligations }> {
-    const d = await this.authorize({ action: intent, resource: `tool/${toolName}` });
+    // On a delegated governor the scope checks the named tool, as tool() does:
+    // the action is the intent, not a tool.
+    const d = await this._authorize({ action: intent, resource: `tool/${toolName}` }, toolName);
     const out: { allowed: boolean; decision: string; reason: string; principal: string; decisionId?: string; obligations?: Obligations } = {
       allowed: d.allowed, decision: d.decision, reason: d.reason,
       // The subject the decision was recorded against — no acting subject was
@@ -1644,6 +1878,15 @@ export class Watchlight {
    * to `Allow` when a valid single-use `approval` token — from
    * {@link mintApproval}, minted after a human confirms — is supplied.
    * Fail-closed and audited (value-free).
+   *
+   * On a governor from {@link delegate}, the call is first checked against the
+   * delegated scope. The scope's tools must hold `action` and, for a
+   * `tool/<name>` resource, `<name>` too — `authorize({ action: "book",
+   * resource: "tool/search" })` is a `Deny` on a scope holding only `search` —
+   * and the intent is `action`. ({@link check} and {@link governedHooks} check
+   * the named tool, as {@link tool} does.) A call outside the scope is
+   * a `Deny` the engine never sees, and an approval token cannot admit it (the
+   * token is not consumed).
    */
   async authorize(req: {
     action: string;
@@ -1654,12 +1897,31 @@ export class Watchlight {
     approval?: string;
     /** Agent name for this one call, overriding the governor's — the same rename
      *  {@link as} returns, applied to a single decision. It is what the record
-     *  carries and what the policy reads as `context.actor`. */
+     *  carries and what the policy reads as `context.actor`. A governor from
+     *  {@link delegate} cannot be renamed, so on one it throws `TypeError`. */
     agent?: string;
   }): Promise<AuthorizeResult> {
+    return this._authorize(req, undefined);
+  }
+
+  /** {@link authorize}, with `scopeTool`: the tool name {@link tool}
+   *  checks against a delegated scope, whatever the resource says. */
+  /** @internal {@link authorize}, with `scopeTool` naming the one tool a
+   *  delegated scope checks ({@link tool}, {@link check}, governedHooks). */
+  async _authorize(
+    req: {
+      action: string;
+      principal?: string;
+      resource?: string;
+      context?: Record<string, unknown>;
+      approval?: string;
+      agent?: string;
+    },
+    scopeTool: string | undefined
+  ): Promise<AuthorizeResult> {
     if (req.agent && req.agent !== this.agent) {
       const { agent, ...rest } = req;
-      return this.as(agent).authorize(rest);
+      return this.as(agent)._authorize(rest, scopeTool);
     }
     // Before the try, so a malformed principal raises as itself rather than
     // being recorded and re-raised as an engine refusal — the same place a
@@ -1675,7 +1937,7 @@ export class Watchlight {
     if (req.resource !== undefined) assertName(req.resource, "resource");
     let decided;
     try {
-      decided = await this._decide(req);
+      decided = await this._decide(req, { scopeTool });
     } catch (e) {
       // A request the engine cannot evaluate is a refusal like any other: it is
       // recorded, then raised typed. (A `ReservedContextError` is the caller's
@@ -1694,36 +1956,63 @@ export class Watchlight {
       if (e instanceof PolicyCompileError || e instanceof PolicyError) throw e;
       throw new AuthorizeRequestError();
     }
-    const { result, principal, resource, decisionId } = decided;
+    const { result, principal, resource, decisionId, gate } = decided;
     this._audit(req.action, resource, result.decision, result.reason, {
       principal,
       decisionId,
       approved: result.approved,
+      reasonCode: gate?.reasonCode,
+      violations: gate?.violations,
     });
     return result;
   }
 
   /**
-   * The pure decision core behind {@link authorize}: run the engine, apply the
-   * approval-token downgrade, and compute the three-state verdict — WITHOUT
-   * writing to the audit trail. Used by {@link authorize} (which then audits)
-   * and by {@link test} (which must not pollute the trail with fixture runs).
+   * The pure decision core behind {@link authorize}: check a delegated
+   * governor's scope, run the engine, apply the approval-token downgrade, and
+   * compute the three-state verdict — WITHOUT writing to the audit trail. Used
+   * by {@link authorize} (which then audits) and by {@link test} (which must
+   * not pollute the trail with fixture runs, and passes `invalidate: false` so
+   * a fixture run never invalidates the governor).
+   *
+   * The scope check runs first: a call outside a delegated scope is a `Deny`
+   * decided here, before the engine and before an approval token is consumed;
+   * `gate` then carries its reason code and dimension names.
    */
-  private async _decide(req: {
-    action: string;
-    principal?: string;
-    resource?: string;
-    context?: Record<string, unknown>;
-    approval?: string;
-  }): Promise<{
+  private async _decide(
+    req: {
+      action: string;
+      principal?: string;
+      resource?: string;
+      context?: Record<string, unknown>;
+      approval?: string;
+    },
+    opts: { scopeTool?: string; invalidate?: boolean } = {}
+  ): Promise<{
     result: AuthorizeResult;
     principal: string;
     resource: string;
     decisionId?: string;
+    gate?: ScopeGate;
   }> {
     const principal = this._principal(req.principal);
     const resource = req.resource ?? "resource";
-    const raw = await this._backend.authorize({
+    const tools = opts.scopeTool !== undefined ? [opts.scopeTool] : toolsOf(resource, req.action);
+    const gate = this._scopeGate(tools[0], resource, req.action, opts.invalidate ?? true, tools.slice(1));
+    if (gate) {
+      const decisionId = scopeDenyId();
+      const refused: AuthorizeResult = {
+        decision: "Deny",
+        allowed: false,
+        needsApproval: false,
+        approved: false,
+        decisionId,
+        // The same uniform reason as every other Deny.
+        reason: reasonForVerdict("Deny"),
+      };
+      return { result: refused, principal, resource, decisionId, gate };
+    }
+    const raw = await sharedOf(this).backend.authorize({
       principal,
       action: req.action,
       resource,
@@ -1770,6 +2059,57 @@ export class Watchlight {
   }
 
   /**
+   * Check one call against this governor's delegated scope.
+   *
+   * `undefined` lets the call go on to the policy. Otherwise the call is
+   * refused, with a reason code and the dimension names:
+   *
+   * - `scope_missing` — a delegated governor (an actor chain longer than one)
+   *   with no valid {@link Scope}. A root governor is never checked.
+   * - `delegation_invalidated` — this scope, or a scope it was delegated from,
+   *   was invalidated by an earlier call outside it.
+   * - `scope_violation` — the tool, resource or intent is outside the scope. It
+   *   invalidates the scope (unless `invalidate` is false).
+   * - `time_budget_exceeded` — the scope is spent. It does not invalidate.
+   * - `intent_required` — the scope restricts intents and the call names none.
+   *   It does not invalidate.
+   *
+   * The checks run in that order, so an invalidated governor records
+   * `delegation_invalidated` for every later call: never a second
+   * `scope_violation`, and it is never invalidated again.
+   *
+   * `resource` `undefined` leaves the resource unchecked, for {@link tool} to
+   * check the tool, intent and time before resolving any binding. The time
+   * budget is checked when the call is decided; a body that is already running
+   * is not interrupted. Invalidation is process-local: a scope rebuilt with
+   * {@link scopeFromToken} in another process does not carry it.
+   */
+  private _scopeGate(
+    tool: string | undefined,
+    resource: string | undefined,
+    intent: string | undefined,
+    invalidate = true,
+    also: readonly string[] = []
+  ): ScopeGate | undefined {
+    const grant = weakMapGetG(DELEGATIONS, this);
+    if (grant === undefined) return undefined;
+    const scope = grant.scope;
+    // The limits are the record captured when the scope was minted — never the
+    // scope object's own fields or prototype.
+    if (scope === undefined || !isMinted(scope)) return { reasonCode: "scope_missing", violations: [] };
+    if (scopeLineageInvalidated(scope)) return { reasonCode: "delegation_invalidated", violations: [] };
+    // Membership checks one tool: the first named tool the record does not hold,
+    // so any one outside it is a violation. A plain authorize names its action
+    // and a `tool/<name>` label; tool(), check() and governedHooks name only the
+    // tool, and their action is the intent.
+    const out = mintedMembership(scope, tool, also, resource, intent, nowSeconds());
+    if (out === undefined) return { reasonCode: "scope_missing", violations: [] };
+    if (out.allowed) return undefined;
+    if (out.reasonCode === "scope_violation" && invalidate) invalidateScope(scope);
+    return { reasonCode: out.reasonCode, violations: [...out.violations] };
+  }
+
+  /**
    * Run a list of policy fixtures against the loaded policies and report which
    * pass — a golden-test harness for CI, so a policy change is verified before
    * it gates real actions. Each case asserts the expected verdict
@@ -1783,16 +2123,16 @@ export class Watchlight {
    */
   async test(cases: readonly PolicyTestCase[]): Promise<PolicyTestReport> {
     return runPolicyTests(
-      (req) => this._decide(req).then((d) => d.result),
-      (challenge) => this.mintApproval(challenge),
+      (req) => this._decide(req, { invalidate: false }).then((d) => d.result),
+      (challenge) => this._mintApproval(challenge),
       cases,
       (name) => {
         // A renamed view shares this governor's engine, policies, secrets and
         // approval store — the same loaded set under a different `context.actor`.
         const other = this.as(name);
         return {
-          decide: (req) => other._decide(req).then((d) => d.result),
-          mint: (challenge) => other.mintApproval(challenge),
+          decide: (req) => other._decide(req, { invalidate: false }).then((d) => d.result),
+          mint: (challenge) => other._mintApproval(challenge),
         };
       }
     );
@@ -1823,8 +2163,23 @@ export class Watchlight {
    * Both live on the state a governor made by {@link as} shares, so a token minted
    * through one name and consumed through another is the SAME token: the second
    * use is refused as a replay, not admitted a second time.
+   *
+   * A delegated governor cannot mint an approval (`TypeError`, recorded): a
+   * sub-agent never approves its own call. Mint on the governor the human
+   * approves through, naming the sub-agent's principal.
    */
   mintApproval(
+    challenge: { action: string; principal?: string; resource?: string },
+    opts: { ttlMs?: number } = {}
+  ): string {
+    this._refuseOnDelegate("mintApproval", "approval");
+    return this._mintApproval(challenge, opts);
+  }
+
+  /** @internal {@link mintApproval} for the governor's own approval paths — the
+   *  `onNeedsApproval` hook of {@link tool} and {@link governedHooks}, and
+   *  {@link test} — which run after the human (or the test) has decided. */
+  _mintApproval(
     challenge: { action: string; principal?: string; resource?: string },
     opts: { ttlMs?: number } = {}
   ): string {
@@ -2116,15 +2471,51 @@ export class Watchlight {
    *  a delegate — a call outside any delegation keeps the record shape it has
    *  always had, and its chain is the single-element `[agent]` anyway. */
   private _chainField(): { actor_chain?: string[] } {
-    return this.actorChain.length > 1 ? { actor_chain: [...this.actorChain] } : {};
+    return this._delegation() !== undefined ? { actor_chain: [...this.actorChain] } : {};
   }
 
   private _announce(): void {
     if (this.unconfigured) warnUnconfiguredAgent();
     if (!this._announced) {
       // eslint-disable-next-line no-console
-      console.log(`watchlight: governing '${this.agent}' (${this._backend.label})`);
+      console.log(`watchlight: governing '${this.agent}' (${sharedOf(this).backend.label})`);
       this._announced = true;
+    }
+  }
+
+  /** Refuse new authority on a delegated governor (see
+   *  {@link _refuseAuthority}); a governor that was not delegated passes. */
+  private _refuseOnDelegate(method: string, label: string): void {
+    if (this._delegation() !== undefined) this._refuseAuthority(method, label);
+  }
+
+  /** A delegated governor acts only under the scope it was delegated: it never
+   *  makes a root scope, a scope from a token, an approval token, or a
+   *  delegation from a scope outside its own lineage. Record a value-free `Deny`
+   *  (`reason_code` `authority_refused`), then throw `TypeError`. */
+  private _refuseAuthority(method: string, label: string, message?: string): never {
+    this._audit(method, label, "Deny", DENY_REASON, {
+      decisionId: scopeDenyId(),
+      reasonCode: "authority_refused",
+    });
+    throw new TypeError(
+      message ??
+        `${method}: a delegated governor acts only under the scope it was delegated. ` +
+          "Use delegate(this, agent) to narrow it for a sub-agent."
+    );
+  }
+
+  /** @internal Refuse an approval hook on a delegated governor (`TypeError`,
+   *  recorded): a sub-agent never approves its own call. */
+  _refuseApprovalHook(where: string): void {
+    if (this._delegation() !== undefined) {
+      this._refuseAuthority(
+        where,
+        "approval hook",
+        `${where}: a delegated governor cannot take onNeedsApproval — a sub-agent never ` +
+          "approves its own call; approve through the root governor (mintApproval, then " +
+          "authorize with the token)"
+      );
     }
   }
 
@@ -2133,7 +2524,13 @@ export class Watchlight {
     resource: string,
     decision: DecisionRecord["decision"],
     reason: string,
-    extra: { principal?: string; decisionId?: string; approved?: boolean } = {}
+    extra: {
+      principal?: string;
+      decisionId?: string;
+      approved?: boolean;
+      reasonCode?: ScopeReasonCode;
+      violations?: readonly ScopeDimension[];
+    } = {}
   ): void {
     this._announce();
     const tag =
@@ -2157,14 +2554,18 @@ export class Watchlight {
     };
     if (extra.decisionId) record.decision_id = extra.decisionId;
     if (extra.approved) record.approved = true;
+    // A delegated governor's refusal of a call outside its scope: the reason
+    // code and the dimension NAMES that refused it — never the scope's contents.
+    if (extra.reasonCode) record.reason_code = extra.reasonCode;
+    if (extra.violations && extra.violations.length) record.violations = [...extra.violations];
     this._writeAudit(record);
   }
 
   /** The single funnel for every audit record this governor produces: the local
    *  `audit.jsonl` append, then the optional `auditSink` (fire-and-forget). */
   private _writeAudit(record: AuditRecord): void {
-    if (!this._shared.wroteRecord) {
-      this._shared.wroteRecord = true;
+    if (!sharedOf(this).wroteRecord) {
+      sharedOf(this).wroteRecord = true;
       // The exported default governor is pre-constructed, so nothing has had a
       // chance to give it a durable destination. Say it once, the first time it
       // writes — a trail that exists only in the working directory is a
@@ -2172,12 +2573,12 @@ export class Watchlight {
       // Only when the local file IS the whole trail: with the file off the trail
       // says its own, different thing (nothing has a destination).
       if (
-        this._shared.isDefault &&
+        sharedOf(this).isDefault &&
         this._trail.path !== null &&
         !this._trail.hasSink &&
-        !this._shared.warnedDefaultSink
+        !sharedOf(this).warnedDefaultSink
       ) {
-        this._shared.warnedDefaultSink = true;
+        sharedOf(this).warnedDefaultSink = true;
         // eslint-disable-next-line no-console
         console.warn(
           "watchlight: the default governor writes only to the local audit file — " +
@@ -2190,10 +2591,12 @@ export class Watchlight {
   }
 
   /** Apply options to a governor that has not written an audit record yet.
-   *  Behind {@link configureDefault}; not part of the public surface.
+   *  Behind {@link configureDefault}; not part of the public surface. Refused
+   *  on a delegated governor.
    *  @internal */
   _configure(opts: WatchlightOptions): void {
-    const shared = this._shared;
+    this._refuseOnDelegate("configure", "configuration");
+    const shared = sharedOf(this);
     checkStrictPrincipal(opts.strictPrincipal);
     // The environment layer lands FIRST, so an explicit option below overwrites
     // it — option > environment > default, in every order the two can arrive in.
@@ -2214,11 +2617,9 @@ export class Watchlight {
     }
     if (opts.agent !== undefined) {
       assertAgentName(opts.agent, "configureDefault({ agent })");
-      Object.assign(this, {
-        agent: opts.agent,
-        unconfigured: false,
-        actorChain: Object.freeze([opts.agent]),
-      });
+      const identity = identityOf(this);
+      identity.agent = opts.agent;
+      identity.unconfigured = false;
     }
     if (opts.auditDir !== undefined || opts.auditFile !== undefined || opts.auditSink !== undefined) {
       // MERGE: a later call that names only one audit option must not drop the
@@ -2280,7 +2681,7 @@ export class Watchlight {
    *  the call site, so neither variable touches it.
    *  @internal */
   private _applyEnvDefaults(): void {
-    const state = this._shared;
+    const state = sharedOf(this);
     if (state.auditEnvApplied || !state.isDefault) return;
     state.auditEnvApplied = true;
     const envDir = process.env[AUDIT_DIR_ENV];
@@ -2314,7 +2715,7 @@ export class Watchlight {
    *  itself; the two lanes agree on every case a caller can observe.)
    *  @internal */
   private _configurationConflict(opts: WatchlightOptions): string | undefined {
-    const shared = this._shared;
+    const shared = sharedOf(this);
     const audit = shared.auditOptions;
     if (opts.agent !== undefined && opts.agent !== this.agent) {
       return `agent would change from "${this.agent}" to "${opts.agent}"`;
@@ -2370,13 +2771,17 @@ export class Watchlight {
   }
 }
 
+// The SDK never dispatches its own calls through a prototype a caller can
+// patch: a governor's methods — the scope gate among them — are frozen at load.
+Object.freeze(Watchlight.prototype);
+
 /** A ready-to-use default governor so `import { govern } from "@watchlight/sdk"`
  *  just works. Starts with NO policies — fail-closed — until you `govern.load()`
  *  a file or `govern.allow()` a policy inline, and with no audit sink until
  *  {@link configureDefault} gives it one. */
 export const govern = new Watchlight();
 // Marked so the first record it writes can point out that it has no sink.
-(govern as unknown as { _shared: GovernorState })._shared.isDefault = true;
+sharedOf(govern).isDefault = true;
 
 /**
  * Configure the exported {@link govern} — the one governor an application never
@@ -2428,5 +2833,5 @@ export function configureDefault(opts: WatchlightOptions): Watchlight {
  * in force are still accepted, because applying them changes nothing.
  */
 export function canConfigureDefault(): boolean {
-  return !(govern as unknown as { _shared: GovernorState })._shared.wroteRecord;
+  return !sharedOf(govern).wroteRecord;
 }

@@ -106,6 +106,90 @@ trail is the other reason; give it its own `audit_dir` / `auditDir`, because two
 governors pointed at one directory append to the same `audit.jsonl`. Wanting a
 different name is not a reason.
 
+## A delegated governor checks its scope
+
+A governor from `delegate` checks every `authorize` and `tool` call against the
+scope it was delegated under, before the policy is consulted:
+
+- **tool**: a `tool` call checks the function's name; its action is the
+  intent. A plain `authorize` call checks its action and, for a `tool/<name>`
+  resource, `<name>` too: both must be in the scope's tools. The TypeScript
+  `check` and `governedHooks` check the named tool, as `tool` does. A lambda or
+  unnamed function has no name to check, so a delegated governor refuses to
+  wrap one. To bound what a delegate can do through `tool()` or `check()`,
+  restrict its intents as well as its tools.
+- **resource**: when the scope lists resources, a matcher must admit the
+  resource. A matcher is an exact, case-sensitive string, or a prefix ending in
+  one `*` (`docs/*`). A scope holding a matcher of any other form admits no
+  resource. Matchers and resources are opaque strings, never paths: the
+  governor does not decode or canonicalise them, so a tool that reads a path
+  must canonicalise it itself. Any matcher refuses a resource holding a control
+  character (C0, DEL, C1, NUL) or a lone surrogate, or, after NFKC
+  normalisation, a segment anywhere that is `..` or starts with `..;`
+  (segments split on `/` and `\`); this holds for an exact matcher too, so
+  `docs/../x` is never admitted. An exact matcher otherwise keeps `%` and `\`
+  as characters of the name. A prefix match also refuses a resource holding a
+  `%` or a `\`, and applies the same checks to the remainder past the prefix.
+  When a scope is delegated, each matcher the child names must be within one
+  of the parent's, or the delegation is refused; a child that names none holds
+  the parent's. A narrower prefix is within when what it adds to the parent's
+  prefix passes those checks and does not end in a run of dots (`docs/a/*` is
+  within `docs/*`; `docs/.*` is not).
+- **intent**: when the scope lists intents, the intent must be one of them; a
+  call that names none is denied.
+- **time budget**: a spent scope denies every call. The budget is checked when
+  a call is decided; a body already running is not interrupted.
+
+A call outside the scope is a `Deny`. It never reaches the engine, no principal
+or context binding or body runs (the resource binding runs before the resource
+is checked), an approval token cannot admit it, and its decision record
+carries a `reason_code` (`scope_violation`, `intent_required`,
+`time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the
+`violations` it broke. A tool, resource or intent outside the scope also
+invalidates the governor: every later call through it, or through a governor
+delegated from it, is denied, and it cannot delegate further or mint a scope
+token. Invalidation is local to the process. A call that passed the scope check
+before a concurrent call invalidated the governor can still complete.
+
+A delegated governor acts only under the scope it was delegated. It cannot make
+new authority: `scope`, `preview_scope` / `previewScope`, `scope_from_token` /
+`scopeFromToken`, `mint_approval` / `mintApproval` and `as_` / `as` raise a
+`TypeError`, and `delegate` from it accepts only its own scope or a scope
+minted under it. `delegate` on any governor refuses a scope the SDK did not
+mint (a `Scope` built by hand), and such a scope mints no token. Each refusal
+is recorded as a `Deny` with the `reason_code` `authority_refused`.
+
+A sub-agent never approves its own call. A delegated governor refuses an
+approval hook when the tool is wrapped (`tool` with `on_needs_approval` /
+`onNeedsApproval`, and the TypeScript `governedHooks` with `onNeedsApproval`).
+Its `NeedsApproval` surfaces as the usual `NeedsApproval` error; the human
+approves it through the root governor, which mints the approval naming the
+sub-agent's principal (`mint_approval` / `mintApproval`), and the call is made
+again with that token.
+
+A delegated governor cannot change policies, the audit sink or the backend;
+only the root governor can. Who it is and what it may do come from what the SDK
+recorded when it minted the scope and the governor, never from the object: its
+name, actor chain and scope, and every field of a scope, cannot be changed (a
+write raises a `TypeError` and is recorded), its class or prototype cannot be
+replaced, and a copy of a governor has no engine and cannot decide.
+
+```python
+root = govern.scope(tools=["search", "book"])
+picker = govern.delegate(root, "seat-picker", tools=["search"])
+picker.authorize(action="search")   # the policy decides
+picker.authorize(action="book")     # Deny, reason_code "scope_violation"
+picker.authorize(action="book", resource="tool/search")   # Deny: the action is a tool too
+```
+
+```ts
+const root = await govern.scope({ tools: ["search", "book"] });
+const picker = govern.delegate(root, "seat-picker", { tools: ["search"] });
+await picker.authorize({ action: "search" });   // the policy decides
+await picker.authorize({ action: "book" });     // Deny, reason_code "scope_violation"
+await picker.authorize({ action: "book", resource: "tool/search" });   // Deny: the action is a tool too
+```
+
 ## In a request handler
 
 The handler imports the governor. It takes the subject from the session the
@@ -269,9 +353,10 @@ Three things to get right, all of them in that block:
 
 - **The worker's agent name matches the name the token was minted under.** A
   token presented under another name is refused.
-- **Check the rebuilt scope before running the job.** A scope is not consulted
-  when a call is authorized. The `allowed_tools` / `allowedTools` check is what
-  refuses a job asking for something outside it.
+- **Check the rebuilt scope before running the job.** The worker's own
+  governor is not a delegate, so its calls are not checked against the rebuilt
+  scope. The `allowed_tools` / `allowedTools` check is what refuses a job asking
+  for something outside it.
 - **The subject travels in the job record**, put there by your web process —
   never in anything the agent produced.
 

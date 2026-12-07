@@ -49,6 +49,70 @@ reach `watchlight.<framework>.governed_plugin`:
   with `deepagents`; nothing changes until you construct
   `WatchlightDeepAgentsPlugin`.
 
+**`watchlight` and `@watchlight/sdk`: a delegated governor acts only under its
+scope.** Each item moves in the closed direction: a call that ran can raise or
+be denied. See [Using the governor](using-the-governor.md#a-delegated-governor-checks-its-scope).
+
+- *A call outside the scope is a `Deny`.* `authorize`, `tool`, and in
+  TypeScript `check` and `governedHooks`, on a governor from `delegate` are
+  checked against the scope's tools, resources, intents and time budget before
+  the policy is consulted. A call outside it is a `Deny` whose record carries
+  a `reason_code` (`scope_violation`, `intent_required`,
+  `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`). A plain
+  `authorize` checks its action, and the `<name>` of a `tool/<name>` resource,
+  as tools. Migration: grant the tool, resource or intent in the `delegate`
+  call.
+- *The first call outside the scope invalidates the delegate.* Every later
+  call through it, or through a governor delegated from it, is a `Deny`
+  (`delegation_invalidated`), and it cannot delegate further or mint a scope
+  token. Migration: delegate a new governor from the root.
+- *A prefix matcher refuses more remainders.* A resource under `docs/*` is
+  refused when the remainder holds a `%`, a `\`, a control character (C0,
+  DEL, C1, NUL) or a lone surrogate, or a segment (after NFKC) that is `..` or
+  starts with `..;`. Migration: pass resources as decoded, canonical names.
+- *A child scope's resources must be within its parent's.* `attenuate` and
+  `delegate` refuse, with `AttenuationDenied` (recorded, violation
+  `AllowedResources`), a resource matcher that no parent matcher admits; a
+  narrower prefix (`docs/a/*` under `docs/*`) or an exact resource under a
+  parent prefix is admitted; a narrower prefix whose addition ends in a run of
+  dots (`docs/.*` under `docs/*`) is refused. A child that names no resources,
+  or `*`, under a restricted parent holds the parent's matchers. Migration:
+  name resources within the parent's.
+- *A matcher refuses a resource that climbs.* Any matcher, an exact one
+  included, refuses a resource holding a control character or a lone
+  surrogate, or, after NFKC normalisation, a segment anywhere that is `..` or
+  starts with `..;` (split on `/` and `\`). A prefix matcher also refuses a
+  `%` or a `\` anywhere in the resource. Migration: pass resources as decoded,
+  canonical names.
+- *A delegated governor makes no new authority.* `scope`, `preview_scope` /
+  `previewScope`, `scope_from_token` / `scopeFromToken`, `mint_approval` /
+  `mintApproval`, `allow`, `load`, `reload`, renaming (`as_` / `as`, or a
+  per-call or per-tool `agent`) and attribute writes on it raise `TypeError`,
+  recorded as a `Deny` with the `reason_code` `authority_refused`. Migration:
+  make these calls on the root governor.
+- *A delegated governor refuses approval hooks and unnamed callables.* `tool`
+  with `on_needs_approval` / `onNeedsApproval`, and `governedHooks` with
+  `onNeedsApproval`, raise `TypeError` (recorded) when the tool is wrapped.
+  Wrapping a lambda or unnamed function on one raises `TypeError`. Migration: let `NeedsApproval`
+  surface, mint the approval on the root governor naming the sub-agent's
+  principal, and call again with the token; give each tool a named function.
+- *`delegate` is refused a scope the SDK did not mint.* A `Scope` built by
+  hand raises `TypeError` (recorded), and `to_token` / `toToken` on one raises
+  `TypeError`. On a delegated governor, `delegate` accepts only its own scope
+  or one minted under it. Migration: build scopes with `scope`, `attenuate`,
+  `delegate` or `scope_from_token`.
+- *A copy of a governor cannot be used.* A governor copied with `copy.copy`,
+  `Object.assign` or `Object.create`, a root governor's copy included, raises
+  `TypeError` on use. Migration: share the governor itself, or use `as_` /
+  `as` for another name on the same engine.
+- *Governors and scopes hold no extra attributes.* In Python, `Watchlight` and
+  `Scope` declare `__slots__`: setting an attribute the class does not define
+  on one raises `AttributeError`, and `vars()` on one raises `TypeError`. A
+  subclass of `Watchlight` may still add attributes. In TypeScript,
+  `Watchlight.prototype` and `Scope.prototype` are frozen: assigning to them
+  throws `TypeError`. Migration: keep per-agent data beside the governor, or
+  subclass it.
+
 **`watchlight-langgraph` 0.6.0.** OpenTelemetry export is opt-in and off by
 default; with `WL_OTLP_PROFILE` unset or `off`, nothing is exported.
 

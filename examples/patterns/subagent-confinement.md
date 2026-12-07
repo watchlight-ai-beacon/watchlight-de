@@ -46,15 +46,18 @@ summarizer = root.attenuate(tools=["read_file"])     # subset of the parent
   (default 8), set on the governor and lowerable per root scope. A hop past it
   raises `DelegationDepthExceeded` (reason code `DELEGATION_DEPTH_EXCEEDED`), a
   deny recorded like any other. Orchestrator → task → tool is depth 2 or 3.
-- **A scope is checked when you delegate, never when a call is authorized.**
+- **A delegated governor's calls are checked against its scope (tool,
+  resource, intent and time budget) before the policy**; see
+  [`docs/using-the-governor.md`](../../docs/using-the-governor.md#a-delegated-governor-checks-its-scope).
   Confining a sub-agent means narrowing the scope *and* writing the policy.
 - The check is in-process and cooperative.
 
 ## The policy half
 
-A scope is checked when you delegate, never when a call is authorized. So the
-scope alone does not stop a confined child from asking for something else — a
-policy does, and it reads the chain.
+A delegated governor's calls are checked against its scope before the policy,
+and the policy decides every call inside the scope. A policy that reads the
+chain bounds every agent acting below a delegation, whatever scope each one was
+handed.
 
 ```cedar
 permit(principal, action, resource);
