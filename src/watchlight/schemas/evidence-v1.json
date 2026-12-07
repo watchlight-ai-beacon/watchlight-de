@@ -118,6 +118,7 @@
             "parse_error",
             "file_too_large",
             "excluded_dir",
+            "exclude_unmatched",
             "agent_governed",
             "agent_ungoverned",
             "agent_unresolved",

@@ -182,6 +182,8 @@ class ScanResult:
     skipped_large: int = 0
     #: Default-excluded directories that hold Python files (unverified).
     excluded_unverified: int = 0
+    #: ``exclude`` entries that match nothing in this checkout (configured).
+    excludes_unmatched: List[str] = field(default_factory=list)
     #: Policy files the project's own code loads, as paths from the root.
     project_policy_files: Set[str] = field(default_factory=set)
 
@@ -511,6 +513,22 @@ def _resolve_from(rel: str, level: int, module: Optional[str]) -> str:
     return ".".join(p for p in parts if p)
 
 
+#: Binding scopes: a function, a lambda or a class body.
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+#: Calls that close a run before its ``with`` block ends.
+_RUN_CLOSERS = {"__aexit__", "__exit__", "aclose"}
+#: Wrappers an awaited ``ainvoke``/``abatch`` still runs in place inside.
+_AWAIT_WRAPPERS: Dict[str, Tuple[str, ...]] = {
+    "wait_for": ("asyncio",),
+    "shield": ("asyncio",),
+}
+#: Context managers that hold a stream for the length of their block.
+_STREAM_HOLDERS: Dict[str, Tuple[str, ...]] = {
+    "aclosing": ("contextlib",),
+    "closing": ("contextlib",),
+}
+
+
 def _bound_names(node: ast.AST) -> List[str]:
     """Names ``node`` binds other than by import: definitions, parameters
     (positional-only, regular, keyword-only, ``*args``, ``**kwargs``), and
@@ -530,9 +548,9 @@ def _bound_names(node: ast.AST) -> List[str]:
 
 
 def _collect_locals(f: _File) -> None:
-    """Fill ``f.local_binds``: for each function or lambda, the names it binds
-    itself (parameters, targets, nested definitions, imports)."""
-    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+    """Fill ``f.local_binds``: for each function, lambda or class body, the
+    names it binds itself (parameters, targets, nested definitions, imports)."""
+    scopes = _SCOPES
     declared: Dict[int, Set[str]] = {}
     for node in ast.walk(f.tree):
         if isinstance(node, ast.arg):
@@ -926,7 +944,6 @@ def _middleware_verdict(project: _Project, f: _File, node: Optional[ast.AST]) ->
 
 _STREAM_METHODS = {"stream", "astream", "astream_events", "stream_events", "astream_log"}
 _ASYNC_INVOKES = {"ainvoke", "abatch"}
-_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 #: StateGraph builder methods that neither run the graph nor hand it on.
 _BUILDER_METHODS = {
     "add_node", "add_edge", "add_conditional_edges", "add_sequence", "set_entry_point",
@@ -934,17 +951,39 @@ _BUILDER_METHODS = {
 }
 
 
-def _inside_governed_run(project: _Project, f: _File, start: ast.AST) -> bool:
+def _pos(node: ast.AST) -> Tuple[int, int]:
+    return (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
+
+
+def _closes_run_before(body: Sequence[ast.stmt], stmt: ast.AST, start: ast.AST) -> bool:
+    """True when a statement of ``body`` before ``start`` calls ``__aexit__``,
+    ``__exit__`` or ``aclose`` on any name: the run may be closed there, so a
+    later call in the block is not known to run inside it."""
+    for b in body:
+        for n in ast.walk(b):
+            if (
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr in _RUN_CLOSERS
+                and (b is not stmt or _pos(n) < _pos(start))
+            ):
+                return True
+        if b is stmt:
+            return False
+    return False
+
+
+def _inside_governed_run(project: _Project, f: _File, start: ast.AST) -> Optional[bool]:
     """True when ``start`` runs inside the body of ``with`` or ``async with
     <plugin>.start_run(...)`` (or ``adopt_run``) of a known LangGraph plugin,
     which gates every ``ToolNode`` tool call while the run is open. Only the
     body counts, never the ``with`` items, and the walk stops at a function,
-    lambda, class or generator expression: code there runs later."""
+    lambda, class or generator expression: code there runs later. None when
+    the body calls ``__aexit__``, ``__exit__`` or ``aclose`` before ``start``."""
     prev: ast.AST = start
     node: ast.AST = start
     while id(node) in f.parents:
         prev, node = node, f.parents[id(node)]
-        if isinstance(node, _SCOPES + (ast.ClassDef, ast.GeneratorExp)):
+        if isinstance(node, _SCOPES + (ast.GeneratorExp,)):
             return False
         if isinstance(node, (ast.With, ast.AsyncWith)) and any(prev is b for b in node.body):
             for item in node.items:
@@ -955,8 +994,40 @@ def _inside_governed_run(project: _Project, f: _File, start: ast.AST) -> bool:
                     and expr.func.attr in _RUN_OPENERS
                     and project.kind_of(f, expr.func.value) == "plugin"
                 ):
-                    return True
+                    return None if _closes_run_before(node.body, prev, start) else True
     return False
+
+
+def _held_stream(f: _File, call: ast.Call) -> Optional[ast.AST]:
+    """For ``async with contextlib.aclosing(<stream>) as s`` (or ``with
+    contextlib.closing(...) as s``): the ``with`` statement, when every read
+    of ``s`` in its block is the iterator of a ``for``/``async for`` loop in
+    the same scope, and there is at least one."""
+    holder = f.parents.get(id(call))
+    if not (isinstance(holder, ast.Call) and holder.args[:1] == [call] and len(holder.args) == 1
+            and not holder.keywords):
+        return None
+    name = _symbol(f, holder.func, _STREAM_HOLDERS)
+    item = f.parents.get(id(holder))
+    stmt = f.parents.get(id(item)) if item is not None else None
+    want = ast.AsyncWith if name == "aclosing" else ast.With
+    if not (name and isinstance(item, ast.withitem) and item.context_expr is holder
+            and isinstance(item.optional_vars, ast.Name) and isinstance(stmt, want)):
+        return None
+    var = item.optional_vars.id
+    loops = 0
+    for b in stmt.body:
+        for n in ast.walk(b):
+            if not (isinstance(n, ast.Name) and n.id == var):
+                continue
+            loop = f.parents.get(id(n))
+            if not (
+                isinstance(n.ctx, ast.Load) and isinstance(loop, (ast.For, ast.AsyncFor))
+                and loop.iter is n and _scope(f, loop) is _scope(f, stmt)
+            ):
+                return None
+            loops += 1
+    return stmt if loops else None
 
 
 def _consumed(f: _File, call: ast.Call, method: str) -> Optional[ast.AST]:
@@ -964,8 +1035,10 @@ def _consumed(f: _File, call: ast.Call, method: str) -> Optional[ast.AST]:
     it stands; None when its result is handed on to run later.
 
     * stream methods: the iterator of a ``for``/``async for`` loop, or of a
-      list, set or dict comprehension (never a generator expression);
-    * ``ainvoke``/``abatch``: awaited directly (not wrapped in a task, a
+      list, set or dict comprehension (never a generator expression), or held
+      by ``contextlib.aclosing``/``closing`` and iterated in that block;
+    * ``ainvoke``/``abatch``: awaited directly, or inside an awaited
+      ``asyncio.wait_for`` or ``asyncio.shield`` (not wrapped in a task, a
       ``gather`` or an executor);
     * ``invoke``/``batch``: they run where they are called."""
     parent = f.parents.get(id(call))
@@ -976,14 +1049,21 @@ def _consumed(f: _File, call: ast.Call, method: str) -> Optional[ast.AST]:
             comp = f.parents.get(id(parent))
             if isinstance(comp, (ast.ListComp, ast.SetComp, ast.DictComp)):
                 return call
-        return None
+            return None
+        return _held_stream(f, call)
     if method in _ASYNC_INVOKES:
+        if (
+            isinstance(parent, ast.Call) and parent.args[:1] == [call]
+            and _symbol(f, parent.func, _AWAIT_WRAPPERS)
+        ):
+            parent = f.parents.get(id(parent))
         return parent if isinstance(parent, ast.Await) else None
     return call
 
 
 def _scope(f: _File, node: ast.AST) -> Optional[ast.AST]:
-    """The function or lambda ``node`` is in, or None for module level."""
+    """The function, lambda or class body ``node`` is in, or None for module
+    level."""
     while id(node) in f.parents:
         node = f.parents[id(node)]
         if isinstance(node, _SCOPES):
@@ -993,24 +1073,38 @@ def _scope(f: _File, node: ast.AST) -> Optional[ast.AST]:
 
 def _resolves_to(f: _File, use: ast.AST, name: str, target: Optional[ast.AST]) -> bool:
     """True when the name ``name`` read at ``use`` refers to the binding in
-    scope ``target`` (None = module level)."""
+    scope ``target`` (None = module level). A class body's names are seen only
+    from that body itself, never from functions nested in it."""
     scope = _scope(f, use)
+    first = True
     while scope is not None:
-        if name in f.local_binds.get(id(scope), ()):
+        if (first or not isinstance(scope, ast.ClassDef)) and name in f.local_binds.get(id(scope), ()):
             return scope is target
+        first = False
         scope = _scope(f, scope)
     return target is None
 
 
-def _use_verdict(project: _Project, f: _File, var: str, scope: Optional[ast.AST]) -> Optional[object]:
+_Seen = Set[Tuple[str, int]]
+
+
+def _use_verdict(
+    project: _Project, f: _File, var: str, scope: Optional[ast.AST], seen: Optional[_Seen] = None
+) -> Optional[object]:
     """How the module uses the agent bound to ``var`` in ``scope``. Every call
     that runs it must run inside a governed run: a call that runs outside one
     makes it False. A call whose result is handed on (a stream not consumed in
     place, an ``ainvoke`` not awaited in place), or a use the scan cannot
     follow (the value is returned, passed on, stored elsewhere, or a method
     other than a run is called) makes it None. A compiled ``StateGraph`` the
-    agent is added to as a node is followed the same way. With no use at all,
-    the result is ``"unused"``."""
+    agent is added to as a node is followed the same way; a graph reached
+    again through itself makes it None. With no use at all, the result is
+    ``"unused"``."""
+    key = (var, id(scope))
+    seen = set() if seen is None else seen
+    if key in seen:
+        return None
+    seen.add(key)
     verdicts: List[Optional[bool]] = []
     for node in ast.walk(f.tree):
         if not (isinstance(node, ast.Name) and node.id == var and isinstance(node.ctx, ast.Load)):
@@ -1027,7 +1121,7 @@ def _use_verdict(project: _Project, f: _File, var: str, scope: Optional[ast.AST]
             placed = _consumed(f, grand, parent.attr)
             verdicts.append(None if placed is None else _inside_governed_run(project, f, placed))
             continue
-        graph = _graph_node_use(project, f, node, parent, grand)
+        graph = _graph_node_use(project, f, node, parent, grand, seen)
         if graph is not None:
             verdicts.append(graph)
             continue
@@ -1040,12 +1134,14 @@ def _use_verdict(project: _Project, f: _File, var: str, scope: Optional[ast.AST]
 
 
 def _graph_node_use(
-    project: _Project, f: _File, node: ast.AST, parent: Optional[ast.AST], grand: Optional[ast.AST]
+    project: _Project, f: _File, node: ast.AST, parent: Optional[ast.AST], grand: Optional[ast.AST],
+    seen: _Seen,
 ) -> Optional[bool]:
     """For ``builder.add_node(name, var)`` on a ``StateGraph`` builder: the
     verdict of every graph compiled from that builder (a ``ToolNode`` inside a
     compiled graph runs when the graph runs). None when the builder or graph
-    cannot be followed; also None when ``node`` is not such a use."""
+    cannot be followed (one bound in a class body included); also None when
+    ``node`` is not such a use."""
     if not (
         isinstance(parent, ast.Call) and isinstance(parent.func, ast.Attribute)
         and parent.func.attr == "add_node" and isinstance(parent.func.value, ast.Name)
@@ -1059,7 +1155,9 @@ def _graph_node_use(
         if n == builder and isinstance(v, ast.Call) and _terminal(v.func) == "StateGraph"
         and any(_module_is(m, "langgraph") for m in f.modules)
     ]
-    if len(built) != 1 or f.bind_count.get(builder) != 1:
+    if len(built) != 1 or f.bind_count.get(builder) != 1 or isinstance(bscope, ast.ClassDef):
+        return None
+    if isinstance(_scope(f, built[0]), ast.ClassDef):
         return None
     graphs: List[Tuple[str, Optional[ast.AST]]] = []
     for use in ast.walk(f.tree):
@@ -1077,10 +1175,13 @@ def _graph_node_use(
             if not (isinstance(target, ast.Assign) and len(target.targets) == 1
                     and isinstance(target.targets[0], ast.Name)):
                 return None
-            graphs.append((target.targets[0].id, _scope(f, target)))
+            gscope = _scope(f, target)
+            if isinstance(gscope, ast.ClassDef):
+                return None
+            graphs.append((target.targets[0].id, gscope))
     if not graphs:
         return None
-    results = [_use_verdict(project, f, name, scope) for name, scope in graphs]
+    results = [_use_verdict(project, f, name, scope, seen) for name, scope in graphs]
     if any(r is False for r in results):
         return False
     if all(r is True for r in results):
@@ -1106,14 +1207,16 @@ def _agent_sites(project: _Project, f: _File, out: ScanResult) -> None:
             continue
         tools_node = _arg(node, tools_index, "tools")
         # The name the agent is bound to, by a plain module- or function-level
-        # assignment; anything else is a value the scan cannot follow.
+        # assignment; anything else (a class body, an attribute target such
+        # as ``self.x``) is a value the scan cannot follow.
         parent = f.parents.get(id(node))
         while isinstance(parent, ast.Await):
             parent = f.parents.get(id(parent))
         var: Optional[str] = None
         if isinstance(parent, (ast.Assign, ast.AnnAssign)):
             targets = parent.targets if isinstance(parent, ast.Assign) else [parent.target]
-            if len(targets) == 1 and isinstance(targets[0], ast.Name):
+            if (len(targets) == 1 and isinstance(targets[0], ast.Name)
+                    and not isinstance(_scope(f, parent), ast.ClassDef)):
                 var = targets[0].id
         if factory:
             governed: Optional[bool] = True

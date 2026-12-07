@@ -89,7 +89,7 @@ Each check produces items in the evidence file. Every item has a category:
 | `policy_regression` | One item per fixture in each suite, run by the engine. |
 | `approval_requirement` | One item per fixture that expects `NeedsApproval`. |
 | `unauthorized_tool` | One item per governed tool the scan finds. When some fixture expects `Deny` for that tool's action, the item is the result of running those fixtures (`deny_case_passed` or `deny_case_failed`). A deny case proves that the suite's policies deny the call. When the suite does not load a policy file that the project's own code loads (a literal path given to `gov.load(...)`, `governed_plugin(policies=...)` or the PEP's `policy_files=[...]`), a passing item has `detail_code` `suite_policy_not_project`; it is still `tested`. When no fixture denies the tool, the item says `no_deny_case`. |
-| `governance_coverage` | One item per tool the scan finds: governed, not governed, or not resolvable. Also one item per file that imports a supported framework the scan has no detector for (`no_detector`, or `no_detector_ambiguous` when a top-level project module has the same name), per file it cannot parse or whose path the evidence cannot hold (`parse_error`), per file larger than 2 MiB (`file_too_large`), per skipped directory that holds Python files, and per Python file placed inside a virtual environment outside its installation (`excluded_dir`). When the scan finds no tool at all, one `unverified` item with `detail_code` `no_tools`. |
+| `governance_coverage` | One item per tool the scan finds: governed, not governed, or not resolvable. Also one item per file that imports a supported framework the scan has no detector for (`no_detector`, or `no_detector_ambiguous` when a top-level project module has the same name), per file it cannot parse or whose path the evidence cannot hold (`parse_error`), per file larger than 2 MiB (`file_too_large`), per skipped directory that holds Python files, and per Python file placed inside a virtual environment outside its installation (`excluded_dir`), and per `exclude` entry that matches nothing in this checkout (`exclude_unmatched`, `configured`). When the scan finds no tool at all, one `unverified` item with `detail_code` `no_tools`. |
 | `enforcement_point` | One item per place governance is wired or missing: an agent or `ToolNode` that is governed (`agent_governed`), ungoverned (`agent_ungoverned`), or that the scan cannot resolve (`agent_unresolved`); a Watchlight MCP PEP; an MCP server in a config file. |
 | `delegation_boundary` | Reserved. This release writes no items in this category. |
 
@@ -125,9 +125,11 @@ A `configured` exclude never fails `--strict` and never counts against
 `unverified`: it fails `--strict`, and with `--min-coverage` it fails the run,
 as a file too large to scan does.
 
-Every `exclude` entry must match something: an entry that matches nothing is a
-config error (exit 2) that names it, and so is an entry that removes a scan
-path.
+An `exclude` entry that matches nothing in this checkout is reported, not
+refused: it is one `configured` item with `detail_code` `exclude_unmatched`
+(rule `scan.config_exclude_unmatched`, source the entry), and the summary has
+one line that names each such entry. Both lanes report it. An entry that
+removes a scan path is a config error (exit 2) that names it.
 
 It recognises:
 
@@ -163,21 +165,27 @@ An agent or `ToolNode` is governed when:
   `watchlight_langgraph` or `governed_plugin(...)` from `watchlight.langgraph`.
   The run gates every `ToolNode` tool call while it is open, so the call must
   run while the run is open:
-  - only the `with` body counts, never its items;
+  - only the `with` body counts, never its items, and a call in the body
+    after an explicit `__aexit__`, `__exit__` or `aclose` call there (on any
+    name) is `unverified`, since the run may be closed;
   - a call inside a nested function, lambda, class or generator expression
     runs later, so it does not count;
-  - `ainvoke` and `abatch` must be awaited in place; wrapped in
-    `ensure_future`, `create_task`, `gather`, a task group or an executor,
-    the call is `unverified`;
+  - `ainvoke` and `abatch` must be awaited in place, directly or as the
+    first argument of an awaited `asyncio.wait_for(...)` or
+    `asyncio.shield(...)`; wrapped in `ensure_future`, `create_task`,
+    `gather`, a task group or an executor, the call is `unverified`;
   - `stream`, `astream` and the event streams must be consumed in place, as
     the iterator of a `for` or `async for` loop or of a list, set or dict
-    comprehension; a stream that is assigned, returned or passed on is
-    `unverified`.
+    comprehension, or held by `async with contextlib.aclosing(<stream>) as s`
+    (or `with contextlib.closing(<stream>) as s`) where every read of `s` in
+    that block is the iterator of a `for` or `async for` loop; a stream that
+    is assigned, returned or passed on is `unverified`. `asyncio` and
+    `contextlib` count only through a real import of those modules.
 
   A `ToolNode` added to a `StateGraph` builder (`builder.add_node(...)`) is
   followed to every graph compiled from that builder (`graph =
   builder.compile()`), and the same rules apply to the calls that run the
-  graph.
+  graph. A graph that is added back into its own builder is `unverified`.
 
 `WatchlightLifecycleMiddleware`, `WatchlightChildLifecycleMiddleware` and the
 LangGraph callback handlers record a run and do not decide tool calls, so they
@@ -186,9 +194,12 @@ never make an agent governed. An agent built without the gate is ungoverned
 when nothing in the module runs it. It is `agent_unresolved` (`unverified`) when
 it is built with middleware the scan cannot resolve, or when its value leaves
 the scan's view: it is returned, passed as an argument, stored on an attribute
-or in a container, or not assigned to a plain name. Uses are matched by scope:
+or in a container, or not assigned to a plain name. An agent, builder or
+compiled graph bound in a class body, or to an attribute (`self.agent = ...`),
+is `agent_unresolved` too. Uses are matched by scope, as Python resolves them:
 a parameter or local of the same name in another function is a different
-variable.
+variable, and a class-body name is never the module-level name of the same
+spelling.
 
 The common LangGraph layout is recognised as governed:
 

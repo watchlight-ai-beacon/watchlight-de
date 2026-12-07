@@ -214,6 +214,7 @@ class _Scan:
     governed_tools = 1
     skipped_large = 0
     excluded_unverified = 0
+    excludes_unmatched: list = []
 
 
 def test_strict_fails_on_unverified_and_failed_items_only():
@@ -749,6 +750,39 @@ RUN_HEAD = (
     ("def main(x):\n    with plugin.start_run('a'):\n        agent.invoke(x)\n", True),
     # r1: a run that is opened but not entered with `with`
     ("async def main(x):\n    run = await plugin.start_run('a')\n    return await agent.ainvoke(x)\n", False),
+    # t2: asyncio.wait_for and asyncio.shield, awaited in place, run there
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        return await asyncio.wait_for(agent.ainvoke(x), 5)\n", True),
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        return await asyncio.shield(agent.ainvoke(x))\n", True),
+    ("async def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        t = asyncio.wait_for(agent.ainvoke(x), 5)\n    return await t\n", None),
+    ("from mylib import wait_for\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        return await wait_for(agent.ainvoke(x), 5)\n", None),
+    ("async def main(x, asyncio):\n    async with await plugin.start_run('a'):\n"
+     + "        return await asyncio.wait_for(agent.ainvoke(x), 5)\n", None),
+    # t3: a stream held by contextlib.aclosing/closing and iterated in its block
+    ("import contextlib\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        async with contextlib.aclosing(agent.astream(x)) as s:\n            async for c in s:\n"
+     + "                pass\n", True),
+    ("import contextlib\ndef main(x):\n    with plugin.start_run('a'):\n"
+     + "        with contextlib.closing(agent.stream(x)) as s:\n            for c in s:\n"
+     + "                pass\n", True),
+    ("import contextlib\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        async with contextlib.aclosing(agent.astream(x)) as s:\n            keep = s\n"
+     + "    async for c in keep:\n        pass\n", None),
+    ("import contextlib\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        async with contextlib.aclosing(agent.astream(x)) as s:\n            pass\n", None),
+    ("from mylib import aclosing\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
+     + "        async with aclosing(agent.astream(x)) as s:\n            async for c in s:\n"
+     + "                pass\n", None),
+    # t6: an explicit close inside the body leaves every later call unverified
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await run.__aexit__(None, None, None)\n        await agent.ainvoke(x)\n", None),
+    ("def main(x):\n    with plugin.start_run('a') as run:\n"
+     + "        other.__exit__(None, None, None)\n        agent.invoke(x)\n", None),
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await agent.ainvoke(x)\n        await run.aclose()\n", True),
 ])
 def test_a_call_must_run_and_be_consumed_inside_the_run_body(tmp_path, body, want):
     (tmp_path / "graph.py").write_text(RUN_HEAD + body)
@@ -794,6 +828,85 @@ def test_a_tool_node_in_a_compiled_state_graph(tmp_path, tail, want):
     r = scan(tmp_path)
     assert [s.governed for s in r.sites] == [want]
     assert {t.subject: t.governed for t in r.tools} == {"delete_everything": want}
+
+
+def test_a_graph_added_back_into_its_own_builder_is_unverified(tmp_path):
+    # s6: following the graph must end, never recurse without bound.
+    (tmp_path / "graph.py").write_text(STATEGRAPH + "builder.add_node('self', graph)\n")
+    r = scan(tmp_path)
+    assert [s.governed for s in r.sites] == [None]
+    assert {t.subject: t.governed for t in r.tools} == {"delete_everything": None}
+
+
+# --------------------------------------------------------------------------- #
+# Class bodies and attributes
+# --------------------------------------------------------------------------- #
+
+S1 = (
+    "from langchain_core.tools import tool\n"
+    "from langgraph.prebuilt import create_react_agent\n"
+    "from watchlight_langgraph import WatchlightLangGraphPlugin\n"
+    "plugin = WatchlightLangGraphPlugin()\n" + TOOL
+    + "@tool\ndef safe_tool(path: str) -> str:\n    return path\n"
+)
+GOVERNED_MAIN = "async def main(x):\n    async with await plugin.start_run('a'):\n        await agent.ainvoke(x)\n"
+
+
+def test_an_agent_bound_in_a_class_body_is_unresolved(tmp_path):
+    # s1: the module-level agent is governed; the class-body agent of the
+    # same name is a different binding the scan cannot follow.
+    (tmp_path / "graph.py").write_text(
+        S1 + "class Bot:\n    agent = create_react_agent('gpt', [delete_everything])\n"
+        + "    def run(self, x):\n        return self.agent.invoke(x)\n"
+        + "agent = create_react_agent('gpt', [safe_tool])\n" + GOVERNED_MAIN
+    )
+    r = scan(tmp_path)
+    assert sorted((s.source, s.governed) for s in r.sites) == [("graph.py:12", None), ("graph.py:15", True)]
+    assert {t.subject: t.governed for t in r.tools} == {"delete_everything": None, "safe_tool": True}
+
+
+def test_a_class_body_read_never_reaches_the_module_binding(tmp_path):
+    # A read in the class body sees the class binding, a method body does not.
+    (tmp_path / "graph.py").write_text(
+        S1 + "agent = create_react_agent('gpt', [delete_everything])\n"
+        + "class Bot:\n    agent = 1\n    x = agent\n"
+        + "    def run(self, x):\n        return agent.invoke(x)\n" + GOVERNED_MAIN
+    )
+    assert [s.governed for s in scan(tmp_path).sites] == [False]
+
+
+def test_an_agent_bound_to_an_attribute_is_unresolved(tmp_path):
+    (tmp_path / "graph.py").write_text(
+        S1 + "class Bot:\n    def __init__(self):\n"
+        + "        self.agent = create_react_agent('gpt', [delete_everything])\n"
+        + "obj = Bot()\nobj.agent = create_react_agent('gpt', [safe_tool])\n"
+    )
+    r = scan(tmp_path)
+    assert [s.governed for s in r.sites] == [None, None]
+    assert {t.subject: t.governed for t in r.tools} == {"delete_everything": None, "safe_tool": None}
+
+
+@pytest.mark.parametrize("tail", [
+    # s3: a graph compiled in a class body
+    "class Holder:\n    g = builder.compile()\ndef unguarded(x):\n    return Holder.g.invoke(x)\n",
+    "class Holder:\n    g = builder.compile()\n",
+])
+def test_a_graph_compiled_in_a_class_body_is_unresolved(tmp_path, tail):
+    (tmp_path / "graph.py").write_text(
+        STATEGRAPH
+        + "async def main(x):\n    async with await plugin.start_run('a'):\n        return await graph.ainvoke(x)\n"
+        + tail
+    )
+    assert [s.governed for s in scan(tmp_path).sites] == [None]
+
+
+def test_a_builder_bound_in_a_class_body_is_unresolved(tmp_path):
+    (tmp_path / "graph.py").write_text(
+        STATEGRAPH.split("builder = ")[0]
+        + "class G:\n    builder = StateGraph(MessagesState)\n    builder.add_node('tools', tool_node)\n"
+        + "    graph = builder.compile()\n"
+    )
+    assert [s.governed for s in scan(tmp_path).sites] == [None]
 
 
 # --------------------------------------------------------------------------- #
@@ -891,13 +1004,23 @@ def test_code_placed_inside_a_virtualenv_is_reported_unverified(project, capsys)
     assert "2 unverified excluded path(s) hold Python files" in capsys.readouterr().out
 
 
-def test_bare_exclude_matches_only_at_the_top_and_must_match(project, capsys):
-    # p3: "scripts" is not directly under the root or a scan path.
+def test_bare_exclude_matches_only_at_the_top(project, capsys):
+    # p3: "scripts" is not directly under the root or a scan path, so it
+    # matches nothing: a configured item and one summary line, not an error.
     (project / "src" / "agent" / "scripts").mkdir(parents=True)
     (project / "src" / "agent" / "scripts" / "t.py").write_text(HIDDEN)
-    _config(project, 'scan = ["src"]\nexclude = ["scripts"]\n')
-    assert _run() == 2
-    assert "exclude 'scripts' matches nothing" in capsys.readouterr().err
+    _config(project, 'scan = ["src"]\nexclude = ["scripts", "nope/x", "scripts"]\n')
+    assert _run() == 0
+    out = capsys.readouterr().out
+    assert "  exclude: 'scripts', 'nope/x' match(es) nothing in this checkout" in out
+    doc = _evidence(project)
+    items = _by_code(doc, "exclude_unmatched")
+    assert [(i["source"], i["basis"], i["status"], i["basis_refs"]["rule"]) for i in items] == [
+        ("nope/x", "configured", "not_run", "scan.config_exclude_unmatched"),
+        ("scripts", "configured", "not_run", "scan.config_exclude_unmatched"),
+    ]
+    assert ev.render_detail(items[0]) == "this exclude entry matches nothing in this checkout (scan.config_exclude_unmatched)"
+    assert any(i["subject"] == "hidden" for i in doc["items"])
     _config(project, 'scan = ["src"]\nexclude = ["src/agent/scripts"]\n')
     assert _run() == 0
     [item] = _by_code(_evidence(project), "excluded_dir")

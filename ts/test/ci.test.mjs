@@ -164,12 +164,22 @@ console.log("review regressions");
   ok("symlinked scan path → 2", r2.code === 2 && r2.err.includes("symlink"), r2.err);
 }
 {
-  // Exclude entries must match, the same rule as the Python lane.
+  // Exclude entries: the same rule as the Python lane. One that matches
+  // nothing is a configured item and one summary line, not an error.
   const dir = project();
   fs.mkdirSync(join(dir, "src/agent/scripts"), { recursive: true });
-  fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nscan = ["src"]\nexclude = ["scripts"]\n');
+  fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nscan = ["src"]\nexclude = ["scripts", "nope/x", "scripts"]\n');
   const r = run(dir, ["--ci"]);
-  ok("bare exclude below the top → 2", r.code === 2 && r.err.includes("exclude 'scripts' matches nothing"), r.err);
+  ok("bare exclude below the top → 0", r.code === 0, r.err);
+  ok("unmatched excludes named in one summary line",
+    r.out.includes("  exclude: 'scripts', 'nope/x' match(es) nothing in this checkout"), r.out);
+  const unmatched = JSON.parse(fs.readFileSync(join(dir, ".watchlight/ci/watchlight-evidence.json"), "utf8"))
+    .items.filter((i) => i.detail_code === "exclude_unmatched")
+    .map((i) => [i.source, i.basis, i.status, i.basis_refs.rule].join(" "));
+  ok("unmatched excludes are configured exclude_unmatched items", JSON.stringify(unmatched) === JSON.stringify([
+    "nope/x configured not_run scan.config_exclude_unmatched",
+    "scripts configured not_run scan.config_exclude_unmatched",
+  ]), JSON.stringify(unmatched));
   fs.writeFileSync(join(dir, "watchlight.toml"), '[test]\nsuites = ["policies/suite.json"]\nscan = ["src"]\nexclude = ["src"]\n');
   const r2 = run(dir, ["--ci"]);
   ok("exclude removing a scan path → 2", r2.code === 2 && r2.err.includes("removes the scan path 'src'"), r2.err);

@@ -281,6 +281,8 @@ export interface CiConfig {
   out: string;
   minCoverage: number | null;
   strict: boolean;
+  /** `exclude` entries (normalised) that match nothing in this checkout. */
+  unmatchedExcludes: string[];
 }
 
 // `scan` and `exclude` are accepted so one watchlight.toml serves both lanes;
@@ -332,7 +334,7 @@ export function loadConfig(configPath: string | null, cwd: string): CiConfig {
       );
     }
   }
-  const cfg: CiConfig = { root, configPath: null, suites: [], out: ".watchlight/ci", minCoverage: null, strict: false };
+  const cfg: CiConfig = { root, configPath: null, suites: [], out: ".watchlight/ci", minCoverage: null, strict: false, unmatchedExcludes: [] };
   if (!fs.existsSync(file)) {
     if (explicit) throw new ConfigError(`config '${file}' does not exist`);
     return cfg;
@@ -355,7 +357,7 @@ export function loadConfig(configPath: string | null, cwd: string): CiConfig {
   }
   const scans = hasOwn(section, "scan") ? (section.scan as string[]).map((s) => insideRoot(s, "scan", where)) : ["."];
   if (hasOwn(section, "scan")) checkScanPaths(root, scans);
-  if (hasOwn(section, "exclude")) checkExcludes(root, scans, section.exclude as string[]);
+  if (hasOwn(section, "exclude")) cfg.unmatchedExcludes = checkExcludes(root, scans, section.exclude as string[]);
   if (hasOwn(section, "out")) {
     if (typeof section.out !== "string" || !section.out.trim()) throw new ConfigError(`${where}: 'out' must be a non-empty string`);
     cfg.out = insideRoot(section.out, "out", where);
@@ -393,12 +395,14 @@ function normRel(entry: string): string {
   return entry.replace(/\\/g, "/").split("/").filter((p) => p && p !== ".").join("/");
 }
 
-/** Every `exclude` entry must match something, and none may remove a scan
- *  path: the same rule as the Python lane. A bare name matches a directory of
- *  that name directly under the project root or a scan path; a path matches
- *  only that path from the root. */
-function checkExcludes(root: string, scanEntries: string[], excludes: string[]): void {
+/** No `exclude` entry may remove a scan path: the same rule as the Python
+ *  lane. A bare name matches a directory of that name directly under the
+ *  project root or a scan path; a path matches only that path from the root.
+ *  Returns the entries (normalised) that match nothing in this checkout, in
+ *  config order; the run reports each one and carries on. */
+function checkExcludes(root: string, scanEntries: string[], excludes: string[]): string[] {
   const scans = scanEntries.map(normRel);
+  const unmatched: string[] = [];
   for (const entry of excludes) {
     const ex = normRel(entry);
     const candidates = ex.includes("/") ? [ex] : [ex, ...scans.map((s) => (s ? `${s}/${ex}` : ex))];
@@ -410,12 +414,7 @@ function checkExcludes(root: string, scanEntries: string[], excludes: string[]):
         return false;
       }
     });
-    if (!matched.length) {
-      throw new ConfigError(
-        `exclude '${entry}' matches nothing (a bare name matches only directly under the project root or a scan path; ` +
-          "a path matches only that path from the root)"
-      );
-    }
+    if (!matched.length && !unmatched.includes(ex || ".")) unmatched.push(ex || ".");
     for (const rel of matched) {
       for (const s of scans) {
         if (s && (s === rel || s.startsWith(rel + "/"))) {
@@ -424,6 +423,23 @@ function checkExcludes(root: string, scanEntries: string[], excludes: string[]):
       }
     }
   }
+  return unmatched;
+}
+
+/** One configured item per `exclude` entry that matches nothing. */
+function unmatchedExcludeItems(cfg: CiConfig): EvidenceItem[] {
+  return cfg.unmatchedExcludes.map((entry) =>
+    makeItem({
+      category: "governance_coverage",
+      subject: safeName(entry, "exclude"),
+      basis: "configured",
+      status: "not_run",
+      detailCode: "exclude_unmatched",
+      detailArgs: { rule: "scan.config_exclude_unmatched" },
+      source: entry,
+      rule: "scan.config_exclude_unmatched",
+    })
+  );
 }
 
 /** The Node lane has no scanner: no coverage and no strict mode. */
@@ -694,7 +710,7 @@ export function junitXml(items: EvidenceItem[]): string {
   return '<?xml version="1.0" encoding="UTF-8"?>\n' + root + "\n";
 }
 
-function evaluate(items: EvidenceItem[], strict: boolean): { code: number; lines: string[] } {
+function evaluate(items: EvidenceItem[], strict: boolean, unmatched: string[] = []): { code: number; lines: string[] } {
   const failed = items.filter((i) => i.status === "fail");
   const unverified = items.filter((i) => i.basis === "unverified");
   const configured = items.filter((i) => i.basis === "configured");
@@ -710,6 +726,7 @@ function evaluate(items: EvidenceItem[], strict: boolean): { code: number; lines
   const reasons: string[] = [];
   if (failed.length) reasons.push(`${failed.length} failed item(s)`);
   lines.push("  coverage: not measured in this lane (the static scan runs in the Python package)");
+  if (unmatched.length) lines.push(`  exclude: ${unmatched.map((e) => `'${e}'`).join(", ")} match(es) nothing in this checkout`);
   if (configured.length) lines.push(`  configured: ${configured.length} item(s) found in code or config, not run`);
   if (unverified.length) {
     lines.push(`  unverified: ${unverified.length} item(s) neither tested nor resolvable${strict ? "" : " (--strict fails them)"}`);
@@ -859,6 +876,7 @@ async function runTestCommand(args: string[]): Promise<number> {
     console.error(`watchlight: ${errorText(e)}`);
     return 2;
   }
+  run.items.push(...unmatchedExcludeItems(cfg));
   run.items.push(...delegationBoundaryItems(cfg));
   const doc = buildDocument(run);
   try {
@@ -885,7 +903,7 @@ async function runTestCommand(args: string[]): Promise<number> {
     else console.error(`watchlight: cannot write reports to '${outDir}'`);
     return 2;
   }
-  const outcome = evaluate(items, cfg.strict);
+  const outcome = evaluate(items, cfg.strict, cfg.unmatchedExcludes);
   for (const l of outcome.lines.slice(0, -1)) console.log(l);
   console.log(`  evidence: ${evidencePath} (hashed, not signed; digest ${String(doc.digest).slice(0, 12)})`);
   console.log(`  junit:    ${junitPath}`);

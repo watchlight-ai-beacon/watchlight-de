@@ -251,6 +251,13 @@ def _scan_items(result: ScanResult, run: _Run) -> None:
             basis=basis, status="not_run", detail_code=f.code, detail_args=args,
             source=f.source, rule=f.rule or f"scan.{f.code}",
         ))
+    for entry in result.excludes_unmatched:
+        run.items.append(ev.make_item(
+            category="governance_coverage", subject=ev.safe_name(entry, "exclude"),
+            basis="configured", status="not_run", detail_code="exclude_unmatched",
+            detail_args={"rule": "scan.config_exclude_unmatched"}, source=ev.safe_path(entry),
+            rule="scan.config_exclude_unmatched",
+        ))
     if not result.tools:
         run.items.append(ev.make_item(
             category="governance_coverage", subject="scan", basis="unverified",
@@ -529,6 +536,11 @@ def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], 
                 f"{scan_result.excluded_unverified} unverified excluded path(s) hold Python files, "
                 "so coverage is incomplete"
             )
+    if scan_result.excludes_unmatched:
+        lines.append(
+            "  exclude: " + ", ".join(f"'{ev.safe_path(e)}'" for e in scan_result.excludes_unmatched)
+            + " match(es) nothing in this checkout"
+        )
     if configured:
         lines.append(f"  configured: {len(configured)} item(s) found in code or config, not run")
     if unverified:
@@ -628,7 +640,7 @@ def _cmd_test(args: argparse.Namespace) -> int:
             cfg.min_coverage = check_min_coverage(args.min_coverage, "--min-coverage")
         if args.strict is not None:
             cfg.strict = args.strict
-        check_scan_paths(cfg)
+        unmatched = check_scan_paths(cfg)
     except ConfigError as exc:
         print(f"watchlight: {exc}", file=sys.stderr)
         return 2
@@ -654,6 +666,7 @@ def _cmd_test(args: argparse.Namespace) -> int:
         print(f"watchlight: {exc}", file=sys.stderr)
         return 2
     scan_result = scan(cfg.root, cfg.scan, cfg.exclude, anchored)
+    scan_result.excludes_unmatched = unmatched
     _scan_items(scan_result, run)
     run.items.extend(delegation_boundary_items(cfg, run))
 

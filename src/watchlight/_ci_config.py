@@ -384,10 +384,11 @@ def load_config(config_path: Optional[pathlib.Path], cwd: pathlib.Path) -> CiCon
     return cfg
 
 
-def check_scan_paths(cfg: CiConfig) -> None:
+def check_scan_paths(cfg: CiConfig) -> List[str]:
     """Every scan path must exist under the root, and neither it nor any
     directory on the way to it may be a symlink: a mistyped path would
-    otherwise scan nothing and read as a project with no tools."""
+    otherwise scan nothing and read as a project with no tools. Returns the
+    ``exclude`` entries that match nothing (see :func:`check_excludes`)."""
     for entry in cfg.scan:
         current = cfg.root
         parts = [p for p in pathlib.PurePosixPath(entry).parts if p not in (".", "")]
@@ -403,19 +404,21 @@ def check_scan_paths(cfg: CiConfig) -> None:
                 raise ConfigError(f"scan path '{entry}' goes through a symlink, which the scan never follows")
         if not parts and not cfg.root.is_dir():
             raise ConfigError(f"scan path '{entry}' does not exist")
-    check_excludes(cfg)
+    return check_excludes(cfg)
 
 
 def _norm(entry: str) -> str:
     return "/".join(p for p in pathlib.PurePosixPath(entry.strip().strip("/")).parts if p != ".")
 
 
-def check_excludes(cfg: CiConfig) -> None:
-    """Every ``exclude`` entry must match something, and none may remove a
-    scan path. A bare name matches a directory of that name directly under
-    the project root or directly under a scan path; a path matches only that
-    path from the root."""
+def check_excludes(cfg: CiConfig) -> List[str]:
+    """No ``exclude`` entry may remove a scan path. A bare name matches a
+    directory of that name directly under the project root or directly under
+    a scan path; a path matches only that path from the root. Returns the
+    entries (normalised) that match nothing in this checkout, in config
+    order; the run reports each one and carries on."""
     scans = [_norm(s) for s in cfg.scan]
+    unmatched: List[str] = []
     for entry in cfg.exclude:
         ex = _norm(entry)
         if "/" in ex:
@@ -427,12 +430,10 @@ def check_excludes(cfg: CiConfig) -> None:
             target = cfg.root / rel
             if (target.is_dir() or target.is_file()) and not target.is_symlink():
                 matched.append(rel)
-        if not matched:
-            raise ConfigError(
-                f"exclude '{entry}' matches nothing (a bare name matches only directly under the "
-                "project root or a scan path; a path matches only that path from the root)"
-            )
+        if not matched and (ex or ".") not in unmatched:
+            unmatched.append(ex or ".")
         for rel in matched:
             for scan_rel in scans:
                 if scan_rel and (scan_rel == rel or scan_rel.startswith(rel + "/")):
                     raise ConfigError(f"exclude '{entry}' removes the scan path '{scan_rel}'")
+    return unmatched
