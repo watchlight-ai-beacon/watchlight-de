@@ -71,18 +71,28 @@ def test_mcp_config_server_is_unlinked_and_values_stay_out():
     ]
 
 
-def test_mcp_config_through_watchlight_and_pep(tmp_path):
-    (tmp_path / ".mcp.json").write_text(json.dumps({
-        "mcpServers": {"files": {"command": "python", "args": ["-m", "my_watchlight_pep"]}}
-    }))
+def test_mcp_config_governed_only_by_a_known_pep_launch(tmp_path):
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "files": {"command": "python", "args": ["-m", "my_watchlight_pep"]},
+        "stdio": {"command": "python3", "args": ["pep_stdio.py"]},
+        "http": {"url": "http://127.0.0.1:9700/mcp"},
+        "other": {"url": "http://127.0.0.1:9800/mcp"},
+    }}))
     (tmp_path / "pep.py").write_text(
         "import watchlight_mcp\n"
         "watchlight_mcp.serve(listen_addr='127.0.0.1:9700', upstream_server='github')\n"
     )
+    (tmp_path / "pep_stdio.py").write_text(
+        "from watchlight_mcp import serve_stdio\nserve_stdio(upstream_server='fs')\n"
+    )
     shutil.copy(CORPUS / "ungoverned" / "fastmcp_server.py", tmp_path / "server.py")
     r = scan(tmp_path)
     assert sorted((s.rule, s.subject, s.governed) for s in r.sites) == [
-        ("mcp.config", "files", True),
+        ("mcp.config", "files", None),      # a module name containing "watchlight" proves nothing
+        ("mcp.config", "http", True),       # url matches a serve(listen_addr=...) call
+        ("mcp.config", "other", None),
+        ("mcp.config", "stdio", True),      # python <file> where the file calls serve_stdio
+        ("mcp.pep_serve", "fs", True),
         ("mcp.pep_serve", "github", True),
     ]
     # A PEP is present, and the scan cannot link the FastMCP server to it.
@@ -163,7 +173,8 @@ def test_basis_pairing_holds_for_every_item_the_corpus_produces(tmp_path, monkey
     assert {b for b, _ in seen} == {"tested", "configured", "unverified"}
     codes = {i["detail_code"] for i in doc["items"]}
     assert {"no_detector", "parse_error", "tool_dynamic", "tool_ungoverned", "tool_governed",
-            "no_deny_case", "deny_case_passed", "agent_ungoverned", "mcp_server_unlinked"} <= codes
+            "no_deny_case", "suite_policy_not_project", "agent_ungoverned",
+            "mcp_server_unlinked"} <= codes
     # A no_detector item never counts toward coverage: coverage items are tools only.
     nd = [i for i in doc["items"] if i["detail_code"] == "no_detector"]
     assert all(i["basis"] == "unverified" for i in nd) and len(nd) == 2

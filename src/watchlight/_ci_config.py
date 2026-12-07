@@ -13,25 +13,27 @@ this release does not know: a misspelt key must not pass as a default.
     exclude = ["src/generated"]         # directory names or paths to skip
     out = ".watchlight/ci"              # where the reports go
     min_coverage = 80                   # percent of found tools that are governed
-    strict = false                      # not-run items fail the run
+    strict = false                      # also fail on unverified items
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
+import stat
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class ConfigError(ValueError):
     """The configuration cannot be used as written (exit 2)."""
 
 
-_BARE_KEY = re.compile(r"^[A-Za-z0-9_\-]+$")
+_BARE_KEY = re.compile(r"^[A-Za-z0-9_\-]+\Z")
 _TABLE = re.compile(r"^\[\s*([A-Za-z0-9_\-]+(?:\s*\.\s*[A-Za-z0-9_\-]+)*)\s*\]$")
-_INT = re.compile(r"^[+-]?(0|[1-9][0-9_]*)$")
-_FLOAT = re.compile(r"^[+-]?(0|[1-9][0-9_]*)(\.[0-9_]+)?([eE][+-]?[0-9_]+)?$")
+_INT = re.compile(r"^[+-]?(0|[1-9](_?[0-9])*)\Z")
+_FLOAT = re.compile(r"^[+-]?(0|[1-9](_?[0-9])*)(\.[0-9](_?[0-9])*)?([eE][+-]?[0-9](_?[0-9])*)?\Z")
 _ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}
 
 
@@ -160,23 +162,88 @@ def parse_toml_subset(text: str, where: str = "watchlight.toml") -> Dict[str, Di
             raise r.fail("unexpected text after a value")
 
 
-_PYPROJECT_TABLE = re.compile(r"^\s*\[\[?\s*tool\s*\.\s*watchlight\s*(\.|\])", re.M)
-_PYPROJECT_INLINE = re.compile(r"^\s*\[\s*tool\s*\]", re.M)
-_PYPROJECT_WL_KEY = re.compile(r"^\s*watchlight\s*[.=]", re.M)
+def _read_keys(line: str, i: int) -> Tuple[List[str], int]:
+    """A dotted TOML key starting at ``line[i]`` (bare, ``"quoted"`` or
+    ``'literal'`` parts), as its parts and the index after it. A linear scan:
+    no backtracking regex."""
+    parts: List[str] = []
+    n = len(line)
+    while True:
+        while i < n and line[i] in " \t":
+            i += 1
+        if i < n and line[i] in "\"'":
+            quote, j, buf = line[i], i + 1, []
+            while j < n and line[j] != quote:
+                if quote == '"' and line[j] == "\\" and j + 1 < n:
+                    j += 1
+                buf.append(line[j])
+                j += 1
+            if j >= n:
+                return parts, -1
+            parts.append("".join(buf))
+            i = j + 1
+        else:
+            j = i
+            while j < n and (line[j].isalnum() or line[j] in "_-"):
+                j += 1
+            if j == i:
+                return parts, -1
+            parts.append(line[i:j])
+            i = j
+        while i < n and line[i] in " \t":
+            i += 1
+        if i < n and line[i] == ".":
+            i += 1
+            continue
+        return parts, i
+
+
+def _pyproject_lines_have_watchlight(text: str) -> bool:
+    table: List[str] = []
+    for line in text.splitlines():
+        stripped = line.lstrip(" \t")
+        start = len(line) - len(stripped)
+        if stripped.startswith("["):
+            i = start + (2 if stripped.startswith("[[") else 1)
+            keys, end = _read_keys(line, i)
+            if end >= 0 and line[end:end + 1] == "]":
+                table = keys
+                if table[:2] == ["tool", "watchlight"]:
+                    return True
+            continue
+        keys, end = _read_keys(line, start)
+        if end < 0 or line[end:end + 1] != "=" or not keys:
+            continue
+        path = table + keys
+        if path[:2] == ["tool", "watchlight"]:
+            return True
+        if path == ["tool"] and _INLINE_WL_KEY.search(line[end + 1:]):
+            return True
+    return False
+
+
+_INLINE_WL_KEY = re.compile(r"[{,][ \t]*(\"watchlight\"|'watchlight'|watchlight)[ \t]*[.=]")
 
 
 def pyproject_has_watchlight_table(text: str) -> bool:
-    """True when ``pyproject.toml`` configures ``[tool.watchlight]``."""
-    if _PYPROJECT_TABLE.search(text):
-        return True
-    # `[tool]` followed by `watchlight = {...}` or `watchlight.x = ...`.
-    m = _PYPROJECT_INLINE.search(text)
-    if m:
-        rest = text[m.end():]
-        nxt = re.search(r"^\s*\[", rest, re.M)
-        body = rest[: nxt.start()] if nxt else rest
-        return bool(_PYPROJECT_WL_KEY.search(body))
-    return False
+    """True when ``pyproject.toml`` configures ``tool.watchlight`` in any form:
+    a ``[tool.watchlight]`` table (bare or quoted keys), a dotted key such as
+    ``tool.watchlight.x = 1``, or an inline table ``tool = {watchlight = ...}``.
+    Where the interpreter has ``tomllib`` the file is parsed in full; a file it
+    cannot parse raises :class:`ConfigError`, never reads as clean."""
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            raise ConfigError("pyproject.toml is not valid TOML, so it cannot be checked for [tool.watchlight]") from None
+        tool = data.get("tool")
+        if isinstance(tool, dict) and "watchlight" in tool:
+            return True
+    return _pyproject_lines_have_watchlight(text)
 
 
 def _default_scan() -> List[str]:
@@ -206,7 +273,12 @@ def _str_list(value: Any, key: str, where: str) -> List[str]:
 
 def inside_root(root: pathlib.Path, rel: str, key: str, where: str) -> str:
     """``rel`` as a normalised path relative to ``root``; refuses absolute
-    paths and paths that leave the root."""
+    paths, paths that leave the root, and characters a path in the evidence
+    cannot hold."""
+    from .evidence import is_safe_path
+
+    if not is_safe_path(rel):
+        raise ConfigError(f"{where}: '{key}' entries must not hold control or non-character code points")
     p = pathlib.PurePosixPath(rel.replace("\\", "/"))
     if p.is_absolute() or ".." in p.parts:
         raise ConfigError(f"{where}: '{key}' entries must be paths inside the project root")
@@ -229,9 +301,12 @@ def load_config(config_path: Optional[pathlib.Path], cwd: pathlib.Path) -> CiCon
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         try:
-            text = pyproject.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            text = ""
+            text = pyproject.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(
+                f"pyproject.toml cannot be read ({type(exc).__name__}), so it cannot be "
+                "checked for [tool.watchlight]"
+            ) from None
         if pyproject_has_watchlight_table(text):
             raise ConfigError(
                 "pyproject.toml has a [tool.watchlight] table, which this command does "
@@ -265,7 +340,7 @@ def load_config(config_path: Optional[pathlib.Path], cwd: pathlib.Path) -> CiCon
     if "out" in section:
         if not isinstance(section["out"], str) or not section["out"].strip():
             raise ConfigError(f"{where}: 'out' must be a non-empty string")
-        cfg.out = section["out"]
+        cfg.out = inside_root(root, section["out"], "out", where)
     if "min_coverage" in section:
         cfg.min_coverage = check_min_coverage(section["min_coverage"], where)
     if "strict" in section:
@@ -273,3 +348,24 @@ def load_config(config_path: Optional[pathlib.Path], cwd: pathlib.Path) -> CiCon
             raise ConfigError(f"{where}: 'strict' must be true or false")
         cfg.strict = section["strict"]
     return cfg
+
+
+def check_scan_paths(cfg: CiConfig) -> None:
+    """Every scan path must exist under the root, and neither it nor any
+    directory on the way to it may be a symlink: a mistyped path would
+    otherwise scan nothing and read as a project with no tools."""
+    for entry in cfg.scan:
+        current = cfg.root
+        parts = [p for p in pathlib.PurePosixPath(entry).parts if p not in (".", "")]
+        for part in parts:
+            current = current / part
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                raise ConfigError(f"scan path '{entry}' does not exist") from None
+            except OSError as exc:
+                raise ConfigError(f"scan path '{entry}' cannot be read ({type(exc).__name__})") from None
+            if stat.S_ISLNK(mode):
+                raise ConfigError(f"scan path '{entry}' goes through a symlink, which the scan never follows")
+        if not parts and not cfg.root.is_dir():
+            raise ConfigError(f"scan path '{entry}' does not exist")

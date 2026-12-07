@@ -2,15 +2,18 @@
 // `watchlight.toml`, run through the same code path as `watchlight policy
 // test`, written as a `watchlight.evidence/v1` file, a JUnit XML file and a
 // short summary. The Python lane (`pip install watchlight`) runs the same
-// command and also runs the static coverage scan over Python source; this lane
-// has no source detector, so its runs report that no detector ran.
+// command and also runs the static coverage scan over Python source. This lane
+// has no source detector, so it cannot measure coverage: it refuses
+// min_coverage (exit 2) rather than pass a run it did not measure.
 //
-// Exit codes: 0 when everything passed, 1 when an item failed or coverage is
-// below --min-coverage, 2 on a usage, config or schema error. --strict also
-// fails a run with not_run items, or one in which no detector found a tool.
+// Exit codes: 0 when everything passed, 1 when an item failed, 2 on a usage,
+// config or schema error, or an unexpected error. --strict also fails a run
+// with unverified items; configured items never fail it.
 //
 // The evidence is hashed, not signed: its `digest` is a SHA-256 of its
-// canonical JSON. Signed evidence is an Enterprise capability.
+// canonical JSON. The digest detects accidental changes; anyone who edits the
+// file can recompute it, so it is not tamper-evident. Signed evidence is an
+// Enterprise capability.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -24,6 +27,7 @@ import {
   SCHEMA_ID,
   SchemaError,
   computeDigest,
+  hasOwn,
   makeItem,
   renderDetail,
   safeName,
@@ -43,7 +47,9 @@ function errorText(e: unknown): string {
 
 // ── watchlight.toml (the same subset the Python lane reads) ─────────────────
 
-const ESCAPES: Record<string, string> = { '"': '"', "\\": "\\", n: "\n", t: "\t", r: "\r", b: "\b", f: "\f" };
+const ESCAPES: Record<string, string> = Object.assign(Object.create(null), {
+  '"': '"', "\\": "\\", n: "\n", t: "\t", r: "\r", b: "\b", f: "\f",
+});
 
 export function parseTomlSubset(text: string, where = "watchlight.toml"): Record<string, Record<string, unknown>> {
   let i = 0;
@@ -73,7 +79,7 @@ export function parseTomlSubset(text: string, where = "watchlight.toml"): Record
       }
       if (quote === '"' && c === "\\") {
         const nxt = text.slice(i + 1, i + 2);
-        if (nxt in ESCAPES) {
+        if (hasOwn(ESCAPES, nxt)) {
           out += ESCAPES[nxt];
           i += 2;
           continue;
@@ -119,14 +125,15 @@ export function parseTomlSubset(text: string, where = "watchlight.toml"): Record
     i += token.length;
     if (token === "true") return true;
     if (token === "false") return false;
-    if (/^[+-]?(0|[1-9][0-9_]*)$/.test(token)) return parseInt(token.replace(/_/g, ""), 10);
-    if (/^[+-]?(0|[1-9][0-9_]*)(\.[0-9_]+)?([eE][+-]?[0-9_]+)?$/.test(token)) {
+    if (/^[+-]?(0|[1-9](_?[0-9])*)$/.test(token)) return parseInt(token.replace(/_/g, ""), 10);
+    if (/^[+-]?(0|[1-9](_?[0-9])*)(\.[0-9](_?[0-9])*)?([eE][+-]?[0-9](_?[0-9])*)?$/.test(token)) {
       return parseFloat(token.replace(/_/g, ""));
     }
     throw fail("unsupported value (strings, numbers, booleans and arrays only)");
   };
 
-  const tables: Record<string, Record<string, unknown>> = { "": {} };
+  const tables: Record<string, Record<string, unknown>> = Object.create(null);
+  tables[""] = Object.create(null);
   let current = "";
   for (;;) {
     skipSpace(true);
@@ -138,8 +145,8 @@ export function parseTomlSubset(text: string, where = "watchlight.toml"): Record
       const m = /^\[\s*([A-Za-z0-9_\-]+(?:\s*\.\s*[A-Za-z0-9_\-]+)*)\s*\]$/.exec(raw);
       if (!m) throw fail("unsupported table header");
       current = m[1].replace(/\s+/g, "");
-      if (current in tables) throw fail(`table [${current}] is defined twice`);
-      tables[current] = {};
+      if (hasOwn(tables, current)) throw fail(`table [${current}] is defined twice`);
+      tables[current] = Object.create(null);
       i = end;
       continue;
     }
@@ -147,22 +154,92 @@ export function parseTomlSubset(text: string, where = "watchlight.toml"): Record
     if (!m) throw fail("expected 'key = value'");
     const key = m[1];
     i += m[0].length;
-    if (key in tables[current]) throw fail(`key '${key}' is set twice`);
+    if (hasOwn(tables[current], key)) throw fail(`key '${key}' is set twice`);
     tables[current][key] = value();
     skipSpace();
     if (!["", "\n", "\r"].includes(peek())) throw fail("unexpected text after a value");
   }
 }
 
-/** True when `pyproject.toml` configures `[tool.watchlight]`. */
+const INLINE_WL_KEY = /[{,][ \t]*("watchlight"|'watchlight'|watchlight)[ \t]*[.=]/;
+
+/** A dotted TOML key starting at `line[i]` (bare, "quoted" or 'literal'
+ *  parts): its parts and the index after it, or -1. A linear scan, as in the
+ *  Python lane; no backtracking regex. */
+function readKeys(line: string, i: number): [string[], number] {
+  const parts: string[] = [];
+  const n = line.length;
+  const ws = () => {
+    while (i < n && (line[i] === " " || line[i] === "\t")) i++;
+  };
+  for (;;) {
+    ws();
+    if (i < n && (line[i] === '"' || line[i] === "'")) {
+      const quote = line[i];
+      let j = i + 1;
+      let buf = "";
+      while (j < n && line[j] !== quote) {
+        if (quote === '"' && line[j] === "\\" && j + 1 < n) j++;
+        buf += line[j];
+        j++;
+      }
+      if (j >= n) return [parts, -1];
+      parts.push(buf);
+      i = j + 1;
+    } else {
+      let j = i;
+      while (j < n && /[A-Za-z0-9_\-]/.test(line[j])) j++;
+      if (j === i) return [parts, -1];
+      parts.push(line.slice(i, j));
+      i = j;
+    }
+    ws();
+    if (i < n && line[i] === ".") {
+      i++;
+      continue;
+    }
+    return [parts, i];
+  }
+}
+
+/** True when `pyproject.toml` configures `tool.watchlight` in any form: a
+ *  `[tool.watchlight]` table (bare or quoted keys), a dotted key such as
+ *  `tool.watchlight.x = 1`, or an inline table `tool = {watchlight = ...}`. */
 export function pyprojectHasWatchlightTable(text: string): boolean {
-  if (/^\s*\[\[?\s*tool\s*\.\s*watchlight\s*(\.|\])/m.test(text)) return true;
-  const m = /^\s*\[\s*tool\s*\]/m.exec(text);
-  if (!m) return false;
-  const rest = text.slice(m.index + m[0].length);
-  const nxt = /^\s*\[/m.exec(rest);
-  const body = nxt ? rest.slice(0, nxt.index) : rest;
-  return /^\s*watchlight\s*[.=]/m.test(body);
+  let table: string[] = [];
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    const stripped = line.replace(/^[ \t]+/, "");
+    const start = line.length - stripped.length;
+    if (stripped.startsWith("[")) {
+      const [keys, end] = readKeys(line, start + (stripped.startsWith("[[") ? 2 : 1));
+      if (end >= 0 && line[end] === "]") {
+        table = keys;
+        if (table[0] === "tool" && table[1] === "watchlight") return true;
+      }
+      continue;
+    }
+    const [keys, end] = readKeys(line, start);
+    if (end < 0 || line[end] !== "=" || !keys.length) continue;
+    const full = [...table, ...keys];
+    if (full[0] === "tool" && full[1] === "watchlight") return true;
+    if (full.length === 1 && full[0] === "tool" && INLINE_WL_KEY.test(line.slice(end + 1))) return true;
+  }
+  return false;
+}
+
+/** The file as UTF-8 text; bytes that are not UTF-8 are a ConfigError. */
+function readUtf8(file: string, what: string): string {
+  let data: Buffer;
+  try {
+    data = fs.readFileSync(file);
+  } catch {
+    throw new ConfigError(`${what} cannot be read`);
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch {
+    throw new ConfigError(`${what} is not UTF-8 text`);
+  }
 }
 
 export interface CiConfig {
@@ -185,7 +262,12 @@ function strList(v: unknown, key: string, where: string): string[] {
   return v as string[];
 }
 
+const BAD_PATH_CHAR = /[\x00-\x1f\x7f\ud800-\udfff\ufffe\uffff]/u;
+
 function insideRoot(rel: string, key: string, where: string): string {
+  if (BAD_PATH_CHAR.test(rel)) {
+    throw new ConfigError(`${where}: '${key}' entries must not hold control or non-character code points`);
+  }
   const p = rel.replace(/\\/g, "/");
   if (path.posix.isAbsolute(p) || p.split("/").includes("..")) {
     throw new ConfigError(`${where}: '${key}' entries must be paths inside the project root`);
@@ -211,12 +293,7 @@ export function loadConfig(configPath: string | null, cwd: string): CiConfig {
   }
   const pyproject = path.join(root, "pyproject.toml");
   if (fs.existsSync(pyproject)) {
-    let text = "";
-    try {
-      text = fs.readFileSync(pyproject, "utf8");
-    } catch {
-      text = "";
-    }
+    const text = readUtf8(pyproject, "pyproject.toml (checked for [tool.watchlight])");
     if (pyprojectHasWatchlightTable(text)) {
       throw new ConfigError(
         "pyproject.toml has a [tool.watchlight] table, which this command does not read; move the settings to watchlight.toml"
@@ -229,37 +306,59 @@ export function loadConfig(configPath: string | null, cwd: string): CiConfig {
     return cfg;
   }
   const where = path.basename(file);
-  let text: string;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    throw new ConfigError(`config '${file}' cannot be read`);
-  }
+  const text = readUtf8(file, `config '${file}'`);
   const tables = parseTomlSubset(text, where);
   const extra = Object.keys(tables).filter((t) => t !== "" && t !== "test").sort();
   if (extra.length || Object.keys(tables[""]).length) {
     const bad = extra.length ? extra[0] : Object.keys(tables[""]).sort()[0];
     throw new ConfigError(`${where}: unknown table or key '${bad}' (settings go under [test])`);
   }
-  const section = tables.test ?? {};
+  const section: Record<string, unknown> = hasOwn(tables, "test") ? tables.test : Object.create(null);
   const unknown = Object.keys(section).filter((k) => !KNOWN.has(k)).sort();
   if (unknown.length) throw new ConfigError(`${where}: unknown key '${unknown[0]}' in [test]`);
   cfg.configPath = fs.realpathSync(file);
-  if ("suites" in section) cfg.suites = strList(section.suites, "suites", where).map((s) => insideRoot(s, "suites", where));
+  if (hasOwn(section, "suites")) cfg.suites = strList(section.suites, "suites", where).map((s) => insideRoot(s, "suites", where));
   for (const k of ["scan", "exclude"]) {
-    if (k in section) strList(section[k], k, where).forEach((s) => insideRoot(s, k, where));
+    if (hasOwn(section, k)) strList(section[k], k, where).forEach((s) => insideRoot(s, k, where));
   }
-  if ("out" in section) {
+  if (hasOwn(section, "scan")) checkScanPaths(root, (section.scan as string[]).map((s) => insideRoot(s, "scan", where)));
+  if (hasOwn(section, "out")) {
     if (typeof section.out !== "string" || !section.out.trim()) throw new ConfigError(`${where}: 'out' must be a non-empty string`);
-    cfg.out = section.out;
+    cfg.out = insideRoot(section.out, "out", where);
   }
-  if ("min_coverage" in section) cfg.minCoverage = checkMinCoverage(section.min_coverage, where);
-  if ("strict" in section) {
+  if (hasOwn(section, "min_coverage")) cfg.minCoverage = checkMinCoverage(section.min_coverage, where);
+  if (hasOwn(section, "strict")) {
     if (typeof section.strict !== "boolean") throw new ConfigError(`${where}: 'strict' must be true or false`);
     cfg.strict = section.strict;
   }
   return cfg;
 }
+
+/** Every scan path must exist under the root, and neither it nor a directory
+ *  on the way to it may be a symlink. This lane does not scan, and still
+ *  refuses a config the Python lane would refuse. */
+function checkScanPaths(root: string, entries: string[]): void {
+  for (const entry of entries) {
+    let current = root;
+    for (const part of entry.split("/").filter((p) => p && p !== ".")) {
+      current = path.join(current, part);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(current);
+      } catch {
+        throw new ConfigError(`scan path '${entry}' does not exist`);
+      }
+      if (st.isSymbolicLink()) {
+        throw new ConfigError(`scan path '${entry}' goes through a symlink, which the scan never follows`);
+      }
+    }
+  }
+}
+
+/** The Node lane has no source detector, so it cannot measure coverage. */
+export const NO_COVERAGE_IN_NODE =
+  "min_coverage cannot be used with the Node lane: it has no source detector, so it cannot measure coverage " +
+  "(the static scan runs in the Python package, pip install watchlight)";
 
 // ── policy suites: the `watchlight policy test` code path ───────────────────
 
@@ -482,7 +581,10 @@ function xmlAttr(s: string): string {
     else if (ch === ">") out += "&gt;";
     else if (ch === '"') out += "&quot;";
     else if (ch === "\t" || ch === "\n" || ch === "\r") out += "&#" + ch.charCodeAt(0) + ";";
-    else if (ch.charCodeAt(0) >= 0x20) out += ch;
+    else {
+      const cp = ch.codePointAt(0)!;
+      if (cp >= 0x20 && !(cp >= 0xd800 && cp <= 0xdfff) && cp !== 0xfffe && cp !== 0xffff) out += ch;
+    }
   }
   return out;
 }
@@ -517,9 +619,10 @@ export function junitXml(items: EvidenceItem[]): string {
   return '<?xml version="1.0" encoding="UTF-8"?>\n' + root + "\n";
 }
 
-function evaluate(items: EvidenceItem[], minCoverage: number | null, strict: boolean): { code: number; lines: string[] } {
+function evaluate(items: EvidenceItem[], strict: boolean): { code: number; lines: string[] } {
   const failed = items.filter((i) => i.status === "fail");
-  const notRun = items.filter((i) => i.status === "not_run");
+  const unverified = items.filter((i) => i.basis === "unverified");
+  const configured = items.filter((i) => i.basis === "configured");
   const lines = ["watchlight test --ci"];
   for (const cat of [...new Set(items.map((i) => i.category))].sort()) {
     const g = items.filter((i) => i.category === cat);
@@ -531,14 +634,11 @@ function evaluate(items: EvidenceItem[], minCoverage: number | null, strict: boo
   if (failed.length > 20) lines.push(`  ... and ${failed.length - 20} more failures (see the JUnit report)`);
   const reasons: string[] = [];
   if (failed.length) reasons.push(`${failed.length} failed item(s)`);
-  // This lane has no source detector: the static scan runs in the Python lane.
-  let note = "  coverage: no detector found a tool (the static scan runs in the Python package)";
-  if (minCoverage !== null) note += ", so --min-coverage was not applied";
-  lines.push(note);
-  if (strict) reasons.push("no detector found a tool (--strict)");
-  if (notRun.length) {
-    lines.push(`  not run: ${notRun.length} item(s) are configured or unverified, not tested${strict ? "" : " (--strict fails them)"}`);
-    if (strict) reasons.push(`${notRun.length} not-run item(s) (--strict)`);
+  lines.push("  coverage: not measured in this lane (the static scan runs in the Python package)");
+  if (configured.length) lines.push(`  configured: ${configured.length} item(s) found in code or config, not run`);
+  if (unverified.length) {
+    lines.push(`  unverified: ${unverified.length} item(s) neither tested nor resolvable${strict ? "" : " (--strict fails them)"}`);
+    if (strict) reasons.push(`${unverified.length} unverified item(s) (--strict)`);
   }
   lines.push(reasons.length ? `FAIL: ${reasons.join("; ")}` : "PASS");
   return { code: reasons.length ? 1 : 0, lines };
@@ -546,12 +646,67 @@ function evaluate(items: EvidenceItem[], minCoverage: number | null, strict: boo
 
 // ── the command ─────────────────────────────────────────────────────────────
 
-function writeAtomic(file: string, data: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+class OutputError extends Error {}
+
+/** Refuse `target` when it, or any component of it under `root`, is a symlink.
+ *  Components that do not exist yet are fine. */
+function refuseSymlinks(root: string, target: string): void {
+  const rel = path.relative(root, target);
+  const inside = rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+  let current = inside ? root : path.dirname(target);
+  for (const part of inside ? rel.split(path.sep) : [path.basename(target)]) {
+    current = path.join(current, part);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(current);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) throw new OutputError(`'${current}' is a symlink; reports are never written through one`);
+  }
 }
+
+function prepareOutDir(root: string, out: string): string {
+  const dir = path.normalize(path.isAbsolute(out) ? out : path.join(root, out));
+  refuseSymlinks(root, dir);
+  fs.mkdirSync(dir, { recursive: true });
+  refuseSymlinks(root, dir);
+  return dir;
+}
+
+/** Write through a new temporary file in the same directory (created with the
+ *  'wx' flag, so it is never an existing file or link), then rename it over
+ *  the destination. An existing symlink at the destination is refused. */
+function writeAtomic(file: string, data: string): void {
+  const isLink = () => {
+    try {
+      return fs.lstatSync(file).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  if (isLink()) throw new OutputError(`'${file}' is a symlink; reports are never written through one`);
+  const tmp = path.join(path.dirname(file), `.wl-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`);
+  try {
+    fs.writeFileSync(tmp, data, { flag: "wx" });
+    if (isLink()) throw new OutputError(`'${file}' is a symlink; reports are never written through one`);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // already renamed or never created
+    }
+    throw e;
+  }
+}
+
+/** The strict-mode section of `watchlight test --help`. */
+export const STRICT_HELP = `strict mode (--strict):
+  fails the run on any failed item, and on any unverified item. The unverified
+  detail codes: parse_error, file_too_large, excluded_dir, no_detector,
+  tool_dynamic, agent_unresolved, mcp_server_unlinked, no_deny_case.
+  configured items (governance found in code or config) never fail it.`;
 
 interface Flags {
   ci: boolean;
@@ -586,6 +741,16 @@ function parseFlags(args: string[]): Flags {
 }
 
 export async function testCommand(args: string[]): Promise<number> {
+  try {
+    return await runTestCommand(args);
+  } catch (e) {
+    const name = e instanceof Error ? e.name : "Error";
+    console.error(`watchlight: the run stopped on an unexpected error (${name})`);
+    return 2;
+  }
+}
+
+async function runTestCommand(args: string[]): Promise<number> {
   let cfg: CiConfig;
   try {
     const flags = parseFlags(args);
@@ -600,11 +765,12 @@ export async function testCommand(args: string[]): Promise<number> {
     }
     if (flags.minCoverage !== null) cfg.minCoverage = flags.minCoverage;
     if (flags.strict !== null) cfg.strict = flags.strict;
+    if (cfg.minCoverage !== null) throw new ConfigError(NO_COVERAGE_IN_NODE);
   } catch (e) {
     console.error(`watchlight: ${errorText(e)}`);
     return 2;
   }
-  const outDir = path.isAbsolute(cfg.out) ? cfg.out : path.join(cfg.root, cfg.out);
+  let outDir = path.normalize(path.isAbsolute(cfg.out) ? cfg.out : path.join(cfg.root, cfg.out));
   const run: Run = { root: cfg.root, items: [], inputs: new Map(), policyBytes: new Map() };
   if (cfg.configPath) {
     addInput(run, path.relative(cfg.root, cfg.configPath).split(path.sep).join("/"), "config", fs.readFileSync(cfg.configPath));
@@ -626,17 +792,22 @@ export async function testCommand(args: string[]): Promise<number> {
     }
     throw e;
   }
-  const evidencePath = path.join(outDir, EVIDENCE_FILE);
-  const junitPath = path.join(outDir, JUNIT_FILE);
   const items = doc.items as EvidenceItem[];
+  let evidencePath = path.join(outDir, EVIDENCE_FILE);
+  let junitPath = path.join(outDir, JUNIT_FILE);
   try {
+    outDir = prepareOutDir(cfg.root, outDir);
+    evidencePath = path.join(outDir, EVIDENCE_FILE);
+    junitPath = path.join(outDir, JUNIT_FILE);
+    for (const dest of [evidencePath, junitPath]) refuseSymlinks(outDir, dest); // refuse before writing either
     writeAtomic(evidencePath, JSON.stringify(sortedKeys(doc), null, 2) + "\n");
     writeAtomic(junitPath, junitXml(items));
-  } catch {
-    console.error(`watchlight: cannot write reports to '${outDir}'`);
+  } catch (e) {
+    if (e instanceof OutputError) console.error(`watchlight: ${e.message}`);
+    else console.error(`watchlight: cannot write reports to '${outDir}'`);
     return 2;
   }
-  const outcome = evaluate(items, cfg.minCoverage, cfg.strict);
+  const outcome = evaluate(items, cfg.strict);
   for (const l of outcome.lines.slice(0, -1)) console.log(l);
   console.log(`  evidence: ${evidencePath} (hashed, not signed; digest ${String(doc.digest).slice(0, 12)})`);
   console.log(`  junit:    ${junitPath}`);

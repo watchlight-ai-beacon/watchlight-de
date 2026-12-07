@@ -15,13 +15,16 @@ What it does, in order:
 5. Writes the evidence JSON (validated against the schema first), a JUnit XML
    file and a short summary.
 
-Exit codes: 0 when everything passed, 1 when an item failed or coverage is
-below ``--min-coverage``, 2 on a usage, config or schema error. ``--strict``
-also fails a run with ``not_run`` items, or one in which no detector found a
-tool to measure coverage over.
+Exit codes: 0 when everything passed; 1 when an item failed, or when
+``--min-coverage`` is set and coverage is below it, no tool was found, or a file
+was too large to scan; 2 on a usage, config or schema error, or an unexpected
+error. ``--strict`` also fails a run with ``unverified`` items; ``configured``
+items never fail it.
 
 The evidence is hashed, not signed: its ``digest`` is a SHA-256 of its
-canonical JSON. Signed evidence is an Enterprise capability.
+canonical JSON. The digest detects accidental changes; anyone who edits the
+file can recompute it, so it is not tamper-evident. Signed evidence is an
+Enterprise capability.
 """
 
 from __future__ import annotations
@@ -32,14 +35,16 @@ import hashlib
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import evidence as ev
-from ._ci_config import CiConfig, ConfigError, check_min_coverage, load_config
-from .scan import ScanResult, scan
+from ._ci_config import CiConfig, ConfigError, check_min_coverage, check_scan_paths, load_config
+from .scan import MAX_FILE_BYTES, ScanResult, scan
 
 EVIDENCE_FILE = "watchlight-evidence.json"
 JUNIT_FILE = "watchlight-junit.xml"
@@ -112,6 +117,8 @@ class _Case:
     expected: str
     ok: bool
     suite_policy_ids: List[str]
+    #: The policy file the case's suite loads, as a path from the root.
+    suite_policy_file: Optional[str] = None
 
 
 @dataclass
@@ -153,6 +160,7 @@ def _run_suites(cfg: CiConfig, run: _Run) -> None:
         inline = suite.get("policies")
         run.add_input(rel, "suite", raw, policy=inline is not None)
         policy_ids = _policy_names(inline) if inline is not None else []
+        prel: Optional[str] = None
         if suite.get("policy_file"):
             pfile = file.parent / suite["policy_file"]
             prel = _rel_inside(cfg.root, pfile, "policy file")
@@ -172,8 +180,11 @@ def _run_suites(cfg: CiConfig, run: _Run) -> None:
             report = gov.test(tests)
         except ValueError as exc:  # malformed fixture
             raise SuiteError(f"suite '{suite_rel}': {exc}") from None
-        except RuntimeError as exc:  # the engine refused a fixture's request
-            raise SuiteError(f"suite '{suite_rel}': the engine could not decide a fixture: {exc}") from None
+        except (RuntimeError, TypeError) as exc:  # the engine refused a fixture's request
+            raise SuiteError(
+                f"suite '{suite_rel}': the engine could not decide a fixture "
+                f"({type(exc).__name__})"
+            ) from None
         for index, (case, result) in enumerate(zip(tests, report["results"])):
             fixture_id = f"{rel}#{index}"
             name = ev.safe_name(case.get("name"), f"fixture-{index}")
@@ -202,7 +213,9 @@ def _run_suites(cfg: CiConfig, run: _Run) -> None:
                     source=fixture_id, rule="policy_test",
                     test_ids=[fixture_id], policy_ids=policy_ids,
                 ))
-            run.cases.append(_Case(fixture_id, name, action, expected, bool(result["ok"]), policy_ids))
+            run.cases.append(
+                _Case(fixture_id, name, action, expected, bool(result["ok"]), policy_ids, prel)
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -223,22 +236,29 @@ def _scan_items(result: ScanResult, run: _Run) -> None:
             source=t.source, rule=t.rule,
         ))
         if t.governed is True:
-            _unauthorized_tool_item(t.subject, t.source, run)
+            _unauthorized_tool_item(t.subject, t.source, run, result.project_policy_files)
     for f in result.findings:
+        args: Dict[str, Any] = {}
         if f.code == "no_detector":
-            args: Dict[str, Any] = {"framework": f.framework}
-            rule = "scan.no_detector"
-        else:
-            args, rule = {}, "scan.parse_error"
+            args = {"framework": f.framework}
+        elif f.code == "file_too_large":
+            args = {"limit": MAX_FILE_BYTES}
+        elif f.code == "excluded_dir":
+            args = {"rule": f.rule}
         run.items.append(ev.make_item(
             category="governance_coverage", subject=ev.safe_name(f.subject, "file"),
             basis="unverified", status="not_run", detail_code=f.code, detail_args=args,
-            source=f.source, rule=rule,
+            source=f.source, rule=f.rule or f"scan.{f.code}",
         ))
     for s in result.sites:
         if s.kind == "agent":
-            code, basis = ("agent_governed" if s.governed else "agent_ungoverned"), "configured"
             args = {"rule": s.rule}
+            if s.governed is True:
+                code, basis = "agent_governed", "configured"
+            elif s.governed is False:
+                code, basis = "agent_ungoverned", "configured"
+            else:
+                code, basis = "agent_unresolved", "unverified"
         elif s.kind == "pep":
             code, basis, args = "pep_configured", "configured", {"server": s.subject, "rule": s.rule}
         elif s.governed:
@@ -251,7 +271,10 @@ def _scan_items(result: ScanResult, run: _Run) -> None:
         ))
 
 
-def _unauthorized_tool_item(tool: str, source: str, run: _Run) -> None:
+def _unauthorized_tool_item(tool: str, source: str, run: _Run, project_files: Any) -> None:
+    """A deny case proves that the suite's policies deny the call. When the
+    suite does not load a policy file the project's own code loads, the item
+    says so (``suite_policy_not_project``); it is still a tested result."""
     deny = [c for c in run.cases if c.action == tool and c.expected == "Deny"]
     if not deny:
         run.items.append(ev.make_item(
@@ -262,14 +285,16 @@ def _unauthorized_tool_item(tool: str, source: str, run: _Run) -> None:
         return
     failed = sum(1 for c in deny if not c.ok)
     policy_ids = sorted({p for c in deny for p in c.suite_policy_ids})
+    if failed:
+        code = "deny_case_failed"
+        args: Dict[str, Any] = {"tool": tool, "failed": failed, "count": len(deny)}
+    else:
+        tied = all(c.suite_policy_file in project_files for c in deny)
+        code = "deny_case_passed" if tied else "suite_policy_not_project"
+        args = {"tool": tool, "count": len(deny)}
     run.items.append(ev.make_item(
         category="unauthorized_tool", subject=tool, basis="tested",
-        status="fail" if failed else "pass",
-        detail_code="deny_case_failed" if failed else "deny_case_passed",
-        detail_args=(
-            {"tool": tool, "failed": failed, "count": len(deny)} if failed
-            else {"tool": tool, "count": len(deny)}
-        ),
+        status="fail" if failed else "pass", detail_code=code, detail_args=args,
         source=source, rule="deny_case",
         test_ids=[c.fixture_id for c in deny], policy_ids=policy_ids,
     ))
@@ -368,9 +393,9 @@ def build_document(run: _Run, now: Optional[_dt.datetime] = None) -> dict:
 
 def _xml_attr(value: str) -> str:
     """``value`` escaped for a double-quoted XML attribute. Item text is names,
-    counts and paths only, so this is the whole of the escaping it needs; a
-    control character other than tab, newline and return is dropped, since XML
-    1.0 cannot carry one."""
+    counts and paths only, so this is the whole of the escaping it needs. A
+    character XML 1.0 cannot carry (a control other than tab, newline and
+    return, a lone surrogate, U+FFFE or U+FFFF) is dropped."""
     out = []
     for ch in value:
         if ch == "&":
@@ -383,7 +408,7 @@ def _xml_attr(value: str) -> str:
             out.append("&quot;")
         elif ch in "\t\n\r":
             out.append(f"&#{ord(ch)};")
-        elif ord(ch) >= 0x20:
+        elif ord(ch) >= 0x20 and not 0xD800 <= ord(ch) <= 0xDFFF and ch not in "\ufffe\uffff":
             out.append(ch)
     return "".join(out)
 
@@ -432,13 +457,26 @@ class Outcome:
     lines: List[str]
 
 
+#: Coverage cannot be measured: the cause the summary names.
+NO_TOOLS = "no tools found in scan paths"
+
+
 def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], strict: bool) -> Outcome:
+    """The summary and the exit code.
+
+    * 1 when any item failed;
+    * 1 when ``min_coverage`` is set and coverage is below it, no tool was
+      found, or any file was skipped as too large (coverage would be measured
+      over less than the scan paths);
+    * with ``strict``, also 1 when any item is ``unverified``. ``configured``
+      items never fail a run.
+    """
     items = doc["items"]
     failed = [i for i in items if i["status"] == "fail"]
-    not_run = [i for i in items if i["status"] == "not_run"]
+    unverified = [i for i in items if i["basis"] == "unverified"]
+    configured = [i for i in items if i["basis"] == "configured"]
     lines = ["watchlight test --ci"]
-    cats = sorted({i["category"] for i in items})
-    for cat in cats:
+    for cat in sorted({i["category"] for i in items}):
         group = [i for i in items if i["category"] == cat]
         counts = {s: sum(1 for i in group if i["status"] == s) for s in ("pass", "fail", "not_run")}
         lines.append(
@@ -455,7 +493,7 @@ def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], 
         reasons.append(f"{len(failed)} failed item(s)")
     total = len(scan_result.tools)
     governed = scan_result.governed_tools
-    if scan_result.detector_ran:
+    if total:
         pct = 100.0 * governed / total
         line = f"  coverage: {governed} of {total} tool(s) governed ({pct:.1f}%)"
         if min_coverage is not None:
@@ -464,19 +502,26 @@ def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], 
                 reasons.append(f"coverage {pct:.1f}% is below {min_coverage:g}%")
         lines.append(line)
     else:
-        note = "  coverage: no detector found a tool"
+        lines.append(f"  coverage: {NO_TOOLS}")
         if min_coverage is not None:
-            note += ", so --min-coverage was not applied"
-        lines.append(note)
-        if strict:
-            reasons.append("no detector found a tool (--strict)")
-    if not_run:
+            reasons.append(f"--min-coverage is set and coverage cannot be measured: {NO_TOOLS}")
+    if scan_result.skipped_large:
         lines.append(
-            f"  not run: {len(not_run)} item(s) are configured or unverified, not tested"
+            f"  skipped: {scan_result.skipped_large} file(s) larger than {MAX_FILE_BYTES} bytes"
+        )
+        if min_coverage is not None:
+            reasons.append(
+                f"{scan_result.skipped_large} file(s) too large to scan, so coverage is incomplete"
+            )
+    if configured:
+        lines.append(f"  configured: {len(configured)} item(s) found in code or config, not run")
+    if unverified:
+        lines.append(
+            f"  unverified: {len(unverified)} item(s) neither tested nor resolvable"
             + ("" if strict else " (--strict fails them)")
         )
         if strict:
-            reasons.append(f"{len(not_run)} not-run item(s) (--strict)")
+            reasons.append(f"{len(unverified)} unverified item(s) (--strict)")
     code = 1 if reasons else 0
     lines.append(("FAIL: " + "; ".join(reasons)) if reasons else "PASS")
     return Outcome(code, lines)
@@ -486,14 +531,76 @@ def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], 
 # The command
 # --------------------------------------------------------------------------- #
 
+class OutputError(OSError):
+    """The reports cannot be written safely (exit 2)."""
+
+
+def _refuse_symlinks(root: pathlib.Path, path: pathlib.Path) -> None:
+    """Refuse ``path`` when it, or any component of it under ``root``, is a
+    symlink. Components that do not exist yet are fine."""
+    try:
+        rel_parts = path.relative_to(root).parts
+        current = root
+    except ValueError:
+        rel_parts = (path.name,)
+        current = path.parent
+    for part in rel_parts:
+        current = current / part
+        try:
+            if stat.S_ISLNK(os.lstat(current).st_mode):
+                raise OutputError(f"'{current}' is a symlink; reports are never written through one")
+        except FileNotFoundError:
+            return
+
+
+def prepare_out_dir(root: pathlib.Path, out: str) -> pathlib.Path:
+    """The report directory, created without following a symlink."""
+    out_dir = pathlib.Path(out)
+    if not out_dir.is_absolute():
+        out_dir = root / out_dir
+    out_dir = pathlib.Path(os.path.normpath(str(out_dir)))
+    _refuse_symlinks(root, out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _refuse_symlinks(root, out_dir)
+    return out_dir
+
+
 def _write(path: pathlib.Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    """Write through a new temporary file in the same directory (created with
+    O_CREAT | O_EXCL, and O_NOFOLLOW where the platform has it), then rename it
+    over the destination. An existing symlink at the destination is refused."""
+    if path.is_symlink():
+        raise OutputError(f"'{path}' is a symlink; reports are never written through one")
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".wl-", suffix=".tmp")
+    try:
+        mask = os.umask(0)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if path.is_symlink():
+            raise OutputError(f"'{path}' is a symlink; reports are never written through one")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def cmd_test(args: argparse.Namespace) -> int:
+    try:
+        return _cmd_test(args)
+    except Exception as exc:  # noqa: BLE001 - one line, never a traceback
+        print(
+            f"watchlight: the run stopped on an unexpected error ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def _cmd_test(args: argparse.Namespace) -> int:
     if not args.ci:
         print("watchlight test: pass --ci (the only mode in this release)", file=sys.stderr)
         return 2
@@ -507,6 +614,7 @@ def cmd_test(args: argparse.Namespace) -> int:
             cfg.min_coverage = check_min_coverage(args.min_coverage, "--min-coverage")
         if args.strict is not None:
             cfg.strict = args.strict
+        check_scan_paths(cfg)
     except ConfigError as exc:
         print(f"watchlight: {exc}", file=sys.stderr)
         return 2
@@ -516,7 +624,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         out_dir = cfg.root / out_dir
     excludes = list(cfg.exclude)
     try:
-        excludes.append(out_dir.resolve().relative_to(cfg.root).as_posix())
+        excludes.append(pathlib.Path(os.path.normpath(str(out_dir))).relative_to(cfg.root).as_posix())
     except ValueError:
         pass
 
@@ -540,11 +648,18 @@ def cmd_test(args: argparse.Namespace) -> int:
         print(f"watchlight: {exc}; nothing was written", file=sys.stderr)
         return 2
 
-    evidence_path = out_dir / EVIDENCE_FILE
-    junit_path = out_dir / JUNIT_FILE
     try:
+        out_dir = prepare_out_dir(cfg.root, cfg.out)
+        evidence_path = out_dir / EVIDENCE_FILE
+        junit_path = out_dir / JUNIT_FILE
+        for dest in (evidence_path, junit_path):   # refuse before writing either
+            if dest.is_symlink():
+                raise OutputError(f"'{dest}' is a symlink; reports are never written through one")
         _write(evidence_path, (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
         _write(junit_path, junit_xml(doc))
+    except OutputError as exc:
+        print(f"watchlight: {exc}", file=sys.stderr)
+        return 2
     except OSError as exc:
         print(f"watchlight: cannot write reports to '{out_dir}': {type(exc).__name__}", file=sys.stderr)
         return 2
@@ -558,13 +673,23 @@ def cmd_test(args: argparse.Namespace) -> int:
     return outcome.exit_code
 
 
+STRICT_HELP = """strict mode (--strict):
+  fails the run on any failed item, and on any unverified item. The unverified
+  detail codes: parse_error, file_too_large, excluded_dir, no_detector,
+  tool_dynamic, agent_unresolved, mcp_server_unlinked, no_deny_case.
+  configured items (governance found in code or config) never fail it."""
+
+
 def add_parser(sub: Any) -> None:
-    t = sub.add_parser("test", help="run policy suites and the coverage scan for CI (--ci)")
+    t = sub.add_parser(
+        "test", help="run policy suites and the coverage scan for CI (--ci)",
+        epilog=STRICT_HELP, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     t.add_argument("--ci", action="store_true", help="run in CI mode (required)")
     t.add_argument("--out", default=None, help="report directory (default: .watchlight/ci)")
     t.add_argument("--min-coverage", type=float, default=None, dest="min_coverage",
                    help="fail when fewer than N percent of found tools are governed")
     t.add_argument("--strict", action=argparse.BooleanOptionalAction, default=None,
-                   help="fail on not-run items and when no detector found a tool")
+                   help="also fail on unverified items (see strict mode below)")
     t.add_argument("--config", default=None, help="path to watchlight.toml (default: ./watchlight.toml)")
     t.set_defaults(func=cmd_test)

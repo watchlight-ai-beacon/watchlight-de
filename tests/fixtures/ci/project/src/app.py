@@ -2,6 +2,7 @@
 from watchlight import Watchlight
 
 gov = Watchlight(agent="billing")
+gov.load("policies/policy.json")
 
 
 @gov.tool("refund", context=lambda amount: {"amount": amount})

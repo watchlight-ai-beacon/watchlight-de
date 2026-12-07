@@ -6,8 +6,8 @@ describes the file. The producer validates its own output against it before it
 writes anything, so a file that fails the schema is never written.
 
 Developer Edition evidence is hashed, not signed: ``digest`` is the SHA-256 of
-the canonical JSON of the file without ``digest``. It tells a reader the file
-is the one the run wrote, as long as the reader trusts where the file came from.
+the canonical JSON of the file without ``digest``. The digest detects accidental
+changes; anyone who edits the file can recompute it, so it is not tamper-evident.
 
 Nothing in an item is a value from a fixture, a policy, user code or the
 environment. ``subject`` and ``detail_args`` carry names only (tool, policy and
@@ -38,6 +38,7 @@ DETAIL_TEMPLATES: Dict[str, str] = {
     "case_failed": "fixture {fixture} expected {expected} and returned {actual}",
     "obligations_mismatch": "fixture {fixture} returned {verdict} with obligations other than the ones expected",
     "deny_case_passed": "tool {tool} was denied in {count} deny case(s)",
+    "suite_policy_not_project": "tool {tool} was denied in {count} deny case(s) by suite policies the scan could not tie to a policy file the project loads",
     "deny_case_failed": "tool {tool} was not denied in {failed} of {count} deny case(s)",
     "no_deny_case": "tool {tool} has no deny case in any suite",
     "approval_required": "fixture {fixture}: {tool} needs approval, as expected",
@@ -47,8 +48,11 @@ DETAIL_TEMPLATES: Dict[str, str] = {
     "tool_dynamic": "tool {tool}: the static scan cannot resolve its name or wiring ({rule})",
     "no_detector": "{framework} is imported, and this release has no detector for it",
     "parse_error": "the static scan could not parse this file",
+    "file_too_large": "the static scan skipped this file: it is larger than {limit} bytes",
+    "excluded_dir": "the static scan skipped this directory, which holds Python files ({rule})",
     "agent_governed": "agent built with Watchlight governance ({rule})",
     "agent_ungoverned": "agent built without the Watchlight middleware or handler ({rule})",
+    "agent_unresolved": "agent built with middleware or callbacks the scan cannot resolve to Watchlight governance ({rule})",
     "pep_configured": "Watchlight MCP PEP started for {server} ({rule})",
     "mcp_server_governed": "MCP server {server} is started through Watchlight",
     "mcp_server_unlinked": "MCP server {server}: the scan cannot tell whether calls reach it through the Watchlight MCP PEP",
@@ -56,7 +60,28 @@ DETAIL_TEMPLATES: Dict[str, str] = {
 
 _SCHEMA_FILE = pathlib.Path(__file__).with_name("schemas") / "evidence-v1.json"
 
-NAME_RE = re.compile(r"^[A-Za-z0-9_.:/#@ ()\-]{1,128}$")
+NAME_RE = re.compile(r"(?!.*://.*@)(?!.*@.*://)[A-Za-z0-9_.:/#@ ()\-]{1,128}\Z")
+
+
+def is_name(value: Any) -> bool:
+    """True for a plain name the evidence may carry: the name characters only,
+    no trailing newline, and nothing shaped like a URL with credentials."""
+    return isinstance(value, str) and NAME_RE.match(value) is not None
+
+
+#: Characters a path in the evidence never holds: controls, lone surrogates and
+#: the two non-characters XML cannot carry.
+_BAD_PATH_CHAR = re.compile("[\x00-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+
+
+def is_safe_path(value: str) -> bool:
+    return 0 < len(value) <= 512 and not _BAD_PATH_CHAR.search(value)
+
+
+def safe_path(value: str) -> str:
+    """``value`` with every character a path in the evidence cannot hold
+    replaced by ``?``."""
+    return _BAD_PATH_CHAR.sub("?", value)[:512] or "?"
 
 
 class SchemaError(ValueError):
@@ -95,6 +120,10 @@ def verify_digest(doc_or_text: Any) -> bool:
         return False
     if not isinstance(doc, dict) or not isinstance(doc.get("digest"), str):
         return False
+    if _has_float(doc):
+        # The evidence holds no fractional numbers, and their canonical text
+        # differs between the two lanes.
+        return False
     return compute_digest(doc) == doc["digest"]
 
 
@@ -106,7 +135,7 @@ def item_id(category: str, subject: str, source: str) -> str:
 
 def safe_name(value: Any, fallback: str) -> str:
     """``value`` when it is a plain name the evidence may carry, else ``fallback``."""
-    if isinstance(value, str) and NAME_RE.match(value):
+    if is_name(value):
         return value
     return fallback
 
@@ -212,7 +241,7 @@ def _errors(value: Any, schema: Any, root: dict, where: str) -> List[str]:
     if "enum" in schema and not any(_same(value, e) for e in schema["enum"]):
         errs.append(f"{where}: not one of the allowed values")
     if "pattern" in schema and isinstance(value, str):
-        if not re.search(schema["pattern"], value):
+        if not re.search(_anchored(schema["pattern"]), value):
             errs.append(f"{where}: does not match the required pattern")
     if "minimum" in schema and _type_ok(value, "number") and value < schema["minimum"]:
         errs.append(f"{where}: below {schema['minimum']}")
@@ -250,6 +279,24 @@ def _errors(value: Any, schema: Any, root: dict, where: str) -> List[str]:
         if branch in schema:
             errs += _errors(value, schema[branch], root, where)
     return errs
+
+
+def _anchored(pattern: str) -> str:
+    """Python's ``$`` also matches before a final newline; JSON Schema's (the
+    ECMA-262 one) does not. End-anchor with ``\\Z`` so both lanes agree."""
+    if pattern.endswith("$") and not pattern.endswith("\\$"):
+        return pattern[:-1] + "\\Z"
+    return pattern
+
+
+def _has_float(value: Any) -> bool:
+    if isinstance(value, float):
+        return True
+    if isinstance(value, dict):
+        return any(_has_float(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_float(v) for v in value)
+    return False
 
 
 def _same(a: Any, b: Any) -> bool:

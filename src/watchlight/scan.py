@@ -35,7 +35,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from .evidence import NAME_RE
+from .evidence import is_name, is_safe_path, safe_path
 
 #: Directories never scanned, wherever they appear.
 DEFAULT_EXCLUDES = (
@@ -72,7 +72,32 @@ _INVOKE_METHODS = {
     "astream_events", "stream_events",
 }
 _PEP_FUNCS = {"serve", "serve_stdio", "serve_background"}
-_WATCHLIGHT_WORD = re.compile(r"(?i)watchlight|governed_plugin")
+
+# Governance is recognised only by these symbols, imported from the Watchlight
+# package that defines them. A name that merely contains "watchlight" proves
+# nothing, and an unrecognised middleware or handler leaves the site unverified.
+#: LangChain ``create_agent(middleware=[...])``.
+KNOWN_MIDDLEWARE = {
+    "WatchlightGateMiddleware": "watchlight_langchain",
+    "WatchlightLifecycleMiddleware": "watchlight_langchain",
+    "WatchlightChildLifecycleMiddleware": "watchlight_langchain",
+}
+#: LangGraph callbacks (``config={"callbacks": [...]}``).
+KNOWN_HANDLERS = {
+    "WatchlightCallbackHandler": "watchlight_langgraph",
+    "WatchlightAsyncCallbackHandler": "watchlight_langgraph",
+}
+#: Plugins whose run handle hands out a handler (``handle.callback_handler()``).
+KNOWN_PLUGINS = {
+    "WatchlightLangGraphPlugin": "watchlight_langgraph",
+    "governed_plugin": "watchlight.langgraph",
+}
+#: Agent factories that govern the agent they build; tools are argument 1.
+GOVERNED_FACTORIES = {
+    "create_governed_agent": "watchlight_langchain",
+    "create_governed_subagent": "watchlight_langchain",
+}
+_PYTHON_COMMAND = re.compile(r"\Apython(3(\.[0-9]+)?)?(\.exe)?\Z")
 
 
 @dataclass
@@ -89,7 +114,7 @@ class Tool:
     def subject(self) -> str:
         if self.name:
             return self.name
-        if self.fn and NAME_RE.match(self.fn):
+        if is_name(self.fn):
             return self.fn
         return "unnamed"
 
@@ -105,16 +130,17 @@ class Site:
     subject: str
     governed: Optional[bool]
     kind: str                    # "agent", "pep" or "mcp_config"
-    tool_refs: Set[str] = field(default_factory=set)
+    tools: List["Tool"] = field(default_factory=list)
     tools_dynamic: bool = False
 
 
 @dataclass
 class Finding:
-    code: str                    # "no_detector" or "parse_error"
+    code: str                    # no_detector, parse_error, file_too_large, excluded_dir
     source: str
     subject: str
     framework: str = ""
+    rule: str = ""
 
 
 @dataclass
@@ -124,6 +150,8 @@ class ScanResult:
     findings: List[Finding] = field(default_factory=list)
     files_scanned: int = 0
     skipped_large: int = 0
+    #: Policy files the project's own code loads, as paths from the root.
+    project_policy_files: Set[str] = field(default_factory=set)
 
     @property
     def detector_ran(self) -> bool:
@@ -143,13 +171,40 @@ def _rel(path: pathlib.Path, root: pathlib.Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+#: How many directory entries the scan reads to decide whether an excluded
+#: directory holds Python files. A directory still unread at the bound is
+#: reported as if it did, so nothing is skipped without a trace.
+_EXCLUDED_PROBE_LIMIT = 20000
+
+
+def _holds_python(directory: pathlib.Path) -> bool:
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        seen += len(dirnames) + len(filenames)
+        if any(name.endswith(".py") for name in filenames) or seen > _EXCLUDED_PROBE_LIMIT:
+            return True
+    return False
+
+
+@dataclass
+class _Walk:
+    py: List[pathlib.Path]
+    cfg: List[pathlib.Path]
+    excluded: List[Tuple[pathlib.Path, str]]   # (directory, rule) holding Python files
+
+
 def iter_files(
     root: pathlib.Path, paths: Sequence[str], excludes: Iterable[str]
-) -> Tuple[List[pathlib.Path], List[pathlib.Path]]:
+) -> _Walk:
     """Python files and MCP config files under ``paths`` (relative to ``root``),
-    sorted, without following symlinks and skipping excluded directories.
-    An exclude is a directory name, or a path relative to ``root``."""
-    names = set(DEFAULT_EXCLUDES)
+    sorted, without following symlinks.
+
+    The default excludes (:data:`DEFAULT_EXCLUDES`) apply to directories directly
+    under the project root or directly under a scan path, not deeper. A
+    configured exclude is a directory name (skipped at any depth) or a path
+    relative to ``root``. Every skipped directory that holds Python files is
+    returned, so the run can report it."""
+    names: Set[str] = set()
     rel_excludes: Set[str] = set()
     for ex in excludes:
         ex = ex.strip().strip("/")
@@ -158,13 +213,20 @@ def iter_files(
         (rel_excludes if "/" in ex else names).add(ex)
     py: Set[pathlib.Path] = set()
     cfg: Set[pathlib.Path] = set()
+    excluded: Dict[pathlib.Path, str] = {}
+    tops = {root}
 
-    def excluded_rel(p: pathlib.Path) -> bool:
-        rel = _rel(p, root)
-        return any(rel == ex or rel.startswith(ex + "/") for ex in rel_excludes)
+    def skip_rule(d: pathlib.Path, name: str) -> Optional[str]:
+        child = d / name
+        rel = _rel(child, root)
+        if any(rel == ex or rel.startswith(ex + "/") for ex in rel_excludes) or name in names:
+            return "scan.config_exclude"
+        if name in DEFAULT_EXCLUDES and d in tops:
+            return "scan.default_exclude"
+        return None
 
     for start in paths:
-        base = (root / start)
+        base = root / start
         if base.is_symlink() or not base.exists():
             continue
         if base.is_file():
@@ -173,21 +235,31 @@ def iter_files(
             elif base.name in MCP_CONFIG_NAMES:
                 cfg.add(base)
             continue
+        tops.add(base)
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
             d = pathlib.Path(dirpath)
-            dirnames[:] = sorted(
-                n for n in dirnames
-                if n not in names and not (d / n).is_symlink() and not excluded_rel(d / n)
-            )
+            keep = []
+            for n in sorted(dirnames):
+                if (d / n).is_symlink():
+                    continue
+                rule = skip_rule(d, n)
+                if rule is None:
+                    keep.append(n)
+                elif d / n not in excluded and _holds_python(d / n):
+                    excluded[d / n] = rule
+            dirnames[:] = keep
             for fname in filenames:
                 f = d / fname
-                if f.is_symlink() or excluded_rel(f):
+                if f.is_symlink():
+                    continue
+                rel = _rel(f, root)
+                if any(rel == ex or rel.startswith(ex + "/") for ex in rel_excludes):
                     continue
                 if fname.endswith(".py"):
                     py.add(f)
                 elif fname in MCP_CONFIG_NAMES:
                     cfg.add(f)
-    return sorted(py), sorted(cfg)
+    return _Walk(sorted(py), sorted(cfg), sorted(excluded.items()))
 
 
 def _module_names(rel: str) -> List[str]:
@@ -268,7 +340,9 @@ class _File:
     assigns: List[Tuple[str, ast.AST]] = field(default_factory=list)
     module_level: Set[str] = field(default_factory=set)
     govs: Set[str] = field(default_factory=set)
-    tainted: Set[str] = field(default_factory=set)
+    #: name -> "middleware", "handler" or "plugin", for Watchlight values only
+    kinds: Dict[str, str] = field(default_factory=dict)
+    tools: List[Tool] = field(default_factory=list)
 
 
 def _resolve_from(rel: str, level: int, module: Optional[str]) -> str:
@@ -281,9 +355,9 @@ def _resolve_from(rel: str, level: int, module: Optional[str]) -> str:
     return ".".join(p for p in parts if p)
 
 
-def _load(path: pathlib.Path, rel: str) -> Optional[_File]:
+def _load(path: pathlib.Path, rel: str) -> _File:
     source = path.read_bytes()
-    tree = ast.parse(source, filename=rel)
+    tree = ast.parse(source, filename="<scanned>")
     f = _File(rel=rel, tree=tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -319,6 +393,27 @@ def _imports_any(f: _File, *prefixes: str) -> bool:
     return any(_module_is(m, *prefixes) for m in f.modules)
 
 
+def _symbol(f: _File, node: ast.AST, table: Dict[str, str]) -> Optional[str]:
+    """The name in ``table`` that ``node`` refers to, when it is imported from
+    the module ``table`` names for it (``from mod import Name`` or
+    ``mod.Name``)."""
+    if isinstance(node, ast.Name) and node.id in f.from_imports:
+        mod, name = f.from_imports[node.id]
+        if name in table and _module_is(mod, table[name]):
+            return name
+    if isinstance(node, ast.Attribute) and node.attr in table:
+        base = _dotted(node.value)
+        if base is not None and _module_is(f.module_alias.get(base, base), table[node.attr]):
+            return node.attr
+    return None
+
+
+def _unwrap(node: ast.AST) -> ast.AST:
+    while isinstance(node, ast.Await):
+        node = node.value
+    return node
+
+
 class _Project:
     def __init__(self) -> None:
         self.files: List[_File] = []
@@ -334,9 +429,7 @@ class _Project:
     def _is_watchlight_class(self, f: _File, func: ast.AST) -> bool:
         if isinstance(func, ast.Name):
             src = f.from_imports.get(func.id)
-            return func.id == "Watchlight" if src is None else (
-                _module_is(src[0], "watchlight") and src[1] == "Watchlight"
-            )
+            return src is not None and _module_is(src[0], "watchlight") and src[1] == "Watchlight"
         if isinstance(func, ast.Attribute) and func.attr == "Watchlight":
             base = _dotted(func.value)
             return base is not None and _module_is(f.module_alias.get(base, base), "watchlight")
@@ -374,32 +467,50 @@ class _Project:
                         f.govs.add(name)
                         changed = True
 
-    # -- Watchlight references (middleware, handlers, plugins) -------------- #
+    # -- Watchlight middleware, handlers and plugins ------------------------ #
 
-    def mentions_watchlight(self, f: _File, node: ast.AST) -> bool:
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Name):
-                if sub.id in f.tainted or sub.id in f.govs or _WATCHLIGHT_WORD.search(sub.id):
-                    return True
-            elif isinstance(sub, ast.Attribute) and _WATCHLIGHT_WORD.search(sub.attr):
-                return True
-        return False
+    def kind_of(self, f: _File, node: ast.AST) -> Optional[str]:
+        """``"middleware"``, ``"handler"`` or ``"plugin"`` when ``node`` is a
+        known Watchlight value, else None."""
+        node = _unwrap(node)
+        if isinstance(node, ast.Name):
+            return f.kinds.get(node.id)
+        if isinstance(node, ast.Call):
+            if _symbol(f, node.func, KNOWN_MIDDLEWARE):
+                return "middleware"
+            if _symbol(f, node.func, KNOWN_HANDLERS):
+                return "handler"
+            if _symbol(f, node.func, KNOWN_PLUGINS):
+                return "plugin"
+            func = node.func
+            if isinstance(func, ast.Attribute) and self.kind_of(f, func.value) == "plugin":
+                if func.attr == "callback_handler":
+                    return "handler"
+                if func.attr == "start_run":
+                    return "plugin"   # the run handle hands out handlers too
+        return None
 
-    def resolve_taint(self) -> None:
+    def resolve_kinds(self) -> None:
         for f in self.files:
-            for local, (mod, _name) in f.from_imports.items():
-                if _module_is(mod, "watchlight") or mod.startswith("watchlight_"):
-                    f.tainted.add(local)
-            for local, mod in f.module_alias.items():
-                if _module_is(mod, "watchlight") or mod.startswith("watchlight_"):
-                    f.tainted.add(local)
             changed = True
             while changed:
                 changed = False
                 for name, value in f.assigns:
-                    if name not in f.tainted and self.mentions_watchlight(f, value):
-                        f.tainted.add(name)
+                    kind = self.kind_of(f, value)
+                    if kind and f.kinds.get(name) != kind:
+                        f.kinds[name] = kind
                         changed = True
+
+    def resolve_tool_ref(self, f: _File, name: str) -> List[Tool]:
+        """Tools ``name`` refers to in ``f``: one defined in the same module, or
+        one imported by name from a scanned module."""
+        local = [t for t in f.tools if name in t.refs]
+        if local:
+            return local
+        if name in f.from_imports:
+            mod, orig = f.from_imports[name]
+            return [t for other in self.by_module.get(mod, []) for t in other.tools if orig in t.refs]
+        return []
 
 
 # --------------------------------------------------------------------------- #
@@ -407,7 +518,7 @@ class _Project:
 # --------------------------------------------------------------------------- #
 
 def _safe(value: Optional[str]) -> Optional[str]:
-    return value if value is not None and NAME_RE.match(value) else None
+    return value if is_name(value) else None
 
 
 def _gov_tool_call(project: _Project, f: _File, node: ast.AST) -> Optional[ast.Call]:
@@ -449,6 +560,39 @@ def _de_core(project: _Project, f: _File, out: ScanResult) -> Set[int]:
                 target = node.args[0] if node.args else None
                 add(inner, target.id if isinstance(target, ast.Name) else None, node.lineno)
     return claimed
+
+
+def _policy_refs(project: _Project, f: _File, root: pathlib.Path, out: ScanResult) -> None:
+    """Policy files the project's code loads: ``<gov>.load("...")``, the PEP's
+    ``policy_files=[...]`` and ``governed_plugin(policies="...")``, as literals."""
+    literals: List[str] = []
+    for node in ast.walk(f.tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr in ("load", "reload") and project.is_gov(f, func.value):
+            lit = _str_const(_arg(node, 0, "path"))
+            if lit:
+                literals.append(lit)
+        if _symbol(f, func, KNOWN_PLUGINS) == "governed_plugin":
+            lit = _str_const(_arg(node, 0, "policies"))
+            if lit:
+                literals.append(lit)
+        if _pep_call(f, node):
+            files = _arg(node, -1, "policy_files")
+            if isinstance(files, (ast.List, ast.Tuple)):
+                literals.extend(v for v in (_str_const(e) for e in files.elts) if v)
+    here = (root / f.rel).parent
+    for lit in literals:
+        for base in (root, here):
+            try:
+                candidate = (base / lit).resolve()
+                rel = candidate.relative_to(root).as_posix()
+            except (ValueError, OSError, RuntimeError):
+                continue
+            if candidate.is_file():
+                out.project_policy_files.add(rel)
+                break
 
 
 def _is_langchain_tool_decorator(f: _File, dec: ast.AST) -> Optional[ast.AST]:
@@ -505,50 +649,99 @@ def _langchain_tools(f: _File, out: ScanResult, claimed: Set[int]) -> List[Tool]
         if t.name is None:
             t.governed = None
         found.append(t)
+    f.tools.extend(found)
     out.tools.extend(found)
     return found
 
 
+def _list_verdict(project: _Project, f: _File, node: Optional[ast.AST], kind: str) -> Optional[bool]:
+    """For a ``middleware=`` or ``callbacks`` value: True when it holds a known
+    Watchlight value of ``kind``, None when it holds something the scan cannot
+    resolve, False when it is absent or empty."""
+    if node is None:
+        return False
+    node = _unwrap(node)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        if any(project.kind_of(f, e) == kind for e in node.elts):
+            return True
+        return None if node.elts else False
+    if project.kind_of(f, node) == kind:
+        return True
+    return None
+
+
+def _callbacks_in(project: _Project, f: _File, call: ast.Call, config_index: int) -> Optional[bool]:
+    """The callbacks a call passes, through ``callbacks=`` or a ``config``
+    mapping: True, None (unresolvable) or False (none)."""
+    verdicts: List[Optional[bool]] = []
+    cb = _arg(call, -1, "callbacks")
+    if cb is not None:
+        verdicts.append(_list_verdict(project, f, cb, "handler"))
+    config = _arg(call, config_index, "config")
+    if config is not None:
+        config = _unwrap(config)
+        if isinstance(config, ast.Dict):
+            for k, v in zip(config.keys, config.values):
+                if k is None:
+                    verdicts.append(None)          # **spread: unresolvable
+                elif _str_const(k) == "callbacks":
+                    verdicts.append(_list_verdict(project, f, v, "handler"))
+        else:
+            verdicts.append(None)
+    return _combine_any(verdicts)
+
+
+def _combine_any(verdicts: Iterable[Optional[bool]]) -> Optional[bool]:
+    vs = list(verdicts)
+    if any(v is True for v in vs):
+        return True
+    if any(v is None for v in vs):
+        return None
+    return False
+
+
 def _agent_sites(project: _Project, f: _File, out: ScanResult) -> None:
-    if not any(m.startswith(("langchain", "langgraph")) for m in f.modules):
+    if not any(m.startswith(("langchain", "langgraph", "watchlight_langchain")) for m in f.modules):
         return
     assigned: Dict[int, str] = {}
     for name, value in f.assigns:
-        assigned[id(value)] = name
+        assigned[id(_unwrap(value))] = name
     for node in ast.walk(f.tree):
         if not isinstance(node, ast.Call):
             continue
         term = _terminal(node.func)
-        if term not in _AGENT_FACTORIES:
+        factory = _symbol(f, node.func, GOVERNED_FACTORIES)
+        if factory:
+            rule, tools_index = "watchlight_langchain.create_governed_agent", 1
+        elif term in _AGENT_FACTORIES:
+            rule, tools_index = _AGENT_FACTORIES[term]
+        else:
             continue
-        rule, tools_index = _AGENT_FACTORIES[term]
         tools_node = _arg(node, tools_index, "tools")
-        # The tools list is not where governance is wired: a tool whose name
-        # happens to contain "watchlight" must not mark the agent governed.
-        governed = any(
-            project.mentions_watchlight(f, part)
-            for part in [*node.args, *(kw.value for kw in node.keywords)]
-            if part is not tools_node
-        )
         var = assigned.get(id(node))
-        if not governed and var:
-            for other in ast.walk(f.tree):
-                if (
-                    isinstance(other, ast.Call)
-                    and isinstance(other.func, ast.Attribute)
-                    and other.func.attr in _INVOKE_METHODS
-                    and isinstance(other.func.value, ast.Name)
-                    and other.func.value.id == var
-                    and project.mentions_watchlight(f, other)
-                ):
-                    governed = True
-                    break
+        if factory:
+            governed: Optional[bool] = True
+        else:
+            verdicts = [_list_verdict(project, f, _arg(node, -1, "middleware"), "middleware")]
+            verdicts.append(_callbacks_in(project, f, node, -1))
+            if var:
+                for other in ast.walk(f.tree):
+                    if (
+                        isinstance(other, ast.Call)
+                        and isinstance(other.func, ast.Attribute)
+                        and other.func.attr in _INVOKE_METHODS
+                        and isinstance(other.func.value, ast.Name)
+                        and other.func.value.id == var
+                    ):
+                        index = 0 if other.func.attr == "with_config" else 1
+                        verdicts.append(_callbacks_in(project, f, other, index))
+            governed = _combine_any(verdicts)
         site = Site(rule=rule, source=f"{f.rel}:{node.lineno}",
-                    subject=_safe(var) or term, governed=governed, kind="agent")
+                    subject=_safe(var) or term or "agent", governed=governed, kind="agent")
         if isinstance(tools_node, (ast.List, ast.Tuple)):
             for elt in tools_node.elts:
                 if isinstance(elt, ast.Name):
-                    site.tool_refs.add(elt.id)
+                    site.tools.extend(project.resolve_tool_ref(f, elt.id))
                 else:
                     site.tools_dynamic = True
         elif tools_node is not None:
@@ -589,22 +782,38 @@ def _fastmcp(project: _Project, f: _File, out: ScanResult, claimed: Set[int]) ->
     return found
 
 
-def _pep(f: _File, out: ScanResult) -> None:
+def _pep_call(f: _File, node: ast.Call) -> Optional[str]:
+    """The PEP entry point ``node`` calls (``serve``, ``serve_stdio`` or
+    ``serve_background`` from ``watchlight_mcp``), else None."""
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr in _PEP_FUNCS:
+        base = _dotted(func.value)
+        if base is not None and _module_is(f.module_alias.get(base, base), "watchlight_mcp"):
+            return func.attr
+    elif isinstance(func, ast.Name) and func.id in f.from_imports:
+        mod, name = f.from_imports[func.id]
+        if _module_is(mod, "watchlight_mcp") and name in _PEP_FUNCS:
+            return name
+    return None
+
+
+@dataclass
+class _Pep:
+    rel: str
+    func: str
+    listen_addr: Optional[str]
+
+
+def _pep(f: _File, out: ScanResult, peps: List[_Pep]) -> None:
     if not _imports_any(f, "watchlight_mcp"):
         return
     for node in ast.walk(f.tree):
         if not isinstance(node, ast.Call):
             continue
-        func = node.func
-        hit = False
-        if isinstance(func, ast.Attribute) and func.attr in _PEP_FUNCS:
-            base = _dotted(func.value)
-            hit = base is not None and _module_is(f.module_alias.get(base, base), "watchlight_mcp")
-        elif isinstance(func, ast.Name) and func.id in f.from_imports:
-            mod, name = f.from_imports[func.id]
-            hit = _module_is(mod, "watchlight_mcp") and name in _PEP_FUNCS
-        if hit:
+        func = _pep_call(f, node)
+        if func:
             server = _safe(_str_const(_arg(node, -1, "upstream_server")))
+            peps.append(_Pep(f.rel, func, _str_const(_arg(node, -1, "listen_addr"))))
             out.sites.append(Site(rule="mcp.pep_serve", source=f"{f.rel}:{node.lineno}",
                                   subject=server or "watchlight_mcp", governed=True, kind="pep"))
 
@@ -616,14 +825,43 @@ def _no_detector(f: _File, out: ScanResult) -> None:
         if lines and label not in seen:
             seen.add(label)
             out.findings.append(Finding(code="no_detector", source=f"{f.rel}:{min(lines)}",
-                                        subject=label, framework=label))
+                                        subject=label, framework=label, rule="scan.no_detector"))
 
 
-def _mcp_config(path: pathlib.Path, rel: str, out: ScanResult) -> None:
+def _pep_launch(spec: dict, cfg_dir: pathlib.Path, root: pathlib.Path, peps: List[_Pep]) -> bool:
+    """True when an MCP config entry starts the Watchlight PEP in one of the two
+    forms the scan recognises:
+
+    * stdio: ``"command"`` is a Python interpreter (``python``, ``python3`` or
+      ``python3.N``) and the first argument is a scanned ``.py`` file that calls
+      ``watchlight_mcp.serve_stdio(...)``;
+    * HTTP: ``"url"`` is ``http(s)://<host>:<port>/mcp`` and a scanned file
+      calls ``watchlight_mcp.serve(...)`` or ``serve_background(...)`` with
+      ``listen_addr="<host>:<port>"``.
+    """
+    command, args, url = spec.get("command"), spec.get("args"), spec.get("url")
+    if isinstance(command, str) and isinstance(args, list) and args and isinstance(args[0], str):
+        if _PYTHON_COMMAND.match(pathlib.PurePath(command).name) and args[0].endswith(".py"):
+            for base in (cfg_dir, root):
+                try:
+                    rel = (base / args[0]).resolve().relative_to(root).as_posix()
+                except (ValueError, OSError, RuntimeError):
+                    continue
+                if any(p.rel == rel and p.func == "serve_stdio" for p in peps):
+                    return True
+    if isinstance(url, str):
+        m = re.match(r"\Ahttps?://([^/@?#\s]+)/mcp/?\Z", url)
+        if m and any(p.func != "serve_stdio" and p.listen_addr == m.group(1) for p in peps):
+            return True
+    return False
+
+
+def _mcp_config(path: pathlib.Path, rel: str, root: pathlib.Path, out: ScanResult, peps: List[_Pep]) -> None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        out.findings.append(Finding(code="parse_error", source=rel, subject=path.name))
+    except (ValueError, UnicodeDecodeError, RecursionError, OSError):
+        out.findings.append(Finding(code="parse_error", source=rel, subject=path.name,
+                                    rule="scan.parse_error"))
         return
     if not isinstance(data, dict):
         return
@@ -631,18 +869,25 @@ def _mcp_config(path: pathlib.Path, rel: str, out: ScanResult) -> None:
     if not isinstance(servers, dict):
         return
     for index, (name, spec) in enumerate(servers.items()):
-        governed = False
-        if isinstance(spec, dict):
-            fields: List[str] = []
-            for key in ("command", "url"):
-                if isinstance(spec.get(key), str):
-                    fields.append(spec[key])
-            if isinstance(spec.get("args"), list):
-                fields.extend(a for a in spec["args"] if isinstance(a, str))
-            governed = any(_WATCHLIGHT_WORD.search(v) for v in fields)
+        governed = isinstance(spec, dict) and _pep_launch(spec, path.parent, root, peps)
+        # Anything but a recognised PEP launch is left unverified, never governed.
         out.sites.append(Site(rule="mcp.config", source=f"{rel}#{index}",
                               subject=_safe(name) or f"server-{index}",
                               governed=True if governed else None, kind="mcp_config"))
+
+
+def _tool_verdict(t: Tool, sites: List[Site], dynamic_open: bool) -> Optional[bool]:
+    """A LangChain tool is governed only when every site that uses it is
+    governed. Any ungoverned site makes it ungoverned; otherwise any site the
+    scan cannot resolve makes it unverified."""
+    refs = [s for s in sites if any(x is t for x in s.tools)]
+    if not refs:
+        return None if dynamic_open else False
+    if any(s.governed is False for s in refs):
+        return False
+    if any(s.governed is None for s in refs):
+        return None
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -657,61 +902,75 @@ def scan(
     """Scan ``paths`` under ``root``. Reads files; never imports or runs them."""
     root = root.resolve()
     out = ScanResult()
-    py_files, cfg_files = iter_files(root, paths, excludes)
+    walk = iter_files(root, paths, excludes)
+    for directory, rule in walk.excluded:
+        rel = _rel(directory, root)
+        out.findings.append(Finding(code="excluded_dir", source=safe_path(rel),
+                                    subject=directory.name, rule=rule))
     project = _Project()
-    for path in py_files:
-        rel = _rel(path, root)
+
+    def readable(path: pathlib.Path, rel: str) -> bool:
+        if not is_safe_path(rel):
+            out.findings.append(Finding(code="parse_error", source=safe_path(rel), subject="file",
+                                        rule="scan.parse_error"))
+            return False
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                out.skipped_large += 1
-                continue
+            size = path.stat().st_size
+        except OSError:
+            out.findings.append(Finding(code="parse_error", source=rel, subject=path.name,
+                                        rule="scan.parse_error"))
+            return False
+        if size > MAX_FILE_BYTES:
+            out.skipped_large += 1
+            out.findings.append(Finding(code="file_too_large", source=rel, subject=path.name,
+                                        rule="scan.file_too_large"))
+            return False
+        return True
+
+    for path in walk.py:
+        rel = _rel(path, root)
+        if not readable(path, rel):
+            continue
+        try:
             f = _load(path, rel)
-        except (SyntaxError, ValueError, RecursionError, MemoryError, OSError):
-            out.findings.append(Finding(code="parse_error", source=rel, subject=path.name))
+        except (SyntaxError, ValueError, RecursionError, MemoryError, OSError, UnicodeError):
+            out.findings.append(Finding(code="parse_error", source=rel, subject=path.name,
+                                        rule="scan.parse_error"))
             continue
         out.files_scanned += 1
-        if f is not None:
-            project.add(f)
+        project.add(f)
     project.resolve_govs()
-    project.resolve_taint()
+    project.resolve_kinds()
 
     lc_tools: List[Tool] = []
     mcp_tools: List[Tool] = []
+    peps: List[_Pep] = []
+    claims: Dict[int, Set[int]] = {}
     for f in project.files:
-        claimed = _de_core(project, f, out)
-        lc_tools += _langchain_tools(f, out, claimed)
+        claims[id(f)] = _de_core(project, f, out)
+        lc_tools += _langchain_tools(f, out, claims[id(f)])
+        _policy_refs(project, f, root, out)
+    for f in project.files:
         _agent_sites(project, f, out)
-        mcp_tools += _fastmcp(project, f, out, claimed)
-        _pep(f, out)
+        mcp_tools += _fastmcp(project, f, out, claims[id(f)])
+        _pep(f, out, peps)
         _no_detector(f, out)
-    for path in cfg_files:
-        try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                out.skipped_large += 1
-                continue
-        except OSError:
+    for path in walk.cfg:
+        rel = _rel(path, root)
+        if not readable(path, rel):
             continue
         out.files_scanned += 1
-        _mcp_config(path, _rel(path, root), out)
+        _mcp_config(path, rel, root, out, peps)
 
-    # LangChain tools are governed through the agent or ToolNode they are given to.
     agents = [s for s in out.sites if s.kind == "agent"]
-    governed_dynamic = any(s.governed and s.tools_dynamic for s in agents)
+    dynamic_open = any(s.tools_dynamic and s.governed is not False for s in agents)
     for t in lc_tools:
-        if t.governed is None:
-            continue
-        refs = [s for s in agents if t.refs & s.tool_refs]
-        if any(s.governed for s in refs):
-            t.governed = True
-        elif not refs and governed_dynamic:
-            t.governed = None
-        else:
-            t.governed = False
+        if t.governed is not None:
+            t.governed = _tool_verdict(t, agents, dynamic_open)
     # A FastMCP tool is governed in code only through @<gov>.tool (claimed above).
     # When the project also starts the Watchlight MCP PEP, the scan cannot link
     # the server to it, so the tool is left undecided rather than ungoverned.
-    pep_present = any(s.kind in ("pep", "mcp_config") and s.governed for s in out.sites)
-    if pep_present:
+    if any(s.kind == "pep" for s in out.sites):
         for t in mcp_tools:
             if t.governed is False:
                 t.governed = None

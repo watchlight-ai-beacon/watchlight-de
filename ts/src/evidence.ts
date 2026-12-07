@@ -5,7 +5,9 @@
 //
 // Developer Edition evidence is hashed, not signed: `digest` is the SHA-256 of
 // the canonical JSON of the document without `digest`. Both lanes produce the
-// same canonical bytes for the same document.
+// same canonical bytes for the same document. The digest detects accidental
+// changes; anyone who edits the file can recompute it, so it is not
+// tamper-evident.
 //
 // Nothing in an item is a value from a fixture, a policy, user code or the
 // environment: `subject` and `detail_args` carry names and counts only, and
@@ -26,6 +28,8 @@ export const DETAIL_TEMPLATES: Readonly<Record<string, string>> = {
   case_failed: "fixture {fixture} expected {expected} and returned {actual}",
   obligations_mismatch: "fixture {fixture} returned {verdict} with obligations other than the ones expected",
   deny_case_passed: "tool {tool} was denied in {count} deny case(s)",
+  suite_policy_not_project:
+    "tool {tool} was denied in {count} deny case(s) by suite policies the scan could not tie to a policy file the project loads",
   deny_case_failed: "tool {tool} was not denied in {failed} of {count} deny case(s)",
   no_deny_case: "tool {tool} has no deny case in any suite",
   approval_required: "fixture {fixture}: {tool} needs approval, as expected",
@@ -35,15 +39,27 @@ export const DETAIL_TEMPLATES: Readonly<Record<string, string>> = {
   tool_dynamic: "tool {tool}: the static scan cannot resolve its name or wiring ({rule})",
   no_detector: "{framework} is imported, and this release has no detector for it",
   parse_error: "the static scan could not parse this file",
+  file_too_large: "the static scan skipped this file: it is larger than {limit} bytes",
+  excluded_dir: "the static scan skipped this directory, which holds Python files ({rule})",
   agent_governed: "agent built with Watchlight governance ({rule})",
   agent_ungoverned: "agent built without the Watchlight middleware or handler ({rule})",
+  agent_unresolved:
+    "agent built with middleware or callbacks the scan cannot resolve to Watchlight governance ({rule})",
   pep_configured: "Watchlight MCP PEP started for {server} ({rule})",
   mcp_server_governed: "MCP server {server} is started through Watchlight",
   mcp_server_unlinked:
     "MCP server {server}: the scan cannot tell whether calls reach it through the Watchlight MCP PEP",
 };
 
-export const NAME_RE = /^[A-Za-z0-9_.:/#@ ()\-]{1,128}$/;
+/** A plain name: no control characters, no trailing newline (`$` without the
+ *  `m` flag matches only at the end), and nothing credential-shaped (`://`
+ *  together with `@`). */
+export const NAME_RE = /^(?!.*:\/\/.*@)(?!.*@.*:\/\/)[A-Za-z0-9_.:/#@ ()\-]{1,128}$/;
+
+/** Own-property test that a `constructor` or `__proto__` key cannot fool. */
+export function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 export type Basis = "tested" | "configured" | "unverified";
 export type Status = "pass" | "fail" | "not_run";
@@ -79,7 +95,7 @@ export function loadSchema(): Record<string, unknown> {
 export function sortedKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortedKeys);
   if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const k of Object.keys(value as object).sort()) {
       out[k] = sortedKeys((value as Record<string, unknown>)[k]);
     }
@@ -96,7 +112,7 @@ export function canonicalJson(value: unknown): string {
 
 /** SHA-256 of the canonical JSON of `doc` without its `digest` key. */
 export function computeDigest(doc: Record<string, unknown>): string {
-  const body: Record<string, unknown> = {};
+  const body: Record<string, unknown> = Object.create(null);
   for (const [k, v] of Object.entries(doc)) if (k !== "digest") body[k] = v;
   return createHash("sha256").update(canonicalJson(body), "utf8").digest("hex");
 }
@@ -105,15 +121,34 @@ export function computeDigest(doc: Record<string, unknown>): string {
  *  document or the file's text or bytes; anything unreadable is false. */
 export function verifyDigest(docOrText: unknown): boolean {
   let doc: unknown = docOrText;
-  try {
-    if (docOrText instanceof Uint8Array) doc = JSON.parse(Buffer.from(docOrText).toString("utf8"));
-    else if (typeof docOrText === "string") doc = JSON.parse(docOrText);
-  } catch {
-    return false;
+  if (docOrText instanceof Uint8Array || typeof docOrText === "string") {
+    const parsed = parseJsonText(docOrText);
+    if (parsed === null || parsed.hasFloat) return false;
+    doc = parsed.doc;
   }
   if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return false;
   const d = (doc as Record<string, unknown>).digest;
   return typeof d === "string" && computeDigest(doc as Record<string, unknown>) === d;
+}
+
+/** Parse evidence text. `hasFloat` is true when any number is written with a
+ *  fraction or exponent (`1.0` included), which the schema's integers refuse,
+ *  as in the Python lane. Null when the text is not JSON. */
+export function parseJsonText(text: string | Uint8Array): { doc: unknown; hasFloat: boolean } | null {
+  let hasFloat = false;
+  const reviver = function (this: unknown, _key: string, value: unknown, context?: { source?: string }) {
+    if (typeof value === "number") {
+      const src = context?.source;
+      if (src === undefined ? !Number.isInteger(value) : /[.eE]/.test(src)) hasFloat = true;
+    }
+    return value;
+  };
+  try {
+    const str = typeof text === "string" ? text : new TextDecoder("utf-8", { fatal: true }).decode(text);
+    return { doc: JSON.parse(str, reviver as any), hasFloat };
+  } catch {
+    return null;
+  }
 }
 
 /** Deterministic id: a hash of category, subject and source. */
@@ -128,8 +163,9 @@ export function safeName(value: unknown, fallback: string): string {
 
 export function renderDetail(item: Pick<EvidenceItem, "detail_code" | "detail_args">): string {
   const args = item.detail_args ?? {};
+  if (!hasOwn(DETAIL_TEMPLATES, item.detail_code)) return item.detail_code;
   return DETAIL_TEMPLATES[item.detail_code].replace(/\{(\w+)\}/g, (_m, k: string) =>
-    k in args ? String(args[k]) : "?"
+    hasOwn(args, k) ? String(args[k]) : "?"
   );
 }
 
@@ -186,16 +222,19 @@ const PATTERNS: Readonly<Record<string, RegExp>> = {
   "^(unknown|[0-9a-f]{40}|[0-9a-f]{64})$": /^(unknown|[0-9a-f]{40}|[0-9a-f]{64})$/,
   "^[0-9a-f]{64}$": /^[0-9a-f]{64}$/,
   "^[0-9A-Za-z.+\\-]{1,64}$": /^[0-9A-Za-z.+\-]{1,64}$/,
-  "^[^\\x00-\\x1f]{1,512}$": /^[^\x00-\x1f]{1,512}$/,
-  "^[A-Za-z0-9_.:/#@ ()\\-]{1,128}$": /^[A-Za-z0-9_.:/#@ ()\-]{1,128}$/,
+  "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff\\ufffe\\uffff]{1,512}$":
+    /^[^\x00-\x1f\x7f\ud800-\udfff\ufffe\uffff]{1,512}$/u,
+  "^(?!.*://.*@)(?!.*@.*://)[A-Za-z0-9_.:/#@ ()\\-]{1,128}$":
+    /^(?!.*:\/\/.*@)(?!.*@.*:\/\/)[A-Za-z0-9_.:/#@ ()\-]{1,128}$/,
   "^[0-9a-f]{32}$": /^[0-9a-f]{32}$/,
   "^[a-z_]{1,32}$": /^[a-z_]{1,32}$/,
-  "^[A-Za-z0-9_.:/#@ ()\\-]{0,128}$": /^[A-Za-z0-9_.:/#@ ()\-]{0,128}$/,
+  "^(?!.*://.*@)(?!.*@.*://)[A-Za-z0-9_.:/#@ ()\\-]{0,128}$":
+    /^(?!.*:\/\/.*@)(?!.*@.*:\/\/)[A-Za-z0-9_.:/#@ ()\-]{0,128}$/,
   "^[a-z0-9_.]{1,64}$": /^[a-z0-9_.]{1,64}$/,
 };
 
 function patternFor(source: string): RegExp {
-  const re = PATTERNS[source];
+  const re = hasOwn(PATTERNS, source) ? PATTERNS[source] : undefined;
   if (!re) throw new SchemaError(`schema: unsupported pattern '${source}'`);
   return re;
 }
@@ -206,7 +245,7 @@ function typeOk(value: unknown, name: string): boolean {
     case "array": return Array.isArray(value);
     case "string": return typeof value === "string";
     case "boolean": return typeof value === "boolean";
-    case "integer": return typeof value === "number" && Number.isInteger(value);
+    case "integer": return typeof value === "number" && Number.isSafeInteger(value);
     case "number": return typeof value === "number" && Number.isFinite(value);
     case "null": return value === null;
     default: throw new SchemaError(`schema: unsupported type '${name}'`);
@@ -227,7 +266,9 @@ function errorsOf(value: unknown, schema: Schema, root: Record<string, any>, whe
   if ("$ref" in schema) {
     const ref: string = schema.$ref;
     if (!ref.startsWith("#/$defs/")) throw new SchemaError(`schema: unsupported $ref '${ref}'`);
-    errs.push(...errorsOf(value, root.$defs[ref.slice("#/$defs/".length)], root, where));
+    const name = ref.slice("#/$defs/".length);
+    if (!hasOwn(root.$defs, name)) throw new SchemaError(`schema: unknown $ref '${ref}'`);
+    errs.push(...errorsOf(value, root.$defs[name], root, where));
   }
   if ("type" in schema && !typeOk(value, schema.type)) return [...errs, `${where}: expected ${schema.type}`];
   if ("const" in schema && !same(value, schema.const)) errs.push(`${where}: must be ${JSON.stringify(schema.const)}`);
@@ -243,14 +284,14 @@ function errorsOf(value: unknown, schema: Schema, root: Record<string, any>, whe
   if (typeOk(value, "object")) {
     const obj = value as Record<string, unknown>;
     const props = schema.properties ?? {};
-    for (const key of schema.required ?? []) if (!(key in obj)) errs.push(`${where}: missing '${key}'`);
+    for (const key of schema.required ?? []) if (!hasOwn(obj, key)) errs.push(`${where}: missing '${key}'`);
     if ("maxProperties" in schema && Object.keys(obj).length > schema.maxProperties) {
       errs.push(`${where}: too many properties`);
     }
     for (const [key, sub] of Object.entries(obj)) {
       const p = `${where}.${key}`;
       if ("propertyNames" in schema) errs.push(...errorsOf(key, schema.propertyNames, root, `${p} (name)`));
-      if (key in props) errs.push(...errorsOf(sub, props[key], root, p));
+      if (hasOwn(props, key)) errs.push(...errorsOf(sub, props[key], root, p));
       else if ("additionalProperties" in schema) errs.push(...errorsOf(sub, schema.additionalProperties, root, p));
     }
   }
@@ -267,7 +308,7 @@ function errorsOf(value: unknown, schema: Schema, root: Record<string, any>, whe
   }
   if ("if" in schema) {
     const branch = errorsOf(value, schema.if, root, where).length === 0 ? "then" : "else";
-    if (branch in schema) errs.push(...errorsOf(value, schema[branch], root, where));
+    if (hasOwn(schema, branch)) errs.push(...errorsOf(value, schema[branch], root, where));
   }
   return errs;
 }
@@ -275,6 +316,12 @@ function errorsOf(value: unknown, schema: Schema, root: Record<string, any>, whe
 /** Every way `doc` fails `watchlight.evidence/v1` (empty when valid), plus the
  *  checks JSON Schema cannot state: the digest and unique item ids. */
 export function schemaErrors(doc: unknown, schema?: Record<string, any>): string[] {
+  if (typeof doc === "string" || doc instanceof Uint8Array) {
+    const parsed = parseJsonText(doc);
+    if (parsed === null) return ["$: not JSON"];
+    if (parsed.hasFloat) return ["$: numbers must be integers"];
+    doc = parsed.doc;
+  }
   const s = schema ?? loadSchema();
   const errs = errorsOf(doc, s, s, "$");
   if (errs.length === 0) {
@@ -283,7 +330,7 @@ export function schemaErrors(doc: unknown, schema?: Record<string, any>): string
     const ids = (d.items as EvidenceItem[]).map((i) => i.id);
     if (new Set(ids).size !== ids.length) errs.push("$.items: item ids are not unique");
     (d.items as EvidenceItem[]).forEach((it, i) => {
-      if (!(it.detail_code in DETAIL_TEMPLATES)) errs.push(`$.items[${i}].detail_code: no template`);
+      if (!hasOwn(DETAIL_TEMPLATES, it.detail_code)) errs.push(`$.items[${i}].detail_code: no template`);
     });
   }
   return errs;

@@ -3,7 +3,9 @@
 //
 //   npx watchlight policy test <suite.json>
 //   npx watchlight audit check [audit.jsonl] [--limit N]
-//   npx watchlight test --ci [--out DIR] [--min-coverage N] [--strict] [--config PATH]
+//   npx watchlight test --ci [--out DIR] [--strict] [--config PATH]
+//
+// (--min-coverage is refused here with exit 2: this lane cannot measure coverage.)
 //
 // Runs a policy test suite (golden fixtures → expected Allow/Deny/NeedsApproval)
 // against the DE engine and exits non-zero if any fixture fails — drop it into
@@ -23,7 +25,7 @@
 import * as path from "node:path";
 import * as fs from "node:fs";
 import { AuditTrailUnreadable, findUnreadableLines, UNREADABLE_REASONS } from "./index";
-import { suiteGovernor, testCommand } from "./ci";
+import { STRICT_HELP, suiteGovernor, testCommand } from "./ci";
 import { loadTestSuite, type PolicyTestReport } from "./policytest";
 
 const USAGE = `watchlight — Watchlight Developer Edition (Node)
@@ -35,10 +37,14 @@ usage:
                                         exit 1 if there are any (default file:
                                         $WATCHLIGHT_AUDIT_DIR/audit.jsonl, else
                                         .watchlight/audit.jsonl)
-  watchlight test --ci [--out DIR] [--min-coverage N] [--strict] [--config PATH]
+  watchlight test --ci [--out DIR] [--strict] [--config PATH]
                                         run the suites in watchlight.toml and write
                                         evidence JSON and JUnit XML; exit 1 on a
-                                        failure, 2 on a usage or config error
+                                        failure, 2 on a usage or config error.
+                                        --min-coverage needs the Python package:
+                                        this lane has no source detector
+
+${STRICT_HELP}
 
 suite.json:
   { "policyFile": "watchlight.policy.json",
@@ -178,7 +184,13 @@ async function main(argv: string[]): Promise<number> {
   const [cmd, sub, ...rest] = argv;
   if (cmd === "policy" && sub === "test") return policyTest(rest[0]);
   if (cmd === "audit" && sub === "check") return auditCheck(rest);
-  if (cmd === "test") return testCommand(argv.slice(1));
+  if (cmd === "test") {
+    if (sub === "--help" || sub === "-h") {
+      console.log(USAGE);
+      return 0;
+    }
+    return testCommand(argv.slice(1));
+  }
   if (cmd === "audit" && sub === undefined) {
     console.error("watchlight audit: missing subcommand (check)\n");
     console.error(USAGE);

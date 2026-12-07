@@ -67,8 +67,8 @@
   "$defs": {
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "version": { "type": "string", "pattern": "^[0-9A-Za-z.+\\-]{1,64}$" },
-    "path": { "type": "string", "pattern": "^[^\\x00-\\x1f]{1,512}$" },
-    "name": { "type": "string", "pattern": "^[A-Za-z0-9_.:/#@ ()\\-]{1,128}$" },
+    "path": { "type": "string", "pattern": "^[^\\x00-\\x1f\\x7f\\ud800-\\udfff\\ufffe\\uffff]{1,512}$" },
+    "name": { "type": "string", "pattern": "^(?!.*://.*@)(?!.*@.*://)[A-Za-z0-9_.:/#@ ()\\-]{1,128}$" },
     "item": {
       "type": "object",
       "additionalProperties": false,
@@ -104,6 +104,7 @@
             "case_failed",
             "obligations_mismatch",
             "deny_case_passed",
+            "suite_policy_not_project",
             "deny_case_failed",
             "no_deny_case",
             "approval_required",
@@ -113,8 +114,11 @@
             "tool_dynamic",
             "no_detector",
             "parse_error",
+            "file_too_large",
+            "excluded_dir",
             "agent_governed",
             "agent_ungoverned",
+            "agent_unresolved",
             "pep_configured",
             "mcp_server_governed",
             "mcp_server_unlinked"
@@ -127,7 +131,7 @@
           "additionalProperties": {
             "anyOf": [
               { "type": "integer", "minimum": 0 },
-              { "type": "string", "pattern": "^[A-Za-z0-9_.:/#@ ()\\-]{0,128}$" }
+              { "type": "string", "pattern": "^(?!.*://.*@)(?!.*@.*://)[A-Za-z0-9_.:/#@ ()\\-]{0,128}$" }
             ]
           }
         },

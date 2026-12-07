@@ -144,10 +144,10 @@ def test_exit_2_on_a_path_outside_the_project(project):
     assert _run() == 2
 
 
-def test_strict_fails_on_not_run_items(project, capsys):
+def test_strict_fails_on_unverified_items(project, capsys):
     assert _run() == 0
     assert _run("--strict") == 1
-    assert "not-run item(s) (--strict)" in capsys.readouterr().out
+    assert "unverified item(s) (--strict)" in capsys.readouterr().out
     (project / "watchlight.toml").write_text(
         '[test]\nsuites = ["policies/suite.json"]\nscan = ["src"]\nstrict = true\n'
     )
@@ -168,16 +168,17 @@ def test_min_coverage(project, capsys):
     assert _run("--min-coverage", "75") == 0
 
 
-def test_min_coverage_with_no_detector_is_a_note_or_a_strict_failure(project, capsys):
+def test_min_coverage_with_no_tools_found_fails(project, capsys):
     (project / "src" / "app.py").unlink()
     (project / "src" / "agent.py").write_text("from pydantic_ai import Agent\nagent = Agent('m')\n")
     suite = _suite(project)
     _write_suite(project, suite)
-    assert _run("--min-coverage", "90") == 0
-    out = capsys.readouterr().out
-    assert "--min-coverage was not applied" in out
-    assert _run("--min-coverage", "90", "--strict") == 1
-    assert "no detector found a tool (--strict)" in capsys.readouterr().out
+    assert _run() == 0
+    assert "coverage: no tools found in scan paths" in capsys.readouterr().out
+    for extra in ((), ("--no-strict",), ("--strict",)):
+        assert _run("--min-coverage", "90", *extra) == 1
+        out = capsys.readouterr().out
+        assert "no tools found in scan paths" in out.splitlines()[-1]
 
 
 # --------------------------------------------------------------------------- #
