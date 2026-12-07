@@ -151,6 +151,52 @@ default; with `WL_OTLP_PROFILE` unset or `off`, nothing is exported.
   built from `WL_OTLP_*` when the plugin has none. Before, it exported only to
   an exporter passed to it.
 
+**`watchlight-agent-sdk` 0.12.4.** These change what the OpenTelemetry export
+sends, so a dashboard, alert or query over the exported data may need updating.
+Nothing changes when OTLP export is off.
+
+- *Free-text fields are not exported.* `wl.policy.reason` is gone, and
+  the `agent.failed` span's status description is the constant text
+  `execution_failed`; `wl.error.code` still carries the error type. An anomaly
+  log's body is its event type, never a description, and its severity is one
+  of the known levels. `wl.anomaly.client_ip` is not exported, and an
+  anomaly identifier that is not well-formed is dropped. A query that read any
+  of these finds nothing.
+- *One trace per governed run.* The trace id and root span id are derived from
+  the run's `execution_id`, and the run's terminal event (`agent.completed` or
+  `agent.failed`) is now the root span. `agent.started` is a zero-length child
+  of that root instead of a root of its own, and no exported span is parented
+  to a span your application has open. Span and attribute names are unchanged.
+  A query that expected `agent.started` as the root, or Watchlight spans under
+  your own spans, needs updating.
+- *The `decision` label of `wl.authz.requests` and `wl.tool.calls` is `Allow`,
+  `Deny` or `none`.* A tool call with no decision used to be labelled `Allow`
+  on `wl.tool.calls`; it is now `none`. `wl.authz.requests` is now counted from
+  each tool and model call's decision record, not from `policy_decision_made`.
+
+**`watchlight-langgraph` 0.5.6.** Lineage events carry no text taken from
+the call:
+
+- `plan_observed` has no `rationale` (it held the start of the tool
+  arguments); the argument names and types stay in the `input_summary` of
+  `tool_call_observed`.
+- `api_request_observed` `metadata.prompt_summary` holds only the number of
+  prompts or messages, for example `2 messages`.
+- The `execution_completed` event recorded at `on_agent_finish` has no
+  `outcome`.
+
+A reader that used these fields gets nothing from them. The plugin requires
+`watchlight-agent-sdk>=0.12.2,<0.13`; install it with
+`pip install watchlight watchlight-langgraph`.
+
+**`watchlight-langchain` 0.2.0 and `watchlight-agent-sdk-testing` 0.1.3.**
+*Versions move together.* `watchlight-langchain` 0.2.0 requires
+`watchlight-agent-sdk>=0.12.3,<0.13`, and `watchlight-agent-sdk-testing` 0.1.3
+requires `watchlight-agent-sdk>=0.12.2,<0.13`. The hosted-tool conformance
+check now needs `watchlight-agent-sdk-testing` 0.1.3 or later and one supported
+provider SDK (`anthropic`, `openai` or `google-genai`) installed; with none it
+fails with a message that names them, and it never skips.
+
 **`watchlight-agent-sdk` 0.12.3.** OpenTelemetry export is opt-in and off by
 default; with `WL_OTLP_PROFILE` unset or `off`, nothing changes.
 
@@ -816,6 +862,14 @@ deliberate anonymous use, but we do not recommend it. See
 
 ## 0.13.0
 
+Both lanes change: `watchlight` 0.13.0 and `@watchlight/sdk` 0.13.0. The
+`governed_plugin` change is Python only. The engine is unchanged at `0.2`.
+
+```bash
+pip install --upgrade "watchlight==0.13.0"
+npm install @watchlight/sdk@0.13.0
+```
+
 **Loading a policy file that holds no usable policies raises.** Earlier
 releases loaded nothing, without a word, when `govern.load()` was given a path
 that does not exist, a JSON object with neither `"policies"` nor `"code"`, or
@@ -836,14 +890,18 @@ in the closed direction:
 | `"active": false` was ignored and the policy enforced | `ValueError` / `Error` |
 | `policy test` with a missing or empty `policyFile`, or no policies at all, ran the fixtures against zero policies | exit `2` |
 
-Code that caught `json.JSONDecodeError` (Python) or `SyntaxError` (TypeScript)
-around a load catches `ValueError` / `Error` instead.
+No error message quotes the file's contents. Code that caught
+`json.JSONDecodeError` (Python) or `SyntaxError` (TypeScript) around a load
+catches `ValueError` / `Error` instead.
 
-A single `{"name", "code"}` object is now a supported shape and loads as one
-policy, where it used to load nothing; that is the shape `watchlight-mcp` reads,
-for example `examples/mcp.policy.json`. A file of that shape now grants what it
-says it grants, so check what such a file permits before upgrading. It is the
-only way this change can widen a decision.
+> [!WARNING]
+> **The one change that can widen a decision**
+>
+> A single `{"name", "code"}` object is now a supported shape and loads as one
+> policy, where it used to load nothing. That is the shape `watchlight-mcp`
+> reads, for example [`examples/mcp.policy.json`](../examples/mcp.policy.json).
+> A file of that shape now grants what it says it grants, so check what each
+> such file permits before upgrading.
 
 Code that loaded a file which might not exist yet, and relied on it loading
 once it appeared, checks for it first:
@@ -865,7 +923,8 @@ govern.load("policies.json", { allowEmpty: true });
 
 `govern.reload()` reads the same shapes and still refuses an empty set; it has
 no opt-in, because replacing the policies with nothing would deny every
-governed call in the process.
+governed call in the process. The accepted shapes are on
+[policy files](policy-files.md).
 
 **A policy that does not compile fails the load, or every decision, instead of
 being skipped.** This fails loudly, in the closed direction.
@@ -873,7 +932,8 @@ being skipped.** This fails loudly, in the closed direction.
 - **TypeScript.** The engine compiles queued policies before the first
   decision. A Cedar error used to surface once, as `AuthorizeRequestError`,
   and the policies queued with the broken one were dropped, so later decisions
-  ran without them. Now every decision, `scope()` and `test()` throw
+  ran without them, so a skipped `forbid` did not apply. Now every decision,
+  `scope()` and `test()` throw
   `PolicyCompileError` (`.policy`, `.source`) until `reload()` replaces the
   set. A governor that loaded a broken policy and still served decisions now
   refuses them all. Await `ready()` after loading to see the error at
@@ -885,8 +945,9 @@ being skipped.** This fails loudly, in the closed direction.
 
 - **Python.** `allow`, `load` and `reload` raise `PolicyCompileError` where the
   engine raised a bare `RuntimeError`. It subclasses `RuntimeError`, so an
-  existing handler still catches it. `load` now adds nothing from a file with a
-  policy that does not compile; it used to keep the policies before it.
+  existing handler still catches it. `load` compiles the whole file into a
+  scratch engine first, so it now adds nothing from a file with a policy that
+  does not compile; it used to keep the policies before it.
 
 `watchlight policy test` exits `2` on a policy that does not compile, in both
 lanes.
@@ -958,6 +1019,25 @@ The [quota](../examples/patterns/quotas.md) and
 filter before this release; copies of it need this change.
 
 `counters()` and the TypeScript `AuditRecord` types already read both.
+
+**The attenuation record for a named sub-agent changed shape.** A scope made for
+a named sub-agent — `attenuate(agent=…)` or `delegate()` — now writes its
+`actor_chain` on the `attenuation` record, and the record's `resource` reads
+`scope for <name>` (it was `sub-agent depth <n>`), on grants and refusals alike.
+A reader that matched on the old `resource` text matches nothing new.
+
+### Migration at a glance
+
+| If you… | Do this |
+|---|---|
+| loaded a file that might not exist yet | check `path.exists()` before `load()` |
+| load an empty set on purpose | `load(path, allow_empty=True)` / `load(path, { allowEmpty: true })` |
+| caught `json.JSONDecodeError` / `SyntaxError` around a load | catch `ValueError` / `Error` |
+| passed `apdp_url=` to `governed_plugin` | set `WATCHLIGHT_APDP_URL` instead |
+| passed `governance=` to `governed_plugin` | construct the framework plugin directly with `governance=` |
+| want compile errors at start-up in TypeScript | `await govern.load(path).ready()` |
+| find decisions by a missing `event` | `record.get("event", "decision") == "decision"` |
+| keep single-object policy files (for example `mcp.policy.json`) | check what each one permits; they now load |
 
 ## 0.12.0
 
@@ -1263,3 +1343,12 @@ The signed payload gained length prefixes and a version marker.
 
 Fix: the tokens are short-lived, so drain in-flight approvals across the
 upgrade.
+
+## See also
+
+- [The identity model](identity-model.md) — the subject you pass and the actor
+  a policy reads
+- [Using the governor](using-the-governor.md) — where the governor lives, and
+  how policies load
+- [Field & behavior reference](reference.md) — every field, enforced vs
+  advisory

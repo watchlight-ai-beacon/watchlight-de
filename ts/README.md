@@ -117,7 +117,8 @@ const tools = governTools(myTools, { intentFor: (t) => TOOL_INTENTS[t] ?? t }); 
 
 Both adapters take the same governance terms as `govern.tool()`, so a policy
 reaches the same verdict through an adapter as through a hand-written tool.
-`@langchain/core` is a peer dependency.
+The SDK does not depend on `@langchain/core`: the adapter works with the copy
+your app already installs.
 
 → [Governing an agent you already have](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md)
 
@@ -217,8 +218,8 @@ which is live, and networked mode is fail-closed.
 
 ## Documentation
 
-- [docs.watchlight.ai/de](https://docs.watchlight.ai/de) — the full reference:
-  every option, every record field, every error.
+- [The field reference](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/reference.md)
+  — every option, every record field, every error.
 - [The TypeScript / Node lane](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/typescript.md)
   — this package in depth, and the Python name for each thing.
 - [Documentation index](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/README.md)

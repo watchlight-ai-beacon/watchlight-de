@@ -17,7 +17,7 @@
   <a href="https://www.npmjs.com/package/@watchlight/sdk"><img alt="npm" src="https://img.shields.io/npm/v/@watchlight/sdk?color=fbbf24&amp;label=%40watchlight%2Fsdk" /></a>
   <a href="https://www.npmjs.com/package/@watchlight/sdk"><img alt="Node 22+" src="https://img.shields.io/badge/node-22%2B-fbbf24" /></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue" /></a>
-  <a href="https://docs.watchlight.ai/de"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.watchlight.ai%2Fde-fbbf24" /></a>
+  <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/docs-docs%2F-fbbf24" /></a>
 </p>
 
 Watchlight authorizes every action an AI agent takes against your

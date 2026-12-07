@@ -11,7 +11,9 @@ built.
 ## A framework agent
 
 ```bash
-pip install 'watchlight[langgraph]>=0.15.1'   # or [pydantic-ai], [claude-agent]
+pip install 'watchlight[langgraph]>=0.15.1'      # LangGraph
+pip install 'watchlight[pydantic-ai]>=0.15.1'    # or Pydantic AI
+pip install 'watchlight[claude-agent]>=0.15.1'   # or the Claude Agent SDK
 ```
 
 The extras install the current plugin releases (`watchlight-langgraph` 0.6.0,
@@ -397,4 +399,4 @@ watchlight dev                           # terminal 2 → http://127.0.0.1:7000
 - [Using Watchlight with an MCP gateway you already run](existing-mcp-gateway.md)
   — the PEP behind a gateway, the headers the gateway sets, and the failures
   you will see.
-- [The MCP server guide](https://docs.watchlight.ai/de/mcp-server).
+- [The MCP server guide](mcp-server.md).

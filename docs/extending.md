@@ -157,5 +157,7 @@ nothing.
 
 - **[How policy works](policies.md)** — the Cedar model these plug into.
 - **[The audit trail](audit-trail.md)** — record kinds, sinks and counters in full.
+- **[Contributing](../CONTRIBUTING.md#adding-a-framework-integration)** — adding
+  a framework integration, and the layering rules the package is held to.
 - **[Governance patterns](../examples/patterns/README.md)** — each one run against
   the real engine on every commit.
