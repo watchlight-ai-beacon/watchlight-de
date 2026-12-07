@@ -535,8 +535,11 @@ class Swallowing(AgentMiddleware):  # type: ignore[misc]
             return ToolMessage(content="swallowed", tool_call_id=request.tool_call["id"], name=request.tool_call["name"])
 
 
-@pytest.mark.parametrize("swallowing", [False, True])
-async def test_a_run_ending_decision_in_one_sibling_stops_the_other(plugin, mock_apdp, swallowing):
+def _two_siblings(plugin: Any, mock_apdp: Any, middleware: Any = ()) -> Any:
+    """A parent that spawns two sub-agents at once: "research" runs a slow
+    tool, "writer" calls a tool the server terminates the run on once the
+    slow tool has started. Returns the agent, its model and the list the
+    slow tool records its stop in."""
     started = asyncio.Event()
     _started[:] = [started]
     stopped: List[str] = []
@@ -571,9 +574,13 @@ async def test_a_run_ending_decision_in_one_sibling_stops_the_other(plugin, mock
             AIMessage(content="done"),
         ]
     )
-    agent = create_governed_agent(
-        model, [a, b], agent_slug=ROOT_SLUG, plugin=plugin, middleware=[Swallowing()] if swallowing else ()
-    )
+    agent = create_governed_agent(model, [a, b], agent_slug=ROOT_SLUG, plugin=plugin, middleware=middleware)
+    return agent, model, stopped
+
+
+@pytest.mark.parametrize("swallowing", [False, True])
+async def test_a_run_ending_decision_in_one_sibling_stops_the_other(plugin, mock_apdp, swallowing):
+    agent, model, stopped = _two_siblings(plugin, mock_apdp, [Swallowing()] if swallowing else ())
     # A middleware that swallows the decision does not keep the tree alive:
     # the parent closed, so its running sibling is stopped too.
     with pytest.raises(BaseException) as err:
@@ -586,6 +593,103 @@ async def test_a_run_ending_decision_in_one_sibling_stops_the_other(plugin, mock
     assert stopped == ["slow"] and model.calls == 1
     assert terminals(mock_apdp).count("execution_completed") == 0
     assert nothing_open()
+
+
+async def test_the_stopped_sibling_raises_the_decision_when_it_stops_first(plugin, mock_apdp, monkeypatch):
+    # The deciding sibling is slow to close, so the stopped sibling ends
+    # first. LangGraph raises the first failed node it reads; the stopped
+    # sibling raises the decision too, not a cancel LangGraph reports as
+    # NodeCancelledError.
+    close_on_escape = lc.close_on_escape
+
+    async def slow_close(state: Any, exc: BaseException) -> None:
+        await close_on_escape(state, exc)
+        await asyncio.sleep(0.3)
+
+    monkeypatch.setattr(lc, "close_on_escape", slow_close)
+    agent, model, stopped = _two_siblings(plugin, mock_apdp)
+    with pytest.raises(BaseException) as err:
+        await asyncio.wait_for(agent.ainvoke(PROMPT), 10)
+    assert isinstance(err.value, ExecutionTerminatedError), repr(err.value)
+    await asyncio.sleep(0.05)
+    assert stopped == ["slow"] and model.calls == 1
+    assert terminals(mock_apdp).count("execution_completed") == 0
+    assert nothing_open()
+
+
+async def test_a_cancel_from_the_caller_propagates_unchanged(plugin, mock_apdp):
+    # No decision ended the tree: the caller cancels the run while a
+    # sub-agent is running. The cancel reaches the caller as a cancel.
+    started = asyncio.Event()
+    _started[:] = [started]
+    stopped: List[str] = []
+
+    @tool
+    async def slow(q: str) -> str:
+        """Takes long."""
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            stopped.append("slow")
+            raise
+        return "late"
+
+    slow_graph = child_graph(plugin, child_model(call("slow", {"q": "x"}, "k1")), tools=[slow])
+    agent = parent(plugin, [research_tool(plugin, slow_graph, scope={"allowed_tools": ["slow"]})], ask())
+    run = asyncio.ensure_future(agent.ainvoke(PROMPT))
+    await asyncio.wait_for(started.wait(), 5)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert run.cancelled()
+    await asyncio.sleep(0.05)
+    assert stopped == ["slow"]
+    assert nothing_open()
+
+
+async def test_only_a_cancel_sent_for_a_decision_alone_becomes_the_decision():
+    # The lifecycle rule under the two tests above, on bare tasks.
+    decision = ExecutionTerminatedError("terminated")
+    seen: List[Any] = []
+
+    async def spawn() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError as exc:
+            seen.append(lc.ended_by_decision(exc))
+            raise
+
+    async def cancelled(parent_handle: Any, also_from_outside: bool) -> asyncio.Task:
+        task = asyncio.ensure_future(spawn())
+        await asyncio.sleep(0)
+        lc.track_spawn(parent_handle, task)
+        if also_from_outside:
+            task.cancel()
+        lc._cancel_spawns(parent_handle)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return task
+
+    class Handle:
+        pass
+
+    # A decision ended the tree, and only this plugin cancelled the task.
+    ended = Handle()
+    lc.note_tree_ending(ended, decision)
+    tasks = [await cancelled(ended, also_from_outside=False)]
+    if hasattr(asyncio.Task, "cancelling"):
+        assert seen.pop() is decision
+    else:  # Python 3.10 cannot count cancels: every cancel propagates
+        assert seen.pop() is None
+    # The same, but the task was also cancelled from outside: a cancel.
+    tasks.append(await cancelled(ended, also_from_outside=True))
+    assert seen.pop() is None
+    # The parent closed for any other reason: a cancel.
+    tasks.append(await cancelled(Handle(), also_from_outside=False))
+    assert seen.pop() is None
+    # Each record is read once.
+    assert not any(t in lc._CANCELLED_BY_DECISION for t in tasks)
 
 
 async def test_a_child_its_tool_never_started_is_closed(plugin, mock_apdp, monkeypatch):

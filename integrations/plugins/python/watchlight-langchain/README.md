@@ -340,6 +340,10 @@ A refused tool call is not an exception: the model gets an error tool message an
 | `AgentQuarantinedError` | The backend quarantined the run, and the agent stops. Raised by a sub-agent, it ends the whole tree. |
 | `ExecutionTerminatedError`, `AgentRevokedError`, `SubtreeSeveredError` | From `watchlight_core`. The backend ended the run; raised by a sub-agent, they end the whole tree. |
 
+**When a sub-agent's decision ends the run.** A quarantine, terminate, revoke or sever decision in one sub-agent ends the whole tree. Watchlight stops the other sub-agent calls that are still running, and `ainvoke` raises the decision itself: `AgentQuarantinedError`, `ExecutionTerminatedError`, `AgentRevokedError` or `SubtreeSeveredError`. You never get LangGraph's `NodeCancelledError` for a call Watchlight stopped (on Python 3.11 and later). The run is closed. Do not retry it: start a new run only after you know why the backend ended it.
+
+**When you cancel the run.** If your code cancels the task that runs the agent, you get `asyncio.CancelledError`, as with any task. Watchlight closes the run and its sub-agents, and changes nothing about the cancel.
+
 ## Moving to Watchlight Beacon (Enterprise)
 
 The Developer Edition decides with the engine inside your process. Watchlight Beacon is the Enterprise server. Your agent code stays the same: set `WATCHLIGHT_APDP_URL`, a credential (`WATCHLIGHT_PLUGIN_TOKEN`) and its tenant (`WATCHLIGHT_TENANT_ID`, required with a plugin token), and leave out `plugin=`, so the factory builds the plugin with `WatchlightLangChainPlugin.from_env()`. What changes when you move is described in the SDK README: [Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).
