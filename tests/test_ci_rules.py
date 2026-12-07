@@ -753,8 +753,9 @@ RUN_HEAD = (
     # t2: asyncio.wait_for and asyncio.shield, awaited in place, run there
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        return await asyncio.wait_for(agent.ainvoke(x), 5)\n", True),
+    # u4: a shielded call can outlive the run
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
-     + "        return await asyncio.shield(agent.ainvoke(x))\n", True),
+     + "        return await asyncio.shield(agent.ainvoke(x))\n", None),
     ("async def main(x):\n    async with await plugin.start_run('a'):\n"
      + "        t = asyncio.wait_for(agent.ainvoke(x), 5)\n    return await t\n", None),
     ("from mylib import wait_for\nasync def main(x):\n    async with await plugin.start_run('a'):\n"
@@ -779,10 +780,22 @@ RUN_HEAD = (
     # t6: an explicit close inside the body leaves every later call unverified
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
      + "        await run.__aexit__(None, None, None)\n        await agent.ainvoke(x)\n", None),
-    ("def main(x):\n    with plugin.start_run('a') as run:\n"
+    ("def main(x):\n    with plugin.start_run('a'):\n"
      + "        other.__exit__(None, None, None)\n        agent.invoke(x)\n", None),
+    # u6, u10: complete() and terminate() on the run's own name end it
     ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
-     + "        await agent.ainvoke(x)\n        await run.aclose()\n", True),
+     + "        await run.complete()\n        await agent.ainvoke(x)\n", None),
+    ("import contextlib\nasync def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await run.terminate()\n"
+     + "        async with contextlib.aclosing(agent.astream(x)) as s:\n            async for c in s:\n"
+     + "                pass\n", None),
+    # calls on other objects, with an `as` name, and calls after the use
+    ("def main(x, other):\n    with plugin.start_run('a') as run:\n"
+     + "        other.__exit__(None, None, None)\n        agent.invoke(x)\n", True),
+    ("async def main(x, other_stream):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await other_stream.aclose()\n        await agent.ainvoke(x)\n", True),
+    ("async def main(x):\n    async with await plugin.start_run('a') as run:\n"
+     + "        await agent.ainvoke(x)\n        await run.complete()\n", True),
 ])
 def test_a_call_must_run_and_be_consumed_inside_the_run_body(tmp_path, body, want):
     (tmp_path / "graph.py").write_text(RUN_HEAD + body)
@@ -828,6 +841,17 @@ def test_a_tool_node_in_a_compiled_state_graph(tmp_path, tail, want):
     r = scan(tmp_path)
     assert [s.governed for s in r.sites] == [want]
     assert {t.subject: t.governed for t in r.tools} == {"delete_everything": want}
+
+
+def test_a_tool_node_added_twice_to_one_builder_is_not_a_cycle(tmp_path):
+    # u8: the same ToolNode under two node names, the graph run inside a run.
+    (tmp_path / "graph.py").write_text(
+        STATEGRAPH + "builder.add_node('again', tool_node)\n"
+        + "async def main(x):\n    async with await plugin.start_run('a'):\n        return await graph.ainvoke(x)\n"
+    )
+    r = scan(tmp_path)
+    assert [s.governed for s in r.sites] == [True]
+    assert {t.subject: t.governed for t in r.tools} == {"delete_everything": True}
 
 
 def test_a_graph_added_back_into_its_own_builder_is_unverified(tmp_path):

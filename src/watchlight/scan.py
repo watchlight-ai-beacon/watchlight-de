@@ -515,12 +515,15 @@ def _resolve_from(rel: str, level: int, module: Optional[str]) -> str:
 
 #: Binding scopes: a function, a lambda or a class body.
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-#: Calls that close a run before its ``with`` block ends.
-_RUN_CLOSERS = {"__aexit__", "__exit__", "aclose"}
+#: Calls on the run's own ``as`` name that end the run before its ``with``
+#: block ends (``RunHandle.complete`` and ``terminate`` unregister the run:
+#: watchlight_langgraph/plugin.py:678 and :733).
+_RUN_CLOSERS = {"__aexit__", "__exit__", "complete", "terminate"}
+#: With no ``as`` name, these calls on any object may close the run.
+_ANY_CLOSERS = {"__aexit__", "__exit__"}
 #: Wrappers an awaited ``ainvoke``/``abatch`` still runs in place inside.
 _AWAIT_WRAPPERS: Dict[str, Tuple[str, ...]] = {
     "wait_for": ("asyncio",),
-    "shield": ("asyncio",),
 }
 #: Context managers that hold a stream for the length of their block.
 _STREAM_HOLDERS: Dict[str, Tuple[str, ...]] = {
@@ -955,17 +958,25 @@ def _pos(node: ast.AST) -> Tuple[int, int]:
     return (getattr(node, "lineno", 0), getattr(node, "col_offset", 0))
 
 
-def _closes_run_before(body: Sequence[ast.stmt], stmt: ast.AST, start: ast.AST) -> bool:
-    """True when a statement of ``body`` before ``start`` calls ``__aexit__``,
-    ``__exit__`` or ``aclose`` on any name: the run may be closed there, so a
-    later call in the block is not known to run inside it."""
+def _closes_run_before(
+    body: Sequence[ast.stmt], stmt: ast.AST, start: ast.AST, run_name: Optional[str]
+) -> bool:
+    """True when a statement of ``body`` before ``start`` may end the run:
+    ``__aexit__``, ``__exit__``, ``complete`` or ``terminate`` called on the
+    run's ``as`` name ``run_name``; with no ``as`` name, ``__aexit__`` or
+    ``__exit__`` called on any object. A later call in the block is then not
+    known to run inside the run."""
     for b in body:
         for n in ast.walk(b):
-            if (
-                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                and n.func.attr in _RUN_CLOSERS
-                and (b is not stmt or _pos(n) < _pos(start))
-            ):
+            if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)):
+                continue
+            if b is stmt and not _pos(n) < _pos(start):
+                continue
+            target = n.func.value
+            if run_name is None:
+                if n.func.attr in _ANY_CLOSERS:
+                    return True
+            elif n.func.attr in _RUN_CLOSERS and isinstance(target, ast.Name) and target.id == run_name:
                 return True
         if b is stmt:
             return False
@@ -978,7 +989,7 @@ def _inside_governed_run(project: _Project, f: _File, start: ast.AST) -> Optiona
     which gates every ``ToolNode`` tool call while the run is open. Only the
     body counts, never the ``with`` items, and the walk stops at a function,
     lambda, class or generator expression: code there runs later. None when
-    the body calls ``__aexit__``, ``__exit__`` or ``aclose`` before ``start``."""
+    the body may end the run before ``start`` (see :func:`_closes_run_before`)."""
     prev: ast.AST = start
     node: ast.AST = start
     while id(node) in f.parents:
@@ -994,7 +1005,8 @@ def _inside_governed_run(project: _Project, f: _File, start: ast.AST) -> Optiona
                     and expr.func.attr in _RUN_OPENERS
                     and project.kind_of(f, expr.func.value) == "plugin"
                 ):
-                    return None if _closes_run_before(node.body, prev, start) else True
+                    run_name = item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
+                    return None if _closes_run_before(node.body, prev, start, run_name) else True
     return False
 
 
@@ -1038,7 +1050,7 @@ def _consumed(f: _File, call: ast.Call, method: str) -> Optional[ast.AST]:
       list, set or dict comprehension (never a generator expression), or held
       by ``contextlib.aclosing``/``closing`` and iterated in that block;
     * ``ainvoke``/``abatch``: awaited directly, or inside an awaited
-      ``asyncio.wait_for`` or ``asyncio.shield`` (not wrapped in a task, a
+      ``asyncio.wait_for`` (not shielded, and not wrapped in a task, a
       ``gather`` or an executor);
     * ``invoke``/``batch``: they run where they are called."""
     parent = f.parents.get(id(call))
@@ -1098,13 +1110,22 @@ def _use_verdict(
     follow (the value is returned, passed on, stored elsewhere, or a method
     other than a run is called) makes it None. A compiled ``StateGraph`` the
     agent is added to as a node is followed the same way; a graph reached
-    again through itself makes it None. With no use at all, the result is
-    ``"unused"``."""
+    again through itself on the current path makes it None. With no use at
+    all, the result is ``"unused"``."""
     key = (var, id(scope))
     seen = set() if seen is None else seen
     if key in seen:
         return None
     seen.add(key)
+    try:
+        return _use_verdict_of(project, f, var, scope, seen)
+    finally:
+        seen.discard(key)
+
+
+def _use_verdict_of(
+    project: _Project, f: _File, var: str, scope: Optional[ast.AST], seen: _Seen
+) -> Optional[object]:
     verdicts: List[Optional[bool]] = []
     for node in ast.walk(f.tree):
         if not (isinstance(node, ast.Name) and node.id == var and isinstance(node.ctx, ast.Load)):

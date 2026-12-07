@@ -165,15 +165,18 @@ An agent or `ToolNode` is governed when:
   `watchlight_langgraph` or `governed_plugin(...)` from `watchlight.langgraph`.
   The run gates every `ToolNode` tool call while it is open, so the call must
   run while the run is open:
-  - only the `with` body counts, never its items, and a call in the body
-    after an explicit `__aexit__`, `__exit__` or `aclose` call there (on any
-    name) is `unverified`, since the run may be closed;
+  - only the `with` body counts, never its items, and a call in the body is
+    `unverified` once the run may have ended before it: after `__aexit__`,
+    `__exit__`, `complete()` or `terminate()` is called on the run's own `as`
+    name, or, when the `with` item has no `as` name, after `__aexit__` or
+    `__exit__` is called on any object;
   - a call inside a nested function, lambda, class or generator expression
     runs later, so it does not count;
   - `ainvoke` and `abatch` must be awaited in place, directly or as the
-    first argument of an awaited `asyncio.wait_for(...)` or
-    `asyncio.shield(...)`; wrapped in `ensure_future`, `create_task`,
-    `gather`, a task group or an executor, the call is `unverified`;
+    first argument of an awaited `asyncio.wait_for(...)`; shielded with
+    `asyncio.shield`, or wrapped in `ensure_future`, `create_task`, `gather`,
+    a task group or an executor, the call can outlive the run and is
+    `unverified`;
   - `stream`, `astream` and the event streams must be consumed in place, as
     the iterator of a `for` or `async for` loop or of a list, set or dict
     comprehension, or held by `async with contextlib.aclosing(<stream>) as s`
@@ -185,7 +188,8 @@ An agent or `ToolNode` is governed when:
   A `ToolNode` added to a `StateGraph` builder (`builder.add_node(...)`) is
   followed to every graph compiled from that builder (`graph =
   builder.compile()`), and the same rules apply to the calls that run the
-  graph. A graph that is added back into its own builder is `unverified`.
+  graph. A graph that is added back into its own builder is `unverified`; the
+  same `ToolNode` added under several node names is followed once per name.
 
 `WatchlightLifecycleMiddleware`, `WatchlightChildLifecycleMiddleware` and the
 LangGraph callback handlers record a run and do not decide tool calls, so they
