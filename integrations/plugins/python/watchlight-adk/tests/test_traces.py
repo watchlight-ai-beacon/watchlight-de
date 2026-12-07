@@ -241,7 +241,7 @@ def test_before_tool_invalid_tool_name_returns_none():
         assert result is None, f"expected None for invalid tool name {bad!r}"
 
 
-def test_after_tool_emits_completed_tool_call_with_duration():
+def test_after_tool_emits_one_unphased_tool_call_with_duration():
     result = translate_adk_event(
         capture=_after_tool("calc", duration_ms=42),
         execution_id="exec",
@@ -251,13 +251,13 @@ def test_after_tool_emits_completed_tool_call_with_duration():
     assert result["event_type"] == "tool_call_observed"
     assert result["payload"]["decision"] == "Allow"
     assert result["payload"]["duration_ms"] == 42
-    assert result["metadata"]["phase"] == "completed"
+    # The call's only record: no phase, so its decision is counted.
+    assert "phase" not in result["metadata"]
 
 
-def test_tool_args_rationale_is_value_free_and_capped_at_120_chars():
-    """``tool_args`` is summarised into ``rationale`` (not
-    ``input_summary``) on a plan_observed event: argument names and
-    types only, never a value, capped at 120 chars."""
+def test_plan_event_has_no_rationale_and_no_argument_text():
+    """A plugin's plan event never carries a rationale: ``tool_args``
+    reach neither the plan nor any summary on it."""
     long_args = {f"k{i}": "x" * 500 for i in range(40)}
     result = translate_adk_event(
         capture={
@@ -271,10 +271,9 @@ def test_tool_args_rationale_is_value_free_and_capped_at_120_chars():
     )
     assert result is not None
     assert result["event_type"] == "plan_observed"
-    rationale = result["payload"]["rationale"]
-    assert len(rationale) == 120
-    assert "xxx" not in rationale
-    assert rationale.startswith("40 args: k0(str)")
+    assert "rationale" not in result["payload"]
+    assert "xxx" not in str(result)
+    assert "k0" not in str(result)
 
 
 # ─── ApiRequestObserved from before_model_callback ───────────────────

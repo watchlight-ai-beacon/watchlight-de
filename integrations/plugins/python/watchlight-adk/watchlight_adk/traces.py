@@ -86,7 +86,6 @@ from watchlight_core import (
     redacted_error_summary,
 )
 
-from .redaction import redacted_input_summary
 
 logger = get_logger(__name__)
 
@@ -477,22 +476,13 @@ def _on_before_tool(
     """
     tool_name = str(capture.get("tool_name") or "unknown")
 
-    # Rationale = bounded, value-free summary of the tool args (argument
-    # names and types only, never a value: raw arguments can carry
-    # credentials or personal data). Operator legibility only; the
-    # correlator never matches on it.
-    tool_args = capture.get("tool_args")
-    rationale: Optional[str] = None
-    if tool_args is not None:
-        summary = redacted_input_summary(tool_args)
-        if summary:
-            rationale = summary
-
+    # No rationale: a plugin's plan event never carries one. The tool
+    # call's own event records the argument keys (``arg_key_summary``),
+    # and model or user text never goes into lineage.
     try:
         payload = build_plan_payload(
             intended_tools=[tool_name],
             plan_kind=PlanKind.INCREMENTAL,
-            rationale=rationale,
         )
     except PlanValidationError as exc:
         logger.debug("plan_observed dropped: %s", exc)
@@ -523,8 +513,12 @@ def _on_after_tool(
     parent_execution_id: Optional[str],
     root_execution_id: Optional[str],
 ) -> Dict[str, Any]:
-    """Tool returned → ToolCallObserved (completed phase) with
-    duration_ms."""
+    """Tool returned → ToolCallObserved with duration_ms.
+
+    This is the call's only tool record, so it carries no
+    ``metadata.phase``: a phase is set only on a two-record call (a
+    ``started`` record, then a ``completed`` one). An unphased record is
+    the call's decision record, counted once in ``wl.authz.requests``."""
     tool_name = str(capture.get("tool_name") or "unknown")
     action_verb = str(capture.get("action_verb") or "invoke")
     duration_ms = capture.get("duration_ms")
@@ -568,7 +562,6 @@ def _on_after_tool(
         metadata={
             "source": _PROVENANCE_TAG,
             "tool_name": tool_name,
-            "phase": "completed",
             # "failed" when an allowed call's tool raised.
             "outcome": capture.get("outcome"),
         },
@@ -600,7 +593,7 @@ def _on_hosted_tool(
         parent_execution_id=parent_execution_id,
         root_execution_id=root_execution_id,
         payload=dict(payload),
-        metadata={"source": _PROVENANCE_TAG, "hosted_tool": True, "phase": "completed"},
+        metadata={"source": _PROVENANCE_TAG, "hosted_tool": True},
     )
 
 
@@ -629,7 +622,7 @@ def _on_provider_api_refused(
         parent_execution_id=parent_execution_id,
         root_execution_id=root_execution_id,
         payload=dict(payload),
-        metadata={"source": _PROVENANCE_TAG, "provider_api_refused": True, "phase": "completed"},
+        metadata={"source": _PROVENANCE_TAG, "provider_api_refused": True},
     )
 
 
