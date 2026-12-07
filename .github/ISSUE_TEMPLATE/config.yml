@@ -5,4 +5,4 @@ contact_links:
     about: Quickstart, policy authoring, and the full guide — check here first.
   - name: 💬 Talk to us about Enterprise
     url: mailto:sales@watchlight.ai
-    about: Fleet governance, signed audit, drift→quarantine, SSO/RBAC, air-gapped.
+    about: Fleet governance, signed audit, drift→quarantine, SSO/RBAC.
