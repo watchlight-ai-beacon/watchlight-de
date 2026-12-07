@@ -70,6 +70,7 @@ Homepage = "https://watchlight.ai"
 Documentation = "https://docs.watchlight.ai/de"
 Repository = "https://github.com/watchlight-ai-beacon/watchlight-de"
 Issues = "https://github.com/watchlight-ai-beacon/watchlight-de/issues"
+Changelog = "https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHANGELOG.md"
 "DeepAgents" = "https://github.com/langchain-ai/deepagents"
 
 [tool.setuptools.packages.find]

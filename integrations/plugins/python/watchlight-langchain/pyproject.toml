@@ -65,6 +65,7 @@ Homepage = "https://watchlight.ai"
 Documentation = "https://docs.watchlight.ai/de"
 Repository = "https://github.com/watchlight-ai-beacon/watchlight-de"
 Issues = "https://github.com/watchlight-ai-beacon/watchlight-de/issues"
+Changelog = "https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-langchain/CHANGELOG.md"
 "LangChain" = "https://github.com/langchain-ai/langchain"
 
 [tool.setuptools.packages.find]

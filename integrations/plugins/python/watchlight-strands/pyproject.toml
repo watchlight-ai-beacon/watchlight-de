@@ -28,6 +28,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
@@ -76,6 +77,7 @@ Homepage = "https://watchlight.ai"
 Documentation = "https://docs.watchlight.ai/de"
 Repository = "https://github.com/watchlight-ai-beacon/watchlight-de"
 Issues = "https://github.com/watchlight-ai-beacon/watchlight-de/issues"
+Changelog = "https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHANGELOG.md"
 "Strands Agents" = "https://github.com/strands-agents/sdk-python"
 
 [tool.setuptools.packages.find]

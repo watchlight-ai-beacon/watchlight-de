@@ -17,11 +17,16 @@ requires-python = ">=3.10"
 authors = [
     {name = "Watchlight AI", email = "team@watchlight.ai"},
 ]
+keywords = ["watchlight", "ai-agents", "testing", "conformance", "pytest"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Framework :: Pytest",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Testing",
     "Typing :: Typed",
 ]
@@ -40,6 +45,7 @@ Homepage = "https://www.watchlight.ai"
 Documentation = "https://docs.watchlight.ai/de"
 Repository = "https://github.com/watchlight-ai-beacon/watchlight-de"
 Issues = "https://github.com/watchlight-ai-beacon/watchlight-de/issues"
+Changelog = "https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHANGELOG.md"
 
 [project.scripts]
 # ``watchlight-conformance my_plugin`` is an alias for

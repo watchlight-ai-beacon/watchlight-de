@@ -1,0 +1,113 @@
+# Keep the coding-agent documentation true to the code.
+#
+#   * checks   the generated files (llms.txt, llms-full.txt, the packaged
+#              integration guide and every snippet in docs/agents/ and
+#              skills/) match a fresh generation (scripts/gen_llms.py --check);
+#              code in those files comes only from recipes
+#              (scripts/check_snippets.py); the skills' frontmatter
+#              (scripts/check_skills.py); the CLAUDE.md, GEMINI.md, Copilot
+#              and Cursor pointers (scripts/check_agent_pointers.py); package
+#              metadata (scripts/check_metadata.py); and the recipes' source
+#              rules (examples/recipes/run.py --static). The checks' own
+#              self-tests run first, so a check that stops failing on a broken
+#              fixture fails here.
+#   * recipes  every recipe under examples/recipes/ runs, offline, against
+#              this commit's packages. Third-party packages come only from the
+#              hash-pinned locks of integrations/plugins/python/ci/; models
+#              are the frameworks' test and fake models.
+#
+# The same rules as preflight.yml: `pull_request`, never
+# `pull_request_target`, a read-only token that is not persisted, and every
+# action pinned to a full commit SHA.
+
+name: Agent docs
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: agent docs checks
+    # GitHub-hosted runners only: this repository is public, and a
+    # self-hosted runner never takes its jobs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      # Standard library only: nothing is installed.
+      - name: Self-tests of the checks
+        run: python -m unittest discover -s scripts/tests -v
+
+      - name: Generated files are current
+        run: python scripts/gen_llms.py --check
+
+      - name: Code in the agent docs comes from recipes
+        run: python scripts/check_snippets.py
+
+      - name: Skills
+        run: python scripts/check_skills.py
+
+      - name: Coding-assistant pointers
+        run: python scripts/check_agent_pointers.py
+
+      - name: Package metadata
+        run: python scripts/check_metadata.py
+
+      - name: Recipe source rules
+        run: python examples/recipes/run.py --static
+
+  recipes:
+    name: recipes run
+    # GitHub-hosted runners only: this repository is public, and a
+    # self-hosted runner never takes its jobs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      # As the plugins workflow installs a package: wheels only, every one
+      # hash-checked, nothing resolved at install time; then this commit's
+      # packages, editable and without dependencies.
+      - name: Install from the locks
+        run: |
+          set -euo pipefail
+          base="$GITHUB_WORKSPACE/integrations/plugins/python"
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          pip=("$py" -m pip install --disable-pip-version-check --quiet)
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/plugins.txt"
+          "${pip[@]}" --require-hashes --only-binary :all: --no-deps -r "$base/ci/engine.txt"
+          for d in "$base"/*/pyproject.toml; do
+            d=$(basename "$(dirname "$d")")
+            [ "$d" = "plugin-template" ] && continue
+            "${pip[@]}" --no-deps --no-build-isolation -e "$base/$d"
+          done
+          "${pip[@]}" --no-deps --no-build-isolation -e "$GITHUB_WORKSPACE"
+          "$py" -m pip check --disable-pip-version-check
+
+      - name: Run every recipe
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" examples/recipes/run.py --python "$RUNNER_TEMP/venv/bin/python"

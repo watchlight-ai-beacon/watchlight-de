@@ -101,7 +101,10 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # The Developer Edition and Enterprise capability table, rendered from
-# docs/editions.yaml by scripts/gen_editions.py; and the evidence schema
+# docs/editions.yaml by scripts/gen_editions.py; the evidence schema
 # `watchlight test --ci` validates its output against (the copy at
-# schemas/evidence-v1.json is the published one; a test keeps them equal).
-watchlight = ["_editions.json", "schemas/*.json"]
+# schemas/evidence-v1.json is the published one; a test keeps them equal);
+# and _agent_guide.md, the integration guide for coding agents printed by
+# `watchlight agents-guide`, generated from docs/agents/integrate.md by
+# scripts/gen_llms.py.
+watchlight = ["_editions.json", "schemas/*.json", "_agent_guide.md"]

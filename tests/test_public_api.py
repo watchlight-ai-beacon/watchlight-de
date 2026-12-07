@@ -195,7 +195,7 @@ FRAMEWORK_ALIAS_ATTRS = {"Any", "Optional", "Policies", "_select_backend_kwargs"
 FRAMEWORK_DOC_DIGESTS = {
     "watchlight.langgraph": (
         "55fc3454e679dde732131589e59523a3fd7afd9d81f0c865a1c249ba1f397e07",
-        "b08bfc596bf34dad7dc972a56a8792de92f4376f41181bb77e27ad0983973b3e",
+        "85e31a08d6c0a3f39a90a6dedb6f8112a6c7481573922938f11e53a34fdaaeae",
     ),
     "watchlight.pydantic_ai": (
         "27b5fcfd477b40abcc0773b260799d8353daf8bb2427a228b220afd3a4f85771",

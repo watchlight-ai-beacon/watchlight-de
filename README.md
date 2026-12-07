@@ -1,13 +1,15 @@
+# Watchlight — Developer Edition
+
+Deterministic, fail-closed authorization, delegation limits and a value-free audit trail for AI agents: every tool call is decided by your Cedar policies before it runs, in-process, with zero infrastructure.
+
 <p align="center">
   <a href="https://www.watchlight.ai">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/watchlight-logo-white.svg" />
-      <img alt="Watchlight" src=".github/assets/watchlight-logo-dark.svg" width="340" />
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/watchlight-ai-beacon/watchlight-de/main/.github/assets/watchlight-logo-white.svg" />
+      <img alt="Watchlight" src="https://raw.githubusercontent.com/watchlight-ai-beacon/watchlight-de/main/.github/assets/watchlight-logo-dark.svg" width="340" />
     </picture>
   </a>
 </p>
-
-<h1 align="center">Watchlight — Developer Edition</h1>
 
 <p align="center"><b>Govern an AI agent in five minutes. One install, zero infrastructure, same API as production.</b></p>
 
