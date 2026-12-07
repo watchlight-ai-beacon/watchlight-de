@@ -31,9 +31,10 @@ RAN: List[str] = []
 
 # [start:egress-hook]
 # Runs after the body returns and before the caller sees the result.
-# Return a value to replace it; raise to withhold it.
-def withhold_secrets(result: str, info: dict) -> str:
-    if "password" in result:
+# Return a value to replace it; raise to withhold it. This hook only shows
+# the mechanics; for real redaction use govern.sanitize / govern.screen.
+def uppercase_or_withhold(result: str, info: dict) -> str:
+    if result.startswith("draft:"):
         raise ValueError("withheld")
     return result.upper()
 # [end:egress-hook]
@@ -178,11 +179,22 @@ def main() -> None:
     # [end:scope-token]
 
     # [start:egress]
-    @govern.tool(intent="read", resource="doc/2", on_result=withhold_secrets)
+    @govern.tool(intent="read", resource="doc/2", on_result=uppercase_or_withhold)
     def read_doc() -> str:
         return "quarterly summary"
 
     assert read_doc() == "QUARTERLY SUMMARY"
+
+    @govern.tool(intent="read", resource="doc/3", on_result=uppercase_or_withhold)
+    def read_draft() -> str:
+        return "draft: q4 numbers"
+
+    # Withheld: the hook's error reaches the caller, the value never does.
+    try:
+        leaked = read_draft()
+        raise SystemExit(f"the draft must be withheld, got {leaked!r}")
+    except ValueError as withheld:
+        assert str(withheld) == "withheld", "the withheld result is refused"
     # [end:egress]
 
     # [start:sanitize]

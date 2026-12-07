@@ -1468,9 +1468,10 @@ An `on_result` hook runs after the body returns and before the caller sees the r
 <!-- snippet: examples/recipes/core/reference_api.py#egress-hook -->
 ```python
 # Runs after the body returns and before the caller sees the result.
-# Return a value to replace it; raise to withhold it.
-def withhold_secrets(result: str, info: dict) -> str:
-    if "password" in result:
+# Return a value to replace it; raise to withhold it. This hook only shows
+# the mechanics; for real redaction use govern.sanitize / govern.screen.
+def uppercase_or_withhold(result: str, info: dict) -> str:
+    if result.startswith("draft:"):
         raise ValueError("withheld")
     return result.upper()
 ```
@@ -1478,27 +1479,48 @@ def withhold_secrets(result: str, info: dict) -> str:
 
 <!-- snippet: examples/recipes/core/reference_api.py#egress -->
 ```python
-@govern.tool(intent="read", resource="doc/2", on_result=withhold_secrets)
+@govern.tool(intent="read", resource="doc/2", on_result=uppercase_or_withhold)
 def read_doc() -> str:
     return "quarterly summary"
 
 assert read_doc() == "QUARTERLY SUMMARY"
+
+@govern.tool(intent="read", resource="doc/3", on_result=uppercase_or_withhold)
+def read_draft() -> str:
+    return "draft: q4 numbers"
+
+# Withheld: the hook's error reaches the caller, the value never does.
+try:
+    leaked = read_draft()
+    raise SystemExit(f"the draft must be withheld, got {leaked!r}")
+except ValueError as withheld:
+    assert str(withheld) == "withheld", "the withheld result is refused"
 ```
 <!-- /snippet -->
 
 <!-- snippet: examples/recipes/typescript/reference_api.mjs#egress -->
 ```js
 // Runs after the body returns and before the caller sees the result.
-// Return a value to replace it; throw to withhold it.
+// Return a value to replace it; throw to withhold it. This hook only shows
+// the mechanics; for real redaction use govern.sanitize / govern.screen.
+const uppercaseOrWithhold = (result, info) => {
+  if (result.startsWith("draft:")) throw new Error("withheld");
+  return result.toUpperCase();
+};
 const readDoc = govern.tool(async () => "quarterly summary", {
   intent: "read",
   resource: "doc/2",
-  onResult: (result, info) => {
-    if (result.includes("password")) throw new Error("withheld");
-    return result.toUpperCase();
-  },
+  onResult: uppercaseOrWithhold,
 });
 assert.equal(await readDoc(), "QUARTERLY SUMMARY");
+
+const readDraft = govern.tool(async () => "draft: q4 numbers", {
+  intent: "read",
+  resource: "doc/3",
+  onResult: uppercaseOrWithhold,
+});
+// Withheld: the hook's error reaches the caller, the value never does.
+await assert.rejects(readDraft(), { message: "withheld" }, "the withheld result is refused");
 ```
 <!-- /snippet -->
 

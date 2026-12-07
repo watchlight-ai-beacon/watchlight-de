@@ -28,7 +28,9 @@ text names a denial, no unconditional permit, no provider package import.
 
 Then each recipe runs in a fresh temporary working directory with network
 egress pointed at a closed local port and with no ``*_API_KEY`` variable, and
-must exit 0 within the timeout.
+must exit 0 within the timeout. For ``.mjs`` recipes the proxy applies through
+``NODE_USE_ENV_PROXY=1``, which Node honours from 22.21 and 24.5; on an older
+Node a ``.mjs`` recipe's own network calls are not redirected.
 
 Exit 0 when every recipe passes, 1 when any fails, 2 on a usage error.
 """
@@ -164,6 +166,9 @@ def offline_env() -> dict:
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env[key] = closed
     env["NO_PROXY"] = env["no_proxy"] = ""
+    # Node's fetch and http honour the proxy variables only with this set
+    # (Node 22.21 / 24.5 and later); an older Node ignores it.
+    env["NODE_USE_ENV_PROXY"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # Nothing exported by the developer's shell changes what a recipe decides.
     for key in list(env):

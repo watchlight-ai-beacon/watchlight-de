@@ -17,12 +17,15 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// The installed package, or this repository's build when it is not installed.
+// The installed package, or this repository's build when the package itself
+// is not installed. Any other error, such as a missing dependency of an
+// installed package, is raised as it is.
 let sdk;
 try {
   sdk = await import("@watchlight/sdk");
 } catch (e) {
-  if (e?.code !== "ERR_MODULE_NOT_FOUND") throw e;
+  const missing = e?.code === "ERR_MODULE_NOT_FOUND" && String(e.message).startsWith("Cannot find package '@watchlight/sdk'");
+  if (!missing) throw e;
   sdk = await import(new URL("../../../ts/dist/index.js", import.meta.url).href);
 }
 const { Watchlight, Denied, NeedsApproval, AttenuationDenied, principals } = sdk;
@@ -125,16 +128,26 @@ assert.throws(
 
 // [start:egress]
 // Runs after the body returns and before the caller sees the result.
-// Return a value to replace it; throw to withhold it.
+// Return a value to replace it; throw to withhold it. This hook only shows
+// the mechanics; for real redaction use govern.sanitize / govern.screen.
+const uppercaseOrWithhold = (result, info) => {
+  if (result.startsWith("draft:")) throw new Error("withheld");
+  return result.toUpperCase();
+};
 const readDoc = govern.tool(async () => "quarterly summary", {
   intent: "read",
   resource: "doc/2",
-  onResult: (result, info) => {
-    if (result.includes("password")) throw new Error("withheld");
-    return result.toUpperCase();
-  },
+  onResult: uppercaseOrWithhold,
 });
 assert.equal(await readDoc(), "QUARTERLY SUMMARY");
+
+const readDraft = govern.tool(async () => "draft: q4 numbers", {
+  intent: "read",
+  resource: "doc/3",
+  onResult: uppercaseOrWithhold,
+});
+// Withheld: the hook's error reaches the caller, the value never does.
+await assert.rejects(readDraft(), { message: "withheld" }, "the withheld result is refused");
 // [end:egress]
 
 // [start:sanitize-screen]
