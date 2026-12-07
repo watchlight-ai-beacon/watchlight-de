@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Govern a LangGraph agent's tool calls in-process — zero infrastructure.
 
-    pip install 'watchlight[langgraph]'
+    pip install 'watchlight[langgraph]>=0.15.1'
     python examples/governed_langgraph_agent.py
 
 Runs offline — no API key required (the tool bodies are stand-ins; see note below).

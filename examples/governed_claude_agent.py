@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Govern a Claude Agent SDK agent's tool calls in-process — zero infrastructure.
 
-    pip install 'watchlight[claude-agent]'
+    pip install 'watchlight[claude-agent]>=0.15.1'
     python examples/governed_claude_agent.py
 
 Runs offline — no API key required (the tool bodies are stand-ins; see note below).

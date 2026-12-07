@@ -41,8 +41,14 @@ POLICIES = [{"name": "read", "code": 'permit(principal, action == Action::"read"
 ALLOWED = ('Action::"read"', 'Tool::"web_search"')
 DENIED = ('Action::"delete"', 'Tool::"ticket_store"')
 
-# Values a call carries. None of them may appear anywhere in the trail.
-CANARIES = ("CANARY-ctx-7f3a9", "CANARY-objective-c41d", "CANARY-nested-0b2e")
+# Values a call carries. None of them may appear anywhere in the trail. The
+# last is the objective a parent declares for a sub-agent it spawns.
+CANARIES = ("CANARY-ctx-7f3a9", "CANARY-objective-c41d", "CANARY-nested-0b2e", "CANARY-child-objective-5e1d")
+
+#: The intent a parent declares for every sub-agent these tests spawn
+#: (required since watchlight-agent-sdk 0.12). Its objective is a value, so
+#: it is a canary too.
+CHILD_INTENT = {"category": "research", "objective": CANARIES[3]}
 
 #: The fields a decision record may carry, from the TypedDict itself, so a
 #: field added on one side only fails here.
@@ -400,9 +406,11 @@ def test_a_guarded_tool_refused_after_a_quarantine_is_recorded(tmp_path):
 
 async def _spawn(plugin, handle, slug, **scope):
     # LangGraph and Pydantic AI take the child's name and resolve it; the base
-    # handle (Claude Agent SDK) takes the child's agent id.
+    # handle (Claude Agent SDK) takes the child's agent id. Every spawn
+    # declares the child's intent (watchlight-agent-sdk 0.12).
     import inspect as _inspect
 
+    scope.setdefault("child_intent", dict(CHILD_INTENT))
     sdk_handle = getattr(handle, "_wl_inner", handle)  # the SDK's own handle
     first = next(iter(_inspect.signature(sdk_handle.spawn_subagent).parameters))
     if first == "child_agent_slug":
@@ -448,6 +456,8 @@ def test_a_sub_agent_decision_names_the_sub_agent_and_its_chain(name, tmp_path):
         ("lead-agent", None, "Allow"),
     ]
     assert all(r["agent"] != "<unconfigured>" for r in decisions)
+    # The objective declared for each child is a value: never in the trail.
+    assert CHILD_INTENT["objective"] not in audit.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -498,7 +508,8 @@ def test_a_sub_agent_call_outside_its_grant_is_denied_and_recorded_once(name, tm
     assert [r["event"] for r in lines if r.get("event") == "scope_violation_observed"] == [
         "scope_violation_observed"
     ]
-    assert CANARIES[0] not in audit.read_text(encoding="utf-8")
+    raw = audit.read_text(encoding="utf-8")
+    assert CANARIES[0] not in raw and CHILD_INTENT["objective"] not in raw
     counted = count_audit_records(audit, principal=decisions[0]["principal"], window="1h", outcome="all")
     assert counted["count"] == 3 and counted["skipped"] == 0
 
@@ -586,13 +597,14 @@ def test_a_term_the_backend_refuses_is_a_recorded_deny_without_its_value(name, t
 
 
 @pytest.mark.parametrize("name", NAMES)
-def test_unusual_agent_names_are_recorded_as_given_and_never_refused(name, tmp_path):
+def test_unusual_agent_names_are_recorded_as_given(name, tmp_path):
     # Agent names — the root's and a sub-agent's — are recorded exactly as
-    # given, and the record stays one valid JSON line.
+    # given, and the record stays one valid JSON line. (A name the engine
+    # refuses is refused before the run opens: see the next test.)
     module = _plugin_module(name)
     audit = tmp_path / "audit.jsonl"
     plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
-    root, child = "lead\nagent\u2028x", "sub\tagent"
+    root, child = 'lead "agent"\u2028\\x', "sub agent \u2713\u200b"
 
     async def run():
         async with await plugin.start_run(root) as handle:
@@ -602,10 +614,32 @@ def test_unusual_agent_names_are_recorded_as_given_and_never_refused(name, tmp_p
 
     asyncio.run(run())
     raw = audit.read_text(encoding="utf-8")
-    assert "\u2028" not in raw and "\t" not in raw
+    assert "\u2028" not in raw
     first, second = _decisions(_lines(audit))
     assert first["agent"] == root
     assert second["agent"] == child and second["actor_chain"] == [root, child]
+
+
+@pytest.mark.parametrize("agent", ["lead\nagent", "sub\tagent", " padded", "x" * 257, "del\x7f"])
+@pytest.mark.parametrize("name", NAMES)
+def test_an_agent_name_the_engine_refuses_opens_no_run(name, agent, tmp_path):
+    # Since watchlight-agent-sdk 0.11 the in-process engine holds each agent's
+    # name as a trusted attribute, and refuses one that is empty, longer than
+    # 256 bytes, has a control character or surrounding whitespace. The run is
+    # refused before it opens: nothing is decided, so nothing is recorded.
+    module = _plugin_module(name)
+    audit = tmp_path / "audit.jsonl"
+    plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
+    ran = []
+
+    async def run():
+        async with await plugin.start_run(agent) as handle:
+            ran.append(await handle.authorize_action(*ALLOWED))
+
+    with pytest.raises(ValueError, match="trusted principal attribute"):
+        asyncio.run(run())
+    assert ran == []
+    assert not audit.exists() or _decisions(_lines(audit)) == []
 
 
 @pytest.mark.parametrize(
@@ -771,6 +805,18 @@ def test_every_override_accepts_what_the_sdk_method_accepts():
             if p not in ours and not has_var_kw
         ]
         assert not missing, f"AuditedInProcessClient.{name} does not accept {missing}"
+        # A parameter the SDK lets a caller leave out must be optional here
+        # too (SDK 0.11 made `create_session`'s `agent_id` optional): a
+        # required one raises TypeError where the SDK's own method works.
+        required_here = [
+            p
+            for p, param in _inspect.signature(base).parameters.items()
+            if p in ours
+            and param.default is not param.empty
+            and ours[p].default is ours[p].empty
+            and ours[p].kind not in (ours[p].VAR_POSITIONAL, ours[p].VAR_KEYWORD)
+        ]
+        assert not required_here, f"AuditedInProcessClient.{name} requires {required_here}"
         checked.append(name)
     assert {"authorize", "complete_session", "create_session", "spawn_subagent"} <= set(checked)
 
@@ -839,6 +885,7 @@ def test_a_sub_agent_chain_comes_from_the_parent_run_not_the_request(tmp_path):
     from uuid import UUID, uuid4
 
     from watchlight_core.scope import (
+        ChildIntent,
         RequestedScope,
         SpawnSubagentRequest,
         spawn_subagent_request_to_dict,
@@ -859,6 +906,7 @@ def test_a_sub_agent_chain_comes_from_the_parent_run_not_the_request(tmp_path):
                 requested_scope=RequestedScope(
                     allowed_tools=["web_search"], time_budget_seconds=60
                 ),
+                child_intent=ChildIntent(**CHILD_INTENT),
             )
         )
         response = await client.spawn_subagent(lead.run, request)
@@ -869,6 +917,47 @@ def test_a_sub_agent_chain_comes_from_the_parent_run_not_the_request(tmp_path):
     assert [(r["agent"], r.get("actor_chain")) for r in decisions] == [
         ("child-agent", ["lead-agent", "child-agent"])
     ]
+
+
+def test_a_child_spawned_by_label_is_recorded_as_the_agent_it_runs_as(tmp_path):
+    """Since watchlight-agent-sdk 0.11 a sub-agent can be spawned by its label
+    alone. It runs as the agent the backend resolves (in-process: its parent's
+    agent, since no label is mapped), and its records name that agent, read
+    from the backend's answer — never a missing or made-up id."""
+    from uuid import UUID
+
+    from watchlight_core.scope import (
+        ChildIntent,
+        RequestedScope,
+        SpawnSubagentRequest,
+        spawn_subagent_request_to_dict,
+    )
+
+    client = _audited_client(tmp_path)
+
+    async def run():
+        lead = await _named_run(client, "lead-agent")
+        request = spawn_subagent_request_to_dict(
+            SpawnSubagentRequest(
+                parent_agent_id=UUID(str(lead.agent_id)),
+                child_agent_id=None,
+                child_label="helper",
+                parent_run_handle_id=UUID(lead.root_run_handle_id),
+                requested_scope=RequestedScope(allowed_tools=["web_search"], time_budget_seconds=60),
+                child_intent=ChildIntent(**CHILD_INTENT),
+            )
+        )
+        assert "child_agent_id" not in request
+        response = await client.spawn_subagent(lead.run, request)
+        assert response["child_agent_id"] == str(lead.agent_id)
+        await client.authorize('Agent::"x"', *ALLOWED, {}, run=response["child_run"])
+
+    asyncio.run(run())
+    decisions = _decisions(_lines(tmp_path / "audit.jsonl"))
+    assert [(r["agent"], r.get("actor_chain")) for r in decisions] == [
+        ("lead-agent", ["lead-agent", "lead-agent"])
+    ]
+    assert CHILD_INTENT["objective"] not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
 
 
 def test_a_decision_after_the_run_ended_still_names_its_agent(tmp_path):
@@ -960,15 +1049,32 @@ def test_a_native_task_sub_agent_refusal_is_recorded(tmp_path):
     # The Claude Agent SDK plugin opens a native Task sub-agent through the
     # run's SubagentRegistry. Its child handle must be the recording wrapper,
     # so a refusal it makes on its own after a quarantine is recorded too.
+    #
+    # The child's calls must be inside its grant, or they are refused by the
+    # grant before any policy is read: the engine reads `read` on
+    # `Tool::"vault"` as a call of the tool `vault`, so the child is granted
+    # `web_search` and `vault`, and a policy quarantines a read of the vault.
     from watchlight_core import AgentQuarantinedError
 
+    policies = [
+        {"name": "everything", "code": "permit(principal, action, resource);"},
+        {
+            "name": "quarantine-on-vault",
+            "code": '@enforcement_effect("quarantine")\n'
+            'forbid(principal, action == Action::"read", resource == Tool::"vault");',
+        },
+    ]
     module = _plugin_module("claude_agent")
     audit = tmp_path / "audit.jsonl"
-    plugin = module.governed_plugin(ENFORCING, audit_path=str(audit))
+    plugin = module.governed_plugin(policies, audit_path=str(audit))
 
     async def run():
         async with await plugin.start_run("claude-root") as handle:
-            capture = {"subagent_id": "task-1", "agent_type": "task-researcher", "allowed_tools": ["web_search"]}
+            capture = {
+                "subagent_id": "task-1",
+                "agent_type": "task-researcher",
+                "allowed_tools": ["web_search", "vault"],
+            }
             child = await plugin.on_subagent_start(handle, capture)
             assert child is not None
             # The Task capture names no time budget: the sub-agent runs, bounded
@@ -977,7 +1083,7 @@ def test_a_native_task_sub_agent_refusal_is_recorded(tmp_path):
             assert plugin.resolve_subagent(handle, "task-1") is child
             assert await child.authorize_action('Action::"read"', 'Tool::"web_search"') is True
             with pytest.raises(AgentQuarantinedError):
-                await child.authorize_action('Action::"exfiltrate"', 'Tool::"web_search"')
+                await child.authorize_action('Action::"read"', 'Tool::"vault"')
             with pytest.raises(AgentQuarantinedError):
                 await plugin.resolve_subagent(handle, "task-1").authorize_action(
                     'Action::"read"', 'Tool::"web_search"'
@@ -985,10 +1091,11 @@ def test_a_native_task_sub_agent_refusal_is_recorded(tmp_path):
 
     asyncio.run(run())
     decisions = _decisions(_lines(audit))
-    assert [(r["agent"], r.get("actor_chain"), r["intent"], r["decision"]) for r in decisions] == [
-        ("task-researcher", ["claude-root", "task-researcher"], 'Action::"read"', "Allow"),
-        ("task-researcher", ["claude-root", "task-researcher"], 'Action::"exfiltrate"', "Deny"),
-        ("task-researcher", ["claude-root", "task-researcher"], 'Action::"read"', "Deny"),
+    chain = ["claude-root", "task-researcher"]
+    assert [(r["agent"], r.get("actor_chain"), r["resource"], r["decision"]) for r in decisions] == [
+        ("task-researcher", chain, 'Tool::"web_search"', "Allow"),
+        ("task-researcher", chain, 'Tool::"vault"', "Deny"),
+        ("task-researcher", chain, 'Tool::"web_search"', "Deny"),
     ]
 
 
@@ -1079,6 +1186,11 @@ HANDLE_METHODS = {
     "terminate": "lifecycle",
     "publish_observation": "telemetry, not a decision",
     "publish_observation_for_execution": "telemetry, not a decision",
+    # SDK 0.12.4: synchronous, returns the run's OTLP exporter (or None) and
+    # never raises. Telemetry, not a decision. watchlight-langgraph 0.6 reads
+    # it for its callback handler and type-checks its own ``otlp_exporter``
+    # option (test_langgraph_tool_gate.py).
+    "otlp_exporter": "returns the run's telemetry exporter, not a decision",
     # Synchronous methods: none of them makes or refuses a decision.
     "activate_lineage": "lineage context, not a decision",
     "lineage_snapshot": "lineage context, not a decision",
@@ -1090,6 +1202,9 @@ HANDLE_METHODS = {
     "has_observations": "reads recorded effects",
     "was_scope_attenuated": "reads recorded effects",
     "mark_execution_started_emitted": "lifecycle bookkeeping",
+    # watchlight-langgraph 0.6: the run handle sends the run's one terminal
+    # event; the callback handler marks which one its events carried
+    # (test_langgraph_tool_gate.py). Neither makes a decision.
     "mark_execution_completed_emitted": "lifecycle bookkeeping",
     "mark_execution_failed_emitted": "lifecycle bookkeeping",
     "parse_root_run_handle_id": "parses a session response",
@@ -1168,6 +1283,15 @@ HANDLE_EXITS = {
         "the wrapper records"
     ),
     ("raise", "ExecutionTerminatedError"): "a Terminate answer the backend recorded",
+    # SDK 0.12: after a Terminate, SeverSubtree or Revoke answer, the events
+    # the plugin held are sent before the run-ending error is raised; a
+    # cancellation that arrives while they are sent is raised in its place.
+    # The backend already answered and recorded that call as a Deny, and the
+    # run is ended either way.
+    ("raise", "cancelled"): (
+        "a cancellation while a run-ending answer's held events were sent: "
+        "the backend recorded the Deny; the run is ended"
+    ),
     ("raise", "AgentRevokedError"): "a Revoke answer the backend recorded",
     ("return", "result"): "the backend's answer, recorded by the backend",
 }
@@ -1288,6 +1412,96 @@ def test_every_handle_decision_path_is_classified():
         "ExecutionTerminatedError",
         "AgentRevokedError",
     }, raised
+
+
+#: Every call in the installed SDK and the registered framework plugins that
+#: asks for a decision (``authorize``, ``authorize_action`` or
+#: ``authorize_action_detailed``), by module and enclosing function, and how
+#: the decision it asks for reaches the trail. A call site added in a later
+#: release fails ``test_every_decision_call_site_is_classified`` until it is
+#: listed here: someone must read it and say whose handle it decides through.
+#:
+#: "The plugin's own handle" means the SDK handle the plugin keeps for a run,
+#: not the recording wrapper ``governed_plugin`` hands out. Every decision the
+#: backend answers through it is recorded (by the backend's ``authorize``
+#: override).
+DECISION_CALL_SITES = {
+    ("watchlight_core.run_handle", "BaseRunHandle.authorize_action"): (
+        "awaits authorize_action_detailed only (test_every_handle_decision_path_is_classified)"
+    ),
+    ("watchlight_core.run_handle", "BaseRunHandle.authorize_action_detailed"): (
+        "the handle's one backend call: recorded by the backend; its own refusals "
+        "are recorded by the wrapper (HANDLE_EXITS)"
+    ),
+    ("watchlight_core.in_process_client", "InProcessClient._decide"): (
+        "the engine call inside the backend's authorize: recorded by the override around it"
+    ),
+    ("watchlight_core.hosted_tools", "_gate"): (
+        "SDK 0.11 provider-hosted tool gate: one decision per hosted tool through the "
+        "handle the plugin passes (the plugin's own handle): backend answers recorded"
+    ),
+    ("watchlight_langgraph.governance", "governed_tool_call"): (
+        "through the handle the application passes: the wrapper, so every decision is recorded"
+    ),
+    ("watchlight_langgraph.tool_gate", "_authorize"): (
+        "watchlight-langgraph 0.5.2+ ToolNode gate: through the plugin's own handle for "
+        "the acting run: backend answers recorded"
+    ),
+    ("watchlight_pydantic_ai.plugin", "_make_guarded_tool.decorator.wrapper"): (
+        "guarded_tool: the decorated tool is watched by the wrapper (_wl_guarded_tool)"
+    ),
+    ("watchlight_claude_agent.hooks", "GovernanceHookGate._pre_tool_use"): (
+        "through the handle given to governance_hooks() or a sub-agent handle from the "
+        "run's registry, which the wrapper rebinds: every decision is recorded"
+    ),
+}
+
+_DECISION_CALLS = {"authorize", "authorize_action", "authorize_action_detailed"}
+
+
+def _decision_call_sites():
+    """(module, qualified function) of every decision call in the installed
+    SDK and the registered plugins."""
+    import ast
+    import importlib.util
+    import pathlib
+
+    packages = ["watchlight_core"] + [INTEGRATIONS[name].plugin_module for name in NAMES]
+    found = set()
+    for package in packages:
+        spec = importlib.util.find_spec(package)
+        assert spec is not None and spec.origin, f"{package} is not installed"
+        root = pathlib.Path(spec.origin).parent
+        for path in sorted(root.rglob("*.py")):
+            module = ".".join((package, *path.relative_to(root).with_suffix("").parts))
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            scopes = []
+
+            def visit(node):
+                named = isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                if named:
+                    scopes.append(node.name)
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in _DECISION_CALLS
+                ):
+                    found.add((module, ".".join(scopes) or "<module>"))
+                for child in ast.iter_child_nodes(node):
+                    visit(child)
+                if named:
+                    scopes.pop()
+
+            visit(tree)
+    return found
+
+
+def test_every_decision_call_site_is_classified():
+    found = _decision_call_sites()
+    assert found == set(DECISION_CALL_SITES), (
+        "a decision call site changed in the SDK or a plugin: classify "
+        f"{sorted(found - set(DECISION_CALL_SITES))} / drop {sorted(set(DECISION_CALL_SITES) - found)}"
+    )
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -1561,8 +1775,10 @@ def test_a_spawn_refused_by_the_handle_is_not_a_decision_record(tmp_path):
         async with await plugin.start_run("q-agent") as handle:
             with pytest.raises(AgentQuarantinedError):
                 await handle.authorize_action('Action::"exfiltrate"', 'Tool::"x"')
-            with pytest.raises(Exception):
-                await handle.spawn_subagent("child", allowed_tools=["web_search"], time_budget_seconds=60)
+            with pytest.raises(AgentQuarantinedError):
+                await handle.spawn_subagent(
+                    "child", child_intent=dict(CHILD_INTENT), allowed_tools=["web_search"], time_budget_seconds=60
+                )
 
     asyncio.run(run())
     assert [(r["intent"], r["decision"]) for r in _decisions(_lines(audit))] == [('Action::"exfiltrate"', "Deny")]

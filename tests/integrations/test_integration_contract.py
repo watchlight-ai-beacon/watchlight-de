@@ -327,3 +327,21 @@ def test_the_validation_patterns_are_anchored_on_their_own():
         assert pattern.match(good) and pattern.search(good)
         for bad in (good + "\n", "x " + good, good + " x"):
             assert pattern.match(bad) is None and pattern.search(bad) is None, (pattern.pattern, bad)
+
+
+def test_every_install_hint_names_a_release_whose_extras_are_current():
+    # On a `watchlight` release before MIN_EXTRAS_RELEASE the same extra
+    # resolves an older plugin, so every hint names the release. The release
+    # must not be newer than this package itself.
+    import pathlib
+    import re
+
+    from packaging.version import Version
+
+    from watchlight.integrations._contract import MIN_EXTRAS_RELEASE
+
+    pyproject = (pathlib.Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+    version = re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1)
+    assert Version(MIN_EXTRAS_RELEASE) <= Version(version)
+    for integration in INTEGRATIONS.values():
+        assert integration.install_hint == f"pip install 'watchlight[{integration.extra}]>={MIN_EXTRAS_RELEASE}'"

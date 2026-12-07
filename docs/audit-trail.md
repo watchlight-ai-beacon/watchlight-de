@@ -200,9 +200,9 @@ intact, the record is marked `"refused_term": true` and counts as a denied
 decision of that principal, inside its window. When the principal itself was
 refused, the record is marked `"refused_principal": true` and counts as a
 denied decision of every principal, but only inside its window and never as
-allowed. An agent name over its limit is recorded with a marker in a record
-marked `"oversized": true`. See
-[integrations](integrations.md#what-the-plugin-records).
+allowed. An agent name the engine refuses (empty, longer than 256 bytes, with
+a control character or surrounding whitespace) opens no run, so nothing is
+recorded for it. See [integrations](integrations.md#what-the-plugin-records).
 
 A sub-agent's call outside the scope its spawn granted is denied and recorded
 as a `Deny` like any other decision. When that denial invalidates the

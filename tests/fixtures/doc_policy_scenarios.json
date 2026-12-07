@@ -77,5 +77,6 @@
   {"file": "examples/showcase/policy-tests-ci/README.md", "policy": "permit(principal == User::\"ops\", action == Action::\"close\", resource);", "principal": "User::\"ops\"", "action": "close"},
   {"file": "examples/showcase/red-team/README.md", "policy": "permit(principal, action == Action::\"ingest\", resource) when { context.source == \"untrusted\" };", "action": "ingest", "context": {"source": "untrusted"}},
   {"file": "examples/showcase/red-team/README.md", "policy": "permit(principal, action == Action::\"answer\", resource);", "action": "answer"},
+  {"file": "docs/integrations.md", "policy": "permit(principal, action == Action::\"execute\", resource == Resource::\"web_search\");", "action": "execute", "resource": "web_search"},
   {"file": "examples/showcase/web-backend/README.md", "policy": "permit(principal == User::\"alice\", action == Action::\"read_statement\", resource == Resource::\"account/acct-100\");", "principal": "User::\"alice\"", "action": "read_statement", "resource": "Resource::\"account/acct-100\""}
 ]

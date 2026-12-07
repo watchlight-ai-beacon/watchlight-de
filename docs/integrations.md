@@ -11,8 +11,31 @@ built.
 ## A framework agent
 
 ```bash
-pip install 'watchlight[langgraph]'   # or [pydantic-ai], [claude-agent]
+pip install 'watchlight[langgraph]>=0.15.1'   # or [pydantic-ai], [claude-agent]
 ```
+
+The extras install the current plugin releases (`watchlight-langgraph` 0.6.0,
+`watchlight-pydantic-ai` 0.5.1 and `watchlight-claude-agent` 0.3.2, with
+`watchlight-agent-sdk` 0.12.5 or later in 0.12). They need Python 3.10 or
+later, and `[pydantic-ai]`, `[deepagents]` and `[all]` need 3.11 or later. With
+`>=0.15.1`, as every install line here gives it, pip refuses the install on an
+older Python. Without a version, pip may pick an older `watchlight` whose
+extras install older plugins; always pin `>=0.15.1`.
+
+With `watchlight-langgraph` 0.6, every tool a LangGraph `ToolNode` runs
+inside a governed run is decided before it runs, with no check written by
+hand. A tool the policy denies raises `ToolDenied` and its body never runs.
+The gate asks for `execute` on the tool's name, which the engine reads as
+`Resource::"<tool name>"`:
+
+```cedar
+permit(principal, action == Action::"execute", resource == Resource::"web_search");
+```
+
+`watchlight-pydantic-ai` 0.5 instruments `pydantic_ai.Agent` for one plugin per
+process: a second `governed_plugin()` in the same process raises
+`GovernanceUnavailable` until you call
+`watchlight_pydantic_ai.uninstall_instrumentation()`.
 
 ```python
 from watchlight.langgraph import governed_plugin   # .pydantic_ai / .claude_agent
@@ -87,9 +110,12 @@ Some refusals are not decision records, because no authorize call is made:
 The principal, action, resource, `execution_id` and agent names are recorded
 exactly as the call gave them, never shortened or rewritten, so `counters()`
 can match them exactly. Agent names, including a sub-agent name chosen by the
-framework, are recorded as given whatever characters they contain, and the
-JSON encoding keeps every record on one line; a plugin agent named
-`<unconfigured>` is recorded under that name. The principal, action, resource
+framework, are recorded as given, and the JSON encoding keeps every record on
+one line; a plugin agent named `<unconfigured>` is recorded under that name.
+Since `watchlight-agent-sdk` 0.11 the engine also holds each agent's name, and
+refuses one that is empty, longer than 256 bytes, holds a control character, or
+starts or ends with whitespace: `start_run` (or `spawn_subagent`) raises
+`ValueError` before the run opens, and nothing is recorded. The principal, action, resource
 and `execution_id` must also follow the name rules below, so they never hold a
 control character.
 
@@ -118,18 +144,12 @@ How `counters()` counts the record depends on which term was refused:
 
 If you call the backend's `authorize` directly instead of through a handle,
 the same term raises a `TypeError` and nothing is recorded, as on
-`Watchlight.authorize`. `start_run` and `spawn_subagent` never raise for an
-agent name. An agent name longer than 4087 bytes is recorded as a value-free
-marker, in a record marked `"oversized": true`. A refusal the handle makes on
-its own after a quarantine, a sever, a Terminate or a Revoke is recorded the
-same way when one of the call's terms breaks a limit. If a decision's record
+`Watchlight.authorize`. An agent name the engine refuses (see above) opens no
+run. A refusal the handle makes on its own after a quarantine, a sever, a
+Terminate or a Revoke is recorded the same way when one of the call's terms
+breaks a limit. If a decision's record
 cannot be built at all, a placeholder that holds no name is written in its
 place, marked `"oversized": true`, and the failure is reported once on stderr.
-
-Keep every plugin agent name at or under 4087 bytes. A run whose agent name is
-longer is not refused, but every decision record of that run is marked
-oversized, so every one of them counts toward every quota and the run's
-quotas trip early.
 
 The run handle a governed plugin returns is a wrapper around the SDK's handle.
 It behaves the same, but `isinstance(handle, BaseRunHandle)` is `False` for it.
@@ -190,7 +210,13 @@ answers the same way but never invalidates the handle. The parent run is not
 affected, and a root run has no grant to check.
 
 This needs `watchlight-agent-sdk` 0.10.1 and `watchlight-engine` 0.2.4 or
-later, which the framework extras install. Each of these denials is recorded as
+later, which the framework extras install. Since `watchlight-agent-sdk` 0.12
+every spawn also declares the child's intent,
+`child_intent={"category": "research", "objective": "..."}`, and the child is
+granted exactly that category. A spawn without one is refused and the child
+never runs. The objective is never written to the audit trail. A sub-agent
+spawned by its label alone (`child_label=`, no agent id) runs as its parent's
+agent in-process, and its records name that agent. Each of these denials is recorded as
 a `Deny` under the sub-agent, like any other decision. The SDK also writes a
 value-free `scope_violation_observed` line to the same file when it invalidates
 a handle. That line names the sub-agent's handle, the tool it tried and why the
