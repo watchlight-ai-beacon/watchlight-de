@@ -38,6 +38,72 @@ between the version you are on and the one you are moving to.
 - *Versions move together.* It requires `watchlight-agent-sdk` 0.12.6 or later,
   below 0.13.
 
+**`watchlight[langgraph]` installs `watchlight-langgraph` 0.7: declare the
+run's objective before the run's first call.** The objective is one sentence
+that says what the run is for (see [the glossary](glossary.md)). Build the
+callback handler with it on the first line of the `async with` block. Fails at
+the call.
+
+What changes. `pip install "watchlight[langgraph]>=0.16"` installs
+`watchlight-langgraph>=0.7.0,<0.8` and `watchlight-agent-sdk>=0.12.6,<0.13`.
+In 0.15.1 it installed `watchlight-langgraph>=0.6.0,<0.7` and
+`watchlight-agent-sdk>=0.12.5,<0.13`. `[all]` installs the same two ranges. A
+run of `watchlight.langgraph.governed_plugin` gets every `watchlight-langgraph`
+0.7.0 change above. Its one start record, `execution_started`, is written at
+its first call, and the objective must be declared before then.
+
+Before (0.15.1, `watchlight-langgraph` 0.6). This worked:
+
+```python
+import asyncio
+
+from watchlight.langgraph import governed_plugin
+
+plugin = governed_plugin("watchlight.policy.json")
+
+
+async def main() -> None:
+    async with await plugin.start_run("research-agent") as handle:
+        await handle.authorize_action("read", "tool/web_search")
+        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+
+
+asyncio.run(main())
+```
+
+In 0.16.0 the same code raises at `callback_handler`, and nothing is
+recorded:
+
+```text
+watchlight_core.errors.WatchlightContractError: the run's execution_started was already written; declare the run's objective before the run's first call
+```
+
+After (0.16.0, `watchlight-langgraph` 0.7). Declare the objective first:
+
+```python
+import asyncio
+
+from watchlight.langgraph import governed_plugin
+
+plugin = governed_plugin("watchlight.policy.json")
+
+
+async def main() -> None:
+    async with await plugin.start_run("research-agent") as handle:
+        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+        await handle.authorize_action("read", "tool/web_search")
+
+
+asyncio.run(main())
+```
+
+- *One objective per run.* A second, different objective raises
+  `WatchlightContractError: the run already holds a different declared
+  objective; a run declares one objective`. The same objective again is
+  accepted.
+- *No objective is still allowed.* If you declare none, the run has none, as
+  in 0.15.1. Watchlight never guesses one from the graph's input.
+
 ## 0.15.1
 
 **The framework extras install `watchlight-agent-sdk` 0.12 and the current

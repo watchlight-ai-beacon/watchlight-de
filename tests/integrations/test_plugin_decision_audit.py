@@ -1187,9 +1187,9 @@ HANDLE_METHODS = {
     "publish_observation": "telemetry, not a decision",
     "publish_observation_for_execution": "telemetry, not a decision",
     # SDK 0.12.4: synchronous, returns the run's OTLP exporter (or None) and
-    # never raises. Telemetry, not a decision. watchlight-langgraph 0.6 reads
-    # it for its callback handler and type-checks its own ``otlp_exporter``
-    # option (test_langgraph_tool_gate.py).
+    # never raises. Telemetry, not a decision. watchlight-langgraph 0.6 and
+    # later read it for their callback handler and type-check their own
+    # ``otlp_exporter`` option (test_langgraph_tool_gate.py).
     "otlp_exporter": "returns the run's telemetry exporter, not a decision",
     # Synchronous methods: none of them makes or refuses a decision.
     "activate_lineage": "lineage context, not a decision",
@@ -1202,7 +1202,7 @@ HANDLE_METHODS = {
     "has_observations": "reads recorded effects",
     "was_scope_attenuated": "reads recorded effects",
     "mark_execution_started_emitted": "lifecycle bookkeeping",
-    # watchlight-langgraph 0.6: the run handle sends the run's one terminal
+    # watchlight-langgraph 0.6 and later: the run handle sends the run's one terminal
     # event; the callback handler marks which one its events carried
     # (test_langgraph_tool_gate.py). Neither makes a decision.
     "mark_execution_completed_emitted": "lifecycle bookkeeping",
@@ -1212,6 +1212,10 @@ HANDLE_METHODS = {
     "synthetic_tools": "tool descriptors, not a decision",
     "synthetic_langchain_tools": "tool descriptors, not a decision (LangGraph)",
     "bind_tools": "binds tool descriptors to a model, not a decision (LangGraph)",
+    # watchlight-langgraph 0.7: it also records the run's declared objective
+    # for the run's one execution_started, and raises WatchlightContractError
+    # for a late or conflicting declaration before anything is built or sent
+    # (test_langgraph_tool_gate.py). Neither is a decision.
     "callback_handler": "builds a lineage callback handler, not a decision (LangGraph)",
     "detach_callbacks": "releases the callback handler's context, not a decision (LangGraph)",
 }

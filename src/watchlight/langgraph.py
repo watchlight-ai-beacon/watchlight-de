@@ -4,6 +4,8 @@
 
     plugin = governed_plugin("watchlight.policy.json")
     async with await plugin.start_run("research-agent") as handle:
+        # Declare the run's objective before the run's first call.
+        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
         if not await handle.authorize_action("read", "tool/web_search"):
             raise PermissionError("denied before it executed")
         ...  # run the tool
@@ -12,6 +14,11 @@ The returned object is a standard ``WatchlightLangGraphPlugin`` wired to the
 in-process engine (local Cedar policies, local value-free audit). Set
 ``WATCHLIGHT_APDP_URL`` to a networked policy service and the same code runs
 against a remote APDP.
+
+Declare the run's objective (one sentence that says what the run is for)
+before the run's first call, as above. Declared later, ``callback_handler``
+raises ``watchlight_core.WatchlightContractError``. Requires
+``watchlight-langgraph`` 0.7.0 or later.
 
 Requires the LangGraph extra: ``pip install 'watchlight[langgraph]>=0.15.1'``.
 """

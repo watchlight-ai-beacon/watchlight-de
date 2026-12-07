@@ -26,6 +26,8 @@ Going to production is one environment variable, not a rewrite:
 
 The tool bodies here are stand-ins so the example runs with no model/API key;
 in a real graph you thread ``handle.authorize_action(...)`` into your tool nodes.
+The run's objective is declared with ``handle.callback_handler(
+declared_intent_objective=...)`` at the top of the block, before the first call.
 """
 
 import asyncio
@@ -49,6 +51,11 @@ async def main() -> None:
     print("watchlight: research-agent governed in-process (dev mode, zero infra)")
 
     async with await plugin.start_run("research-agent") as handle:
+        # Declare the operator's objective before the run's first call
+        # (watchlight-langgraph 0.7). The run's one execution_started carries
+        # it; a later or conflicting declaration raises WatchlightContractError.
+        handle.callback_handler(declared_intent_objective="Research Q1 2026 compliance benchmarks")
+
         # ALLOW — the policy permits the "read" action.
         if await handle.authorize_action("read", "tool/web_search"):
             print("watchlight: ALLOW  read   tool/web_search")

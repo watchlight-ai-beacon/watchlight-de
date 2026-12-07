@@ -16,15 +16,16 @@ pip install 'watchlight[pydantic-ai]>=0.15.1'    # or Pydantic AI
 pip install 'watchlight[claude-agent]>=0.15.1'   # or the Claude Agent SDK
 ```
 
-The extras install the current plugin releases (`watchlight-langgraph` 0.6.0,
-`watchlight-pydantic-ai` 0.5.1 and `watchlight-claude-agent` 0.3.2, with
-`watchlight-agent-sdk` 0.12.5 or later in 0.12). They need Python 3.10 or
+The extras install the current plugin releases (`watchlight-langgraph` 0.7.0
+with `watchlight-agent-sdk` 0.12.6 or later in 0.12, `watchlight-pydantic-ai`
+0.5.1 and `watchlight-claude-agent` 0.3.2 with `watchlight-agent-sdk` 0.12.5 or
+later in 0.12). They need Python 3.10 or
 later, and `[pydantic-ai]`, `[deepagents]` and `[all]` need 3.11 or later. With
 `>=0.15.1`, as every install line here gives it, pip refuses the install on an
 older Python. Without a version, pip may pick an older `watchlight` whose
 extras install older plugins; always pin `>=0.15.1`.
 
-With `watchlight-langgraph` 0.6, every tool a LangGraph `ToolNode` runs
+With `watchlight-langgraph` 0.7, every tool a LangGraph `ToolNode` runs
 inside a governed run is decided before it runs, with no check written by
 hand. A tool the policy denies raises `ToolDenied` and its body never runs.
 The gate asks for `execute` on the tool's name, which the engine reads as
@@ -33,6 +34,56 @@ The gate asks for `execute` on the tool's name, which the engine reads as
 ```cedar
 permit(principal, action == Action::"execute", resource == Resource::"web_search");
 ```
+
+**LangGraph: declare the run's objective before the first call.**
+
+With `watchlight-langgraph` 0.7, declare the run's objective before the run's
+first call. The objective is one sentence that says what the run is for, such
+as "Collect the Q3 filings" (see [the glossary](glossary.md)). You, the
+operator, set it. The agent does not.
+
+Do it on the first line of the `async with` block:
+
+```python
+import asyncio
+
+from watchlight.langgraph import governed_plugin
+
+plugin = governed_plugin("watchlight.policy.json")
+
+
+async def main() -> None:
+    async with await plugin.start_run("research-agent") as handle:
+        # First: declare the objective.
+        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+        # Then: make calls and run the graph.
+        if await handle.authorize_action("read", "tool/web_search"):
+            ...  # run the tool
+
+
+asyncio.run(main())
+```
+
+The run's first call writes the run's start record, `execution_started`. That
+record carries the objective. Each run writes one.
+
+If you declare the objective after the first call, `callback_handler` raises
+this error, and nothing is recorded:
+
+```text
+watchlight_core.errors.WatchlightContractError: the run's execution_started was already written; declare the run's objective before the run's first call
+```
+
+If you declare a second, different objective in the same run, it raises:
+
+```text
+watchlight_core.errors.WatchlightContractError: the run already holds a different declared objective; a run declares one objective
+```
+
+The same objective twice is accepted. If you declare no objective, the run
+has none. Watchlight never guesses one from the graph's input. To move code
+written for `watchlight-langgraph` 0.6, see
+[breaking changes, 0.16.0](breaking-changes.md#0160).
 
 `watchlight-pydantic-ai` 0.5 instruments `pydantic_ai.Agent` for one plugin per
 process: a second `governed_plugin()` in the same process raises

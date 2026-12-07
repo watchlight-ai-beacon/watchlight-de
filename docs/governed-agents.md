@@ -13,8 +13,8 @@ pip install watchlight watchlight-claude-agent    # Claude Agent SDK
 ```
 
 Each plugin pulls the SDK it needs (`watchlight-agent-sdk`, which imports as
-`watchlight_core`). `watchlight-langgraph` 0.5.6 requires
-`watchlight-agent-sdk>=0.12.2,<0.13`.
+`watchlight_core`). `watchlight-langgraph` 0.7.0 requires
+`watchlight-agent-sdk>=0.12.6,<0.13`.
 
 ```python
 from watchlight.langgraph import governed_plugin   # .pydantic_ai / .claude_agent
@@ -36,6 +36,14 @@ With `watchlight-langgraph` 0.5.2 and later, every tool that LangGraph's
 no change to your graph. The plugin asks for the action `execute` on the tool's
 name, so a policy that permits only `read` denies those tools. Enter the run
 with `async with`. See [breaking changes](breaking-changes.md).
+
+With `watchlight-langgraph` 0.7, declare the run's objective before the run's
+first call. The objective is one sentence that says what the run is for. Put
+`handle.callback_handler(declared_intent_objective="Collect the Q3 filings")`
+on the first line of the `async with` block. Declared later, it raises
+`WatchlightContractError`. See
+[governing an agent you already have](integrations.md) for a full example and
+the exact error.
 
 For the full reference (what the plugin records, how a sub-agent's grant is
 enforced, how to declare an intent), see
