@@ -13,6 +13,12 @@ repository: every link between them is a relative link to a file beside it.
 | [Using the governor](using-the-governor.md) | You are placing the governor in a real app — a request handler, a worker, a test. |
 | [The TypeScript / Node lane](typescript.md) | You are governing a Node app: approvals, egress hooks, obligations, the framework adapters. |
 
+## For coding agents
+
+| Page | Read it when |
+|---|---|
+| [Integration guide for coding agents](agents/integrate.md), [API reference for coding agents](agents/reference.md), [skills](../skills/), [recipes](../examples/recipes/README.md) and [`llms.txt`](../llms.txt) | You, or the coding assistant you use, are adding Watchlight to an agent: the install matrix, a tested recipe per framework, every option and error, and an index for language models. |
+
 ## Write policy
 
 | Page | Read it when |

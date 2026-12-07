@@ -13,8 +13,10 @@
 #              fixture fails here.
 #   * recipes  every recipe under examples/recipes/ runs, offline, against
 #              this commit's packages. Third-party packages come only from the
-#              hash-pinned locks of integrations/plugins/python/ci/; models
-#              are the frameworks' test and fake models.
+#              hash-pinned locks of integrations/plugins/python/ci/ and
+#              ts/package-lock.json (npm ci); models are the frameworks' test
+#              and fake models. The .mjs recipes run on this commit's
+#              @watchlight/sdk build.
 #
 # The same rules as preflight.yml: `pull_request`, never
 # `pull_request_target`, a read-only token that is not persisted, and every
@@ -87,6 +89,19 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # The TypeScript lane, as the preflight builds it: exactly what
+      # ts/package-lock.json pins, then this commit's sources.
+      - name: Build @watchlight/sdk
+        run: |
+          set -euo pipefail
+          cd ts
+          npm ci
+          npm run build
+
       # As the plugins workflow installs a package: wheels only, every one
       # hash-checked, nothing resolved at install time; then this commit's
       # packages, editable and without dependencies.
@@ -110,4 +125,4 @@ jobs:
       - name: Run every recipe
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/venv/bin/python" examples/recipes/run.py --python "$RUNNER_TEMP/venv/bin/python"
+          "$RUNNER_TEMP/venv/bin/python" examples/recipes/run.py --python "$RUNNER_TEMP/venv/bin/python" --node node

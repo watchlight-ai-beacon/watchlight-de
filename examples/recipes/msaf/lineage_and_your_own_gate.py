@@ -1,7 +1,7 @@
 """Value-free lineage for a Microsoft Agent Framework agent, plus the
 fail-closed tool gate you add yourself.
 
-    pip install watchlight-msaf agent-framework-core "watchlight-engine>=0.2.5,<0.3"
+    pip install watchlight-msaf "agent-framework-core>=1.19,<1.20" "watchlight-engine>=0.2.5,<0.3"
     python examples/recipes/msaf/lineage_and_your_own_gate.py
 
 watchlight-msaf does not enforce anything. It translates lifecycle captures

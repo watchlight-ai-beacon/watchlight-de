@@ -26,33 +26,6 @@ Python 3.10 or later. This installs `watchlight-agent-sdk` (imported as
 `watchlight_core`) with it. Install the plugin by name; do not use the
 `watchlight[langgraph]` extra for this plugin version.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- The plugin asks for `Action::"execute"` on `Resource::"<tool name>"`. The
-  principal is `Agent::"<uuid>"`; match the agent with
-  `principal.name == "<agent slug>"`. Do not use `principal is Agent` alone:
-  it permits every agent.
-- Enter the run with `async with await plugin.start_run(...) as run:`. A graph
-  run outside it is refused while a governed run is open.
-- Build the callback handler first, at the top of the `async with` block, and
-  declare the operator's objective there:
-  `run.callback_handler(async_handler=True, declared_intent_objective="...")`.
-  An objective declared after the run's first call, or one that conflicts
-  with the run's declared objective, raises `WatchlightContractError`.
-- Catch `ToolDenied` (from `watchlight_langgraph.governance`) only to report
-  the denial. Never retry the call another way, and never call a tool's
-  function directly to get around the gate.
-- A sub-agent gets only the tools you list in `allowed_tools`. An empty list
-  grants no tools.
-- In a governed run a LangChain chat model must be `ChatAnthropic`,
-  `ChatOpenAI`, `AzureChatOpenAI`, `ChatXAI` or `ChatGoogleGenerativeAI`.
-  Other classes are refused unless listed in `allowed_model_classes`, and a
-  listed class may not bind tools.
-- Never put credentials in code. The Enterprise plugin token comes from the
-  environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per tool the agent may run.
@@ -192,13 +165,59 @@ Optional OpenTelemetry export of the same lineage:
 # Optional: export the run's value-free lineage to your own OpenTelemetry
 # collector as well. Not run here (it needs a collector, and
 # `pip install "watchlight-agent-sdk[otlp]"`). Set the variables before the
-# process starts; a bad value fails at InProcessClient(...) construction:
+# process starts:
 #
-#   export WL_OTLP_PROFILE=standard           # off (default) | metrics | standard | governance
+#   # off (default) | metrics | standard | governance. Any other value logs a
+#   # warning and turns export off, so check the spelling.
+#   export WL_OTLP_PROFILE=standard
+#   # Your collector's OTLP/HTTP base URL. With a profile other than off, a
+#   # missing or malformed URL raises OtlpConfigurationError when
+#   # InProcessClient(...) is built.
 #   export WL_OTLP_ENDPOINT=http://otel-collector:4318
+#   # Comma-separated key=value pairs sent with each export. An entry without
+#   # "=" is dropped. Read the value from your secret store.
 #   export WL_OTLP_HEADERS="x-api-key=<read it from your secret store>"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+The graph run raises `ToolDenied` (from `watchlight_langgraph.governance`) and
+the tool body never runs. The message is:
+
+<!-- not-run: output -->
+```text
+delete_records: denied by Watchlight policy
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- The plugin asks for `Action::"execute"` on `Resource::"<tool name>"`. The
+  principal is `Agent::"<uuid>"`; match the agent with
+  `principal.name == "<agent slug>"`. Do not use `principal is Agent` alone:
+  it permits every agent.
+- Enter the run with `async with await plugin.start_run(...) as run:`. A graph
+  run outside it is refused while a governed run is open.
+- Build the callback handler first, at the top of the `async with` block, and
+  declare the operator's objective there:
+  `run.callback_handler(async_handler=True, declared_intent_objective="...")`.
+  An objective declared after the run's first call, or one that conflicts
+  with the run's declared objective, raises `WatchlightContractError`.
+- Catch `ToolDenied` (from `watchlight_langgraph.governance`) only to report
+  the denial. Never retry the call another way, and never call a tool's
+  function directly to get around the gate.
+- A sub-agent gets only the tools you list in `allowed_tools`. An empty list
+  grants no tools.
+- In a governed run a LangChain chat model must be `ChatAnthropic`,
+  `ChatOpenAI`, `AzureChatOpenAI`, `ChatXAI` or `ChatGoogleGenerativeAI`.
+  Other classes are refused unless listed in `allowed_model_classes`, and a
+  listed class may not bind tools.
+- Never put credentials in code. The Enterprise plugin token comes from the
+  environment or a secret store.
 
 ## Verify
 

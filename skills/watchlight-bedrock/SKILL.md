@@ -25,30 +25,6 @@ Python 3.10 or later. The plugin does not install boto3 or botocore: the
 wrapped clients need boto3 and botocore 1.35.74 or later. Install the plugin
 by name, not through a `watchlight[...]` extra.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- For Converse tool use the plugin asks for `Action::"execute"` on
-  `Resource::"<tool name>"`. The principal is `Agent::"<uuid>"`; match the
-  agent with `principal.name == "<agent slug>"`. Do not use
-  `principal is Agent` alone: it permits every agent.
-- Make every model call through `run.bedrock_runtime(client)` inside
-  `async with await plugin.start_run(...) as run:`. A model call made on the
-  wrapped client directly is refused; a second client you never wrapped is
-  not governed, so wrap every `bedrock-runtime` client.
-- Declare every argument of every tool in its `inputSchema` `properties`. An
-  undeclared argument, or a tool the request never declared, is refused.
-- On `BedrockToolUseRefused`, none of the turn's tool calls may run. Send
-  `refused.tool_results()` back to the model; never run the tool another way.
-- For a Bedrock Agents action-group Lambda, use `@watchlight_bedrock_action`
-  with an explicit `allowed_agent_ids` list and `fallback_allowed_actions`.
-  Restrict the Lambda's resource policy to `bedrock.amazonaws.com` with an
-  `AWS:SourceArn` condition naming the agent.
-- Never put AWS keys or the Watchlight credential in code. boto3 finds AWS
-  credentials through its normal chain; the Enterprise plugin credential
-  comes from the environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per tool the agent may run.
@@ -132,6 +108,43 @@ assert "acct-4111" not in audit_path.read_text(), "no argument value is recorded
 ```
 <!-- /snippet -->
 
+## What a deny looks like
+
+`converse` raises `BedrockToolUseRefused` and no tool call of that turn may
+run. `refused.reason` is `denied`, and the message is:
+
+<!-- not-run: output -->
+```text
+Watchlight refused the tool call 'send_payment' (denied); no tool call of this turn may run
+```
+
+Send `refused.tool_results()` back to the model so it learns none of them
+ran. Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- For Converse tool use the plugin asks for `Action::"execute"` on
+  `Resource::"<tool name>"`. The principal is `Agent::"<uuid>"`; match the
+  agent with `principal.name == "<agent slug>"`. Do not use
+  `principal is Agent` alone: it permits every agent.
+- Make every model call through `run.bedrock_runtime(client)` inside
+  `async with await plugin.start_run(...) as run:`. A model call made on the
+  wrapped client directly is refused; a second client you never wrapped is
+  not governed, so wrap every `bedrock-runtime` client.
+- Declare every argument of every tool in its `inputSchema` `properties`. An
+  undeclared argument, or a tool the request never declared, is refused.
+- On `BedrockToolUseRefused`, none of the turn's tool calls may run. Send
+  `refused.tool_results()` back to the model; never run the tool another way.
+- For a Bedrock Agents action-group Lambda, use `@watchlight_bedrock_action`
+  with an explicit `allowed_agent_ids` list and `fallback_allowed_actions`.
+  Restrict the Lambda's resource policy to `bedrock.amazonaws.com` with an
+  `AWS:SourceArn` condition naming the agent.
+- Never put AWS keys or the Watchlight credential in code. boto3 finds AWS
+  credentials through its normal chain; the Enterprise plugin credential
+  comes from the environment or a secret store.
+
 ## Verify
 
 Run the complete recipe; it exits non-zero if any allow or deny is wrong. It
@@ -144,8 +157,10 @@ answers the model calls with botocore's `Stubber`, so nothing is sent to AWS:
   The plugin decides the hosted capabilities an agent may use and the tool
   calls that reach your Lambdas.
 - A tool call your code parses out of free text is not visible to the plugin.
-- A `bedrock-runtime` client you never wrapped is not governed. To govern all
-  egress whatever the client code does, use the Watchlight proxy.
+- A `bedrock-runtime` client you never wrapped is not governed. In the
+  Developer Edition, wrap every client your code creates. A network egress
+  proxy that enforces policy whatever the client code does is an Enterprise
+  capability ([editions](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/editions.md)).
 - In 0.4.0, action-group Lambdas behind an agent invoked through
   `bedrock_agent_runtime()` refuse every tool call (no run credential crosses
   the AWS boundary). Return of control, user confirmation, agent memory and

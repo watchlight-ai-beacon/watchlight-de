@@ -24,32 +24,6 @@ pip install watchlight-adk "watchlight-engine>=0.2.5,<0.3"
 Python 3.11 or later, google-adk 2.5.0 or later (below 3). Install the plugin
 by name.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- A tool call is `Action::"<verb>"` on `Tool::"<tool name>"`. The verb comes
-  from the tool name: `get_`/`read_` → `read`, `list_` → `list`, `search_` →
-  `search`, `create_` → `create`, `delete_` → `delete`, anything else →
-  `execute`. Override it per tool with `action_map`, using generic verbs only.
-- A model turn is `Action::"chat"` on `Model::"gemini-chat"`. Permit it, or
-  the agent's first turn is refused.
-- `transfer_to_agent` is a tool like any other: permit it for the parent, or
-  the sub-agent never starts. Gemini built-in tools (`google_search`,
-  `code_execution`...) are authorized as `Tool::"<name>"` too.
-- Match the agent with `principal.name == "<slug>"`. Never `principal is
-  Agent` alone: it permits every agent.
-- Configure identity explicitly: `agent_slug` and `root_agent_name` for the
-  root, `subagent_slugs` for every other agent. An agent with no slug is
-  refused before it acts.
-- Register the Watchlight plugin first in `plugins=[...]`, and run with
-  `run_async`. Live sessions (`run_live`) are refused.
-- Give sub-agents to the root as `sub_agents`, or wrap them in `AgentTool`
-  with `include_plugins` left at `True`. Never build a `Runner` or an agent
-  inside a tool body: the call is refused.
-- Never put credentials in code. The Enterprise plugin token comes from the
-  environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per action an agent may take.
@@ -186,6 +160,44 @@ assert {"delete_records", "send_report"} <= denied, "both denied calls are recor
 ```
 <!-- /snippet -->
 
+## What a deny looks like
+
+No exception is raised. The tool never runs, and the model receives the
+plugin's refusal as the tool's result. It starts:
+
+<!-- not-run: output -->
+```text
+ACTION BLOCKED: Watchlight AI Agent Runtime Governance denied this request. Agent '<uuid>' does not have permission to delete 'delete_records'. This is a permanent policy restriction. Do not attempt this action again.
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- A tool call is `Action::"<verb>"` on `Tool::"<tool name>"`. The verb comes
+  from the tool name: `get_`/`read_` → `read`, `list_` → `list`, `search_` →
+  `search`, `create_` → `create`, `delete_` → `delete`, anything else →
+  `execute`. Override it per tool with `action_map`, using generic verbs only.
+- A model turn is `Action::"chat"` on `Model::"gemini-chat"`. Permit it, or
+  the agent's first turn is refused.
+- `transfer_to_agent` is a tool like any other: permit it for the parent, or
+  the sub-agent never starts. Gemini built-in tools (`google_search`,
+  `code_execution`...) are authorized as `Tool::"<name>"` too.
+- Match the agent with `principal.name == "<slug>"`. Never `principal is
+  Agent` alone: it permits every agent.
+- Configure identity explicitly: `agent_slug` and `root_agent_name` for the
+  root, `subagent_slugs` for every other agent. An agent with no slug is
+  refused before it acts.
+- Register the Watchlight plugin first in `plugins=[...]`, and run with
+  `run_async`. Live sessions (`run_live`) are refused.
+- Give sub-agents to the root as `sub_agents`, or wrap them in `AgentTool`
+  with `include_plugins` left at `True`. Never build a `Runner` or an agent
+  inside a tool body: the call is refused.
+- Never put credentials in code. The Enterprise plugin token comes from the
+  environment or a secret store.
+
 ## Verify
 
 Run the complete recipe; it exits non-zero if any allow or deny is wrong:
@@ -193,8 +205,11 @@ Run the complete recipe; it exits non-zero if any allow or deny is wrong:
 
 ## Not enforced
 
-- Code a tool runs after it is allowed is not inspected. Its network egress is
-  governed only through the Watchlight proxy.
+- Code a tool runs after it is allowed is not inspected. In the Developer
+  Edition, decide each outbound call your tool makes with its own governed
+  tool or `govern.authorize`. A network egress proxy that enforces policy
+  outside the process is an Enterprise capability
+  ([editions](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/editions.md)).
 - A tool body that starts a separate process to run an agent is not seen.
 - A `RemoteA2aAgent` a tool calls runs on its own server.
 - A model turn without a plan is not refused; each tool call is still

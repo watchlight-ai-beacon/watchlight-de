@@ -231,10 +231,17 @@ async def main() -> None:
 # Optional: export the run's value-free lineage to your own OpenTelemetry
 # collector as well. Not run here (it needs a collector, and
 # `pip install "watchlight-agent-sdk[otlp]"`). Set the variables before the
-# process starts; a bad value fails at InProcessClient(...) construction:
+# process starts:
 #
-#   export WL_OTLP_PROFILE=standard           # off (default) | metrics | standard | governance
+#   # off (default) | metrics | standard | governance. Any other value logs a
+#   # warning and turns export off, so check the spelling.
+#   export WL_OTLP_PROFILE=standard
+#   # Your collector's OTLP/HTTP base URL. With a profile other than off, a
+#   # missing or malformed URL raises OtlpConfigurationError when
+#   # InProcessClient(...) is built.
 #   export WL_OTLP_ENDPOINT=http://otel-collector:4318
+#   # Comma-separated key=value pairs sent with each export. An entry without
+#   # "=" is dropped. Read the value from your secret store.
 #   export WL_OTLP_HEADERS="x-api-key=<read it from your secret store>"
 # [end:otlp]
 

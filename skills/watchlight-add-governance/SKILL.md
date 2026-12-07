@@ -45,31 +45,6 @@ pip install watchlight
 Python 3.9 or later. For a framework plugin, install the plugin by its own
 name (see its skill), not a `watchlight[...]` extra.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- A governor with no policies denies every call. Assert `govern.has_policies`
-  at start-up.
-- `@govern.tool(intent="x")` asks for `Action::"x"` on
-  `Resource::"tool/<function name>"`. The agent is `Agent::"<agent name>"`.
-- Catch `Denied` only to report it. Never retry the action another way, and
-  never call the undecorated function.
-- A policy that does not compile raises `PolicyCompileError` and loads
-  nothing. Do not catch it and continue.
-- Give a sub-agent its own governor with `govern.delegate(scope, name,
-  tools=[...])`, listing only the tools it needs. A delegated governor checks
-  each call against its scope before the policy, by the decorated function's
-  name, so a sub-agent's tool functions carry the tool names its scope grants.
-  A call outside the scope is denied and invalidates that governor.
-- Restrict sub-agents in policy with `context.actor` (the agent making the
-  call) and `context.actor_chain` (the delegation chain). The SDK sets both;
-  a caller cannot.
-- The audit trail never holds argument values. Pass `audit_sink=` to send
-  every record to your own store as well.
-- Never put secrets in code or policies. A signing secret comes from
-  `WATCHLIGHT_SIGNING_SECRET` or your secret store.
-
 ## Steps
 
 1. Create one governor per policy set.
@@ -199,6 +174,43 @@ for line in audit_file.read_text().splitlines():
 assert "quarterly revenue" not in audit_file.read_text(), "no argument value is recorded"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+A denied call raises `watchlight.Denied` and the tool body never runs. The
+message is:
+
+<!-- not-run: output -->
+```text
+watchlight denied intent 'delete' on tool/delete_records: not authorized
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- A governor with no policies denies every call. Assert `govern.has_policies`
+  at start-up.
+- `@govern.tool(intent="x")` asks for `Action::"x"` on
+  `Resource::"tool/<function name>"`. The agent is `Agent::"<agent name>"`.
+- Catch `Denied` only to report it. Never retry the action another way, and
+  never call the undecorated function.
+- A policy that does not compile raises `PolicyCompileError` and loads
+  nothing. Do not catch it and continue.
+- Give a sub-agent its own governor with `govern.delegate(scope, name,
+  tools=[...])`, listing only the tools it needs. A delegated governor checks
+  each call against its scope before the policy, by the decorated function's
+  name, so a sub-agent's tool functions carry the tool names its scope grants.
+  A call outside the scope is denied and invalidates that governor.
+- Restrict sub-agents in policy with `context.actor` (the agent making the
+  call) and `context.actor_chain` (the delegation chain). The SDK sets both;
+  a caller cannot.
+- The audit trail never holds argument values. Pass `audit_sink=` to send
+  every record to your own store as well.
+- Never put secrets in code or policies. A signing secret comes from
+  `WATCHLIGHT_SIGNING_SECRET` or your secret store.
 
 ## Verify
 

@@ -391,6 +391,11 @@ def main(argv: list[str] | None = None) -> int:
     guide = sub.add_parser(
         "agents-guide",
         help="print the integration guide for coding agents (install matrix, rules, recipes)",
+        description=(
+            "Print the integration guide for coding agents that ships in this package: "
+            "the install matrix, the fail-closed rules and a tested recipe per framework. "
+            "Python package only; @watchlight/sdk ships the same guide as AGENTS-GUIDE.md."
+        ),
     )
     guide.set_defaults(func=_cmd_agents_guide)
 

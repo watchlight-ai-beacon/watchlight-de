@@ -20,32 +20,12 @@ Allow. This skill shows both.
 
 <!-- not-run: shell-install -->
 ```bash
-pip install watchlight-msaf agent-framework-core "watchlight-engine>=0.2.5,<0.3"
+pip install watchlight-msaf "agent-framework-core>=1.19,<1.20" "watchlight-engine>=0.2.5,<0.3"
 ```
 
 Python 3.10 or later. This installs `watchlight-agent-sdk` (imported as
 `watchlight_core`) with it. The plugin does not install the Agent Framework.
 Install the plugin by name, not through a `watchlight[...]` extra.
-
-## Rules
-
-- The plugin only records. Every tool call is allowed unless your own code
-  asks the backend first and refuses on any answer other than `Allow`.
-- Deny by default. Write only `permit` policies; everything else is denied.
-  Never write `permit(principal, action, resource);`.
-- Your gate chooses the action and resource. The recipe asks for
-  `Action::"execute"` on `Resource::"<tool name>"` with the principal
-  `Agent::"<uuid>"`; match the agent with `principal.name == "<agent slug>"`,
-  never `principal is Agent` alone.
-- In Agent Framework function middleware, refuse by raising
-  `MiddlewareFailure` (or a subclass). An ordinary exception becomes a tool
-  error result and the run continues. Do not call `call_next()` on a refusal.
-- Treat an error while deciding as a refusal (fail closed).
-- Build captures from the hooks yourself and pass them to
-  `translate_msaf_events`. For a sub-agent step, pass its own `execution_id`
-  and `parent_execution_id`.
-- Never put credentials in code. The Enterprise credential comes from the
-  environment or a secret store.
 
 ## Steps
 
@@ -167,6 +147,38 @@ for record in records:
 assert "quarterly revenue" not in audit_path.read_text(), "no argument value is recorded"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+The recipe's gate raises its own `ToolDenied` and the tool body never runs.
+The message is:
+
+<!-- not-run: output -->
+```text
+delete_records: denied by policy
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- The plugin only records. Every tool call is allowed unless your own code
+  asks the backend first and refuses on any answer other than `Allow`.
+- Deny by default. Write only `permit` policies; everything else is denied.
+  Never write `permit(principal, action, resource);`.
+- Your gate chooses the action and resource. The recipe asks for
+  `Action::"execute"` on `Resource::"<tool name>"` with the principal
+  `Agent::"<uuid>"`; match the agent with `principal.name == "<agent slug>"`,
+  never `principal is Agent` alone.
+- In Agent Framework function middleware, refuse by raising
+  `MiddlewareFailure` (or a subclass). An ordinary exception becomes a tool
+  error result and the run continues. Do not call `call_next()` on a refusal.
+- Treat an error while deciding as a refusal (fail closed).
+- Build captures from the hooks yourself and pass them to
+  `translate_msaf_events`. For a sub-agent step, pass its own `execution_id`
+  and `parent_execution_id`.
+- Never put credentials in code. The Enterprise credential comes from the
+  environment or a secret store.
 
 ## Verify
 

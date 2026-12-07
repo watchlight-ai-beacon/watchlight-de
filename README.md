@@ -206,6 +206,10 @@ with OIDC and mTLS, and your policies stay the same.
 - [Running Watchlight in CI](docs/ci.md): `watchlight test --ci` runs your
   policy suites, finds the tools your code defines, reports which are
   governed, and writes an evidence file and a JUnit report.
+- For coding agents: the [integration guide](docs/agents/integrate.md), the
+  [API reference](docs/agents/reference.md), [skills](skills/), tested
+  [recipes](examples/recipes/README.md) for every framework, and
+  [`llms.txt`](llms.txt).
 - [`examples/`](examples/): runnable programs. Start with
   [`governed_research_agent.py`](examples/governed_research_agent.py) or
   [`ts/examples/agent.mjs`](ts/examples/agent.mjs).

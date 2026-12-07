@@ -24,31 +24,6 @@ pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"
 Python 3.10 or later. This installs `watchlight-agent-sdk` (imported as
 `watchlight_core`) and `langchain` with it. Install the plugin by name.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- The plugin asks for `Action::"execute"` on `Resource::"<exact tool name>"`.
-  The principal is `Agent::"<uuid>"`; match the agent with
-  `principal.name == "<agent_slug>"`. Do not use `principal is Agent` alone:
-  it permits every agent.
-- A refused tool call is not an exception. The model gets
-  `Watchlight refused this action. The tool did not run.` and the tool body
-  never runs. Check the tool message, not a `try`/`except`.
-- Only the async runtime is governed: use `await agent.ainvoke(...)` or
-  `agent.astream(...)`. `invoke`, `stream` and `batch` raise
-  `GovernanceUnavailable`.
-- Run one governed root run per process with the Developer Edition. To run an
-  agent from your agent, make it a sub-agent with `create_governed_subagent`
-  and `plugin.subagent`; a governed agent started inside a run is refused.
-- `plugin.subagent` needs a `scope`. `RequestedScope()` grants nothing, and
-  `allowed_tools` may name only tools the sub-agent has.
-- A chat model must be `ChatAnthropic`, `ChatOpenAI`, `AzureChatOpenAI`,
-  `ChatXAI` or `ChatGoogleGenerativeAI`. Other classes are refused unless
-  listed in `allowed_model_classes`, and a listed class may not bind tools.
-- Never put credentials in code. The Enterprise plugin token comes from the
-  environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per tool the agent may run.
@@ -173,6 +148,43 @@ for record in records:
 assert "quarterly revenue" not in audit_path.read_text(), "no argument value is recorded"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+No exception is raised. The tool never runs, and the model receives this tool
+message in place of its result:
+
+<!-- not-run: output -->
+```text
+Watchlight refused this action. The tool did not run.
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- The plugin asks for `Action::"execute"` on `Resource::"<exact tool name>"`.
+  The principal is `Agent::"<uuid>"`; match the agent with
+  `principal.name == "<agent_slug>"`. Do not use `principal is Agent` alone:
+  it permits every agent.
+- A refused tool call is not an exception. The model gets
+  `Watchlight refused this action. The tool did not run.` and the tool body
+  never runs. Check the tool message, not a `try`/`except`.
+- Only the async runtime is governed: use `await agent.ainvoke(...)` or
+  `agent.astream(...)`. `invoke`, `stream` and `batch` raise
+  `GovernanceUnavailable`.
+- Run one governed root run per process with the Developer Edition. To run an
+  agent from your agent, make it a sub-agent with `create_governed_subagent`
+  and `plugin.subagent`; a governed agent started inside a run is refused.
+- `plugin.subagent` needs a `scope`. `RequestedScope()` grants nothing, and
+  `allowed_tools` may name only tools the sub-agent has.
+- A chat model must be `ChatAnthropic`, `ChatOpenAI`, `AzureChatOpenAI`,
+  `ChatXAI` or `ChatGoogleGenerativeAI`. Other classes are refused unless
+  listed in `allowed_model_classes`, and a listed class may not bind tools.
+- Never put credentials in code. The Enterprise plugin token comes from the
+  environment or a secret store.
 
 ## Verify
 

@@ -113,5 +113,5 @@ contact [sales@watchlight.ai](mailto:sales@watchlight.ai) about Enterprise.
 - **[How policy works](policies.md)**: the Cedar model, in five minutes.
 - **[Govern an agent you already have](governed-agents.md)**: LangGraph,
   Pydantic AI, the Claude Agent SDK.
-- **[Developer Edition vs Enterprise](https://docs.watchlight.ai/de/comparison)**:
-  what the control plane adds, and when to reach for it.
+- **[Developer Edition and Enterprise](editions.md)**: what the control plane
+  adds, and when to reach for it.

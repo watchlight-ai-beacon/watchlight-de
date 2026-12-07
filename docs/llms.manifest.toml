@@ -30,7 +30,7 @@ How to integrate, in short:
 - A sub-agent made with `govern.delegate` is checked against its scope before the policy, by the decorated function's name: a call outside it is denied and invalidates that governor.
 - Write only `permit` policies; everything else is denied. A plugin authorizes as `Agent::"<uuid>"`: match the agent with `principal.name == "<agent slug>"`, never `principal is Agent` alone, which permits every agent. Copy the action and resource shape from the framework's recipe.
 - Audit records hold names, ids, decisions and counts, never argument values.
-- `watchlight agents-guide` prints the integration guide from an installed `watchlight` package, 0.16.0 or later.
+- `watchlight agents-guide` prints the integration guide from an installed Python `watchlight` package, 0.16.0 or later. The Node CLI has no such command; `@watchlight/sdk` ships the guide as `AGENTS-GUIDE.md`.
 """
 
 [[section]]

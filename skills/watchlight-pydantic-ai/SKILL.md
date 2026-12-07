@@ -26,30 +26,6 @@ Python 3.11 or later and `pydantic-ai` 2.61 or later. This installs
 `watchlight-agent-sdk` (imported as `watchlight_core`) with it. Install the
 plugin by name.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- `@guarded_tool()` asks for `Action::"execute"` on
-  `Resource::"<function name>"` (`guarded_tool(action=...)` changes the
-  action). Match the agent with `principal.name == "<Agent name>"`. Do not
-  use `principal is Agent` alone: it permits every agent.
-- Only decorated tools are decided. Put `@guarded_tool()` on every tool; a
-  tool without it runs with no decision.
-- A denied call raises `PermissionError` and the tool body never runs. Catch
-  it only to report the denial; never call the function another way.
-- An agent called from inside a tool runs as a sub-agent with no tools
-  granted, so each of its guarded tool calls is denied. Call it with
-  `await`; a call from a thread pool, a `threading.Thread` or a fresh
-  `contextvars.Context` is refused.
-- Build one plugin per process. Call `uninstall_instrumentation()` before
-  building another.
-- A model must be `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel`
-  or `GoogleModel`. Other classes are refused unless listed in
-  `allowed_model_classes`, and then only as plain chat.
-- Never put credentials in code. The Enterprise plugin token comes from the
-  environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per tool the agent may run.
@@ -186,6 +162,42 @@ for record in records:
 assert "quarterly revenue" not in audit_path.read_text(), "no argument value is recorded"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+The agent run raises `PermissionError` and the tool body never runs. The
+message is:
+
+<!-- not-run: output -->
+```text
+watchlight-pydantic-ai: Watchlight denied 'execute' on 'delete_records'
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- `@guarded_tool()` asks for `Action::"execute"` on
+  `Resource::"<function name>"` (`guarded_tool(action=...)` changes the
+  action). Match the agent with `principal.name == "<Agent name>"`. Do not
+  use `principal is Agent` alone: it permits every agent.
+- Only decorated tools are decided. Put `@guarded_tool()` on every tool; a
+  tool without it runs with no decision.
+- A denied call raises `PermissionError` and the tool body never runs. Catch
+  it only to report the denial; never call the function another way.
+- An agent called from inside a tool runs as a sub-agent with no tools
+  granted, so each of its guarded tool calls is denied. Call it with
+  `await`; a call from a thread pool, a `threading.Thread` or a fresh
+  `contextvars.Context` is refused.
+- Build one plugin per process. Call `uninstall_instrumentation()` before
+  building another.
+- A model must be `OpenAIChatModel`, `OpenAIResponsesModel`, `AnthropicModel`
+  or `GoogleModel`. Other classes are refused unless listed in
+  `allowed_model_classes`, and then only as plain chat.
+- Never put credentials in code. The Enterprise plugin token comes from the
+  environment or a secret store.
 
 ## Verify
 

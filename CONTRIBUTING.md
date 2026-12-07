@@ -143,14 +143,17 @@ from a check that passes.
 ### Agent docs, recipes and skills
 
 `docs/agents/`, `skills/` and `AGENTS.md` quote their code from the recipes
-under `examples/recipes/<framework>/`. A recipe marks each quoted region with
-`# [start:<id>]` and `# [end:<id>]`, and the Markdown quotes it between
+under `examples/recipes/<framework>/` (`.py`, or `.mjs` for the Node lane;
+`examples/recipes/README.md` indexes them). A recipe marks each quoted region
+with `# [start:<id>]` and `# [end:<id>]` (`//` in `.mjs`), and the Markdown
+quotes it between
 `<!-- snippet: examples/recipes/<framework>/<recipe>.py#<id> -->` and
 `<!-- /snippet -->`. Edit the recipe, never the quoted copy, then regenerate:
 
 ```bash
 python scripts/gen_llms.py           # snippets, the packaged guide, llms.txt, llms-full.txt
 python examples/recipes/run.py       # run every recipe; each must assert a denial
+                                     # .mjs recipes need Node 22+ and ts/ built
 ```
 
 `llms.txt` and `llms-full.txt` are built from `docs/llms.manifest.toml`; do not

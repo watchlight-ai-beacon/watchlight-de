@@ -11,6 +11,7 @@ Python 3.11 or later; standard library only.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -448,6 +449,68 @@ class RecipeRunnerTest(unittest.TestCase):
 
     def test_a_recipe_that_exits_non_zero_fails(self) -> None:
         self.tree.write("demo/demo.py", RECIPE + "\nraise SystemExit(3)\n")
+        result = self.runner()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("exit 3", result.stdout)
+
+
+JS_RECIPE = textwrap.dedent(
+    """\
+    import assert from "node:assert/strict";
+
+    const denied = true;
+    assert.ok(denied, "the call must be denied");
+    """
+)
+
+
+class NodeRecipeRunnerTest(unittest.TestCase):
+    """The same rules for a ``.mjs`` recipe, read as text."""
+
+    def setUp(self) -> None:
+        self.tree = Tree()
+        self.addCleanup(self.tree.close)
+
+    def runner(self, *args: str) -> subprocess.CompletedProcess:
+        # nosemgrep: community.python.lang.security.audit.dangerous-subprocess-use-audit an argument list, no shell; this interpreter and the repository's recipe runner
+        return subprocess.run(
+            [sys.executable, str(REPO / "examples/recipes/run.py"), "--root", str(self.tree.root), *args],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        )
+
+    def test_a_recipe_that_asserts_a_denial_passes_the_source_checks(self) -> None:
+        self.tree.write("demo/demo.mjs", JS_RECIPE)
+        result = self.runner("--static")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("demo/demo.mjs", result.stdout)
+
+    def test_a_recipe_without_a_deny_assertion_fails(self) -> None:
+        self.tree.write("demo/demo.mjs", JS_RECIPE.replace('"the call must be denied"', '"ok"').replace("denied", "allowed"))
+        result = self.runner("--static")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("no assert checks a denial", result.stdout)
+
+    def test_an_unconditional_permit_fails(self) -> None:
+        self.tree.write("demo/demo.mjs", JS_RECIPE + "const OPEN = 'permit(principal, action, resource);';\n")
+        result = self.runner("--static")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("not fail-closed", result.stdout)
+
+    def test_a_provider_sdk_import_fails(self) -> None:
+        self.tree.write("demo/demo.mjs", 'import OpenAI from "openai";\n' + JS_RECIPE)
+        result = self.runner("--static")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("provider SDK", result.stdout)
+
+    def test_a_missing_node_fails_the_recipe(self) -> None:
+        self.tree.write("demo/demo.mjs", JS_RECIPE)
+        result = self.runner("--node", str(self.tree.root / "no-such-node"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("cannot start the interpreter", result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_a_recipe_that_exits_non_zero_fails(self) -> None:
+        self.tree.write("demo/demo.mjs", JS_RECIPE + "process.exit(3);\n")
         result = self.runner()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("exit 3", result.stdout)

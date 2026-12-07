@@ -24,36 +24,6 @@ pip install "watchlight-claude-agent[claude]" "watchlight-engine>=0.2.5,<0.3"
 Python 3.10 or later. The `claude` extra installs `claude-agent-sdk`.
 Install the plugin by name.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- The plugin asks for `Action::"execute"` on `Resource::"<tool name>"`.
-  Your own tools are MCP tools, so the name is `mcp__<server>__<tool>`. The
-  principal is `Agent::"<uuid>"`; match the agent with
-  `principal.name == "<agent slug>"`. Do not use `principal is Agent` alone:
-  it permits every agent.
-- Serve your own tools through an MCP server (`create_sdk_mcp_server`). A
-  host tool that is not served through MCP, and any tool this plugin version
-  has not classified, is refused before any decision.
-- Run the session with `plugin.governed_query(handle, prompt=..., options=...)`
-  inside `async with await plugin.start_run("<slug>") as handle:`.
-  `governance_hooks` alone installs only the hooks, without the permission
-  check and the session watcher.
-- A Watchlight allow never widens your configuration. In the default
-  permission mode, also list each allowed tool in `allowed_tools`.
-- Start the session from a clean environment. A session with Claude Code
-  variables that are not on the plugin's allowlist, a custom `transport`, a
-  `cli_path`, or settings that turn hooks off is refused with
-  `UngovernableSession`.
-- A sub-agent's `subagent_type` must be a registered agent. Its tools come
-  from the `Task` call's `allowed_tools`, else `default_subagent_scope`;
-  when both are empty it gets no tools.
-- Never open another `query()` or `ClaudeSDKClient` inside a tool body: it
-  is not governed.
-- Never put credentials in code. The Enterprise plugin token comes from the
-  environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per tool the agent may run.
@@ -175,6 +145,48 @@ for record in records:
 assert "quarterly revenue" not in audit_path.read_text(), "no argument value is recorded"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+No exception is raised. The `PreToolUse` hook answers `deny`, so Claude Code
+never runs the tool. The hook output is:
+
+<!-- not-run: output -->
+```json
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "Denied by Watchlight policy."}}
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- The plugin asks for `Action::"execute"` on `Resource::"<tool name>"`.
+  Your own tools are MCP tools, so the name is `mcp__<server>__<tool>`. The
+  principal is `Agent::"<uuid>"`; match the agent with
+  `principal.name == "<agent slug>"`. Do not use `principal is Agent` alone:
+  it permits every agent.
+- Serve your own tools through an MCP server (`create_sdk_mcp_server`). A
+  host tool that is not served through MCP, and any tool this plugin version
+  has not classified, is refused before any decision.
+- Run the session with `plugin.governed_query(handle, prompt=..., options=...)`
+  inside `async with await plugin.start_run("<slug>") as handle:`.
+  `governance_hooks` alone installs only the hooks, without the permission
+  check and the session watcher.
+- A Watchlight allow never widens your configuration. In the default
+  permission mode, also list each allowed tool in `allowed_tools`.
+- Start the session from a clean environment. A session with Claude Code
+  variables that are not on the plugin's allowlist, a custom `transport`, a
+  `cli_path`, or settings that turn hooks off is refused with
+  `UngovernableSession`.
+- A sub-agent's `subagent_type` must be a registered agent. Its tools come
+  from the `Task` call's `allowed_tools`, else `default_subagent_scope`;
+  when both are empty it gets no tools.
+- Never open another `query()` or `ClaudeSDKClient` inside a tool body: it
+  is not governed.
+- Never put credentials in code. The Enterprise plugin token comes from the
+  environment or a secret store.
 
 ## Verify
 

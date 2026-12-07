@@ -24,29 +24,6 @@ pip install watchlight-strands "watchlight-engine>=0.2.5,<0.3"
 
 `strands-agents` 1.55 to 1.62. Install the plugin by name.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- The plugin asks for `Action::"execute"` on `Resource::"<tool name>"`. An
-  agent used as a tool is authorized under its name, and in a Swarm the
-  hand-over tool `handoff_to_agent` needs a permit too.
-- The principal is `Agent::"<uuid>"`; match the agent with
-  `principal.name == "<slug>"`. Never `principal is Agent` alone: it permits
-  every agent. A sub-agent with no `agent_map` entry runs under its parent's
-  agent, inside its narrower scope.
-- Put the plugin on the root only. A second Watchlight plugin on the same
-  agent, or one plugin on two roots, is refused.
-- Narrow a sub-agent with `subagent_scopes`; by default it asks for its own
-  tool names.
-- Build sub-agents outside tool functions and pass them as tools. A tool
-  whose code builds an `Agent`, `Swarm` or `Graph` is cancelled before it
-  runs.
-- Use a Strands `Model` class. A model call outside a governed run, while one
-  is live in the process, is refused unless it is inside `direct_model_use()`.
-- Never put credentials in code. The Enterprise plugin token comes from the
-  environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per tool the agent may run.
@@ -173,6 +150,41 @@ denied = {
 assert {"delete_records", "send_report"} <= denied, "both denied calls are recorded as Deny"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+No exception is raised. The tool call is cancelled before its body runs, and
+the tool result has `status` `error` with this text:
+
+<!-- not-run: output -->
+```text
+Denied by Watchlight policy. The tool was not run.
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- The plugin asks for `Action::"execute"` on `Resource::"<tool name>"`. An
+  agent used as a tool is authorized under its name, and in a Swarm the
+  hand-over tool `handoff_to_agent` needs a permit too.
+- The principal is `Agent::"<uuid>"`; match the agent with
+  `principal.name == "<slug>"`. Never `principal is Agent` alone: it permits
+  every agent. A sub-agent with no `agent_map` entry runs under its parent's
+  agent, inside its narrower scope.
+- Put the plugin on the root only. A second Watchlight plugin on the same
+  agent, or one plugin on two roots, is refused.
+- Narrow a sub-agent with `subagent_scopes`; by default it asks for its own
+  tool names.
+- Build sub-agents outside tool functions and pass them as tools. A tool
+  whose code builds an `Agent`, `Swarm` or `Graph` is cancelled before it
+  runs.
+- Use a Strands `Model` class. A model call outside a governed run, while one
+  is live in the process, is refused unless it is inside `direct_model_use()`.
+- Never put credentials in code. The Enterprise plugin token comes from the
+  environment or a secret store.
 
 ## Verify
 

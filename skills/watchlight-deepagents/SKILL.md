@@ -24,33 +24,6 @@ pip install watchlight-deepagents "watchlight-engine>=0.2.5,<0.3"
 Python 3.11 or later. This installs `watchlight-agent-sdk` (imported as
 `watchlight_core`) and `deepagents` with it. Install the plugin by name.
 
-## Rules
-
-- Deny by default. Write only `permit` policies for what the agent may do;
-  everything else is denied. Never write `permit(principal, action, resource);`.
-- The action comes from the tool name: `read*`, `get*`, `list*`, `search*`,
-  `find*`, `ls`, `glob` and `grep` are `Action::"read"`; `write*`, `edit*`,
-  `create*`, `update*`, `delete*` and `put*` are `Action::"write"`; every
-  other tool is `Action::"execute"`. Check each tool's name before you write
-  its permit.
-- The resource is `Resource::"deepagents://tool/<tool name>"`, and
-  `Resource::"deepagents://fs/<path>"` for a filesystem tool. Constrain the
-  resource in every permit.
-- Match the agent with `principal.name == "<agent_slug>"`. A `task`
-  sub-agent's name is its `subagent_slugs` entry, else its sub-agent name. Do
-  not use `principal is Agent` alone: it permits every agent.
-- A refused call is not an exception. The model gets an error tool message
-  (`Denied by Watchlight policy.`) and the tool body never runs.
-- Give each sub-agent a `subagent_scopes` entry. Name its tools as
-  `deepagents://tool/<name>`; a bare name matches nothing. A sub-agent with
-  no entry is spawned with no tools.
-- Invoke with `await agent.ainvoke(...)`. The synchronous path is refused.
-- A chat model must be `ChatAnthropic`, `ChatOpenAI`, `AzureChatOpenAI`,
-  `ChatXAI` or `ChatGoogleGenerativeAI`. Other classes are refused unless
-  listed in `allowed_model_classes`, and a listed class may not bind tools.
-- Never put credentials in code. The Enterprise plugin token comes from the
-  environment or a secret store.
-
 ## Steps
 
 1. Write the policy: one `permit` per tool, with the action its name maps to.
@@ -178,6 +151,45 @@ for record in records:
 assert "quarterly revenue" not in audit_path.read_text(), "no argument value is recorded"
 ```
 <!-- /snippet -->
+
+## What a deny looks like
+
+No exception is raised. The tool never runs, and the model receives a tool
+message with `status="error"` and this content:
+
+<!-- not-run: output -->
+```text
+Denied by Watchlight policy.
+```
+
+Report it and stop; do not retry.
+
+## Rules
+
+- Deny by default. Write only `permit` policies for what the agent may do;
+  everything else is denied. Never write `permit(principal, action, resource);`.
+- The action comes from the tool name: `read*`, `get*`, `list*`, `search*`,
+  `find*`, `ls`, `glob` and `grep` are `Action::"read"`; `write*`, `edit*`,
+  `create*`, `update*`, `delete*` and `put*` are `Action::"write"`; every
+  other tool is `Action::"execute"`. Check each tool's name before you write
+  its permit.
+- The resource is `Resource::"deepagents://tool/<tool name>"`, and
+  `Resource::"deepagents://fs/<path>"` for a filesystem tool. Constrain the
+  resource in every permit.
+- Match the agent with `principal.name == "<agent_slug>"`. A `task`
+  sub-agent's name is its `subagent_slugs` entry, else its sub-agent name. Do
+  not use `principal is Agent` alone: it permits every agent.
+- A refused call is not an exception. The model gets an error tool message
+  (`Denied by Watchlight policy.`) and the tool body never runs.
+- Give each sub-agent a `subagent_scopes` entry. Name its tools as
+  `deepagents://tool/<name>`; a bare name matches nothing. A sub-agent with
+  no entry is spawned with no tools.
+- Invoke with `await agent.ainvoke(...)`. The synchronous path is refused.
+- A chat model must be `ChatAnthropic`, `ChatOpenAI`, `AzureChatOpenAI`,
+  `ChatXAI` or `ChatGoogleGenerativeAI`. Other classes are refused unless
+  listed in `allowed_model_classes`, and a listed class may not bind tools.
+- Never put credentials in code. The Enterprise plugin token comes from the
+  environment or a secret store.
 
 ## Verify
 

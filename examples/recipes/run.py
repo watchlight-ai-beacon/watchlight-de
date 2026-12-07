@@ -6,7 +6,11 @@
     python examples/recipes/run.py --static     # the source checks only
     python examples/recipes/run.py --root DIR   # recipes under DIR (the self-tests)
 
-A recipe is ``<framework>/<name>.py`` (files starting with ``_`` are helpers).
+A recipe is ``<framework>/<name>.py``, or ``<framework>/<name>.mjs`` for the
+TypeScript / Node lane (files starting with ``_`` are helpers). Python recipes
+run with ``--python``; ``.mjs`` recipes run with ``--node`` and load
+``@watchlight/sdk`` from an installed package or from this repository's build
+(``cd ts && npm ci && npm run build``).
 The docs, the skills and llms-full.txt quote recipes through snippet markers,
 so a recipe that stops working fails here before a reader copies it.
 
@@ -18,6 +22,9 @@ Each recipe must, in its source:
 * fail closed: no unconditional ``permit(principal, action, resource);``;
 * stay model-independent: no import of a model provider SDK. Recipes use the
   frameworks' deterministic test or fake models.
+
+A ``.mjs`` recipe is read as text, by the same rules: an ``assert`` call whose
+text names a denial, no unconditional permit, no provider package import.
 
 Then each recipe runs in a fresh temporary working directory with network
 egress pointed at a closed local port and with no ``*_API_KEY`` variable, and
@@ -60,20 +67,60 @@ PROVIDER_MODULES = (
     "cohere",
 )
 
+#: The same, as npm package names, for ``.mjs`` recipes.
+PROVIDER_PACKAGES = (
+    "@anthropic-ai/sdk",
+    "openai",
+    "@google/genai",
+    "@google/generative-ai",
+    "@langchain/anthropic",
+    "@langchain/openai",
+    "@langchain/google-genai",
+    "@mistralai/mistralai",
+    "cohere-ai",
+)
+
+#: An ``assert(...)``, ``assert.ok(...)`` or ``assert.equal(...)`` call in a
+#: ``.mjs`` recipe, up to the end of its statement.
+JS_ASSERT = re.compile(r"\bassert(?:\.\w+)?\s*\((?:[^;]|;(?!\s*$))*?\)\s*;", re.S | re.M)
+JS_IMPORT = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)["']([^"']+)["']""", re.M)
+
 TIMEOUT_SECONDS = 180
 
 
 def recipes(root: Path, only: str = "") -> List[Path]:
     found = sorted(
         p
-        for p in root.glob("*/*.py")
+        for p in [*root.glob("*/*.py"), *root.glob("*/*.mjs")]
         if not p.name.startswith("_") and (not only or p.parent.name == only)
     )
     return found
 
 
+def static_problems_js(path: Path) -> List[str]:
+    """What is wrong with a ``.mjs`` recipe's source, empty when nothing is."""
+    problems: List[str] = []
+    text = path.read_text(encoding="utf-8")
+    if not any(DENY_WORDS.search(m.group(0)) for m in JS_ASSERT.finditer(text)):
+        problems.append(
+            "no assert checks a denial: add one, e.g. `assert.ok(denied, \"the call must be denied\");`"
+        )
+    for match in OPEN_PERMIT.finditer(text):
+        line = text.count("\n", 0, match.start()) + 1
+        problems.append(f"line {line}: an unconditional permit(principal, action, resource) is not fail-closed")
+    for match in JS_IMPORT.finditer(text):
+        name = match.group(1)
+        for banned in PROVIDER_PACKAGES:
+            if name == banned or name.startswith(banned + "/"):
+                line = text.count("\n", 0, match.start()) + 1
+                problems.append(f"line {line}: imports the provider SDK {name!r}; use the framework's test model")
+    return problems
+
+
 def static_problems(path: Path) -> List[str]:
     """What is wrong with a recipe's source, empty when nothing is."""
+    if path.suffix == ".mjs":
+        return static_problems_js(path)
     problems: List[str] = []
     text = path.read_text(encoding="utf-8")
     try:
@@ -125,13 +172,13 @@ def offline_env() -> dict:
     return env
 
 
-def run_one(path: Path, python: str) -> tuple:
+def run_one(path: Path, python: str, node: str = "node") -> tuple:
     with tempfile.TemporaryDirectory(prefix="wl-recipe-") as cwd:
         started = time.monotonic()
         try:
             # nosemgrep: community.python.lang.security.audit.dangerous-subprocess-use-audit an argument list, no shell; the interpreter the operator names and a recipe file found under the recipes directory
             proc = subprocess.run(
-                [python, str(path)],
+                [node if path.suffix == ".mjs" else python, str(path)],
                 cwd=cwd,
                 env=offline_env(),
                 stdout=subprocess.PIPE,
@@ -142,6 +189,8 @@ def run_one(path: Path, python: str) -> tuple:
             code, output = proc.returncode, proc.stdout.decode("utf-8", "replace")
         except subprocess.TimeoutExpired:
             code, output = -1, f"timed out after {TIMEOUT_SECONDS}s"
+        except FileNotFoundError as exc:
+            code, output = 127, f"cannot start the interpreter: {exc.filename}"
         return code, output, time.monotonic() - started
 
 
@@ -150,7 +199,8 @@ def main(argv: List[str]) -> int:
     parser.add_argument("--only", default="", help="run one framework directory")
     parser.add_argument("--static", action="store_true", help="source checks only, run nothing")
     parser.add_argument("--root", type=Path, default=HERE, help="the recipes directory")
-    parser.add_argument("--python", default=sys.executable, help="the interpreter that runs each recipe")
+    parser.add_argument("--python", default=sys.executable, help="the interpreter that runs each Python recipe")
+    parser.add_argument("--node", default="node", help="the Node.js that runs each .mjs recipe (22 or later)")
     args = parser.parse_args(argv)
 
     found = recipes(args.root, args.only)
@@ -171,7 +221,7 @@ def main(argv: List[str]) -> int:
         if args.static:
             print(f"ok   {name} (source)")
             continue
-        code, output, seconds = run_one(path, args.python)
+        code, output, seconds = run_one(path, args.python, args.node)
         if code == 0:
             print(f"ok   {name} ({seconds:.1f}s)")
         else:

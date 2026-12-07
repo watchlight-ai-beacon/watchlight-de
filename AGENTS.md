@@ -7,7 +7,9 @@ working in this repository: the open-source Watchlight Developer Edition.
 [integration guide](docs/agents/integrate.md): the install matrix, the
 fail-closed rules and a tested recipe per framework. The
 [skills](skills/) package the same guidance for coding assistants, and
-`watchlight agents-guide` (in `watchlight` 0.16.0 or later) prints the guide from an installed package.
+`watchlight agents-guide` prints the guide from an installed Python
+`watchlight` package, 0.16.0 or later. The Node CLI has no such command;
+`@watchlight/sdk` ships the guide as `AGENTS-GUIDE.md` in the package.
 
 ## Repository layout
 
