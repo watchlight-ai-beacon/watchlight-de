@@ -18,8 +18,9 @@ pip install watchlight-pydantic-ai "watchlight-engine>=0.2.5,<0.3"
 
 `watchlight-engine` is the compiled Developer Edition engine that
 `InProcessClient` uses. The plugin needs Python 3.11 or later (pip refuses to
-install it on Python 3.10) and `pydantic-ai` 2.61 or later. CI tests it on
-Python 3.12 and 3.13.
+install it on Python 3.10), `pydantic-ai` 2.61 or later, and
+`watchlight-agent-sdk` 0.12.2 or later, below 0.13, which `pip` installs with
+it. CI tests it on Python 3.12 and 3.13.
 
 ### Supported Pydantic AI releases
 

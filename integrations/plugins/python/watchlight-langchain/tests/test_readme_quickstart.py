@@ -3,10 +3,11 @@
 The test reads the Python block under ``## Quickstart`` in ``README.md`` and
 runs it with the real ``ChatAnthropic`` the block names, its provider
 endpoint a local scripted server (``ANTHROPIC_BASE_URL``) and a dummy key.
-It supplies the two tools the README says are the reader's own. The policy
-in the block lets the agent search and nothing else, so ``search_web`` runs
-and ``send_email`` is refused, and the printed lines are the ones the README
-shows. The compiled ``watchlight-engine`` is required."""
+The section has two Python blocks: the two tools, then the agent; both run
+as written, in that order. The policy in the block lets the agent search and
+nothing else, so ``search_web`` runs and ``send_email`` is refused, and the
+printed lines are the ones the README shows. The compiled
+``watchlight-engine`` is required."""
 
 from __future__ import annotations
 
@@ -23,7 +24,6 @@ pytest.importorskip("langchain_anthropic")
 import watchlight_engine  # noqa: E402,F401
 
 from langchain_core.messages import AIMessage  # noqa: E402
-from langchain_core.tools import tool  # noqa: E402
 
 from _scripted import ScriptedEndpoint  # noqa: E402
 
@@ -37,9 +37,14 @@ def _section() -> list:
     return BLOCK.findall(text[start : text.index("\n## ", start + 1)])
 
 
+def _tools_block() -> str:
+    tools, _agent = [body for kind, body in _section() if kind == "python"]
+    return tools
+
+
 def _quickstart() -> str:
-    (code,) = [body for kind, body in _section() if kind == "python"]
-    return code
+    _tools, agent = [body for kind, body in _section() if kind == "python"]
+    return agent
 
 
 def _expected_output() -> list:
@@ -54,18 +59,17 @@ def test_the_readme_quickstart_is_at_most_ten_lines():
 
 def test_the_readme_quickstart_runs_as_written(tmp_path, monkeypatch):
     ran = []
+    namespace: dict = {}
+    # nosemgrep: community.python.lang.security.audit.exec-detected runs this repository's own README quickstart, a checked-in file under review, in a test only
+    exec(compile(_tools_block(), str(README), "exec"), namespace)  # noqa: S102 - this repository's own README
+    for name in ("search_web", "send_email"):
+        body = namespace[name].func
 
-    @tool
-    def search_web(query: str) -> str:
-        """Search the web."""
-        ran.append("search_web")
-        return "results"
+        def recorded(*args, _name=name, _body=body, **kwargs):
+            ran.append(_name)
+            return _body(*args, **kwargs)
 
-    @tool
-    def send_email(to: str, body: str) -> str:
-        """Send an email."""
-        ran.append("send_email")
-        return "sent"
+        namespace[name].func = recorded
 
     endpoint = ScriptedEndpoint(
         [
@@ -84,7 +88,6 @@ def test_the_readme_quickstart_runs_as_written(tmp_path, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-key")
         monkeypatch.chdir(tmp_path)  # the quickstart writes .watchlight/audit.jsonl
         printed = io.StringIO()
-        namespace = {"search_web": search_web, "send_email": send_email}
         with contextlib.redirect_stdout(printed):
             # nosemgrep: community.python.lang.security.audit.exec-detected runs this repository's own README quickstart, a fixed file under review, in a test only
             exec(compile(_quickstart(), str(README), "exec"), namespace)  # noqa: S102 - this repository's own README
@@ -93,10 +96,8 @@ def test_the_readme_quickstart_runs_as_written(tmp_path, monkeypatch):
 
     assert ran == ["search_web"]
     lines = printed.getvalue().strip().splitlines()
-    expected = _expected_output()
-    assert lines[0] == "search_web success results"
-    assert expected[0].startswith("search_web success ")
-    assert lines[1:] == expected[1:]
+    assert lines == _expected_output()
+    assert lines[0] == "search_web success results for Q3 filings"
     assert len(endpoint.requests) == 2, "two model turns, both sent to the provider"
 
     audit = (tmp_path / ".watchlight" / "audit.jsonl").read_text(encoding="utf-8")

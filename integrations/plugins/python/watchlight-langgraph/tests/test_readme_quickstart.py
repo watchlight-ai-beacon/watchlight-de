@@ -3,7 +3,10 @@
 A README sample is an instruction: a reader copies it. This test reads the
 first ``python`` block under ``## Quickstart`` in the package README, runs
 it against the Developer Edition engine, and compares what it prints with
-the ``text`` block the README shows after it.
+the ``text`` block the README shows after it. The program drives a
+``StateGraph`` whose ``ToolNode`` holds two tools: the policy allows
+``search_web``, so it runs, and denies ``send_email``, so ``ToolDenied`` is
+raised before its body runs.
 
 The engine is required here. Without it the test fails; it never skips.
 """
@@ -12,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
 import runpy
 from pathlib import Path
@@ -30,10 +34,17 @@ def _quickstart_blocks() -> tuple[str, str]:
     return code, shown
 
 
-def test_the_quickstart_is_short():
+def test_the_quickstart_is_one_complete_program():
     code, _ = _quickstart_blocks()
-    lines = [line for line in code.splitlines() if line.strip()]
-    assert 5 <= len(lines) <= 10, lines
+    for needed in (
+        "StateGraph(",
+        "ToolNode(",
+        "async with await plugin.start_run(",
+        "handle.callback_handler(declared_intent_objective=",
+        'config={"callbacks": [cb]}',
+        "except ToolDenied",
+    ):
+        assert needed in code, needed
 
 
 def test_the_quickstart_prints_what_the_readme_says(tmp_path, monkeypatch):
@@ -44,6 +55,20 @@ def test_the_quickstart_prints_what_the_readme_says(tmp_path, monkeypatch):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         runpy.run_path(str(script), run_name="__readme__")
-    assert out.getvalue().split() == shown.split()
-    assert shown.split() == ["True", "False"]
-    assert (tmp_path / ".watchlight" / "audit.jsonl").is_file()
+    assert out.getvalue().splitlines() == shown.strip().splitlines()
+    assert shown.strip().splitlines() == ["search_web ran: Q3 filings", "denied: send_email"]
+    events = [
+        json.loads(line)
+        for line in (tmp_path / ".watchlight" / "audit.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    starts = [e for e in events if e["event_type"] == "execution_started"]
+    assert len(starts) == 1
+    assert starts[0]["payload"]["intent_objective"] == "Collect the Q3 filings"
+    assert starts[0]["payload"]["intent_provenance"] == "declared"
+    decisions = {
+        (e["payload"]["tool"]["identifier"], e["payload"]["decision"])
+        for e in events
+        if e["event_type"] == "tool_call_observed"
+    }
+    assert decisions == {("search_web", "Allow"), ("send_email", "Deny")}

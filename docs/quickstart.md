@@ -54,6 +54,47 @@ It also prints a one-time note that no audit sink is configured: the default
 governor writes only to the local audit file until you pass
 `configure_default(audit_sink=...)`.
 
+**TypeScript / Node.** The same program, with the same policy. Save it as
+`agent.mts` in a project where you ran `npm install @watchlight/sdk`, and run
+`node agent.mts`. Node 22.18 or later runs a TypeScript file directly; on an
+earlier Node 22, run `node --experimental-strip-types agent.mts`.
+
+```ts
+import { govern, configureDefault, Denied } from "@watchlight/sdk";
+
+configureDefault({ agent: "research-agent" });
+
+// Permit ONLY "research". Fail-closed: everything else is denied.
+govern.allow('permit(principal, action == Action::"research", resource);');
+
+async function webSearch(query: string) { return `results for: ${query}`; }
+async function transferFunds(to: string, amount: number) { return `sent $${amount} to ${to}`; }
+
+const search   = govern.tool(webSearch,     { intent: "research" });
+const transfer = govern.tool(transferFunds, { intent: "transfer" });   // nothing permits it
+
+console.log(await search("watchlight docs"));   // ALLOW → the body runs
+try {
+  await transfer("mallory", 1000);              // DENY → refused before the body runs
+} catch (e) {
+  if (e instanceof Denied) console.log(e.message);
+  else throw e;
+}
+```
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/webSearch
+results for: watchlight docs
+watchlight: DENY   transfer  tool/transferFunds     not authorized
+watchlight denied intent 'transfer' on tool/transferFunds: not authorized
+```
+
+The decisions are the same. Node names each tool after its function, so the
+resources are `tool/webSearch` and `tool/transferFunds`. `govern.tool` returns
+an async function, so you `await` each call. Node prints the same one-time
+audit-sink note, after the first decision.
+
 The `transfer_funds` body never ran. `@govern.tool` declares the **intent** a
 function serves; the engine authorizes that intent before entering the body,
 and writes the verdict to `.watchlight/audit.jsonl`.
@@ -72,15 +113,10 @@ happens. Run your agent in one terminal and this in another.
 
 ## 4. Load policies from a file
 
-`govern.allow(...)` is fine for one rule. Past that, keep them in a file and
-[test them](testing-policies.md):
+`govern.allow(...)` is fine for one rule. Past that, keep your policies in a
+file and [test them](testing-policies.md).
 
-```python
-govern.load("watchlight.policy.json")
-assert govern.has_policies, "no policies loaded — every call would be denied"
-```
-
-`watchlight.policy.json`:
+Save this as `watchlight.policy.json`, next to `agent.py`:
 
 ```json
 [
@@ -88,6 +124,36 @@ assert govern.has_policies, "no policies loaded — every call would be denied"
     "code": "permit(principal, action == Action::\"research\", resource);" }
 ]
 ```
+
+In `agent.py`, replace the `govern.allow(...)` line with these two lines:
+
+```python
+govern.load("watchlight.policy.json")
+assert govern.has_policies, "no policies loaded — every call would be denied"
+```
+
+In `agent.mts`, the same two lines are:
+
+```ts
+govern.load("watchlight.policy.json");
+if (!govern.hasPolicies) throw new Error("no policies loaded — every call would be denied");
+```
+
+Run it again. The file holds the same rule, so you get the same `ALLOW` and
+`DENY` as in step 2:
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/web_search
+results for: watchlight docs
+watchlight: DENY   transfer  tool/transfer_funds     not authorized
+watchlight denied intent 'transfer' on tool/transfer_funds: not authorized
+```
+
+`load` raises if the file is missing, is not valid JSON or holds no
+policies, so a bad file stops the program at start-up. The check after it is a
+guard for the case where loading was skipped: with no policies, every call is
+denied.
 
 ## Where to go next
 

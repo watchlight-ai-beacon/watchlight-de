@@ -33,6 +33,24 @@ pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"
 
 Swap `create_agent` for `create_governed_agent`, name the agent with `agent_slug`, and give the plugin a backend. Your tool code and the model loop do not change.
 
+First, the two tools. These stand in for your own; any LangChain tool works:
+
+```python
+from langchain_core.tools import tool
+
+@tool
+def search_web(query: str) -> str:
+    """Search the web."""
+    return f"results for {query}"
+
+@tool
+def send_email(to: str, body: str) -> str:
+    """Send an email."""
+    return f"sent to {to}"
+```
+
+Then the governed agent, in the same file:
+
 ```python
 import asyncio
 from watchlight_core import InProcessClient
@@ -47,10 +65,10 @@ for message in result["messages"]:
     if message.type == "tool": print(message.name, message.status, message.content)
 ```
 
-Here `search_web` and `send_email` are your own tools. When the model calls both, the output is:
+When the model calls both tools, searching for `Q3 filings`, the output is:
 
 ```text
-search_web success <what your search_web returned>
+search_web success results for Q3 filings
 send_email error Watchlight refused this action. The tool did not run.
 ```
 
@@ -195,8 +213,10 @@ It reads these variables:
 The plugin can export what its governed runs record to any OTLP/HTTP receiver:
 an OpenTelemetry Collector, an observability backend, or a SIEM that accepts
 OTLP. Export is off by default; while it is off, OpenTelemetry is never
-imported. It is telemetry the agent's process reports about itself: the signed
-lineage on the Watchlight server stays the authoritative record.
+imported. It is telemetry the agent's process reports about itself. With
+Watchlight Enterprise, the server's lineage is the authoritative record. In
+the Developer Edition the record is `.watchlight/audit.jsonl`, which is not
+signed.
 
 ```bash
 pip install "watchlight-langchain[otlp]"

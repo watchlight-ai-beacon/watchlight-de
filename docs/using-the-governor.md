@@ -109,8 +109,76 @@ different name is not a reason.
 
 ## A delegated governor checks its scope
 
-A governor from `delegate` checks every `authorize` and `tool` call against the
-scope it was delegated under, before the policy is consulted:
+Give a sub-agent a governor that can do only part of what you can. A call
+outside its scope is denied before any policy runs.
+
+`govern.scope(...)` makes a **scope**: the tools, resources, intents and time a
+governor may use (see [scope attenuation](scope-attenuation.md)).
+`govern.delegate(scope, name, ...)` gives the sub-agent named `name` its own
+governor, limited to a part of that scope. Here the policy allows both
+`search` and `book`, but the seat picker's scope holds only `search`:
+
+```python
+from watchlight import Watchlight
+
+govern = Watchlight(agent="travel-agent")
+govern.allow('permit(principal, action in [Action::"search", Action::"book"], resource);')  # the policy allows both
+
+root = govern.scope(tools=["search", "book"])
+
+picker = govern.delegate(root, "seat-picker", tools=["search"])
+print(picker.authorize(action="search")["decision"])  # Allow: in scope, so the policy decides
+print(picker.authorize(action="book")["decision"])    # Deny, reason_code "scope_violation"
+print(picker.authorize(action="search")["decision"])  # Deny, reason_code "delegation_invalidated"
+
+fresh = govern.delegate(root, "seat-picker-2", tools=["search"])
+print(fresh.authorize(action="book", resource="tool/search")["decision"])  # Deny, "scope_violation": the action is a tool too
+```
+
+```ts
+import { Watchlight } from "@watchlight/sdk";
+
+const govern = new Watchlight({ agent: "travel-agent" });
+govern.allow('permit(principal, action in [Action::"search", Action::"book"], resource);');  // the policy allows both
+
+const root = await govern.scope({ tools: ["search", "book"] });
+
+const picker = govern.delegate(root, "seat-picker", { tools: ["search"] });
+console.log((await picker.authorize({ action: "search" })).decision);  // Allow: in scope, so the policy decides
+console.log((await picker.authorize({ action: "book" })).decision);    // Deny, reason_code "scope_violation"
+console.log((await picker.authorize({ action: "search" })).decision);  // Deny, reason_code "delegation_invalidated"
+
+const fresh = govern.delegate(root, "seat-picker-2", { tools: ["search"] });
+console.log((await fresh.authorize({ action: "book", resource: "tool/search" })).decision);  // Deny, "scope_violation": the action is a tool too
+```
+
+Both lanes print the same lines. The `watchlight:` lines are the governor's
+own log, and each plain `Allow` or `Deny` is what the program printed:
+
+```text
+watchlight: governing 'seat-picker' (dev mode, in-process engine)
+watchlight: ALLOW  search    resource
+Allow
+watchlight: DENY   book      resource     not authorized
+Deny
+watchlight: DENY   search    resource     not authorized
+Deny
+watchlight: DENY   book      tool/search     not authorized
+Deny
+```
+
+The second call asks for `book`, which is outside the scope, so it is denied
+even though the policy allows it. That call also invalidates `picker`, so the
+third call is denied too, although `search` is in scope. Each denied call's
+record in `.watchlight/audit.jsonl` carries its `reason_code`:
+`scope_violation`, then `delegation_invalidated`. The last call uses a fresh
+delegate: an `authorize` call with a `tool/<name>` resource is checked as two
+tools, the action and `<name>`, and `book` is not in scope.
+
+A denied call does not run. Treat it as the answer: do not retry it through
+another governor.
+
+The rules:
 
 - **tool**: a `tool` call checks the function's name; its action is the
   intent. A plain `authorize` call checks its action and, for a `tool/<name>`
@@ -123,19 +191,13 @@ scope it was delegated under, before the policy is consulted:
   resource. A matcher is an exact, case-sensitive string, or a prefix ending in
   one `*` (`docs/*`). A scope holding a matcher of any other form admits no
   resource. Matchers and resources are opaque strings, never paths: the
-  governor does not decode or canonicalise them, so a tool that reads a path
-  must canonicalise it itself. Any matcher refuses a resource holding a control
-  character (C0, DEL, C1, NUL) or a lone surrogate, or, after NFKC
-  normalisation, a segment anywhere that is `..` or starts with `..;`
-  (segments split on `/` and `\`); this holds for an exact matcher too, so
-  `docs/../x` is never admitted. An exact matcher otherwise keeps `%` and `\`
-  as characters of the name. A prefix match also refuses a resource holding a
-  `%` or a `\`, and applies the same checks to the remainder past the prefix.
-  When a scope is delegated, each matcher the child names must be within one
-  of the parent's, or the delegation is refused; a child that names none holds
-  the parent's. A narrower prefix is within when what it adds to the parent's
-  prefix passes those checks and does not end in a run of dots (`docs/a/*` is
-  within `docs/*`; `docs/.*` is not).
+  governor does not decode them, so a tool that reads a path must
+  canonicalise it itself. Some resources are refused by every matcher, such as
+  one with a `..` segment, so `docs/../x` is never admitted. When a scope is
+  delegated, each matcher the child names must be within one of the parent's,
+  or the delegation is refused; a child that names none holds the parent's.
+  The exact rules are in
+  [delegated governor matching](reference.md#delegated-governor-matching).
 - **intent**: when the scope lists intents, the intent must be one of them; a
   call that names none is denied.
 - **time budget**: a spent scope denies every call. The budget is checked when
@@ -174,22 +236,6 @@ recorded when it minted the scope and the governor, never from the object: its
 name, actor chain and scope, and every field of a scope, cannot be changed (a
 write raises a `TypeError` and is recorded), its class or prototype cannot be
 replaced, and a copy of a governor has no engine and cannot decide.
-
-```python
-root = govern.scope(tools=["search", "book"])
-picker = govern.delegate(root, "seat-picker", tools=["search"])
-picker.authorize(action="search")   # the policy decides
-picker.authorize(action="book")     # Deny, reason_code "scope_violation"
-picker.authorize(action="book", resource="tool/search")   # Deny: the action is a tool too
-```
-
-```ts
-const root = await govern.scope({ tools: ["search", "book"] });
-const picker = govern.delegate(root, "seat-picker", { tools: ["search"] });
-await picker.authorize({ action: "search" });   // the policy decides
-await picker.authorize({ action: "book" });     // Deny, reason_code "scope_violation"
-await picker.authorize({ action: "book", resource: "tool/search" });   // Deny: the action is a tool too
-```
 
 ## In a request handler
 

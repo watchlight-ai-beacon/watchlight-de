@@ -161,11 +161,14 @@ SCENARIOS: List[dict] = [
     },
     {
         "file": "watchlight-langgraph/README.md",
-        "policy": READ_RESEARCH,
+        "policy": (
+            'permit(principal is Agent, action == Action::"execute", resource == Resource::"search_web") '
+            'when { principal.name == "research-agent" };'
+        ),
         "agent": "research-agent",
-        "action": "read",
-        "resource": "dataset",
-        "denied": ["delete"],
+        "action": "execute",
+        "resource": "search_web",
+        "denied": ["read"],
     },
     {
         "file": "watchlight-msaf/README.md",

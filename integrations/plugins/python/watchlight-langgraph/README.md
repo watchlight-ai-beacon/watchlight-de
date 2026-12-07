@@ -24,40 +24,135 @@ carry known advisories), and `watchlight-agent-sdk` 0.12.6 or later (below
 
 ## Quickstart
 
+This program runs a LangGraph graph with two tools under a governed run. The
+policy lets the agent run `search_web` and nothing else, so `send_email` is
+denied before its body runs. It runs offline: a scripted stand-in plays the
+model's turns, so you need no API key.
+
+How it fits together:
+
+- `InProcessClient(POLICIES)` is the Developer Edition engine. It decides in
+  your process, with no server.
+- `plugin.start_run("research-agent")` opens a governed run. A **run** is one
+  execution of your agent that Watchlight decides and records. Enter it with
+  `async with`.
+- Inside the run, every tool that LangGraph's `ToolNode` runs is decided
+  first. The plugin asks for the action `execute` on the tool's name, which
+  the engine sees as `Action::"execute"` on `Resource::"<tool name>"`.
+- `handle.callback_handler(...)` records what the graph does and declares the
+  run's objective. Build it first, before the graph runs.
+
 ```python
 import asyncio
+from typing import Annotated, TypedDict
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_core.tools import tool
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
 from watchlight_core import InProcessClient
 from watchlight_langgraph import WatchlightLangGraphPlugin
+from watchlight_langgraph.governance import ToolDenied
 
-POLICIES = [{"name": "reader", "code": 'permit(principal is Agent, action == Action::"read", resource) when { principal.name == "research-agent" };'}]
+# The agent may run search_web. No policy permits send_email, so it is denied.
+POLICIES = [{
+    "name": "search-only",
+    "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"search_web") when { principal.name == "research-agent" };',
+}]
+
+
+@tool
+def search_web(query: str) -> str:
+    """Search the web."""
+    print(f"search_web ran: {query}")
+    return f"3 results for {query}"
+
+
+@tool
+def send_email(to: str, body: str) -> str:
+    """Send an email."""
+    print("send_email ran")  # never printed: the call is denied first
+    return f"sent to {to}"
+
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+
+
+def tool_call(name: str, **args) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"call_{name}"}])
+
+
+# A scripted stand-in for a chat model, so the example runs offline.
+# Each turn returns the next message. Use your real model here.
+SCRIPT = iter([
+    tool_call("search_web", query="Q3 filings"),
+    tool_call("send_email", to="cfo@example.com", body="Q3 summary"),
+    AIMessage(content="done"),
+])
+
+
+def model(state: State) -> State:
+    return {"messages": [next(SCRIPT)]}
+
+
+def next_step(state: State) -> str:
+    return "tools" if state["messages"][-1].tool_calls else END
+
+
+builder = StateGraph(State)
+builder.add_node("model", model)
+builder.add_node("tools", ToolNode([search_web, send_email]))
+builder.add_edge(START, "model")
+builder.add_conditional_edges("model", next_step)
+builder.add_edge("tools", "model")
+graph = builder.compile()
+
 
 async def main():
-    plugin = WatchlightLangGraphPlugin(governance=InProcessClient(POLICIES))  # decisions are made in-process
-    async with await plugin.start_run(agent_slug="research-agent") as handle:
-        print(await handle.authorize_action("read", "dataset"))
-        print(await handle.authorize_action("delete", "dataset"))
+    plugin = WatchlightLangGraphPlugin(governance=InProcessClient(POLICIES))
+    async with await plugin.start_run("research-agent") as handle:
+        cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+        try:
+            result = await graph.ainvoke(
+                {"messages": [HumanMessage("Find the Q3 filings and email the CFO")]},
+                config={"callbacks": [cb]},
+            )
+            print(result["messages"][-1].content)
+        except ToolDenied as e:
+            print(f"denied: {e.tool_name}")
+
 
 asyncio.run(main())
 ```
 
+Run it:
+
 ```text
-True
-False
+search_web ran: Q3 filings
+denied: send_email
 ```
 
-The policy lets the research agent read and nothing else, so `delete` is
-denied. The principal is the agent's id, `Agent::"<agent uuid>"`;
-`principal.name` is its registered name (under `InProcessClient`, the slug it
-was started with). The quickstart also writes the run's start and completion
-events to `.watchlight/audit.jsonl` in the current directory; the completion
-event carries the counts of actions taken and denied.
+`search_web` ran because the policy permits it. `send_email` raised
+`ToolDenied` before its body ran, so `send_email ran` is never printed. The
+exception's message is a generic refusal, and `e.reason` carries the
+engine's reason for your own code. Do not send the reason to the model.
 
-Inside the `async with` block, run your graph as usual: every tool its
-`ToolNode` runs is decided for this run. The plugin asks for the action
-`execute` on the tool's name; with `InProcessClient` that is
-`Action::"execute"` on `Resource::"<tool name>"`. The policy above permits
-only `read`, so it denies every tool: add a `permit` for `Action::"execute"`
-for the tools the agent may run.
+A deny stops the graph. Handle it as a final answer for this step: do not
+retry the same call, and do not call the tool another way. To allow the
+tool, add a `permit` for it to your policies.
+
+The principal is the agent's id, `Agent::"<agent uuid>"`. `principal.name` is
+its registered name; under `InProcessClient` that is the slug the run was
+started with. The run writes its events (its start with the declared
+objective, the denied `send_email`, the `search_web` call and the run's end)
+to `.watchlight/audit.jsonl` in the current directory. That file is the
+Developer Edition's record of the run, and it is not signed.
+
+To check a single action from your own code, without a tool, call
+`await handle.authorize_action("read", "dataset")`. It returns `True` on
+Allow and `False` on Deny.
 
 ## What is and is not enforced
 
@@ -112,12 +207,13 @@ still counts from the start of the `async with` block. Build the handler
 with the objective before any of these:
 
 ```python
-async with await wl.start_run("research-analyst") as handle:
-    handle.callback_handler(
-        async_handler=True, declared_intent_objective="Collect the Q3 filings"
-    )
-    result = await graph.ainvoke({"messages": [...]})
+async with await plugin.start_run("research-analyst") as handle:
+    cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+    result = await graph.ainvoke({"messages": [...]}, config={"callbacks": [cb]})
 ```
+
+`plugin` is your `WatchlightLangGraphPlugin`. The
+[Quickstart](#quickstart) shows the whole program.
 
 `callback_handler(declared_intent_objective=...)` raises
 `WatchlightContractError` when the run's `execution_started` was already
@@ -165,8 +261,10 @@ the SDK, such as the credential file and the log format, are listed in the
 The plugin can export what its governed runs record to any OTLP/HTTP receiver:
 an OpenTelemetry Collector, an observability backend, or a SIEM that accepts
 OTLP. Export is off by default; while it is off, OpenTelemetry is never
-imported. It is telemetry the agent's process reports about itself: the signed
-lineage on the Watchlight server stays the authoritative record.
+imported. It is telemetry the agent's process reports about itself. With
+Watchlight Enterprise, the server's lineage is the authoritative record. In
+the Developer Edition the record is `.watchlight/audit.jsonl`, which is not
+signed.
 
 ```bash
 pip install "watchlight-langgraph[otlp]"
@@ -345,10 +443,24 @@ Branch on the error class, not on the message text.
 | `AgentQuarantinedError` | The run was quarantined; it cannot act or spawn. |
 | `HostedToolRefused`, `UnknownModelClassRefused`, `UnmarkedToolBindingRefused` | A model call was refused before its request was sent. See [Provider-hosted tools](#provider-hosted-tools). |
 | `ValueError` | An `application_id` that is not a UUID, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
-| `WatchlightContractError` | `callback_handler(declared_intent_objective=...)` was called after the run's `execution_started` was written, or with an objective other than the one the run already declared. Declare the objective before the run's first call. |
+| `WatchlightContractError` | `callback_handler(declared_intent_objective=...)` was called after the run's `execution_started` was written, with an objective other than the one the run already declared, or with an `execution_id` other than the run's own (a sub-agent's intent comes from its spawn). Declare the objective before the run's first call. |
 
 All of these except `ToolDenied`, `AgentQuarantinedError` and `ValueError` are
 `WatchlightError`s from `watchlight_core`.
+
+`WatchlightContractError` means your code called the SDK in the wrong order.
+It is a bug to fix, not a condition to retry. Nothing was recorded or sent:
+
+```python
+from watchlight_core import WatchlightContractError
+
+try:
+    cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+except WatchlightContractError:
+    # Declared too late, a different objective, or another execution_id.
+    # Stop the run and fix the order of the calls.
+    raise
+```
 
 ## Moving to Watchlight Beacon (Enterprise)
 

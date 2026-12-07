@@ -10,7 +10,7 @@ Requires `watchlight-agent-sdk>=0.12.3,<0.13`.
 
 Requires `watchlight-agent-sdk>=0.12.3,<0.13`.
 
-- OpenTelemetry export. `WatchlightLangChainPlugin(otlp_exporter=...)` takes a `WatchlightOtlpExporter`, stored as `plugin.otlp_exporter`, with the same meaning as in `watchlight-langgraph` and `watchlight-adk`; anything else raises `TypeError`. With none, the exporter built from `WL_OTLP_PROFILE` and `WL_OTLP_ENDPOINT` is used, so those two variables are enough: every event a run publishes is exported once the backend accepted it, a sub-agent's start and end included (they now go through `publish_and_export` too). Off by default. An exporter that fails never changes a decision, a tool result or lineage. The README's "OpenTelemetry export" section lists the profiles, what is never exported and the behaviour while the receiver is down. Plan events and the run's intent category are not exported yet.
+- OpenTelemetry export. `WatchlightLangChainPlugin(otlp_exporter=...)` takes a `WatchlightOtlpExporter`, stored as `plugin.otlp_exporter`; every event the plugin's runs publish is exported through it. Anything else raises `TypeError`. With none, the exporter built from `WL_OTLP_PROFILE` and `WL_OTLP_ENDPOINT` is used, so those two variables are enough: every event a run publishes is exported once the backend accepted it, a sub-agent's start and end included (they now go through `publish_and_export` too). Off by default. An exporter that fails never changes a decision, a tool result or lineage. The README's "OpenTelemetry export" section lists the profiles, what is never exported and the behaviour while the receiver is down. Plan events and the run's intent category are not exported yet.
 
 ## 0.1.0 (unreleased)
 

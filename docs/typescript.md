@@ -16,20 +16,54 @@ Everything below has a Python equivalent under a `snake_case` name.
 
 ## Govern a tool
 
-```ts
-import { govern, principals } from "@watchlight/sdk";
+Wrap your function with `govern.tool`. Each call is then decided by your
+policies before the function runs. This example lets `pro` users search and
+denies everyone else. Save it as `tool.mts` and run `node tool.mts`, as in the
+[quickstart](quickstart.md):
 
-govern.allow('permit(principal, action == Action::"research", resource);');
+```ts
+import { govern, configureDefault, principals, Denied } from "@watchlight/sdk";
+
+configureDefault({ agent: "research-agent" });
+
+// Research is allowed only on the "pro" tier.
+govern.allow('permit(principal, action == Action::"research", resource) when { context.tier == "pro" };');
+
+type Query = { userId: string; tier: string; text: string };
+
+async function webSearch(q: Query) {
+  return `results for: ${q.text}`;
+}
 
 const search = govern.tool(webSearch, {
   intent: "research",
-  principal: (q) => principals.user(q.userId),   // who the call is for
+  principal: (q: Query) => principals.user(q.userId), // who the call is for
   resource: "index/web",
-  context: (q) => ({ tier: q.tier }),        // what a policy reads as context.*
+  context: (q: Query) => ({ tier: q.tier }),          // what a policy reads as context.*
 });
 
-await search({ userId: "u1", tier: "pro" }); // Allow runs the body; anything else throws Denied
+console.log(await search({ userId: "u1", tier: "pro", text: "watchlight" }));
+try {
+  await search({ userId: "u2", tier: "free", text: "watchlight" });
+} catch (e) {
+  if (!(e instanceof Denied)) throw e;
+  console.log(`denied: ${e.message}`); // the body did not run
+}
 ```
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  index/web
+results for: watchlight
+watchlight: DENY   research  index/web     not authorized
+denied: watchlight denied intent 'research' on tool/webSearch: not authorized
+```
+
+(The one-time audit-sink note is left out here.) A deny throws `Denied`
+before `webSearch` runs. The message says only *not authorized*; the reason
+stays in the audit trail. Catch `Denied` to tell the user, and let any other
+error through. Do not retry a denied call or reach the function another
+way.
 
 Each option can be either a fixed value or a function that receives the call's
 arguments. If you omit them all, the agent itself is the subject, the resource
@@ -132,10 +166,73 @@ under `result["obligations"]`.
 
 ## Frameworks
 
+Both adapters take `intentFor`, which maps a tool's name to the **intent** a
+policy names (the `action` in `Action::"<intent>"`). Keep the mapping in one
+object, here `TOOL_INTENTS`. A tool name that is not in it is used as its own
+intent.
+
+For LangChain and LangGraph.js, `governTools` returns governed copies of your
+tools. This program runs offline; `myTools` stands in for your own
+`StructuredTool`s:
+
 ```ts
-const { hooks } = governedHooks({ intentFor: (name) => TOOL_INTENTS[name] ?? name });   // Claude Agent SDK
+import { govern, configureDefault, governTools, Denied } from "@watchlight/sdk";
+
+configureDefault({ agent: "research-agent" });
+govern.allow('permit(principal, action == Action::"research", resource);');
+
+// Map each tool name to the intent a policy names. A name not listed is its own intent.
+const TOOL_INTENTS: Record<string, string> = { search_web: "research", send_email: "notify" };
+
+// Your LangChain StructuredTools. Any object with a `name` and an async
+// `invoke` has the same shape; these two stand in for yours.
+const myTools = [
+  { name: "search_web", invoke: async (input: Record<string, string>) => `results for: ${input.query}` },
+  { name: "send_email", invoke: async (input: Record<string, string>) => `sent to ${input.to}` },
+];
+
 const tools = governTools(myTools, { intentFor: (name) => TOOL_INTENTS[name] ?? name });
+
+console.log(await tools[0].invoke({ query: "Q3 filings" }));
+try {
+  await tools[1].invoke({ to: "cfo@example.com" });
+} catch (e) {
+  if (!(e instanceof Denied)) throw e;
+  console.log(`denied: ${e.message}`); // send_email's body did not run
+}
 ```
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/search_web
+results for: Q3 filings
+watchlight: DENY   notify    tool/send_email     not authorized
+denied: watchlight denied intent 'notify' on tool/send_email: not authorized
+```
+
+Pass the governed `tools`, not `myTools`, to your agent.
+
+For the Claude Agent SDK, `governedHooks` returns hooks to pass to `query`:
+
+```ts
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { govern, governedHooks } from "@watchlight/sdk";
+
+govern.load("watchlight.policy.json");
+const TOOL_INTENTS: Record<string, string> = { WebSearch: "research", TransferFunds: "transfer" };
+const { hooks } = governedHooks({ intentFor: (name) => TOOL_INTENTS[name] ?? name });
+
+for await (const message of query({ prompt: "Research the Q3 filings", options: { hooks } })) {
+  console.log(message);
+}
+```
+
+This one needs `npm install @anthropic-ai/claude-agent-sdk` and a model API
+key. When a policy denies a tool call, the hook answers `deny` and the tool
+does not run; the model is told the call was refused. If no decision can be
+made, the hook also answers `deny`.
+[`ts/examples/claude-agent.mjs`](../ts/examples/claude-agent.mjs) calls the
+hook directly, so you can see both answers offline.
 
 `governedHooks` gates every Claude Agent SDK tool call with a `PreToolUse` hook
 and, given `onResult`, a `PostToolUse` hook over the raw output. `governTool` /
@@ -338,8 +435,9 @@ with a fixed reason. A parent whose time has run out refuses every child.
 engine there checks again that it really is a subset. A token needs a shared
 [signing secret](signing-secret.md) at both ends.
 
-Setting `WATCHLIGHT_APDP_URL` moves the same code, unchanged, onto the
-networked control plane, with no policy or code change. `govern.mode` reports
+`WATCHLIGHT_APDP_URL` is the address of a Watchlight Enterprise policy
+service; when unset, decisions run in-process. Setting it moves the same code,
+unchanged, onto that networked control plane, with no policy or code change. `govern.mode` reports
 `"in-process"` or `"networked"`, and networked mode is fail-closed. In
 networked mode `govern.scope()` throws, because attenuation is then enforced by
 the control plane on the server side. See the
@@ -380,7 +478,18 @@ strict mode, run the Python command (`pip install watchlight`) on the same
 ## Upgrading
 
 Every change that can flip a verdict or raise where it used to return is in
-[breaking changes](breaking-changes.md). Two that affect this lane:
+[breaking changes](breaking-changes.md). These affect this lane:
+
+- **0.15.1**: `await govern.flushAudit(timeoutMs = 5000)` delivers the audit
+  records still queued for a batching `auditSink`; call it before a
+  deliberate shutdown. `govern.auditDropped` counts the records a full queue
+  dropped; above zero, the trail has holes. A delegated governor (from
+  `govern.delegate(...)`) now checks every call against its scope before any
+  policy runs: a call outside the scope is a `Deny`, and it invalidates that
+  governor and every governor delegated from it. A delegated governor also
+  throws `TypeError` for `allow`, `load`, `reload`, renaming and minting a
+  scope, token or approval. See
+  [using the governor](using-the-governor.md#a-delegated-governor-checks-its-scope).
 
 - **0.9.1**: before this release, only the Claude Agent path had a deadline on
   the `onResult` hook. Now an `onResult` hook slower than 8 seconds also

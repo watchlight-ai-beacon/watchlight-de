@@ -86,6 +86,23 @@ agent that created it:
 > `tickets/*` does **not** match `tickets/123`. Model `allowed_resources` as an
 > **enumeration** of exact values (or `*` for "any"), not as glob patterns.
 
+## Delegated governor matching
+
+A governor from `delegate` checks a call's resource against the resource
+matchers of its scope (see
+[a delegated governor checks its scope](using-the-governor.md#a-delegated-governor-checks-its-scope)).
+These are the exact rules, the same in both lanes.
+
+| Rule | Detail |
+|---|---|
+| Matcher forms | An exact, case-sensitive string, or a prefix ending in one `*` (`docs/*`). A scope holding a matcher of any other form admits no resource. |
+| No decoding | Matchers and resources are opaque strings, never paths. The governor does not decode or canonicalise them, so a tool that reads a path must canonicalise it itself. |
+| Refused by every matcher | A resource holding a control character (C0, DEL, C1, NUL) or a lone surrogate. Also a resource that, after NFKC normalisation, has a segment anywhere that is `..` or starts with `..;` (segments split on `/` and `\`). This holds for an exact matcher too, so `docs/../x` is never admitted. |
+| Exact matcher | Otherwise keeps `%` and `\` as characters of the name. |
+| Prefix matcher | Also refuses a resource holding a `%` or a `\`, and applies the same checks to the remainder past the prefix. |
+| Delegating a scope | Each matcher the child names must be within one of the parent's, or the delegation is refused (`AttenuationDenied`, recorded). A child that names none holds the parent's matchers. |
+| A narrower prefix | Within the parent's when what it adds to the parent's prefix passes the checks above and does not end in a run of dots: `docs/a/*` is within `docs/*`; `docs/.*` is not. |
+
 ## Scope tokens (`to_token` / `scope_from_token`)
 
 `Scope.to_token()` serialises an attenuated scope for another process;
@@ -428,8 +445,8 @@ With batching configured, the sink behaves as follows:
 |---|---|---|
 | What the sink receives | **A list, not a record** | Setting either option changes the shape, so a sink written for one record has to be adapted. TypeScript names it `BatchAuditSink`. |
 | The cost to a decision | **A queue put** | 50 decisions against a 50ms sink cost 3ms rather than 2.5 seconds. |
-| Under pressure | **Bounded, oldest dropped** | A destination that stops responding must not become unbounded memory growth in the application it is auditing. The drop is reported once and `trail.dropped` counts them — non-zero means the trail has holes, and where they are is not recoverable. |
-| On exit | **Flushed** | Queued records are delivered when the process ends normally; call `flush()` before a deliberate shutdown to wait for them. |
+| Under pressure | **Bounded, oldest dropped** | A destination that stops responding must not become unbounded memory growth in the application it is auditing. The drop is reported once, and `govern.audit_dropped` (TypeScript: `govern.auditDropped`) counts the dropped records. Above zero means the trail has holes, and where they are is not recoverable. |
+| On exit | **Flushed** | Queued records are delivered when the process ends normally. Before a deliberate shutdown, call `govern.flush_audit(timeout=5.0)` (TypeScript: `await govern.flushAudit()`) to wait for them. |
 | A sink that raises | **Logged once, worker survives** | Otherwise the trail would stop for the life of the process. |
 
 These rules apply to every sink, batched or not:
