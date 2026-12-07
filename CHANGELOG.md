@@ -11,6 +11,11 @@ upgrade is worth your afternoon.
 
 Each entry links to its release, which carries the reasoning and the measurements.
 
+## 0.16.0
+
+**Changed**
+- `CONTRIBUTING.md` and the issue templates list the Enterprise offerings that ship today.
+
 ## 0.15.1
 
 The framework extras now install the current framework plugin releases:

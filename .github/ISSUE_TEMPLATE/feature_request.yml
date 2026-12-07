@@ -6,8 +6,7 @@ body:
     attributes:
       value: |
         We read every one. If this is about running a fleet in production —
-        signed audit, drift→quarantine, SSO/RBAC, air-gapped, or engine source
-        access — that's the Enterprise plane: **sales@watchlight.ai**.
+        signed audit, drift→quarantine, SSO/RBAC, or engine source access — that's the Enterprise plane: **sales@watchlight.ai**.
   - type: textarea
     id: problem
     attributes:
