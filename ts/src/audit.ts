@@ -598,7 +598,8 @@ export class AuditTrail {
     }
   }
 
-  private _deliverNow(): void {
+  private _deliverNow(): Promise<void>[] {
+    const pending: Promise<void>[] = [];
     if (this._timer !== null) {
       clearTimeout(this._timer);
       this._timer = null;
@@ -608,13 +609,32 @@ export class AuditTrail {
       try {
         const ret = (this._sink as unknown as BatchAuditSink)(batch);
         if (ret && typeof (ret as Promise<void>).then === "function") {
-          (ret as Promise<void>).then(undefined, (err) => this._warnOnce(err));
+          pending.push((ret as Promise<void>).then(undefined, (err) => this._warnOnce(err)));
         }
       } catch (err) {
         // A sink that throws must never take the trail down with it, or the
         // trail stops for the life of the process.
         this._warnOnce(err);
       }
+    }
+    return pending;
+  }
+
+  /** Deliver everything queued, now, and wait up to `timeoutMs` for an
+   *  asynchronous sink to settle what it was handed. Resolves either way; a
+   *  sink that fails is reported once, as on every delivery. */
+  async flushAndWait(timeoutMs: number): Promise<void> {
+    if (!this._batching) return;
+    const pending = this._deliverNow();
+    if (pending.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs));
+    });
+    try {
+      await Promise.race([Promise.allSettled(pending).then(() => undefined), limit]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

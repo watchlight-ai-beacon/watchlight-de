@@ -3045,6 +3045,25 @@ class Watchlight:
         _DELEGATIONS.set(sub, _Delegation(child, rec.actor_chain))
         return sub
 
+    def flush_audit(self, timeout: float = 5.0) -> None:
+        """Deliver every audit record still queued for a batching
+        ``audit_sink``, waiting up to ``timeout`` seconds. Call it before a
+        deliberate shutdown (queued records are also flushed at interpreter
+        exit). Without batching there is no queue and it returns at once.
+        Allowed on a delegated governor: it flushes the trail it shares with
+        its root and changes no authority."""
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout >= 0:
+            raise ValueError("flush_audit: timeout must be a non-negative number of seconds")
+        self._trail.flush(float(timeout))
+
+    @property
+    def audit_dropped(self) -> int:
+        """Audit records the batching queue has dropped, oldest first, because
+        the sink was slower than the rate records were produced. Above zero
+        means the trail has holes that cannot be recovered — watch it.
+        Read-only."""
+        return self._trail.dropped
+
     @property
     def policy_count(self) -> int:
         """How many policies this governor holds — the count shared with every

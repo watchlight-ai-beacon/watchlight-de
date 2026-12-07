@@ -18,7 +18,8 @@
 # Requires the DE installed:  npm i -g @watchlight/sdk   (or: pip install watchlight
 # for the suites, plus Node >= 22 with the SDK for the scripts). Without a
 # `watchlight` on PATH the suites run via `npx -p @watchlight/sdk watchlight`. Scripts resolve
-# the SDK from the global npm root or from an in-repo build (`cd ts && npm run build`).
+# the SDK from an in-repo build (`cd ts && npm run build`) when there is one, else from the
+# global npm root.
 # Run from the repo root or anywhere:  examples/patterns/check.sh
 set -euo pipefail
 

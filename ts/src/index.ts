@@ -1294,6 +1294,25 @@ export class Watchlight {
 
   // ── policy loading ────────────────────────────────────────────────
 
+  /** Deliver every audit record still queued for a batching `auditSink`, and
+   *  wait up to `timeoutMs` (default 5000) for an asynchronous sink to settle.
+   *  Call it before a deliberate shutdown. Without batching there is no queue
+   *  and it returns at once. Allowed on a delegated governor: it flushes the
+   *  trail it shares with its root and changes no authority. */
+  async flushAudit(timeoutMs = 5000): Promise<void> {
+    if (!(Number.isFinite(timeoutMs) && timeoutMs >= 0)) {
+      throw new RangeError("flushAudit: timeoutMs must be a non-negative number of milliseconds");
+    }
+    await this._trail.flushAndWait(timeoutMs);
+  }
+
+  /** Audit records the batching queue has dropped, oldest first, because the
+   *  sink was slower than the rate records were produced. Above zero means the
+   *  trail has holes that cannot be recovered — watch it. Read-only. */
+  get auditDropped(): number {
+    return this._trail.dropped;
+  }
+
   /** How many policies this governor holds — the count shared with every governor
    *  from {@link as}. Counts what was added, not what the engine merged. */
   get policyCount(): number {

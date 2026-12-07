@@ -230,7 +230,9 @@ an approval is single-use across replicas rather than once per replica. Its
 
   The sink then receives a **list** rather than a record, and the decision no
   longer waits for it. The queue is bounded: under sustained pressure the oldest
-  records are dropped, reported once, and counted on `trail.dropped`. See
+  records are dropped, reported once, and counted on the governor's
+  `audit_dropped` / `auditDropped`; call `flush_audit()` / `await flushAudit()`
+  before a deliberate shutdown. See
   [the audit trail](../../docs/audit-trail.md).
 - **Do not add fields, and do not decode them into values.** The record is
   value-free by contract; enriching it with arguments, message text or user data

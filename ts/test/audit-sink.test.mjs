@@ -338,6 +338,41 @@ async function main() {
     ok("an interval of zero is refused", threw);
   }
 
+  // The governor's own route to the batching queue: flush and the drop count,
+  // with no handle on the trail itself.
+  {
+    const dir = fs.mkdtempSync(join(os.tmpdir(), "wl-sdk-flush-"));
+    const batches = [];
+    const seen = [];
+    const g = new Watchlight({ agent: "batched", auditDir: dir, auditFile: false,
+      auditSink: (batch) => { batches.push(batch.length); seen.push(...batch); }, auditSinkBatch: 100, auditSinkInterval: 60_000 });
+    g.allow("permit(principal, action, resource);");
+    for (let i = 0; i < 7; i++) await g.authorize({ action: "read" });
+    await g.flushAudit();
+    ok("flushAudit delivers the queued records", batches.reduce((a, b) => a + b, 0) === 7, JSON.stringify(batches));
+    ok("  … auditDropped is zero when nothing was dropped", g.auditDropped === 0);
+    ok("  … a negative timeout is refused", await g.flushAudit(-1).then(() => false, (e) => e instanceof RangeError));
+    ok("  … auditDropped is read-only", (() => { try { g.auditDropped = 5; return false; } catch { return g.auditDropped === 0; } })());
+    const sub = g.delegate(await g.scope({ tools: ["read"] }), "sub");
+    await sub.authorize({ action: "read" });
+    await sub.flushAudit();
+    const before = seen.length;
+    await sub.flushAudit();
+    ok("a delegate may flush and read the shared trail", seen.length > 7 && sub.auditDropped === 0 &&
+      seen.every((r) => r.reason_code !== "authority_refused") && seen.at(-1).agent === "sub", JSON.stringify(seen.at(-1)));
+    ok("  … flushing twice delivers nothing new", seen.length === before);
+    ok("  … and the trail object is not public", !("trail" in g) && !("auditTrail" in g));
+    let release;
+    const slow = new Watchlight({ agent: "slow", auditDir: dir, auditFile: false,
+      auditSink: () => new Promise((r) => { release = r; }), auditSinkBatch: 100, auditSinkInterval: 60_000 });
+    slow.allow("permit(principal, action, resource);");
+    await slow.authorize({ action: "read" });
+    const t0 = Date.now();
+    await slow.flushAudit(50);
+    ok("flushAudit waits no longer than its timeout for an async sink", Date.now() - t0 < 1000);
+    release();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 1);
 }
