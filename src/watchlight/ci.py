@@ -245,10 +245,17 @@ def _scan_items(result: ScanResult, run: _Run) -> None:
             args = {"limit": MAX_FILE_BYTES}
         elif f.code == "excluded_dir":
             args = {"rule": f.rule}
+        basis = f.basis if f.code == "excluded_dir" else "unverified"
         run.items.append(ev.make_item(
             category="governance_coverage", subject=ev.safe_name(f.subject, "file"),
-            basis="unverified", status="not_run", detail_code=f.code, detail_args=args,
+            basis=basis, status="not_run", detail_code=f.code, detail_args=args,
             source=f.source, rule=f.rule or f"scan.{f.code}",
+        ))
+    if not result.tools:
+        run.items.append(ev.make_item(
+            category="governance_coverage", subject="scan", basis="unverified",
+            status="not_run", detail_code="no_tools", detail_args={}, source=".",
+            rule="scan.no_tools",
         ))
     for s in result.sites:
         if s.kind == "agent":
@@ -513,6 +520,15 @@ def evaluate(doc: dict, scan_result: ScanResult, min_coverage: Optional[float], 
             reasons.append(
                 f"{scan_result.skipped_large} file(s) too large to scan, so coverage is incomplete"
             )
+    if scan_result.excluded_unverified:
+        lines.append(
+            f"  excluded: {scan_result.excluded_unverified} default-excluded director(ies) hold Python files"
+        )
+        if min_coverage is not None:
+            reasons.append(
+                f"{scan_result.excluded_unverified} default-excluded director(ies) hold Python files, "
+                "so coverage is incomplete"
+            )
     if configured:
         lines.append(f"  configured: {len(configured)} item(s) found in code or config, not run")
     if unverified:
@@ -573,9 +589,7 @@ def _write(path: pathlib.Path, data: bytes) -> None:
         raise OutputError(f"'{path}' is a symlink; reports are never written through one")
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".wl-", suffix=".tmp")
     try:
-        mask = os.umask(0)
-        os.umask(mask)
-        os.chmod(tmp, 0o666 & ~mask)
+        os.fchmod(fd, 0o644)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
         if path.is_symlink():
@@ -622,9 +636,11 @@ def _cmd_test(args: argparse.Namespace) -> int:
     out_dir = pathlib.Path(cfg.out)
     if not out_dir.is_absolute():
         out_dir = cfg.root / out_dir
-    excludes = list(cfg.exclude)
+    # The report directory is skipped where it is, relative to the root; never
+    # as a bare name matched at any depth.
+    anchored: List[str] = []
     try:
-        excludes.append(pathlib.Path(os.path.normpath(str(out_dir))).relative_to(cfg.root).as_posix())
+        anchored.append(pathlib.Path(os.path.normpath(str(out_dir))).relative_to(cfg.root).as_posix())
     except ValueError:
         pass
 
@@ -637,7 +653,7 @@ def _cmd_test(args: argparse.Namespace) -> int:
     except SuiteError as exc:
         print(f"watchlight: {exc}", file=sys.stderr)
         return 2
-    scan_result = scan(cfg.root, cfg.scan, excludes)
+    scan_result = scan(cfg.root, cfg.scan, cfg.exclude, anchored)
     _scan_items(scan_result, run)
     run.items.extend(delegation_boundary_items(cfg, run))
 
@@ -675,9 +691,11 @@ def _cmd_test(args: argparse.Namespace) -> int:
 
 STRICT_HELP = """strict mode (--strict):
   fails the run on any failed item, and on any unverified item. The unverified
-  detail codes: parse_error, file_too_large, excluded_dir, no_detector,
-  tool_dynamic, agent_unresolved, mcp_server_unlinked, no_deny_case.
-  configured items (governance found in code or config) never fail it."""
+  detail codes: parse_error, file_too_large, excluded_dir (default excludes
+  only), no_detector, no_tools, tool_dynamic, agent_unresolved,
+  mcp_server_unlinked, no_deny_case. configured items (governance found in
+  code or config, third-party code, excludes listed in watchlight.toml) never
+  fail it."""
 
 
 def add_parser(sub: Any) -> None:

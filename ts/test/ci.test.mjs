@@ -238,6 +238,12 @@ console.log("review regressions");
     "[tool . watchlight]", "[tool.'watchlight']", "[tool]\nwatchlight.x = 1", "tool.watchlight.x = 1"]) {
     ok(`pyproject form ${JSON.stringify(t)} detected`, pyprojectHasWatchlightTable(t));
   }
+  for (const t of ['[tool."watch\\u006cight"]\nx = 1\n', '[tool]\n"watch\\u006cight" = {x = 1}\n',
+    'tool."watch\\u006cight".x = 1\n', '[ tool.  "watchlight" ]\n', 'tool = { other = 1, watchlight = { x = 1 } }\n',
+    'tool = {"watch\\U0000006cight" = 1}\n']) {
+    ok(`pyproject escaped or spaced form ${JSON.stringify(t)} detected`, pyprojectHasWatchlightTable(t));
+  }
+  ok("an invalid escape in a key is not read as watchlight", !pyprojectHasWatchlightTable('[tool."watch\\qlight"]\n'));
   ok("pyproject look-alikes ignored", !pyprojectHasWatchlightTable('[project]\nname = "watchlight"\n')
     && !pyprojectHasWatchlightTable("[tool.ruff]\nwatchlight = 1\n"));
   const dir = project();

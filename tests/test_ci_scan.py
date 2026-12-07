@@ -27,7 +27,7 @@ def test_governed_corpus():
         ("de.gov_tool", "restart_service"): True,    # governor imported from another module
         ("langchain.tool", "search_docs"): True,     # create_agent with the middleware
         ("langchain.tool", "lookup_order"): True,
-        ("langchain.structured_tool", "get_weather"): True,  # handler passed at invoke
+        ("langchain.structured_tool", "get_weather"): True,  # invoked inside a governed run
     }
     agents = {(s.rule, s.governed) for s in r.sites}
     assert agents == {("langchain.create_agent", True), ("langgraph.create_react_agent", True)}

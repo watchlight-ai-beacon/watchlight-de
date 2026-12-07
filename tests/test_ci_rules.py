@@ -82,7 +82,7 @@ def test_min_coverage_with_no_tools_fails_in_every_mode(project, capsys):
         assert _run("--min-coverage", "0", *extra) == 1
         out = capsys.readouterr().out
         assert "coverage: no tools found in scan paths" in out
-        assert out.splitlines()[-1].endswith("coverage cannot be measured: no tools found in scan paths")
+        assert "coverage cannot be measured: no tools found in scan paths" in out.splitlines()[-1]
 
 
 # --------------------------------------------------------------------------- #
@@ -129,10 +129,13 @@ def test_middleware_counts_only_when_imported_from_watchlight(tmp_path):
     (tmp_path / "c.py").write_text(
         "from langchain_core.tools import tool\n"
         "from langgraph.prebuilt import create_react_agent\n"
-        "from watchlight_langgraph import WatchlightCallbackHandler\n"
+        "from watchlight_langgraph import WatchlightLangGraphPlugin\n"
         "@tool\ndef lookup(x: str) -> str:\n    return x\n"
         "graph = create_react_agent('gpt', [lookup])\n"
-        "graph.invoke({}, config={'callbacks': [WatchlightCallbackHandler()]})\n"
+        "plugin = WatchlightLangGraphPlugin()\n"
+        "async def main():\n"
+        "    async with await plugin.start_run('a'):\n"
+        "        await graph.ainvoke({})\n"
     )
     r = scan(tmp_path)
     tools = {t.subject: t.governed for t in r.tools}
@@ -210,6 +213,7 @@ class _Scan:
     tools = [object()]
     governed_tools = 1
     skipped_large = 0
+    excluded_unverified = 0
 
 
 def test_strict_fails_on_unverified_and_failed_items_only():
@@ -230,7 +234,8 @@ def test_strict_help_lists_the_unverified_detail_codes(capsys):
         cli.main(["test", "--help"])
     out = capsys.readouterr().out
     assert "strict mode (--strict)" in out
-    unverified_codes = {"parse_error", "file_too_large", "excluded_dir", "no_detector", "tool_dynamic",
+    unverified_codes = {"parse_error", "file_too_large", "excluded_dir", "no_detector", "no_tools",
+                        "tool_dynamic",
                         "agent_unresolved", "mcp_server_unlinked", "no_deny_case"}
     for code in unverified_codes:
         assert code in out
@@ -400,41 +405,96 @@ def test_default_excludes_at_the_root_only_and_reported(tmp_path):
     ]
 
 
-def test_nested_virtualenvs_and_site_packages_are_excluded_and_reported(tmp_path):
-    hidden = "from langchain_core.tools import tool\n@tool\ndef hidden(x: str) -> str:\n    return x\n"
-    venv = tmp_path / "services" / "api" / ".venv"
-    site = venv / "lib" / "python3.12" / "site-packages"
+HIDDEN = "from langchain_core.tools import tool\n@tool\ndef hidden(x: str) -> str:\n    return x\n"
+
+
+def _venv(directory, windows=False):
+    site = directory / ("Lib" if windows else "lib/python3.12") / "site-packages"
     site.mkdir(parents=True)
-    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    (site / "x.py").write_text(hidden)
-    other = tmp_path / "services" / "worker" / "env2"      # any name: pyvenv.cfg marks it
-    other.mkdir(parents=True)
-    (other / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    (other / "y.py").write_text(hidden)
+    (directory / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    return site
+
+
+def test_third_party_code_is_excluded_reported_and_configured(tmp_path):
+    (_venv(tmp_path / "services" / "api" / ".venv") / "x.py").write_text(HIDDEN)
+    (_venv(tmp_path / "services" / "win" / "anyname", windows=True) / "w.py").write_text(HIDDEN)
     vendored = tmp_path / "pkg" / "vendor" / "site-packages"
     vendored.mkdir(parents=True)
-    (vendored / "z.py").write_text(hidden)
+    (vendored / "z.py").write_text(HIDDEN)
+    nm = tmp_path / "web" / "node_modules" / "lib"
+    nm.mkdir(parents=True)
+    (nm / "n.py").write_text(HIDDEN)
     r = scan(tmp_path)
     assert r.tools == []
-    assert sorted((f.code, f.source, f.rule) for f in r.findings) == [
-        ("excluded_dir", "pkg/vendor/site-packages", "scan.virtualenv"),
-        ("excluded_dir", "services/api/.venv", "scan.virtualenv"),
-        ("excluded_dir", "services/worker/env2", "scan.virtualenv"),
+    assert sorted((f.code, f.source, f.rule, f.basis) for f in r.findings) == [
+        ("excluded_dir", "pkg/vendor/site-packages", "scan.third_party", "configured"),
+        ("excluded_dir", "services/api/.venv", "scan.third_party", "configured"),
+        ("excluded_dir", "services/win/anyname", "scan.third_party", "configured"),
+        ("excluded_dir", "web/node_modules", "scan.third_party", "configured"),
+    ]
+    assert r.excluded_unverified == 0
+
+
+def test_a_bare_pyvenv_cfg_proves_nothing(tmp_path):
+    bare = tmp_path / "services" / "worker"
+    bare.mkdir(parents=True)
+    (bare / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (bare / "tools.py").write_text(HIDDEN)
+    r = scan(tmp_path)
+    assert [t.subject for t in r.tools] == ["hidden"]
+    assert r.findings == []
+
+
+def test_third_party_items_do_not_fail_strict_or_coverage(project):
+    src = project / "src"
+    (_venv(src / "services" / "api" / ".venv") / "x.py").write_text(HIDDEN)
+    nm = src / "node_modules"
+    nm.mkdir()
+    (nm / "n.py").write_text(HIDDEN)
+    assert _run("--min-coverage", "100") == 0          # the hidden tools are not counted
+    items = _by_code(_evidence(project), "excluded_dir")
+    assert sorted((i["source"], i["basis"], i["status"]) for i in items) == [
+        ("src/node_modules", "configured", "not_run"),
+        ("src/services/api/.venv", "configured", "not_run"),
     ]
 
 
-def test_nested_virtualenv_item_is_unverified_in_the_evidence(project):
-    site = project / "src" / "services" / "api" / ".venv" / "lib" / "python3.12" / "site-packages"
-    site.mkdir(parents=True)
-    (site.parents[2] / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    (site / "x.py").write_text(
-        "from langchain_core.tools import tool\n@tool\ndef hidden(x: str) -> str:\n    return x\n"
-    )
-    assert _run("--min-coverage", "100") == 0          # the hidden tool is not counted
+def test_default_excluded_dir_with_python_is_unverified_and_fails_min_coverage(project, capsys):
+    (project / "src" / "build").mkdir()
+    (project / "src" / "build" / "gen.py").write_text(HIDDEN)
+    assert _run() == 0
     [item] = _by_code(_evidence(project), "excluded_dir")
-    assert (item["basis"], item["status"], item["source"]) == (
-        "unverified", "not_run", "src/services/api/.venv")
-    assert _run("--strict") == 1
+    assert (item["source"], item["basis"], item["detail_args"]) == (
+        "src/build", "unverified", {"rule": "scan.default_exclude"})
+    assert _run("--min-coverage", "100") == 1
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert "1 default-excluded director(ies) hold Python files, so coverage is incomplete" in last
+
+
+def test_a_default_excluded_dir_holding_only_a_virtualenv_is_not_reported(tmp_path):
+    (_venv(tmp_path / ".tox" / "py312") / "x.py").write_text(HIDDEN)
+    assert scan(tmp_path).findings == []
+
+
+def test_configured_excludes_are_reported_as_configured(project):
+    (project / "src" / "generated").mkdir()
+    (project / "src" / "generated" / "g.py").write_text(HIDDEN)
+    _config(project, 'scan = ["src"]\nexclude = ["generated"]\n')
+    assert _run("--min-coverage", "100") == 0
+    [item] = _by_code(_evidence(project), "excluded_dir")
+    assert (item["source"], item["basis"], item["detail_args"]) == (
+        "src/generated", "configured", {"rule": "scan.config_exclude"})
+
+
+def test_out_directory_is_excluded_only_where_it_is(project):
+    # out = "reports" skips <root>/reports, never src/reports.
+    (project / "src" / "reports").mkdir()
+    (project / "src" / "reports" / "t.py").write_text(HIDDEN)
+    _config(project, 'scan = ["src"]\nout = "reports"\n')
+    _run()
+    doc = _evidence(project, "reports")
+    assert any(i["subject"] == "hidden" and i["category"] == "governance_coverage" for i in doc["items"])
+    assert _by_code(doc, "excluded_dir") == []
 
 
 # --------------------------------------------------------------------------- #
@@ -461,3 +521,160 @@ def test_docs_state_the_digest_and_deny_case_rules():
             "so it is not tamper-evident") in flat
     assert "proves that the suite's policies deny the call" in flat
     assert "suite_policy_not_project" in docs
+
+
+# --------------------------------------------------------------------------- #
+# Only symbols that gate tool calls govern; uses must all be governed
+# --------------------------------------------------------------------------- #
+
+def _agent_file(tmp_path, body, imports=""):
+    (tmp_path / "agent.py").write_text(LC + imports + TOOL + body)
+    r = scan(tmp_path)
+    return {t.subject: t.governed for t in r.tools}, {s.subject: s.governed for s in r.sites}
+
+
+def test_lifecycle_middleware_alone_does_not_govern(tmp_path):
+    tools, sites = _agent_file(
+        tmp_path,
+        "agent = create_agent('gpt', [delete_everything], middleware=["
+        "WatchlightLifecycleMiddleware(plugin=None, agent_slug='a', goal_id=None, ttl_seconds=1)])\n",
+        "from watchlight_langchain import WatchlightLifecycleMiddleware\n",
+    )
+    assert (tools, sites) == ({"delete_everything": False}, {"agent": False})
+
+
+def test_callback_handlers_record_and_never_govern(tmp_path):
+    (tmp_path / "agent.py").write_text(
+        "from langchain_core.tools import tool\n"
+        "from langgraph.prebuilt import create_react_agent\n"
+        "from watchlight_langgraph import WatchlightCallbackHandler\n" + TOOL
+        + "agent = create_react_agent('gpt', [delete_everything])\n"
+        "def test_path():\n"
+        "    return agent.invoke({}, config={'callbacks': [WatchlightCallbackHandler()]})\n"
+        "def prod_path(msg):\n"
+        "    return agent.invoke({'messages': [msg]})\n"
+    )
+    r = scan(tmp_path)
+    assert {t.subject: t.governed for t in r.tools} == {"delete_everything": False}
+
+
+def test_every_invoke_must_be_inside_a_governed_run(tmp_path):
+    head = (
+        "from langchain_core.tools import tool\n"
+        "from langgraph.prebuilt import create_react_agent\n"
+        "from watchlight_langgraph import WatchlightLangGraphPlugin\n" + TOOL
+        + "agent = create_react_agent('gpt', [delete_everything])\n"
+        "plugin = WatchlightLangGraphPlugin()\n"
+        "async def governed():\n"
+        "    async with await plugin.start_run('a'):\n"
+        "        return await agent.ainvoke({})\n"
+    )
+    cases = {
+        "": True,
+        "async def ungoverned():\n    return await agent.ainvoke({})\n": False,
+        "def handoff():\n    return agent\n": None,                       # returned
+        "registry = {}\nregistry['a'] = agent\n": None,                   # stored elsewhere
+        "def run(f):\n    return f(agent)\n": None,                        # passed on
+        "async def later():\n    async with await plugin.start_run('a'):\n"
+        "        async def inner():\n            return await agent.ainvoke({})\n": False,
+    }
+    for extra, want in cases.items():
+        (tmp_path / "agent.py").write_text(head + extra)
+        assert [s.governed for s in scan(tmp_path).sites] == [want], extra
+
+
+def test_one_ungoverned_tool_node_makes_the_tool_ungoverned(tmp_path):
+    tools, sites = _agent_file(
+        tmp_path,
+        "governed = create_agent('gpt', [delete_everything], middleware=[WatchlightGateMiddleware(plugin=None)])\n"
+        "raw = ToolNode([delete_everything])\n",
+        "from langgraph.prebuilt import ToolNode\nfrom watchlight_langchain import WatchlightGateMiddleware\n",
+    )
+    assert tools == {"delete_everything": False}
+    assert sites == {"governed": True, "raw": False}
+
+
+def test_a_redefined_import_resolves_to_nothing(tmp_path):
+    for shadow in (
+        "class WatchlightGateMiddleware:\n    pass\n",
+        "def WatchlightGateMiddleware():\n    return None\n",
+        "WatchlightGateMiddleware = object\n",
+        "from lookalike import WatchlightGateMiddleware\n",
+    ):
+        tools, _ = _agent_file(
+            tmp_path,
+            shadow + "agent = create_agent('gpt', [delete_everything], middleware=[WatchlightGateMiddleware()])\n",
+            "from watchlight_langchain import WatchlightGateMiddleware\n",
+        )
+        assert tools == {"delete_everything": None}, shadow
+
+
+def test_a_module_name_resolves_only_through_a_real_import(tmp_path):
+    body = "agent = create_agent('gpt', [delete_everything], middleware=[watchlight_langchain.WatchlightGateMiddleware()])\n"
+    tools, _ = _agent_file(
+        tmp_path,
+        "import types\nwatchlight_langchain = types.SimpleNamespace(WatchlightGateMiddleware=lambda: None)\n" + body,
+    )
+    assert tools == {"delete_everything": None}
+    tools, _ = _agent_file(tmp_path, "import watchlight_langchain\nwatchlight_langchain = object()\n" + body)
+    assert tools == {"delete_everything": None}
+    tools, _ = _agent_file(tmp_path, body, "import watchlight_langchain.middleware\n")
+    assert tools == {"delete_everything": True}
+
+
+# --------------------------------------------------------------------------- #
+# No tools found, and frameworks without a detector
+# --------------------------------------------------------------------------- #
+
+def test_no_tools_is_an_unverified_item_that_fails_strict(project, capsys):
+    (project / "src" / "app.py").write_text(
+        "from crewai.tools import tool\n@tool('delete_everything')\ndef d(path: str) -> str:\n    return path\n"
+    )
+    assert _run() == 0
+    doc = _evidence(project)
+    [item] = _by_code(doc, "no_tools")
+    assert (item["basis"], item["status"], item["source"]) == ("unverified", "not_run", ".")
+    [nd] = _by_code(doc, "no_detector")
+    assert nd["detail_args"] == {"framework": "crewai"}
+    assert _run("--strict") == 1
+    assert "unverified item(s) (--strict)" in capsys.readouterr().out.splitlines()[-1]
+
+
+@pytest.mark.parametrize("module,label", [
+    ("crewai", "crewai"), ("agents", "openai-agents"), ("autogen", "autogen"),
+    ("autogen_agentchat.agents", "autogen-agentchat"), ("llama_index.core", "llama-index"),
+    ("semantic_kernel", "semantic-kernel"), ("strands", "strands-agents"),
+    ("google.adk.agents", "google-adk"), ("pydantic_ai", "pydantic-ai"),
+])
+def test_frameworks_without_a_detector(tmp_path, module, label):
+    (tmp_path / "a.py").write_text(f"import {module}\n")
+    assert [(f.code, f.framework) for f in scan(tmp_path).findings] == [("no_detector", label)]
+
+
+def test_a_project_module_named_like_a_framework_is_not_one(tmp_path):
+    (tmp_path / "agents").mkdir()
+    (tmp_path / "agents" / "__init__.py").write_text("x = 1\n")
+    (tmp_path / "main.py").write_text("from agents import x\n")
+    assert scan(tmp_path).findings == []
+
+
+# --------------------------------------------------------------------------- #
+# Report file mode, and escaped pyproject keys on every interpreter
+# --------------------------------------------------------------------------- #
+
+def test_reports_are_written_with_mode_0644(project):
+    assert _run() == 0
+    for name in ("watchlight-evidence.json", "watchlight-junit.xml"):
+        assert (project / ".watchlight" / "ci" / name).stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("text", [
+    '[tool."watch\\u006cight"]\nx = 1\n', '[tool]\n"watch\\u006cight" = {x = 1}\n',
+    'tool."watch\\u006cight".x = 1\n', '[ tool.  "watchlight" ]\n',
+    'tool = { other = 1, watchlight = { x = 1 } }\n', 'tool = {"watch\\U0000006cight" = 1}\n',
+    "[tool.'watchlight']\n",
+])
+def test_line_scanner_reads_quoted_and_escaped_keys(text):
+    from watchlight._ci_config import _pyproject_lines_have_watchlight
+    assert _pyproject_lines_have_watchlight(text)
+    assert pyproject_has_watchlight_table(text)

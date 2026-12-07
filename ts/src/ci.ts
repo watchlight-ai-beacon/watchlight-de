@@ -160,7 +160,34 @@ export function parseTomlSubset(text: string, where = "watchlight.toml"): Record
   }
 }
 
-const INLINE_WL_KEY = /[{,][ \t]*("watchlight"|'watchlight'|watchlight)[ \t]*[.=]/;
+const KEY_ESCAPES: Record<string, string> = Object.assign(Object.create(null), {
+  b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\",
+});
+
+/** The character a TOML basic-string escape at `line[j]` stands for, and its
+ *  width; null when it is not a valid escape. */
+function keyEscape(line: string, j: number): [string, number] | null {
+  const c = line[j + 1];
+  if (hasOwn(KEY_ESCAPES, c)) return [KEY_ESCAPES[c], 2];
+  const width = c === "u" ? 4 : c === "U" ? 8 : 0;
+  if (!width) return null;
+  const digits = line.slice(j + 2, j + 2 + width);
+  if (digits.length !== width || !/^[0-9A-Fa-f]+$/.test(digits)) return null;
+  const cp = parseInt(digits, 16);
+  if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return null;
+  return [String.fromCodePoint(cp), 2 + width];
+}
+
+/** True when an inline table value holds a `watchlight` key, in any quoting,
+ *  after `{` or `,`. */
+function inlineHasWatchlight(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] !== "{" && value[i] !== ",") continue;
+    const [keys, end] = readKeys(value, i + 1);
+    if (end >= 0 && keys[0] === "watchlight" && (value[end] === "." || value[end] === "=")) return true;
+  }
+  return false;
+}
 
 /** A dotted TOML key starting at `line[i]` (bare, "quoted" or 'literal'
  *  parts): its parts and the index after it, or -1. A linear scan, as in the
@@ -178,7 +205,13 @@ function readKeys(line: string, i: number): [string[], number] {
       let j = i + 1;
       let buf = "";
       while (j < n && line[j] !== quote) {
-        if (quote === '"' && line[j] === "\\" && j + 1 < n) j++;
+        if (quote === '"' && line[j] === "\\" && j + 1 < n) {
+          const esc = keyEscape(line, j);
+          if (esc === null) return [parts, -1];
+          buf += esc[0];
+          j += esc[1];
+          continue;
+        }
         buf += line[j];
         j++;
       }
@@ -221,7 +254,7 @@ export function pyprojectHasWatchlightTable(text: string): boolean {
     if (end < 0 || line[end] !== "=" || !keys.length) continue;
     const full = [...table, ...keys];
     if (full[0] === "tool" && full[1] === "watchlight") return true;
-    if (full.length === 1 && full[0] === "tool" && INLINE_WL_KEY.test(line.slice(end + 1))) return true;
+    if (full.length === 1 && full[0] === "tool" && inlineHasWatchlight(line.slice(end + 1))) return true;
   }
   return false;
 }
@@ -709,8 +742,9 @@ export const STRICT_HELP = `strict mode (--strict):
   this lane has no scanner, so it refuses --strict and strict = true with
   exit 2. Run the Python CLI for strict mode (pip install watchlight). There,
   --strict fails the run on any failed item and on any unverified item:
-  parse_error, file_too_large, excluded_dir, no_detector, tool_dynamic,
-  agent_unresolved, mcp_server_unlinked, no_deny_case.`;
+  parse_error, file_too_large, excluded_dir (default excludes only),
+  no_detector, no_tools, tool_dynamic, agent_unresolved, mcp_server_unlinked,
+  no_deny_case.`;
 
 interface Flags {
   ci: boolean;

@@ -162,6 +162,36 @@ def parse_toml_subset(text: str, where: str = "watchlight.toml") -> Dict[str, Di
             raise r.fail("unexpected text after a value")
 
 
+_KEY_ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+
+
+def _key_escape(line: str, j: int) -> Tuple[Optional[str], int]:
+    """The character a TOML basic-string escape at ``line[j]`` stands for, and
+    its width; ``(None, 0)`` when it is not a valid escape."""
+    c = line[j + 1]
+    if c in _KEY_ESCAPES:
+        return _KEY_ESCAPES[c], 2
+    width = {"u": 4, "U": 8}.get(c)
+    if width:
+        digits = line[j + 2:j + 2 + width]
+        if len(digits) == width and all(d in "0123456789abcdefABCDEF" for d in digits):
+            cp = int(digits, 16)
+            if cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF:
+                return chr(cp), 2 + width
+    return None, 0
+
+
+def _inline_has_watchlight(value: str) -> bool:
+    """True when an inline table value holds a ``watchlight`` key, in any
+    quoting, after ``{`` or ``,``."""
+    for i, ch in enumerate(value):
+        if ch in "{,":
+            keys, end = _read_keys(value, i + 1)
+            if end >= 0 and keys and keys[0] == "watchlight" and value[end:end + 1] in (".", "="):
+                return True
+    return False
+
+
 def _read_keys(line: str, i: int) -> Tuple[List[str], int]:
     """A dotted TOML key starting at ``line[i]`` (bare, ``"quoted"`` or
     ``'literal'`` parts), as its parts and the index after it. A linear scan:
@@ -175,7 +205,12 @@ def _read_keys(line: str, i: int) -> Tuple[List[str], int]:
             quote, j, buf = line[i], i + 1, []
             while j < n and line[j] != quote:
                 if quote == '"' and line[j] == "\\" and j + 1 < n:
-                    j += 1
+                    ch, width = _key_escape(line, j)
+                    if ch is None:
+                        return parts, -1
+                    buf.append(ch)
+                    j += width
+                    continue
                 buf.append(line[j])
                 j += 1
             if j >= n:
@@ -217,12 +252,11 @@ def _pyproject_lines_have_watchlight(text: str) -> bool:
         path = table + keys
         if path[:2] == ["tool", "watchlight"]:
             return True
-        if path == ["tool"] and _INLINE_WL_KEY.search(line[end + 1:]):
+        if path == ["tool"] and _inline_has_watchlight(line[end + 1:]):
             return True
     return False
 
 
-_INLINE_WL_KEY = re.compile(r"[{,][ \t]*(\"watchlight\"|'watchlight'|watchlight)[ \t]*[.=]")
 
 
 def pyproject_has_watchlight_table(text: str) -> bool:

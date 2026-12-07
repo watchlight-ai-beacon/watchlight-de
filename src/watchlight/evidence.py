@@ -48,6 +48,7 @@ DETAIL_TEMPLATES: Dict[str, str] = {
     "tool_dynamic": "tool {tool}: the static scan cannot resolve its name or wiring ({rule})",
     "no_detector": "{framework} is imported, and this release has no detector for it",
     "parse_error": "the static scan could not parse this file",
+    "no_tools": "the static scan found no tools in the scan paths",
     "file_too_large": "the static scan skipped this file: it is larger than {limit} bytes",
     "excluded_dir": "the static scan skipped this directory, which holds Python files ({rule})",
     "agent_governed": "agent built with Watchlight governance ({rule})",
