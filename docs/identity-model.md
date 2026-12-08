@@ -151,7 +151,7 @@ separator, private-use, surrogate and unassigned characters, a space other than
 the plain space U+0020 (such as a no-break space), default-ignorable characters
 such as a zero-width space or a variation selector, and a combining mark at the
 start of the id. The helpers escape the quote, the apostrophe and the backslash
-for you. They refuse an id with a character that is not printable, with a fixed
+for you. They refuse an id with a character that is not printable, with a constant
 `TypeError` that does not echo the id, because the engine would refuse it
 anyway. A request and a policy spell the same reference the same way:
 
@@ -246,10 +246,10 @@ not a shape to parse. The bare `team-42` and the typed `User::"team-42"` are the
 same entity to the engine but two different strings on the record, so pick one
 form and use it everywhere, for example for `counters()`.
 
-Before `watchlight-engine` 0.2.3 a bare identifier matched a policy naming that
-id under `User`, `Agent`, `Group` or `Role`, and when it matched more than one,
-an allow beat a forbid. That no longer happens. See the
-[breaking-changes log](breaking-changes.md).
+A bare identifier matches only `User` policies. With `watchlight-engine` 0.2.2 and earlier, a bare
+identifier matched a policy naming that id under `User`, `Agent`, `Group` or
+`Role`; see
+[breaking changes, 0.14.0](breaking-changes.md#the-engine-reads-entity-references-strictly).
 
 ## Naming several agents
 
