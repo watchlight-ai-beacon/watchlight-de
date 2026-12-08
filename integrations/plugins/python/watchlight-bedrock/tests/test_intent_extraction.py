@@ -105,6 +105,38 @@ class TestNormalizeIntentObjective:
         propagating an empty objective."""
         assert _normalize_intent_objective("   \n\t  ") is None
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            "",
+            "  ",
+            "audit Q3 invoices",
+            "  audit\n\tQ3   invoices  ",
+            "a" * 300,
+            "é" * 200,
+            ("a" * 255) + " " + ("b" * 10),
+            {"objective": "x"},
+            42,
+        ],
+    )
+    def test_matches_the_sdk_normaliser(self, text: object) -> None:
+        """Bedrock records exactly what every other Watchlight path records."""
+        from watchlight_core import truncate_intent_objective
+
+        assert _normalize_intent_objective(text) == truncate_intent_objective(text)  # type: ignore[arg-type]
+
+    def test_internal_whitespace_runs_collapse(self) -> None:
+        """A multi-line prompt is recorded as one line: each run of
+        whitespace becomes one space."""
+        assert _normalize_intent_objective("audit\n\tQ3   invoices") == "audit Q3 invoices"
+
+    def test_a_cut_ending_in_whitespace_is_stripped(self) -> None:
+        """When the 256-byte cut lands right after a space, the trailing
+        space is not kept."""
+        out = _normalize_intent_objective(("a" * 255) + " " + ("b" * 10))
+        assert out == "a" * 255
+
     def test_short_string_passes_through_stripped(self) -> None:
         assert _normalize_intent_objective("  audit Q3 invoices  ") == "audit Q3 invoices"
 
@@ -298,6 +330,38 @@ class TestManualHandlePath:
         plugin.apdp.resolve_agent.assert_not_awaited()
         plugin.apdp.create_session.assert_not_awaited()
         plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_declared_provenance_without_an_objective_is_refused(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        """A declared provenance is never recorded without its objective."""
+        with pytest.raises(ValueError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        with pytest.raises(ValueError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=None,
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_multi_line_objective_is_recorded_on_one_line(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        await plugin.start_run(
+            agent_slug="research-analyst",
+            intent_objective="audit\n\tQ3   invoices",
+            intent_provenance=IntentProvenance.DECLARED,
+        )
+        (event,) = plugin.apdp.publish_events.await_args.args[1]
+        assert event["payload"]["intent_objective"] == "audit Q3 invoices"
 
     @pytest.mark.asyncio
     async def test_refused_declaration_leaves_the_plugin_usable(

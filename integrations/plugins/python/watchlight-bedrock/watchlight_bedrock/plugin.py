@@ -55,7 +55,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from watchlight_core.backend import RunRef, SessionInfo, egress_binding_for
 from watchlight_core import (
-    INTENT_OBJECTIVE_MAX_BYTES,
+    truncate_intent_objective,
     AgentNotRegistered,
     ApdpClient,
     application_id_from_env,
@@ -101,47 +101,17 @@ _INTENT_PROVENANCE_TAG = "watchlight_bedrock.plugin.intent_extraction"
 
 
 def _normalize_intent_objective(text: Optional[str]) -> Optional[str]:
-    """Byte-safe truncate an extracted prompt to
-    :data:`INTENT_OBJECTIVE_MAX_BYTES`.
+    """Normalise an objective exactly as every other Watchlight path does:
+    :func:`watchlight_core.truncate_intent_objective`.
 
-    The canonical event schema caps ``intent_objective`` at 256 UTF-8
-    bytes (see :data:`watchlight_core.INTENT_OBJECTIVE_MAX_BYTES`).
-    The Pydantic validator rejects oversize values; we MUST truncate
-    on the boundary BEFORE constructing the payload — otherwise a
-    long Bedrock ``inputText`` would crash the
-    :func:`watchlight_bedrock_action` decorator on a real Lambda
-    invocation.
-
-    Semantics:
-
-    - ``None`` or empty (after strip) → ``None``. The caller maps
-      ``None`` to :attr:`IntentProvenance.ABSENT`.
-    - String shorter than the cap → returned unchanged (after strip).
-    - String over the cap → truncated to the largest prefix whose
-      UTF-8 encoding fits within the cap, without splitting a
-      codepoint. ``"✓✓✓..." * N`` (3 bytes per char) never returns a
-      string whose final byte is a continuation byte; we encode and
-      decode-with-errors=ignore so the truncation lands on a
-      character boundary.
-
-    PII scrubbing of the extracted objective is deferred to a future
-    release — this helper's deliverable is byte-truncation only, the
-    same posture the canonical Pydantic validator enforces on declared
-    intent today.
+    Whitespace runs (spaces, tabs, newlines) collapse to one space, the
+    ends are stripped, and the result is cut to
+    :data:`watchlight_core.INTENT_OBJECTIVE_MAX_BYTES` UTF-8 bytes on a
+    character boundary, then stripped again. ``None``, a value that is not
+    a string, and a string that is empty once collapsed return ``None``,
+    which the caller maps to :attr:`IntentProvenance.ABSENT`.
     """
-    if text is None:
-        return None
-    cleaned = text.strip()
-    if not cleaned:
-        return None
-    encoded = cleaned.encode("utf-8")
-    if len(encoded) <= INTENT_OBJECTIVE_MAX_BYTES:
-        return cleaned
-    # Truncate on a UTF-8 codepoint boundary. `decode(..., errors="ignore")`
-    # silently drops any incomplete trailing codepoint, which is exactly
-    # the boundary-safety semantics we need — never emit a string whose
-    # final byte is a continuation byte.
-    return encoded[:INTENT_OBJECTIVE_MAX_BYTES].decode("utf-8", errors="ignore")
+    return truncate_intent_objective(text)
 
 
 def _check_intent_objective(
@@ -149,11 +119,18 @@ def _check_intent_objective(
 ) -> None:
     """Refuse an ``intent_objective`` passed to ``start_run`` that cannot be
     recorded: a value that is not ``None`` and not a string raises
-    :class:`TypeError`; with :attr:`IntentProvenance.DECLARED`, a string
-    that is empty once stripped raises :class:`ValueError`. ``None``
-    declares no objective. An extracted (not declared) objective that is
-    blank records none: an empty prompt has no objective."""
+    :class:`TypeError`. With :attr:`IntentProvenance.DECLARED`, an
+    objective that is ``None`` or empty once normalised raises
+    :class:`ValueError`: a declared provenance is never recorded without
+    its objective. Without ``DECLARED``, ``None`` declares no objective,
+    and an extracted objective that is blank records none: an empty
+    prompt has no objective."""
     if intent_objective is None:
+        if intent_provenance == IntentProvenance.DECLARED:
+            raise ValueError(
+                "intent_objective is required when intent_provenance is "
+                "DECLARED; pass a non-empty objective, or leave both out"
+            )
         return
     if not isinstance(intent_objective, str):
         raise TypeError(
@@ -513,9 +490,13 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         An ``intent_objective`` that is not ``None`` must be a string
         (anything else raises :class:`TypeError`). With
         ``intent_provenance=IntentProvenance.DECLARED`` it must be a
-        non-empty string once stripped: ``""`` or a whitespace-only
-        string raises :class:`ValueError`. Both are raised before the
-        agent is resolved or a session is opened, so nothing is sent.
+        non-empty string once normalised: ``None``, ``""`` or a
+        whitespace-only string raises :class:`ValueError`. Both are
+        raised before the agent is resolved or a session is opened, so
+        nothing is sent. The objective is normalised as
+        :func:`watchlight_core.truncate_intent_objective` does it:
+        whitespace runs collapse to one space, then it is cut to 256
+        UTF-8 bytes.
 
         Event emission is best-effort: a transport failure on
         the ``execution_started`` publish is logged at debug and

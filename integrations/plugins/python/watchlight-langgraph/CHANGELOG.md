@@ -10,7 +10,7 @@ Releases before 0.6.0 are in the repository's
 - A declared objective must be a non-empty string. `handle.callback_handler(declared_intent_objective=...)` raises `WatchlightContractError` naming `declared_intent_objective` for `""`, a string that is empty once whitespace is collapsed, or a value that is not a string (a dict, a number), when the handler is built and before any call runs. Nothing is recorded or sent, no handler is built, and the handle accepts a valid objective afterwards. `WatchlightCallbackHandler` and `WatchlightAsyncCallbackHandler` built by hand raise the same error. `None` declares no objective.
 - Works with `watchlight-agent-sdk` 0.12.6 or later, below 0.13 (the floor is unchanged); `watchlight-agent-sdk` 0.12.7 refuses the same objectives in the run handle too.
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-07)
 
 ### Changed (breaking)
 

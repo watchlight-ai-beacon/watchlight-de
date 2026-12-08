@@ -13933,11 +13933,14 @@ async with await plugin.start_run("research-agent") as handle:
   `None` means no objective, as before.
 - *Nothing is recorded.* No handler is built and nothing is sent. The handle
   still accepts a valid objective afterwards.
-- *Bedrock.* `start_run` raises `ValueError` for a blank `intent_objective`
-  with `IntentProvenance.DECLARED`, and `TypeError` for an `intent_objective`
-  that is not a string, before the agent is resolved or a session is opened.
-  A blank objective with no provenance (extracted from an empty prompt) still
-  records none.
+- *Bedrock.* With `IntentProvenance.DECLARED`, `start_run` raises
+  `ValueError` for an `intent_objective` that is missing, `None` or blank. It
+  raises `TypeError` for an `intent_objective` that is not a string. Both are
+  raised before the agent is resolved or a session is opened. A blank
+  objective with no provenance (extracted from an empty prompt) still records
+  none. The recorded objective has each run of whitespace collapsed to one
+  space, as in every other package: `"audit\n\tQ3   invoices"` is recorded
+  as `"audit Q3 invoices"`.
 - *`watchlight.declare_intent` is unchanged.* The agent's tool call with a
   blank or non-string objective returns `rejected`, and
   `handle.record_declared_intent(...)` raises `ValueError`.
