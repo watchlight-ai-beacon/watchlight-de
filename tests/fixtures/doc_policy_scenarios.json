@@ -26,6 +26,7 @@
   {"file": "docs/policies.md", "policy": "permit(principal == Agent::\"payments\", action, resource) unless { context.quarantined == true };", "agent": "payments", "action": "charge", "context": {"quarantined": false}},
   {"file": "docs/policies.md", "policy": "permit(principal == User::\"admin\", action, resource);", "principal": "User::\"admin\"", "action": "read"},
   {"file": "docs/policies.md", "policy": "forbid(principal, action == Action::\"delete\", resource);", "principal": "User::\"admin\"", "action": "delete"},
+  {"file": "docs/audit-trail.md", "policy": "permit(principal == User::\"db:4412\", action == Action::\"read_statement\", resource);", "principal": "User::\"db:4412\"", "action": "read_statement", "resource": "account/acct-100"},
   {"file": "docs/rbac.md", "policy": "permit(principal, action == Action::\"read_ledger\", resource) when { context.role == \"accountant\" };", "action": "read_ledger", "context": {"role": "accountant"}},
   {"file": "docs/rbac.md", "policy": "permit(principal, action == Action::\"read_ledger\", resource) when { context.roles.contains(\"accountant\") };", "action": "read_ledger", "context": {"roles": ["accountant"]}},
   {"file": "docs/rbac.md", "policy": "forbid(principal, action == Action::\"delete_ledger\", resource) when { context.roles.contains(\"contractor\") };", "action": "delete_ledger", "context": {"roles": ["contractor"]}},

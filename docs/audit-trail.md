@@ -6,6 +6,44 @@ That holds for a decision made through a framework plugin
 (`watchlight.<framework>.governed_plugin`) as well as for one made through the
 governor: both write the same record, through the same code.
 
+## What a record looks like
+
+Run the [complete example](using-the-governor.md#a-complete-example) on the
+governor page. It makes one allowed call and one denied call, and
+`.watchlight/audit.jsonl` then holds these two lines, exactly as the governor
+wrote them:
+
+```text
+{"ts": "2026-12-08T02:43:52.324803+00:00", "agent": "statements-api", "principal": "User::\"db:4412\"", "intent": "read_statement", "event": "decision", "resource": "account/acct-100", "decision": "Allow", "decision_id": "3397598d-72cf-47e9-8c9e-428c20693cd9"}
+{"ts": "2026-12-08T02:43:52.325310+00:00", "agent": "statements-api", "principal": "User::\"db:9001\"", "intent": "read_statement", "event": "decision", "resource": "account/acct-100", "decision": "Deny", "decision_id": "da00d4c7-337c-463f-9f26-54940abb7399"}
+```
+
+A call that a delegated governor refuses because it is outside the scope also
+names the delegation chain, why it was refused, and which part of the scope it
+broke. This line comes from the
+[delegated governor example](using-the-governor.md#a-delegated-governor-checks-its-scope):
+
+```text
+{"ts": "2026-12-08T02:43:52.400147+00:00", "agent": "seat-picker", "actor_chain": ["travel-agent", "seat-picker"], "principal": "Agent::\"seat-picker\"", "intent": "book", "event": "decision", "resource": "resource", "decision": "Deny", "decision_id": "c750f917-00f6-4f0b-8251-e241716160cb", "reason_code": "scope_violation", "violations": ["AllowedTools"]}
+```
+
+| Field | What it holds |
+|---|---|
+| `ts` | When the decision was made, as an ISO-8601 UTC time. |
+| `agent` | The name of the governor that made the decision. |
+| `principal` | Who the call was for. Without one, it is `Agent::"<agent>"`. |
+| `intent` | The action that was asked for. |
+| `event` | The kind of record: `"decision"` here. |
+| `resource` | What the call touches. |
+| `decision` | `Allow`, `Deny` or `NeedsApproval`. |
+| `decision_id` | A unique id for the decision. Use it to join this record to your own logs. A decision made by a framework plugin has none. |
+| `actor_chain` | Only on a call through a delegated governor: the chain of agent names, root first. |
+| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason, such as `scope_violation`, and the parts of the scope it broke. |
+| `approved` | Only when an approval token turned a `NeedsApproval` into an `Allow`. Always `true`. |
+
+No record holds the call's argument values or the reason text of a deny.
+There is nothing secret in the samples above: they are the whole lines.
+
 ## Watch decisions land
 
 ```bash
@@ -44,35 +82,128 @@ Set `audit_file=False` and the sink becomes the sole destination: no
 
 The sink is called inside the decision, before your tool body returns. Anything
 durable — a database, an object store, a log service — is too slow to sit there.
-Configure batching and a background worker hands your sink a **list** instead:
+Configure batching, and a background worker hands your sink a **list** of
+records instead.
+
+Save this as `batch.py` and run `python batch.py`:
 
 ```python
-Watchlight(
-    agent="my-agent",
-    audit_sink=insert_many,          # receives a list, not a record
-    audit_sink_batch=100,            # …of up to this many
-    audit_sink_interval=2.0,         # …or sooner, every 2s
+# batch.py: hand audit records to your store in batches, off the request path.
+import json
+
+from watchlight import Watchlight
+
+
+def insert_many(records):
+    # Your store's bulk insert. It receives a list of records, never one record.
+    print(f"sink received {len(records)} records")
+    for record in records:
+        print(json.dumps(record))
+
+
+govern = Watchlight(
+    agent="statements-api",
+    audit_sink=insert_many,
+    audit_sink_batch=100,      # hand over at most 100 records at a time
+    audit_sink_interval=2.0,   # and at least every 2 seconds
 )
+govern.allow('permit(principal == User::"db:4412", action == Action::"read_statement", resource);')
+
+govern.authorize(action="read_statement", principal='User::"db:4412"', resource="account/acct-100")
+govern.authorize(action="read_statement", principal='User::"db:9001"', resource="account/acct-100")
+
+govern.flush_audit(timeout=5.0)  # wait for the queued records before you exit
+print("dropped:", govern.audit_dropped)
 ```
+
+Or save this as `batch.mjs` and run `node batch.mjs`:
 
 ```ts
-new Watchlight({ auditSink: insertMany, auditSinkBatch: 100, auditSinkInterval: 2000 });
+// batch.mjs: hand audit records to your store in batches, off the request path.
+import { Watchlight } from "@watchlight/sdk";
+
+function insertMany(records) {
+  // Your store's bulk insert. It receives an array of records, never one record.
+  console.log(`sink received ${records.length} records`);
+  for (const record of records) console.log(JSON.stringify(record));
+}
+
+const govern = new Watchlight({
+  agent: "statements-api",
+  auditSink: insertMany,
+  auditSinkBatch: 100,       // hand over at most 100 records at a time
+  auditSinkInterval: 2000,   // and at least every 2000 milliseconds
+});
+govern.allow('permit(principal == User::"db:4412", action == Action::"read_statement", resource);');
+
+await govern.authorize({ action: "read_statement", principal: 'User::"db:4412"', resource: "account/acct-100" });
+await govern.authorize({ action: "read_statement", principal: 'User::"db:9001"', resource: "account/acct-100" });
+
+await govern.flushAudit();   // wait for the queued records before you exit
+console.log("dropped:", govern.auditDropped);
 ```
 
-Setting either option turns batching on and changes what your sink receives, so
-a sink written for one record has to be adapted. In exchange the decision no
-longer waits for it: 50 decisions against a 50ms sink cost 3ms rather than 2.5
-seconds.
+The Python program prints this. The Node one prints the same records with
+their fields written without spaces and a time in milliseconds:
 
-The queue is **bounded**. A destination that stops responding must not become
-unbounded memory growth in the application it is auditing, so the oldest records
-are dropped, the drop is reported once, and the governor's `audit_dropped` /
-`auditDropped` counts them. Watch that counter: any value above zero means
-records are missing from the trail, and there is no way to recover which ones.
+```text
+watchlight: governing 'statements-api' (dev mode, in-process engine)
+watchlight: ALLOW  read_statement account/acct-100
+watchlight: DENY   read_statement account/acct-100     not authorized
+sink received 2 records
+{"ts": "2026-12-08T02:40:32.421378+00:00", "agent": "statements-api", "principal": "User::\"db:4412\"", "intent": "read_statement", "event": "decision", "resource": "account/acct-100", "decision": "Allow", "decision_id": "8d6fd9d7-5bdc-40c9-bdf3-f753767bb021"}
+{"ts": "2026-12-08T02:40:32.422113+00:00", "agent": "statements-api", "principal": "User::\"db:9001\"", "intent": "read_statement", "event": "decision", "resource": "account/acct-100", "decision": "Deny", "decision_id": "70c36011-e465-4cb4-94ce-0e7537d033e8"}
+dropped: 0
+```
 
-Queued records are flushed when the process exits normally. Call
-`flush_audit()` / `await flushAudit()` before a deliberate shutdown if you want
-to wait for them.
+How batching works:
+
+- **Your sink receives a list.** Setting `audit_sink_batch` or
+  `audit_sink_interval` (`auditSinkBatch`, `auditSinkInterval`) turns batching
+  on and changes what your sink receives, so a sink written for one record has
+  to be adapted. TypeScript names the type `BatchAuditSink`.
+- **The decision does not wait for the sink.** 50 decisions against a 50ms
+  sink cost 3ms rather than 2.5 seconds.
+- **The local file is written first.** Batching changes only when your sink is
+  called. Each record still goes to `.watchlight/audit.jsonl` at once, unless
+  you turned the file off.
+- **Flush before a deliberate shutdown.** Queued records are delivered when the
+  process exits normally. To wait for them yourself, call
+  `govern.flush_audit(timeout=5.0)`; no new delivery starts after the timeout.
+  In TypeScript, `await govern.flushAudit()` delivers them and waits up to
+  5000 milliseconds, or the number you pass, for an asynchronous sink to
+  settle.
+- **A sink that raises is reported once.** The worker keeps running, so the
+  trail does not stop for the rest of the process.
+
+### Check for dropped records: `audit_dropped`
+
+The batching queue holds at most 10,000 records. A destination that stops
+responding must not turn into unbounded memory growth in the application it is
+auditing. So when the queue is full, the oldest record is dropped to make room
+for the newest, and the governor prints one warning the first time. The
+Python governor prints this; the TypeScript one names `auditSinkBatch`:
+
+```text
+watchlight: the audit sink queue is full — records are being dropped, oldest first, because the sink is slower than the rate records are produced. Raise audit_sink_batch, or make the sink faster. Further drops are not reported; AuditTrail.dropped counts them.
+```
+
+`govern.audit_dropped` (TypeScript: `govern.auditDropped`) counts every record
+dropped this way since the governor was built:
+
+- **`0`** means your sink was handed every record.
+- **Above zero** means records are missing from your sink's store, and there
+  is no way to tell which ones. The local `.watchlight/audit.jsonl`, when it is
+  on, still has them, because it is written before the queue.
+
+Check it:
+
+- after `flush_audit()` at shutdown, and log the value with the shutdown;
+- in a health check or a metrics export, so an alert fires when it rises;
+- after a load test, to learn whether your sink keeps up.
+
+If it rises, make the sink faster or raise `audit_sink_batch`, so each call to
+the sink carries more records.
 
 Reference sinks — Postgres, OTLP, a webhook — are in
 [`examples/patterns/audit-sink.md`](../examples/patterns/audit-sink.md). The
