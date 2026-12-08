@@ -43,11 +43,13 @@ and `governTool()` for LangChain and LangGraph.js; see
 
 ## A framework agent
 
-Each plugin decides a call before it runs and refuses anything unclear: an
-unreachable engine, a timeout, or an answer it cannot read is a denial. Every
-decision is recorded in `.watchlight/audit.jsonl`, the
-[audit trail](glossary.md#terms), with names and verdicts but never argument
-values.
+Each enforcing plugin decides a call before it runs and refuses anything
+unclear: an unreachable engine, a timeout, or an answer it cannot read is a
+denial. Its decisions and the run's lifecycle are recorded in
+`.watchlight/audit.jsonl`, the [audit trail](glossary.md#terms), with names
+and verdicts but never argument values. The Microsoft Agent Framework plugin is
+the exception: it records lineage only and decides nothing, so its section
+adds a gate of your own.
 
 Two words come up in every section:
 
@@ -59,7 +61,7 @@ Two words come up in every section:
 
 A plugin authorizes as `Agent::"<agent id>"`, an id the engine derives from the
 agent's name, so a policy matches the agent with `principal.name == "<name>"`.
-See [name the entity type](#name-the-entity-type).
+See [write a policy that matches a plugin's agent](#write-a-policy-that-matches-a-plugins-agent).
 
 ### LangChain
 
@@ -142,8 +144,8 @@ search_web success results for Q3 filings
 send_email error Watchlight refused this action. The tool did not run.
 ```
 
-It also prints a line on stderr that names `ScriptedChatModel` as an allowed
-model class. In your application, pass a real model, such as
+It also prints three lines on stderr that name `ScriptedChatModel` as an
+allowed model class. In your application, pass a real model, such as
 `"anthropic:claude-sonnet-5-5"` with `langchain-anthropic` installed and
 `ANTHROPIC_API_KEY` set, and leave out `allowed_model_classes`.
 
@@ -162,19 +164,31 @@ lists every error, sub-agents and the settings.
 
 `watchlight-langgraph` decides every tool a LangGraph `ToolNode` runs inside a
 governed run, before it runs, with no check written by hand. It asks for
-`Action::"execute"` on `Resource::"<tool name>"`:
+`Action::"execute"` on `Resource::"<tool name>"`, so a policy that permits only
+`read` denies every `ToolNode` tool:
 
 ```cedar
-permit(principal, action == Action::"execute", resource == Resource::"web_search");
+permit(principal is Agent, action == Action::"execute", resource == Resource::"web_search")
+when { principal.name == "research-agent" };
 ```
 
 ```bash
 pip install 'watchlight[langgraph]>=0.15.1'
 ```
 
-The extra installs `watchlight-langgraph` with `watchlight-agent-sdk` 0.12.
-Always pin `>=0.15.1`: without a version, pip may pick an older `watchlight`
-whose extras install older plugins.
+The framework extras of `watchlight` hold each plugin to one release line:
+
+| Extra | Plugin | `watchlight-agent-sdk` |
+|---|---|---|
+| `[langgraph]` | `watchlight-langgraph>=0.7.0,<0.8` (0.6 with `watchlight` 0.15.1) | `>=0.12.6,<0.13` |
+| `[pydantic-ai]` | `watchlight-pydantic-ai>=0.5.1,<0.6` | `>=0.12.5,<0.13` |
+| `[claude-agent]` | `watchlight-claude-agent>=0.3.2,<0.4` | `>=0.12.5,<0.13` |
+
+The extras need Python 3.10 or later, and `[pydantic-ai]`, `[deepagents]` and
+`[all]` need 3.11 or later. With `>=0.15.1`, as every install line here gives
+it, pip refuses the install on an older Python. Without a version, pip may pick
+an older `watchlight` whose extras install older plugins; always pin
+`>=0.15.1`.
 
 #### LangGraph: declare the run's objective first
 
@@ -200,7 +214,8 @@ from watchlight_langgraph.governance import ToolDenied
 POLICIES = [
     {
         "name": "allow-web-search",
-        "code": 'permit(principal, action == Action::"execute", resource == Resource::"web_search");',
+        "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"web_search") '
+                'when { principal.name == "research-agent" };',
     },
 ]
 
@@ -243,6 +258,7 @@ async def main() -> None:
         try:
             await graph.ainvoke(ask_for("wipe_disk"), config={"callbacks": [cb]})
         except ToolDenied:
+            # Report the denial. The tool did not run; never retry it another way.
             print("DENY  wipe_disk: refused before it ran")
 
 
@@ -403,6 +419,8 @@ The same program works for LangGraph too.
 pip install 'watchlight[pydantic-ai]>=0.15.1'    # Pydantic AI (Python 3.11+)
 pip install 'watchlight[claude-agent]>=0.15.1'   # the Claude Agent SDK
 ```
+
+The versions each extra installs are in the [LangGraph](#langgraph) section.
 
 Save as `handle_agent.py` and run `python handle_agent.py`:
 
@@ -669,8 +687,9 @@ and the model gets the tool result `Denied by Watchlight policy. The tool was
 not run.` with status `error`.
 
 **What to catch.** Nothing, for a denied tool. An invocation raises before the
-first model turn when its run cannot be opened, for example for an agent with no
-`agent_slug`. The
+first model turn when its run cannot be opened. With no `agent_slug` and no
+`agent_map` entry for the root, it raises `AgentNotIdentified` (a
+`GovernanceUnavailable`, from `watchlight_strands`). The
 [plugin README](../integrations/plugins/python/watchlight-strands/README.md)
 covers sub-agents, MCP tools and human approval.
 
@@ -743,6 +762,10 @@ async def main() -> None:
                     print("ALLOW", block["toolUse"]["name"])   # your code runs the tool here
             except BedrockToolUseRefused as refused:
                 print("DENY ", refused)
+                # Tell the model none of this turn's tools ran; never retry them another way.
+                messages.append(refused.assistant_message)
+                messages.append({"role": "user", "content": refused.tool_results()})
+                break
 
 
 asyncio.run(main())
@@ -779,19 +802,20 @@ call. To block a tool, your own middleware asks the engine before each call and
 refuses it unless the answer is `Allow`. This program does both.
 
 ```bash
-pip install watchlight-msaf "agent-framework-core>=1.19,<1.20" "watchlight-engine>=0.2.5,<0.3"
+pip install watchlight watchlight-msaf "agent-framework-core>=1.19,<1.20"
 ```
 
 Save as `msaf_agent.py` and run `python msaf_agent.py`:
 
 ```python
 import asyncio
+import json
 
 from agent_framework import (
     Agent, BaseChatClient, ChatMiddlewareLayer, ChatResponse, Content, FunctionInvocationLayer,
     FunctionMiddleware, Message, MiddlewareFailure, tool,
 )
-from watchlight_core import InProcessClient
+from watchlight.inprocess import in_process_backend
 from watchlight_msaf import translate_msaf_events
 
 # Your gate asks for Action::"execute" on Resource::"<tool name>".
@@ -859,7 +883,7 @@ class WatchlightGate(FunctionMiddleware):
 
 
 async def main() -> None:
-    client = InProcessClient(POLICIES)   # the in-process engine
+    client = in_process_backend(POLICIES)   # the in-process engine; it records every decision
     agent = await client.resolve_agent("research-agent")
     session = await client.create_session(agent_id=agent["id"])
     gate = WatchlightGate(client, agent, session)
@@ -871,6 +895,7 @@ async def main() -> None:
     try:
         await build("delete_records").run("Clean up")
     except ToolDenied as denied:
+        # Report the denial. The tool did not run; never retry it another way.
         print("DENY ", denied)
 
     # Lineage: value-free events (tool names and argument types, never values).
@@ -881,20 +906,34 @@ async def main() -> None:
 
 
 asyncio.run(main())
+
+# The audit trail holds one decision record per tool call, and the lineage.
+with open(".watchlight/audit.jsonl", encoding="utf-8") as trail:
+    for line in trail:
+        record = json.loads(line)
+        if record.get("event") == "decision":
+            print("AUDIT", record["intent"], record["resource"], record["decision"])
 ```
 
-It prints:
+Run in an empty directory, it prints:
 
 ```text
 ALLOW search_docs -> done
 DENY  delete_records: denied by policy
+AUDIT execute search_docs Allow
+AUDIT execute delete_records Deny
 ```
 
-The lineage events go to `.watchlight/audit.jsonl`. In your application, use
-your real Agent Framework chat client; the middleware is the same.
+`in_process_backend` from the `watchlight` package writes one decision record
+for every `authorize` it answers. A bare `watchlight_core.InProcessClient`
+decides the same way but writes no decision record, so use
+`in_process_backend` for your gate. The lineage events go to the same file. In
+your application, use your real Agent Framework chat client; the middleware is
+the same.
 
-**What a deny looks like.** Your gate raises before the tool body runs, and the
-agent run ends. Without such a gate, nothing is denied.
+**What a deny looks like.** Your gate raises before the tool body runs, the
+agent run ends, and the trail holds a `Deny` record. Without such a gate,
+nothing is denied.
 
 **What to catch.** Your own `MiddlewareFailure` subclass, here `ToolDenied`,
 raised from `agent.run(...)`. The
@@ -925,15 +964,17 @@ You need it only when you run against Enterprise.
   policies and records the decisions. The service needs a credential, such as
   `WATCHLIGHT_PLUGIN_TOKEN` with `WATCHLIGHT_TENANT_ID`. A plain `http://`
   address to a host that is not `localhost`, `127.0.0.1` or `::1` raises
-  `InsecureChannelError` when the plugin is built.
+  `InsecureChannelError` when the plugin is built. It does not raise when
+  `WATCHLIGHT_APDP_ALLOW_PLAINTEXT=true` is set; set that only for a server
+  reachable on a private bridge that never leaves the host or node.
 
 ```python
 plugin = governed_plugin("watchlight.policy.json")   # WATCHLIGHT_APDP_URL set → networked; unset → in-process
 ```
 
 `governed_plugin` chooses the backend itself, and a call site cannot replace
-that choice: passing `governance=` or `apdp_url=` raises `TypeError` naming the
-keyword, before anything is built. To run a plugin against a backend object of
+that choice: from `watchlight` 0.13.0 on, passing `governance=` or `apdp_url=`
+raises `TypeError` naming the keyword, before anything is built. To run a plugin against a backend object of
 your own, construct the framework plugin directly. A plugin built this way uses
 the `governance=` object you pass and ignores `WATCHLIGHT_APDP_URL`:
 
@@ -956,6 +997,9 @@ Runnable agents for every framework, with a sub-agent and the audit trail, are
 in [`examples/recipes/`](../examples/recipes/README.md), and CI runs every one.
 
 ## What a plugin run records and refuses
+
+Most readers can skip this section. It says exactly which records a plugin run
+writes, and when the run handle refuses a call on its own.
 
 This section applies to the plugins built through
 `watchlight.<framework>.governed_plugin` (LangGraph, Pydantic AI and the Claude
@@ -984,13 +1028,17 @@ delegation chain, root first, in `actor_chain`, the same field a governor made
 with `delegate()` writes.
 
 The plugin's run handle refuses some calls itself, without a decision from the
-policy engine. Once a run is quarantined, severed, terminated or revoked, it
-refuses every later call. It refuses a call whose intent is not a typed intent
-(see [declaring an intent](#declaring-an-intent)) before anything is sent. When
-the engine refuses one of the call's terms before deciding (see the name
-limits below), the handle turns that into a refusal. And a call that is
-cancelled before the engine answers, for example by a framework hook's
-timeout, does not let the action run.
+policy engine:
+
+- Once a run is
+  [quarantined, severed, terminated or revoked](enforcement-effects.md#what-containment-does-and-does-not-do-here),
+  it refuses every later call.
+- It refuses a call whose intent is not a typed intent (see
+  [declaring an intent](#declaring-an-intent)) before anything is sent.
+- When the engine refuses one of the call's terms before deciding (see the name
+  limits below), the handle turns that into a refusal.
+- A call that is cancelled before the engine answers, for example by a
+  framework hook's timeout, does not let the action run.
 
 What is guaranteed is this: every `authorize_action` or
 `authorize_action_detailed` call on the handle, and every call of a tool
@@ -1121,7 +1169,7 @@ later, which the framework extras install. With `watchlight-agent-sdk` 0.12 or
 later, every spawn also declares the child's intent,
 `child_intent={"category": "research", "objective": "..."}`, and the child is
 granted exactly that category. A spawn without one is refused and the child
-never runs. The objective is never written to the audit trail. A sub-agent
+never runs. The spawn's `child_intent` is never written to the audit trail. A sub-agent
 spawned by its label alone (`child_label=`, no agent id) runs as its parent's
 agent in-process, and its records name that agent. Each of these denials is
 recorded as a `Deny` under the sub-agent, like any other decision. The SDK
@@ -1159,7 +1207,9 @@ await handle.authorize_action(
 An intent that is not typed is never dropped, because sending no intent would
 skip the intent checks. The handle refuses the call instead, before anything is
 sent, and the refusal is recorded as a `Deny`. Neither the objective nor the
-category is ever written to the audit trail.
+category of a call's `intent` is ever written to the audit trail. (A LangGraph
+run's declared objective is different: the run's `execution_started` record
+carries it.)
 
 ### Framework-created subagents inherit framework tools
 
@@ -1217,7 +1267,7 @@ instead, it raises an error that names the argument. It does not silently
 ignore it: a term you believe is reaching the decision, and is not, is a denial
 that explains nothing.
 
-### Name the entity type
+### Write a policy that matches a plugin's agent
 
 On the plugin path the agent that is running is named by its **id**, not by
 the name you passed to `start_run`. The in-process backend resolves the name to

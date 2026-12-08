@@ -853,7 +853,9 @@ for row in table["capabilities"][:3]:
 **Node.** `@watchlight/sdk` exports the table as `editions` from
 `dist/editions.js`, with its TypeScript types (`EditionsTable`,
 `EditionsCapability`, `EditionStatus`). It is not exported from the package
-root. Save as `editions.mjs` and run `node editions.mjs`:
+root, and `dist/editions.js` is a path inside the package, not a stable API
+path: it can move in any release. Pin the `@watchlight/sdk` version if you
+read it. Save as `editions.mjs` and run `node editions.mjs`:
 
 ```js
 import { editions } from "@watchlight/sdk/dist/editions.js";

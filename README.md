@@ -56,7 +56,7 @@ print(web_search("watchlight docs"))      # ALLOW → the body runs
 try:
     transfer_funds("mallory", 1000)       # DENY → refused before the body runs
 except Denied as e:
-    print(e)
+    print(e)                              # report it; never retry the call another way
 ```
 
 **Node** — the same program in JavaScript. Save it as `agent.mjs` in a project
@@ -79,7 +79,7 @@ console.log(await search("watchlight docs"));   // ALLOW → the body runs
 try {
   await transfer("mallory", 1000);              // DENY → refused before the body runs
 } catch (e) {
-  if (e instanceof Denied) console.log(e.message);
+  if (e instanceof Denied) console.log(e.message);   // report it; never retry the call another way
   else throw e;
 }
 ```

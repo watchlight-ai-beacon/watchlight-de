@@ -39,7 +39,6 @@ repository: every link between them is a relative link to a file beside it.
 |---|---|
 | [The identity model](identity-model.md) | You need a decision to say *who it was for*: the subject, the acting runtime, the delegation chain. |
 | [What a plugin run records and refuses](integrations.md#what-a-plugin-run-records-and-refuses) | You need the details of a framework plugin's run: its audit records, a sub-agent's grant, typed intents and per-call principals. |
-| [Governed agents: link page](governed-agents.md) | You followed a link to `governed-agents.md`. It lists where each framework is covered on the integration page. |
 | [Sub-agent scope attenuation](scope-attenuation.md) | Your agent spawns sub-agents, and each must get a strict subset of its parent's authority. |
 | [Govern an MCP server](mcp-server.md) | You are putting the MCP PEP in front of an MCP server, over HTTP or stdio. |
 | [Using Watchlight with an MCP gateway you already run](existing-mcp-gateway.md) | Your agents reach MCP servers through a gateway, and you want each tool call decided by policy without re-routing traffic. |

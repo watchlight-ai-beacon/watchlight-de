@@ -39,7 +39,7 @@ print(web_search("watchlight docs"))      # ALLOW → the body runs
 try:
     transfer_funds("mallory", 1000)       # DENY → refused before the body runs
 except Denied as e:
-    print(e)
+    print(e)                              # report it; never retry the call another way
 ```
 
 ```text
@@ -77,7 +77,7 @@ console.log(await search("watchlight docs"));   // ALLOW → the body runs
 try {
   await transfer("mallory", 1000);              // DENY → refused before the body runs
 } catch (e) {
-  if (e instanceof Denied) console.log(e.message);
+  if (e instanceof Denied) console.log(e.message);   // report it; never retry the call another way
   else throw e;
 }
 ```
@@ -136,7 +136,8 @@ configure_default(agent="research-agent")                # the name on every rec
 
 # Load the policies from the file. A missing, invalid or empty file raises here.
 govern.load("watchlight.policy.json")
-assert govern.has_policies, "no policies loaded — every call would be denied"
+if not govern.has_policies:
+    raise RuntimeError("no policies loaded — every call would be denied")
 
 @govern.tool(intent="research")
 def web_search(query: str) -> str:
@@ -150,7 +151,7 @@ print(web_search("watchlight docs"))      # ALLOW → the body runs
 try:
     transfer_funds("mallory", 1000)       # DENY → refused before the body runs
 except Denied as e:
-    print(e)
+    print(e)                              # report it; never retry the call another way
 ```
 
 Run `python agent.py`. The file holds the same rule as step 2, so you get the
@@ -185,7 +186,7 @@ console.log(await search("watchlight docs"));   // ALLOW → the body runs
 try {
   await transfer("mallory", 1000);              // DENY → refused before the body runs
 } catch (e) {
-  if (e instanceof Denied) console.log(e.message);
+  if (e instanceof Denied) console.log(e.message);   // report it; never retry the call another way
   else throw e;
 }
 ```

@@ -20,4 +20,4 @@ It also covers where the backend comes from
 ([`WATCHLIGHT_APDP_URL`](integrations.md#moving-to-enterprise-watchlight_apdp_url)),
 [what a plugin run records](integrations.md#what-the-plugin-records),
 [per-call governance on the run handle](integrations.md#per-call-governance-goes-on-the-run-handle)
-and [naming the entity type](integrations.md#name-the-entity-type).
+and [writing a policy that matches a plugin's agent](integrations.md#write-a-policy-that-matches-a-plugins-agent).
