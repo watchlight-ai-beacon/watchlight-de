@@ -248,8 +248,10 @@ pip install -U watchlight-agent-sdk
 a framework plugin, and your code keeps calling a run handle after an
 authorize result with `refusal == "unreachable"` (no decision was made), or
 after a sub-agent spawn raised `GovernanceUnavailable` because governance did
-not answer. It also affects you if a consumer reads a run's terminal event, or
-if a custom backend's `authorize` raises `TypeError`.
+not answer. It also affects you if a consumer reads a run's terminal event, if
+your code catches `GovernanceUnavailable` to handle `GovernanceRefused` or
+`RunUncredentialed`, or if your plugin defines a subclass of
+`GovernanceUnavailable`.
 
 **Before** (0.12.6), the run went on. Each later call was sent again, and the
 run's end wrote `execution_completed`:
@@ -269,35 +271,53 @@ sent:
 watchlight_core.errors.GovernanceUnavailable: governance could not be reached, so the run is halted: no further model call, tool call or sub-agent is allowed
 ```
 
+- *What halts.* Governance gave no answer: an authorize result with
+  `refusal == "unreachable"` (a backend `authorize` that raises any exception
+  counts), no decision in time at the provider-hosted tool gate, a run start
+  record the server did not accept, no answer to `submit_plan` or
+  `preflight_step`, and a sub-agent spawn with no answer or with an answer
+  the SDK refuses (no child run, the parent's own run, another agent).
 - *Which calls raise.* `ensure_not_halted()`, `authorize_action`,
-  `authorize_action_detailed`, `spawn_subagent`, `submit_plan` and
-  `preflight_step`, on the run and on every sub-agent of its tree, before
-  anything is sent. The halt is never cleared, even when the service answers
-  again. Recording still works: `publish_observation`, the run's end and
-  `flush_lineage()`.
+  `authorize_action_detailed`, `spawn_subagent`, `submit_plan`,
+  `preflight_step` and the provider-hosted tool gate, on the run and on every
+  sub-agent of its tree, before anything is sent. A call already in flight
+  when the tree halts raises too, even when its answer is an Allow. The halt
+  is never cleared, even when the service answers again. Recording still
+  works: `publish_observation`, the run's end and `flush_lineage()`.
 - *What does not halt.* A policy deny, an invalid request, a scope refusal
-  (`ScopeAttenuationDenied`), a refused spawn (`GovernanceRefused`) and a
-  missing intent. Report them to the agent; the run goes on.
-- *A backend that raises `TypeError`.* It refused the request's terms before
-  deciding, as the in-process backend of `watchlight` does for a resource
-  name that breaks a naming rule. The Deny it gives carries
-  `refusal == "invalid_request"` (in 0.12.6, `"unreachable"`) and does not
-  halt. Any other exception from the backend is `"unreachable"` and halts.
+  (`ScopeAttenuationDenied`), a spawn the server refused
+  (`GovernanceRefused`), a run refused for its missing credential
+  (`RunUncredentialed`) and a missing intent. Report them to the agent; the
+  run goes on. The in-process backend of `watchlight` answers a principal,
+  action or resource that breaks a naming rule with an invalid-request Deny
+  (in 0.15.1 it raised `TypeError`, which the SDK read as `"unreachable"`).
 - *The terminal event.* A halted run ends with one `execution_failed` whose
-  `payload.reason_code` is `governance_unavailable` (and `error_type` the
-  same), never `execution_completed`, whichever way it ends. A consumer that
-  counted a run with no failure as completed sees it as failed. The event is
-  held and sent again until the service accepts it; the session is closed
-  after that.
+  `payload.reason_code` is `governance_unavailable`, never
+  `execution_completed`, whichever way it ends. When the run left
+  `async with` on an exception, `payload.error_type` names its type. A
+  consumer that counted a run with no failure as completed sees it as failed.
+  The event is held and sent again until the service accepts it; the session
+  is closed after that. An event that can never be accepted (the run's
+  credential is gone, or the server answers `401`) is not sent again, and an
+  ERROR is logged, as it is at exit for each event still held.
 - *The error classes.* `GovernanceUnavailable` is now a subclass of the new
-  `GovernanceHalt` as well as of `WatchlightError`, so `except WatchlightError`
-  and `except GovernanceUnavailable` catch exactly what they caught before.
-  `GovernanceHalt.code` is a stable code: `"governance_unavailable"` for
-  `GovernanceUnavailable`, and `"run_uncredentialed"`,
-  `"parent_run_uncredentialed"`, `"sidecar_run_active"`, `"egress_refused"`,
-  `"ungoverned_tool_call"`, `"ungoverned_model_call"` and
-  `"other_plugin_governs"` for the core subclasses. `GovernanceRefused.code`
-  is still the server's refusal code.
+  `GovernanceHalt` as well as of `WatchlightError`. `GovernanceRefused`
+  (with `CredentialBindsNoAgent` and `DeclaredRootRefused`) and
+  `RunUncredentialed` (with `ParentRunUncredentialed`) are now subclasses of
+  `WatchlightError` only: the server decided, or the run was refused
+  locally, so the run does not halt. `except GovernanceUnavailable` does not
+  catch them from 0.12.7; `except WatchlightError` does. Each still refuses: the
+  run or the spawn does not go ahead.
+- *Codes.* `GovernanceHalt.code` is a stable code: `"governance_unavailable"`
+  for `GovernanceUnavailable`, which a run handle raises only once the tree
+  has halted. Every other subclass has a code of its own:
+  `"sidecar_run_active"`, `"egress_refused"`, `"ungoverned_tool_call"`,
+  `"ungoverned_model_call"` and `"other_plugin_governs"` in the SDK, and one
+  per plugin error (for example `"sibling_subagent_live"`). Those name a
+  refusal of another kind and do not halt the run. `handle.is_halted()` is
+  the test for "the run halted". `RunUncredentialed.code` is
+  `"run_uncredentialed"`, and `GovernanceRefused.code` is still the server's
+  refusal code.
 
 **What to do:** end the run on an unreachable result and start a new run
 later. In a plugin, call `handle.ensure_not_halted()` before each model call,

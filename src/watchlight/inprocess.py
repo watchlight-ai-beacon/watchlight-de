@@ -371,17 +371,25 @@ def _audited_client_class() -> Any:
         ) -> Dict[str, Any]:
             # The direct path's bounds (see watchlight.principals), applied
             # before the engine and before the trail: a term that breaks a rule
-            # raises TypeError (value-free) and nothing is decided or recorded
-            # here, exactly as Watchlight.authorize does. Only here, at the
-            # decision — never in start_run or resolve_agent, where a
-            # framework's instrumentation could swallow the error. The SDK's
-            # handle turns that error into a deny, and the handle wrapper
-            # records the deny with a value-free marker (see _AuditedRunHandle).
-            principal = principals.assert_principal(principal)
-            action = principals.assert_name(action, "action")
-            resource = principals.assert_name(resource, "resource")
-            if execution_id is not None:
-                execution_id = principals.assert_name(execution_id, "execution_id")
+            # is refused and nothing is decided or recorded here. Only here, at
+            # the decision — never in start_run or resolve_agent, where a
+            # framework's instrumentation could swallow the error. The refusal
+            # is an invalid-request Deny (value-free), which the SDK's handle
+            # reports without halting the run: governance answered. The handle
+            # wrapper records the deny with a value-free marker (see
+            # _AuditedRunHandle).
+            try:
+                principal = principals.assert_principal(principal)
+                action = principals.assert_name(action, "action")
+                resource = principals.assert_name(resource, "resource")
+                if execution_id is not None:
+                    execution_id = principals.assert_name(execution_id, "execution_id")
+            except TypeError:
+                from watchlight_core.results import invalid_request_deny
+
+                return invalid_request_deny(
+                    "a principal, action, resource or execution id breaks a naming rule"
+                )
             # The session the record is filed under: the run's own, when the
             # call names a run (the SDK's handle always does); the caller's
             # `session_id` only for a call that names no run.

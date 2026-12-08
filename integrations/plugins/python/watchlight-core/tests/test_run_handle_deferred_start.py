@@ -296,7 +296,9 @@ async def test_racing_authorize_and_publish_write_one_start() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failed_start_refuses_the_authorize_and_is_retried() -> None:
+async def test_a_failed_start_refuses_the_authorize_and_halts_the_run() -> None:
+    from watchlight_core import GovernanceUnavailable
+
     backend = _OrderedBackend()
     real = backend.publish_events
     calls = {"n": 0}
@@ -309,14 +311,18 @@ async def test_a_failed_start_refuses_the_authorize_and_is_retried() -> None:
 
     backend.publish_events = flaky  # type: ignore[method-assign]
     async with _handle(_DeferredHandle, backend) as handle:
-        with pytest.raises(Exception):
+        with pytest.raises(GovernanceUnavailable):
             await handle.authorize_action("read", "doc")
         assert ("request", "authorize") not in backend.log
-        await handle.authorize_action("read", "doc")
+        # A start that was not accepted halts the run tree: the next call
+        # is refused before anything is sent, even once the server is back.
+        assert handle.is_halted()
+        with pytest.raises(GovernanceUnavailable):
+            await handle.authorize_action("read", "doc")
+    assert ("request", "authorize") not in backend.log
+    # The halted run's end writes the start once, then its terminal event.
+    assert await handle.flush_lineage(5) is True
     assert len(_starts(backend)) == 1
-    assert _first_index(backend.log, ("event", "execution_started")) < _first_index(
-        backend.log, ("request", "authorize")
-    )
 
 
 # ─── Declared objective for the start ──────────────────────────────────

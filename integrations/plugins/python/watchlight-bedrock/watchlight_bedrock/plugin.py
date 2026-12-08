@@ -61,11 +61,13 @@ from watchlight_core import (
     application_id_from_env,
     resolve_application_id,
     BaseRunHandle,
+    GovernanceRefused,
     GovernanceTelemetry,
     GovernanceUnavailable,
     IntentProvenance,
     PlanResult,
     PreflightResult,
+    RunUncredentialed,
     WatchlightError,
     get_logger,
     governance_mode,
@@ -1475,7 +1477,15 @@ def _enforce_authz(
                 fallback_agent_slug,
                 intent_objective=fallback_intent_objective,
             )
-        except (AgentNotRegistered, GovernanceUnavailable) as e:
+        # GovernanceRefused and RunUncredentialed are not kinds of
+        # GovernanceUnavailable (watchlight-agent-sdk 0.12.7): each still
+        # refuses the fallback run.
+        except (
+            AgentNotRegistered,
+            GovernanceUnavailable,
+            GovernanceRefused,
+            RunUncredentialed,
+        ) as e:
             logger.warning("fallback start_run failed: %s", type(e).__name__)
             return None
 

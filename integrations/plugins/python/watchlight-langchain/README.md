@@ -364,7 +364,7 @@ A refused tool call is not an exception: the model gets an error tool message an
 | `AgentNotRegistered` | The agent's slug is not registered. |
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
 | `NestedRunEscapedError` | A governed agent tried to open a root while a governed run was live, without `root_run()`. |
-| `DeclaredRootRefused` | From `watchlight_core`. A root declared with `root_run()` was not opened, for example on the Developer Edition engine, which does not support declared roots. A kind of `GovernanceUnavailable`. |
+| `DeclaredRootRefused` | From `watchlight_core`. A root declared with `root_run()` was not opened, for example on the Developer Edition engine, which does not support declared roots. A kind of `GovernanceRefused` (not of `GovernanceUnavailable` from `watchlight-agent-sdk` 0.12.7). |
 | `OtherPluginGoverns` | Another LangChain-governing Watchlight plugin has a run live in this process. A kind of `GovernanceUnavailable`. |
 | `UngovernedModelCall`, `UngovernedToolCall` | A model or tool call that no governed agent authorized was refused. |
 | `HostedToolRefused`, `UnknownModelClassRefused`, `UnmarkedToolBindingRefused` | A model call or provider request was refused before it was sent. |

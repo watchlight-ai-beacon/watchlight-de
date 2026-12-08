@@ -1275,10 +1275,10 @@ HANDLE_EXITS = {
         "short-circuit after a Quarantine, SeverSubtree, Terminate or Revoke: "
         "the wrapper records the Deny"
     ),
-    ("call", "self.ensure_not_halted"): (
+    ("call", "self._raise_if_halted"): (
         "short-circuit on a run tree halted because governance could not be "
-        "reached (SDK 0.12.7): raises GovernanceUnavailable, the wrapper "
-        "records the Deny"
+        "reached (SDK 0.12.7), at entry and again just before the backend is "
+        "asked: raises GovernanceUnavailable, the wrapper records the Deny"
     ),
     ("return", "deny", "intent_refused"): (
         "a malformed intent refused locally (SDK 0.10.1): the wrapper records the Deny"
@@ -1288,11 +1288,6 @@ HANDLE_EXITS = {
         "the wrapper records the Deny"
     ),
     # After the backend is asked.
-    ("return", "deny", "governance backend refused the request"): (
-        "the backend refused a term before deciding (TypeError, SDK 0.12.7: an "
-        "invalid request, which does not halt): it wrote no record, and the "
-        "wrapper records the Deny"
-    ),
     ("return", "deny", "governance backend failed"): (
         "the backend raised: it recorded the Deny before raising, or, for a term "
         "it refused before deciding, wrote none and the wrapper records the Deny"
@@ -1330,7 +1325,7 @@ LOCAL_EXITS = {
     ("raise", "AgentQuarantinedError"),
     ("raise", "SubtreeSeveredError"),
     ("call", "self._raise_if_run_ended"),
-    ("call", "self.ensure_not_halted"),
+    ("call", "self._raise_if_halted"),
     ("return", "deny", "intent_refused"),
     ("return", "deny", "reserved_action"),
 }
@@ -1420,7 +1415,7 @@ def _handle_exits():
         if isinstance(node, (ast.Return, ast.Raise)) or (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and (node.func.attr.startswith("_raise") or node.func.attr == "ensure_not_halted")
+            and node.func.attr.startswith("_raise")
         ):
             exits.append((_exit_key(node), node.lineno < backend[0]))
     return exits
@@ -1449,15 +1444,27 @@ def test_every_handle_decision_path_is_classified():
     assert awaited == ["self.authorize_action_detailed"], awaited
     assert not [n for n in ast.walk(outer) if isinstance(n, ast.Raise)]
 
-    # `authorize_action_detailed` awaits one call and returns its result; on
-    # an unreachable answer it only marks the run tree halted. It has no
-    # refusal path of its own.
+    # `authorize_action_detailed` awaits one call and returns its result. On
+    # an unreachable answer it marks the run tree halted; on any other answer
+    # to a tree that halted while the call was in flight it refuses through
+    # `_raise_if_halted` (the wrapper records the Deny, or the Allow the
+    # backend recorded stands in the trail with the call refused).
     detailed = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle.authorize_action_detailed)))
     awaited = [ast.unparse(n.value.func) for n in ast.walk(detailed) if isinstance(n, ast.Await)]
     assert awaited == ["self._authorize_action_detailed_once"], awaited
     assert not [n for n in ast.walk(detailed) if isinstance(n, ast.Raise)]
     returned = [ast.unparse(n.value) for n in ast.walk(detailed) if isinstance(n, ast.Return)]
     assert returned == ["result"], returned
+    calls = {
+        ast.unparse(n.func)
+        for n in ast.walk(detailed)
+        if isinstance(n, ast.Call) and ast.unparse(n.func).startswith("self._")
+    }
+    assert calls == {
+        "self._authorize_action_detailed_once",
+        "self._halt_run",
+        "self._raise_if_halted",
+    }, calls
 
     exits = _handle_exits()
     found = {key for key, _ in exits}
@@ -1997,3 +2004,27 @@ def test_a_call_refused_on_a_halted_run_is_recorded_as_a_deny(tmp_path, monkeypa
     asyncio.run(run())
     verdicts = [record["decision"] for record in _decisions(_lines(audit))]
     assert verdicts == ["Allow", "Deny", "Deny"], verdicts
+
+
+@pytest.mark.parametrize("halted_on", ["root", "child"])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_plugin_child_shares_the_halt(name, halted_on, tmp_path):
+    # SDK 0.12.7: a child built by the plugin's own spawn (with
+    # parent_handle, or alone and then registered, as Pydantic AI does)
+    # shares its run tree's halt both ways, and refuses every later call.
+    from watchlight_core import GovernanceUnavailable
+
+    module = _plugin_module(name)
+    plugin = module.governed_plugin(POLICIES, audit_path=str(tmp_path / "audit.jsonl"))
+
+    async def run():
+        async with await plugin.start_run("lead-agent") as handle:
+            child = await _spawn(plugin, handle, "research-sub")
+            assert not handle.is_halted() and not child.is_halted()
+            (handle if halted_on == "root" else child)._halt_run("authorize")
+            assert handle.is_halted() and child.is_halted()
+            for h in (handle, child):
+                with pytest.raises(GovernanceUnavailable):
+                    await h.authorize_action(*ALLOWED)
+
+    asyncio.run(run())

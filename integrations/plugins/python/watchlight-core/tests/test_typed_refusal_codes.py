@@ -16,7 +16,7 @@ from typing import Any, Dict
 import httpx
 import pytest
 
-from watchlight_core import GovernanceRefused, GovernanceUnavailable, WatchlightError
+from watchlight_core import GovernanceHalt, GovernanceRefused, GovernanceUnavailable, WatchlightError
 from watchlight_core.apdp_client import ApdpClient, typed_refusal
 from watchlight_core_testing import register_test_run
 
@@ -79,7 +79,7 @@ async def test_a_refused_spawn_names_the_error_code() -> None:
     finally:
         await client.close()
     err = info.value
-    assert isinstance(err, GovernanceUnavailable)
+    assert isinstance(err, WatchlightError) and not isinstance(err, GovernanceHalt)
     assert err.status_code == 403
     assert err.error == "delegation_chain_not_trusted"
     assert err.reason is None
@@ -153,7 +153,7 @@ async def test_a_revoked_agent_manifest_refusal_carries_the_code() -> None:
     finally:
         await client.close()
     err = info.value
-    assert isinstance(err, GovernanceUnavailable)
+    assert isinstance(err, WatchlightError) and not isinstance(err, GovernanceHalt)
     assert (err.status_code, err.code) == (403, "agent_trust_revoked")
     # The server's free text is not carried.
     assert "has had its trust revoked" not in str(err)

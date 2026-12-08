@@ -127,8 +127,16 @@ class GovernanceHalt(Exception):
     never by the message text. :class:`GovernanceUnavailable` is the one
     the SDK raises.
 
-    A policy deny is not a ``GovernanceHalt``: a deny is reported to the
-    agent and the run goes on.
+    A run handle halts its run tree before any of its governed calls
+    raises a ``GovernanceHalt``. A framework plugin can also raise a
+    subclass of its own (with its own :attr:`code`) outside a run
+    handle, for example when it refuses to open a run, so test whether
+    a run halted with :meth:`~watchlight_core.BaseRunHandle.is_halted`.
+
+    A policy deny is not a ``GovernanceHalt``, and neither is a refusal
+    the server decided (:class:`GovernanceRefused`) or a run refused for
+    its missing credential (:class:`RunUncredentialed`): those are
+    reported and the run goes on.
     """
 
     #: A stable, snake_case code for the kind of halt.
@@ -181,7 +189,7 @@ class IntentRefused(WatchlightError, ValueError):
     """
 
 
-class GovernanceRefused(GovernanceUnavailable):
+class GovernanceRefused(WatchlightError):
     """The server answered with a definitive refusal (``401`` / ``403``).
 
     Not an outage: the server decided. Carries the server's typed refusal
@@ -196,9 +204,12 @@ class GovernanceRefused(GovernanceUnavailable):
 
     Raised for a refused spawn request and a refused
     constraint-manifest fetch. A refusal is never degraded: it refuses the
-    run even when ``WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade``. A subclass of
-    :class:`GovernanceUnavailable`, so code that already refuses on that
-    error keeps refusing.
+    run even when ``WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade``.
+
+    A subclass of :class:`WatchlightError`, not of
+    :class:`GovernanceUnavailable` or :class:`GovernanceHalt`: the server
+    answered, so the run tree does not halt. Catch it by its own class
+    (or ``WatchlightError``) to refuse on it.
     """
 
     def __init__(
@@ -215,7 +226,7 @@ class GovernanceRefused(GovernanceUnavailable):
         self.reason = reason
 
     @property
-    def code(self) -> Optional[str]:  # type: ignore[override]
+    def code(self) -> Optional[str]:
         """The server's refusal code: ``reason``, else ``error``."""
         return self.reason or self.error
 
@@ -242,9 +253,7 @@ class CredentialBindsNoAgent(GovernanceRefused):
     identity (the ``agent=`` argument or ``WATCHLIGHT_AGENT``), and this
     error is raised when neither is set.
 
-    A subclass of :class:`GovernanceRefused` (and so of
-    :class:`GovernanceUnavailable`): code that already refuses on those
-    keeps refusing. Not transient; do not retry.
+    A subclass of :class:`GovernanceRefused`. Not transient; do not retry.
     """
 
     def __init__(self, message: str, *, status_code: int = 403) -> None:
@@ -308,14 +317,16 @@ class SpawnRefusedRootRunError(NestedRunEscapedError):
         super().__init__(message, reason="spawn_refused_in_live_tree")
 
 
-class RunUncredentialed(GovernanceUnavailable):
+class RunUncredentialed(WatchlightError):
     """A run without a run credential was refused locally.
 
     Every call a backend makes for a run carries that run's own
     credential; a run never acts on the shared plugin bearer alone. A
     session the server opened without a run credential is refused when it
     is registered, and no call is sent for a run whose credential is gone.
-    A subclass of :class:`GovernanceUnavailable`, with :attr:`code`
+    A subclass of :class:`WatchlightError`, not of
+    :class:`GovernanceUnavailable` or :class:`GovernanceHalt`: the run is
+    refused locally and the run tree does not halt. :attr:`code` is
     ``"run_uncredentialed"``.
     """
 
@@ -329,8 +340,7 @@ class ParentRunUncredentialed(RunUncredentialed):
 
     The spawn is authenticated with the parent run's own credential, never
     with the shared tenant bearer, so no request is sent and the child
-    never runs. A subclass of :class:`GovernanceUnavailable`: code that
-    already refuses on that error keeps refusing. :attr:`code` is
+    never runs. A subclass of :class:`RunUncredentialed`. :attr:`code` is
     ``"parent_run_uncredentialed"``.
     """
 

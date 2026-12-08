@@ -254,6 +254,8 @@ class AgentNotIdentified(GovernanceUnavailable):
     run: no configured root slug, no ``agent_map`` entry, and no governed
     parent run to spawn under."""
 
+    code = "agent_not_identified"
+
 
 class UngovernableChild(WatchlightError):
     """A child the plugin cannot attach to: an unsupported agent type, an

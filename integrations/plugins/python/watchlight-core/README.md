@@ -237,8 +237,8 @@ A policy deny and an outage end differently:
 
 | Refusal | What happens to the run |
 |---|---|
-| `refusal` is `"policy"`, `"invalid_request"` or `None`, a `needs_approval`, or a sub-agent refused for its scope (`ScopeAttenuationDenied`) or intent | The action does not run. Report the refusal to the agent; the run goes on. Never retry it. |
-| `refusal` is `"unreachable"`, or a sub-agent spawn raises `GovernanceUnavailable` because governance did not answer | The run **halts**. The agent makes no further model call and no tool call. |
+| `refusal` is `"policy"`, `"invalid_request"` or `None`, a `needs_approval`, a sub-agent refused for its scope (`ScopeAttenuationDenied`) or intent, a spawn the server refused (`GovernanceRefused`), or a run refused for its missing credential (`RunUncredentialed`) | The action does not run. Report the refusal to the agent; the run goes on. Never retry it. |
+| Governance gave no answer: `refusal` is `"unreachable"` (a backend `authorize` that raises counts too), the provider-hosted tool gate got no decision in time, the run's start record was not accepted, `submit_plan` or `preflight_step` got no answer, or a sub-agent spawn got no answer or one the SDK refuses (`GovernanceUnavailable`) | The run **halts**. The agent makes no further model call and no tool call. |
 
 A halt covers the whole run tree: the root run and every sub-agent, whichever
 of them got the refusal. It is never cleared, even when governance answers
@@ -246,22 +246,29 @@ again. Start a new run instead.
 
 What a halted run does:
 
-- `handle.is_halted()` returns `True` on every handle of the tree.
+- `handle.is_halted()` returns `True` on every handle of the tree. It is the
+  test for "the run halted". A plugin's own `GovernanceHalt` subclass (with a
+  `code` of its own) names a refusal of another kind, and does not halt the
+  run by itself.
 - `handle.ensure_not_halted()` raises `GovernanceUnavailable`. A plugin calls it
   before every model call, so the run ends at the next turn.
 - `authorize_action`, `authorize_action_detailed`, `spawn_subagent`,
   `submit_plan` and `preflight_step` raise `GovernanceUnavailable` before
   anything is sent. The call that found governance unreachable returns its
-  Deny; only the calls after it raise.
+  Deny; only the calls after it raise. A call already in flight when the
+  tree halts raises too, even when its answer is an Allow.
 - Recording what happened still works: `publish_observation`, the run's end and
   `flush_lineage()`.
 - The run ends with one terminal `execution_failed` event whose
   `payload.reason_code` is `governance_unavailable`. It never also writes
-  `execution_completed`.
+  `execution_completed`. When the run ended on an exception (it left
+  `async with` on one), `payload.error_type` names the exception's type.
 
 `GovernanceUnavailable` is a kind of `GovernanceHalt`. Its `code` is
-`"governance_unavailable"`; branch on the class or on `code`, never on the
-message.
+`"governance_unavailable"`, and a run handle raises it only once the tree has
+halted. Branch on the class or on `code`, never on the message.
+`GovernanceRefused` and `RunUncredentialed` are kinds of `WatchlightError`,
+not of `GovernanceHalt`.
 
 This example uses the LangGraph plugin and the in-process engine, and makes
 the engine unreachable halfway through the run:
@@ -326,6 +333,12 @@ It returns `True` once nothing is held, and `False` when the wait ended first
 under the run's own credential, so it can be delivered until that credential
 expires. The run's session stays open until then, and is closed once the event
 is accepted.
+
+An event that can never be accepted is not sent again. When the run's
+credential is gone, or the server refuses the event (a `401`, say), the SDK
+stops, logs an ERROR with the reason (`run_uncredentialed`, `http_401`), closes
+the session and `flush_lineage()` returns `False`. A process that exits while
+an event is still held logs an ERROR for each one at exit.
 
 ## Sub-agents: install once at the root
 
@@ -622,7 +635,7 @@ Branch on the error class and its attributes, not on the message text.
 |---|---|
 | `GovernanceUnavailable` | The backend did not open the run or could not be reached, or the run has halted because governance could not be reached (see [When governance cannot be reached, the run halts](#when-governance-cannot-be-reached-the-run-halts)). `code` is `"governance_unavailable"`. Do not proceed. A kind of `GovernanceHalt`. |
 | `GovernanceHalt` | The base class of every error that ends a run because governance gave no decision. `code` names the kind. |
-| `GovernanceRefused` | The server answered `401` or `403`. `status_code`, `error`, `reason` and `code` carry its refusal code. A kind of `GovernanceUnavailable`. |
+| `GovernanceRefused` | The server answered `401` or `403`. `status_code`, `error`, `reason` and `code` carry its refusal code. A kind of `WatchlightError`, not of `GovernanceUnavailable`: the server decided, so the run does not halt. |
 | `CredentialBindsNoAgent` | A root run was opened without naming an agent, and the credential is not bound to one agent. |
 | `DeclaredRootRefused` | A declared root run was not opened. |
 | `AgentNotRegistered` | The agent slug is not registered. Not transient; do not retry. |

@@ -66,6 +66,7 @@ from ._lineage_retry import (
     SendOutcome,
     direct_attempt_in_context,
     on_decision_path,
+    record_direct_refusal,
 )
 from .backend import (
     EgressBinding,
@@ -1997,6 +1998,9 @@ class ApdpClient:
                 "(run-credential-only emission)",
                 len(events),
             )
+            # A direct attempt (a halted run's terminal event) learns that
+            # this can never be sent: the run's credential is gone.
+            record_direct_refusal("run_uncredentialed")
             return False
         await self._ensure_probed()
         event_types = sorted(
@@ -2018,6 +2022,11 @@ class ApdpClient:
                         lane, key, session_token, events, delay=outcome.retry_delay
                     )
                     return False
+                resp = outcome.response
+                if resp is not None and not 200 <= resp.status_code < 300:
+                    # The server's definitive answer (a 401 for a refused
+                    # credential, say): sending it again cannot succeed.
+                    record_direct_refusal(f"http_{resp.status_code}")
                 return self._publish_result(outcome, events, event_types, lane)
             if on_decision_path() or lane.degraded:
                 # Never wait. The decision path (and a degraded run) gets

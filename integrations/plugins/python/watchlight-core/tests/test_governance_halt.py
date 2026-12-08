@@ -137,9 +137,14 @@ def test_governance_unavailable_is_a_governance_halt_and_still_a_watchlight_erro
     assert not issubclass(GovernanceHalt, WatchlightError)
     assert GovernanceHalt.code == "governance_halt"
     assert GovernanceUnavailable.code == GOVERNANCE_UNAVAILABLE == "governance_unavailable"
-    # Every existing subclass keeps its place, and a code of its own.
-    for cls in (GovernanceRefused, RunUncredentialed, ParentRunUncredentialed, SidecarRunActive):
-        assert issubclass(cls, GovernanceUnavailable)
+    # A refusal the server decided, and a run refused for its missing
+    # credential, are not halts: the run tree goes on. They still refuse
+    # (WatchlightError), with a code of their own.
+    for cls in (GovernanceRefused, RunUncredentialed, ParentRunUncredentialed):
+        assert issubclass(cls, WatchlightError)
+        assert not issubclass(cls, GovernanceHalt)
+    assert issubclass(ParentRunUncredentialed, RunUncredentialed)
+    assert issubclass(SidecarRunActive, GovernanceUnavailable)
     assert RunUncredentialed.code == "run_uncredentialed"
     assert ParentRunUncredentialed.code == "parent_run_uncredentialed"
     assert SidecarRunActive.code == "sidecar_run_active"
@@ -234,25 +239,11 @@ async def test_an_invalid_request_never_halts() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_term_the_backend_refused_is_an_invalid_request_and_never_halts() -> None:
-    # An in-process backend raises TypeError for a term that breaks a naming
-    # rule: governance answered, so the run goes on.
-    apdp = _Backend()
-
-    async def refuse_term(*_a: Any, **_k: Any) -> Any:
-        raise TypeError("resource is longer than the maximum")
-
-    apdp.authorize = refuse_term  # type: ignore[method-assign]
-    root = _root(apdp)
-    for _ in range(3):
-        result = await root.authorize_action_detailed("read", "x" * 64)
-        assert (result.decision, result.refusal) == ("deny", "invalid_request")
-    assert not root.is_halted()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error", [RuntimeError("boom"), ValueError("unreadable"), ConnectionError("down")])
-async def test_any_other_backend_exception_is_unreachable_and_halts(error: Exception) -> None:
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("boom"), ValueError("unreadable"), ConnectionError("down"), TypeError("None[...]")],
+)
+async def test_any_backend_exception_is_unreachable_and_halts(error: Exception) -> None:
     apdp = _Backend()
 
     async def fail(*_a: Any, **_k: Any) -> Any:
@@ -406,7 +397,12 @@ async def test_a_halted_run_ends_with_one_governance_unavailable_failure(end: st
     (terminal,) = _terminals(apdp, root.execution_id)
     assert terminal["event_type"] == "execution_failed"
     assert terminal["payload"]["reason_code"] == "governance_unavailable"
-    assert terminal["payload"]["error_type"] == "governance_unavailable"
+    # What ended the run stays on the event, apart from the reason code.
+    if end in ("terminate", "async_with_error"):
+        assert terminal["payload"]["error_type"] == "GovernanceUnavailable"
+        assert terminal["payload"]["error"].endswith("; run_failed: GovernanceUnavailable")
+    else:
+        assert "error_type" not in terminal["payload"]
     assert terminal["payload"]["error"].startswith("governance_unavailable: ")
     # The event schema and the conformance invariants accept it.
     payload = ExecutionFailedPayload.model_validate(terminal["payload"])
@@ -566,3 +562,342 @@ class _no_raise:
 
     def __exit__(self, *_: Any) -> bool:
         return False
+
+
+# ─── Every way a child is built shares the halt ──────────────────────
+
+
+def _hand_built_child(root: BaseRunHandle, apdp: _Backend) -> BaseRunHandle:
+    """A child built the way a plugin that cannot pass ``parent_handle``
+    builds one (the Pydantic AI plugin): constructed alone, then linked to
+    its parent and registered."""
+    import weakref
+
+    session_id = f"ses_{uuid.uuid4()}"
+    child = BaseRunHandle(
+        plugin=root._plugin,
+        agent_uuid=root.agent_uuid,
+        session_id=session_id,
+        run=apdp.open_run(session_id, root.agent_uuid),
+    )
+    child._parent_handle_ref = weakref.ref(root)
+    root._register_child_handle(child)
+    child._aentered = True
+    return child
+
+
+@pytest.mark.asyncio
+async def test_a_child_registered_by_hand_shares_the_halt() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    child = _hand_built_child(root, apdp)
+    apdp.unreachable = True
+    await root.authorize_action_detailed("execute", "Tool::search")
+    apdp.unreachable = False
+    assert child.is_halted()
+    before = apdp.calls["authorize"]
+    with pytest.raises(GovernanceUnavailable):
+        await child.authorize_action_detailed("execute", "Tool::search")
+    assert apdp.calls["authorize"] == before
+
+
+@pytest.mark.asyncio
+async def test_a_halt_in_a_child_registered_by_hand_halts_its_parent() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    child = _hand_built_child(root, apdp)
+    apdp.unreachable = True
+    await child.authorize_action_detailed("execute", "Tool::search")
+    assert root.is_halted()
+
+
+def test_a_child_that_only_names_its_parent_shares_the_halt() -> None:
+    # Neither parent_handle nor registration: the parent reference alone
+    # joins the flags on the first read.
+    import weakref
+
+    apdp = _Backend()
+    root = _root(apdp)
+    child = BaseRunHandle(plugin=root._plugin, agent_uuid=root.agent_uuid, session_id="ses_ref")
+    child._parent_handle_ref = weakref.ref(root)
+    root._halt_run("authorize")
+    assert child.is_halted()
+
+
+def test_a_halt_a_child_had_before_it_joined_moves_to_the_tree() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    child = BaseRunHandle(plugin=root._plugin, agent_uuid=root.agent_uuid, session_id="ses_early")
+    child._halt_run("authorize")
+    root._register_child_handle(child)
+    assert root.is_halted()
+
+
+# ─── An in-flight call on a tree that halted ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_an_allow_that_lands_after_the_halt_is_refused() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    await root.authorize_action_detailed("execute", "Tool::warm")  # start written
+    gate = asyncio.Event()
+    original = MockApdpClient.authorize
+
+    async def authorize(*args: Any, **kwargs: Any) -> Any:
+        apdp.calls["authorize"] += 1
+        if kwargs.get("resource", "").endswith('slow"'):
+            await gate.wait()
+            return await original(apdp, *args, **kwargs)
+        return unreachable_deny("governance unreachable")
+
+    apdp.authorize = authorize  # type: ignore[method-assign]
+    slow = asyncio.ensure_future(root.authorize_action_detailed("execute", "slow"))
+    while apdp.calls["authorize"] < 2:
+        await asyncio.sleep(0)
+    fast = await root.authorize_action_detailed("execute", "fast")
+    assert fast.refusal == "unreachable" and root.is_halted()
+    allowed_before = root._plugin.last_actions_allowed
+    gate.set()
+    with pytest.raises(GovernanceUnavailable):
+        await slow
+    # The Allow is not counted: the action did not run.
+    assert root._plugin.last_actions_allowed == allowed_before
+
+
+@pytest.mark.asyncio
+async def test_a_call_waiting_on_its_start_is_not_sent_after_the_halt() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    await root.authorize_action_detailed("execute", "Tool::warm")  # root started
+    child = await _child(root)
+    child._emitted_execution_started_for.discard(child.execution_id)
+    gate = asyncio.Event()
+    original = apdp.publish_events
+
+    async def publish(run: Any, events: List[Dict[str, Any]]) -> bool:
+        if any(e["event_type"] == "execution_started" for e in events):
+            await gate.wait()
+        return await original(run, events)
+
+    apdp.publish_events = publish  # type: ignore[method-assign]
+    waiting = asyncio.ensure_future(child.authorize_action_detailed("execute", "Tool::x"))
+    await asyncio.sleep(0.01)
+    apdp.unreachable = True
+    await root.authorize_action_detailed("execute", "Tool::y")
+    apdp.unreachable = False
+    sent = apdp.calls["authorize"]
+    gate.set()
+    with pytest.raises(GovernanceUnavailable):
+        await waiting
+    assert apdp.calls["authorize"] == sent
+
+
+# ─── Every other way governance gives no answer halts ────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_is_not_accepted_halts_the_tree() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    await root.authorize_action_detailed("execute", "Tool::warm")
+    child = await _child(root)
+    child._emitted_execution_started_for.discard(child.execution_id)
+
+    async def refuse(run: Any, events: List[Dict[str, Any]]) -> bool:
+        return False
+
+    apdp.publish_events = refuse  # type: ignore[method-assign]
+    with pytest.raises(GovernanceUnavailable):
+        await child.authorize_action_detailed("execute", "Tool::x")
+    assert root.is_halted() and child.is_halted()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["unreadable", "no_child_run", "parent_run", "other_agent"])
+async def test_a_spawn_answer_the_sdk_refuses_halts_the_tree(answer: str) -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    original = apdp.spawn_subagent
+
+    async def spawn(parent: Any, request: Dict[str, Any]) -> Dict[str, Any]:
+        if answer == "unreadable":
+            return {"nonsense": 1}
+        response = await original(parent, request)
+        if answer == "no_child_run":
+            response["child_run"] = None
+        elif answer == "parent_run":
+            response["child_run"] = root.run
+        else:
+            response["child_agent_id"] = str(uuid.uuid4())
+        return response
+
+    apdp.spawn_subagent = spawn  # type: ignore[method-assign]
+    with pytest.raises(GovernanceUnavailable):
+        await _child(root)
+    assert root.is_halted()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["plan", "preflight"])
+async def test_no_answer_to_a_plan_or_preflight_halts_the_tree(call: str) -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+
+    async def no_answer(*_a: Any, **_k: Any) -> Any:
+        return None
+
+    if call == "plan":
+        apdp.submit_plan = no_answer  # type: ignore[method-assign]
+        await root.submit_plan(["search"])
+    else:
+        apdp.preflight_step = no_answer  # type: ignore[method-assign]
+        await root.preflight_step("execute", "Tool::search")
+    assert root.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_handle_that_overrides_a_governed_call_halts_on_a_governance_halt() -> None:
+    class _PluginHandle(BaseRunHandle):
+        async def spawn_subagent(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+            raise GovernanceUnavailable("the plugin's spawn got no answer")
+
+    apdp = _Backend()
+    session_id = f"ses_{uuid.uuid4()}"
+    root = _PluginHandle(
+        plugin=_Plugin(apdp),
+        agent_uuid="00000000-0000-0000-0000-000000000001",
+        session_id=session_id,
+        run=apdp.open_run(session_id, "00000000-0000-0000-0000-000000000001"),
+    )
+    root._aentered = True
+    with pytest.raises(GovernanceUnavailable):
+        await root.spawn_subagent(child_label="x", child_intent=CHILD_INTENT)
+    assert root.is_halted()
+
+
+# ─── The provider-hosted tool gate ───────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "error", "not_a_result"])
+async def test_the_hosted_tool_gate_halts_the_tree_when_it_gets_no_decision(failure: str) -> None:
+    from watchlight_core.hosted_tools import HostedToolTurn, authorize_hosted_tools
+
+    apdp = _Backend()
+    root = _root(apdp)
+
+    async def authorize(*_a: Any, **_k: Any) -> Any:
+        if failure == "timeout":
+            await asyncio.sleep(10)
+        if failure == "error":
+            raise ConnectionError("down")
+        return {"decision": "Allow", "details": {}}
+
+    calls = {"n": 0}
+    original = root.authorize_action_detailed
+
+    async def detailed(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if failure == "not_a_result":
+            return "allow"
+        if failure == "error":
+            raise ConnectionError("down")
+        return await original(*args, **kwargs)
+
+    apdp.authorize = authorize  # type: ignore[method-assign]
+    root.authorize_action_detailed = detailed  # type: ignore[method-assign]
+    gate = await authorize_hosted_tools(
+        root, [{"type": "web_search"}], HostedToolTurn(), provider="openai", timeout_seconds=0.05
+    )
+    assert not gate.allowed and gate.result.refusal == "unreachable"
+    assert root.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_the_hosted_tool_gate_raises_on_a_halted_tree() -> None:
+    from watchlight_core.hosted_tools import HostedToolTurn, authorize_hosted_tools
+
+    apdp = _Backend()
+    root = _root(apdp)
+    apdp.unreachable = True
+    await root.authorize_action_detailed("execute", "Tool::search")
+    with pytest.raises(GovernanceUnavailable):
+        await authorize_hosted_tools(root, [{"type": "web_search"}], HostedToolTurn(), provider="openai")
+
+
+# ─── An event that can never be accepted is not retried forever ──────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["run_uncredentialed", "http_401"])
+async def test_a_terminal_event_the_server_refuses_stops_and_logs_an_error(
+    reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from watchlight_core._lineage_retry import record_direct_refusal
+
+    apdp = _Backend()
+    root = _root(apdp)
+    apdp.unreachable = True
+    await root.authorize_action_detailed("execute", "Tool::search")
+    attempts = {"n": 0}
+
+    async def refuse(run: Any, events: List[Dict[str, Any]]) -> bool:
+        attempts["n"] += 1
+        record_direct_refusal(reason)
+        return False
+
+    apdp.publish_events = refuse  # type: ignore[method-assign]
+    with caplog.at_level("ERROR", logger="watchlight_core.run_handle"):
+        await root.complete()
+        assert await root.flush_lineage(timeout_s=5) is False
+    assert attempts["n"] == 1
+    assert any(
+        r.levelname == "ERROR" and "can never be accepted" in r.getMessage() and reason in r.getMessage()
+        for r in caplog.records
+    )
+    assert root.session_id in apdp._closed_sessions
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_event_still_held_at_exit_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    apdp.unreachable = True
+    await root.authorize_action_detailed("execute", "Tool::search")
+
+    async def down(run: Any, events: List[Dict[str, Any]]) -> bool:
+        return False
+
+    apdp.publish_events = down  # type: ignore[method-assign]
+    await root.complete()
+    assert run_handle_mod._HALT_ATEXIT_REGISTERED
+    with caplog.at_level("ERROR", logger="watchlight_core.run_handle"):
+        run_handle_mod._log_held_terminal_events_at_exit()
+    assert any(
+        r.levelname == "ERROR" and root.execution_id in r.getMessage() for r in caplog.records
+    )
+    root._halt_delivery.cancel()  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_refusal_with_its_own_code_does_not_halt_the_tree() -> None:
+    class _SiblingLive(GovernanceUnavailable):
+        code = "sibling_subagent_live"
+
+    class _PluginHandle(BaseRunHandle):
+        async def spawn_subagent(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+            raise _SiblingLive("a sibling sub-agent is still live")
+
+    apdp = _Backend()
+    session_id = f"ses_{uuid.uuid4()}"
+    root = _PluginHandle(
+        plugin=_Plugin(apdp),
+        agent_uuid="00000000-0000-0000-0000-000000000001",
+        session_id=session_id,
+        run=apdp.open_run(session_id, "00000000-0000-0000-0000-000000000001"),
+    )
+    root._aentered = True
+    with pytest.raises(_SiblingLive):
+        await root.spawn_subagent(child_label="x", child_intent=CHILD_INTENT)
+    assert not root.is_halted()

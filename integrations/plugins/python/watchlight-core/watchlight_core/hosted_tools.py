@@ -1391,15 +1391,28 @@ def _run_ending_errors() -> Tuple[Type[BaseException], ...]:
         ExecutionTerminatedError,
         SubtreeSeveredError,
     )
-    from .errors import WatchlightContractError
+    from .errors import GovernanceHalt, WatchlightContractError
 
+    # GovernanceHalt: a run tree that halted because governance could not
+    # be reached raises it from every governed call; the gate never turns
+    # it into a Deny.
     return (
         AgentQuarantinedError,
         AgentRevokedError,
         ExecutionTerminatedError,
         SubtreeSeveredError,
+        GovernanceHalt,
         WatchlightContractError,
     )
+
+
+def _halt_tree(handle: Any) -> None:
+    """Halt ``handle``'s run tree: the gate got no decision (no answer in
+    time, or the decision call failed), so governance could not be
+    reached. A handle without a halt (a test double) is left alone."""
+    halt = getattr(handle, "_halt_run", None)
+    if callable(halt):
+        halt("hosted_tool")
 
 
 def _contract_error(message: str) -> Exception:
@@ -1464,14 +1477,17 @@ async def _gate(
             result = AuthorizeResult(
                 "deny", reason=HOSTED_TOOL_REFUSED_TIMEOUT, refusal=REFUSAL_UNREACHABLE
             )
+            _halt_tree(handle)
         except Exception:  # noqa: BLE001 - fail closed: an error refuses the call
             result = AuthorizeResult(
                 "deny", reason=HOSTED_TOOL_REFUSED_UNAVAILABLE, refusal=REFUSAL_UNREACHABLE
             )
+            _halt_tree(handle)
         if not isinstance(result, AuthorizeResult):
             result = AuthorizeResult(
                 "deny", reason=HOSTED_TOOL_REFUSED_UNAVAILABLE, refusal=REFUSAL_UNREACHABLE
             )
+            _halt_tree(handle)
         if not result.is_allow():
             return HostedToolGateResult(result, tool, hosted)
         turn._allowed.add(key)
@@ -1526,7 +1542,11 @@ async def authorize_hosted_request(
     decision), a remote MCP server not in ``registered_mcp_servers``
     (refused before any decision), an error from the backend, or no answer
     within ``timeout_seconds``. A run-ending decision (quarantine,
-    terminate, sever, revoke) raises its typed error. The gate never
+    terminate, sever, revoke) raises its typed error. An error from the
+    backend and no answer in time also halt the run tree (see
+    :meth:`~watchlight_core.BaseRunHandle.ensure_not_halted`), and on a
+    halted tree the gate raises
+    :class:`~watchlight_core.GovernanceUnavailable`. The gate never
     removes a tool from the call to make it pass.
     """
     hosted = tuple(normalize_hosted_request(request, provider))
@@ -1630,7 +1650,8 @@ def require_hosted_request_allowed_blocking(
     Any other error (a misused turn, an unreadable request, a failure inside
     the gate) is a refusal too, so a caller that catches ``Exception`` can
     never send the call by mistake; a run-ending decision (quarantine,
-    terminate, sever, revoke) raises its own typed error. Every refusal
+    terminate, sever, revoke) and a halted run tree raise their own typed
+    error; no answer in time halts the tree. Every refusal
     seals ``turn``, so a decision that lands after the wait gave up can
     never be reused.
     """
@@ -1708,6 +1729,8 @@ def _decide_blocking(
         result = future.result(timeout=per_call * len(hosted) + 1.0)
     except concurrent.futures.TimeoutError:
         future.cancel()
+        # No decision in time: governance could not be reached.
+        _halt_tree(handle)
         raise _refused(hosted, HOSTED_TOOL_REFUSED_TIMEOUT, "no decision within the timeout") from None
     except concurrent.futures.CancelledError:
         raise _refused(hosted, HOSTED_TOOL_REFUSED_UNAVAILABLE, "the event loop stopped") from None

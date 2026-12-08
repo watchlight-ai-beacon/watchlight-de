@@ -542,8 +542,10 @@ async def test_authorize_path_mint_bypasses_a_busy_lane() -> None:
 @pytest.mark.asyncio
 async def test_transient_mint_failure_fails_authorize_closed() -> None:
     """A 503 on the mint: authorize does not proceed, the id stays
-    unmarked, and the event is queued for background delivery. A later
-    authorize re-sends the same event (deduplicated by event_id)."""
+    unmarked, the event is queued for background delivery, and the run
+    tree halts: a later authorize is refused before anything is sent."""
+    from watchlight_core import GovernanceUnavailable
+
     state = {"up": False}
     paths: List[str] = []
     event_ids: List[str] = []
@@ -566,14 +568,17 @@ async def test_transient_mint_failure_fails_authorize_closed() -> None:
     assert "/authorize" not in paths
     assert h.execution_id not in h._emitted_execution_started_for
     assert apdp.lineage_delivery_counters["queued"] == 1
+    # A start that was not accepted halts the run tree.
+    assert h.is_halted()
     # The queued copy is delivered in the background; the id stays
     # unmarked (only an accepted direct attempt marks it).
     state["up"] = True
     await apdp.drain(register_test_run(apdp, "sst_run"))
     assert h.execution_id not in h._emitted_execution_started_for
-    result = await h.authorize_action_detailed("read", "doc-1")
-    assert result.is_allow()
-    assert h.execution_id in h._emitted_execution_started_for
+    # The halt holds once the server is back: nothing more is sent.
+    with pytest.raises(GovernanceUnavailable):
+        await h.authorize_action_detailed("read", "doc-1")
+    assert "/authorize" not in paths
     assert len(set(event_ids)) == 1
 
 
@@ -858,3 +863,33 @@ def test_parse_retry_after() -> None:
     assert parse_retry_after("soon") is None
     assert parse_retry_after(None) is None
     assert parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") == 0.0
+
+
+# ─── A direct attempt learns when it can never be accepted ───────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,refused", [(401, "http_401"), (403, "http_403"), (202, None), (503, None)])
+async def test_a_direct_attempt_records_a_definitive_refusal(status: int, refused: Optional[str]) -> None:
+    from watchlight_core._lineage_retry import lineage_direct_attempt
+
+    apdp = _client(lambda request: httpx.Response(status, json={}), policy=LineageRetryPolicy(max_attempts=1))
+    run = register_test_run(apdp, "sst_a")
+    with lineage_direct_attempt() as attempt:
+        ok = await apdp.publish_events(run, _events("execution_failed"))
+    assert ok is (status == 202)
+    assert attempt.refused == refused
+
+
+@pytest.mark.asyncio
+async def test_a_direct_attempt_records_a_run_whose_credential_is_gone() -> None:
+    from watchlight_core._lineage_retry import lineage_direct_attempt
+
+    apdp = _client(lambda request: httpx.Response(202, json={}))
+    run = register_test_run(apdp, "sst_a")
+    apdp._runs[run].session_token = None
+    with lineage_direct_attempt() as outer:
+        with lineage_direct_attempt() as inner:
+            assert await apdp.publish_events(run, _events("execution_failed")) is False
+    # An attempt made inside another records on both.
+    assert inner.refused == outer.refused == "run_uncredentialed"
