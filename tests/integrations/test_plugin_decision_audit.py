@@ -1904,8 +1904,10 @@ def test_a_refused_principal_is_a_windowed_denial_of_every_principal(tmp_path):
 @pytest.mark.parametrize("name", NAMES)
 def test_a_sink_that_raises_a_cancellation_leaves_exactly_one_record(name, tmp_path):
     # A synchronous sink runs after the file line is written. If it raises a
-    # cancellation, the call already has its record: the wrapper must not add
-    # a second one while the cancellation goes on.
+    # cancellation, the call already has its record: the wrapper never
+    # records the call again as a refusal of its own. The call then ends
+    # cancelled without returning the Allow, so the action did not run: the
+    # trail says so with one value-free Deny (reason_code "cancelled").
     module = _plugin_module(name)
     audit = tmp_path / "audit.jsonl"
 
@@ -1921,7 +1923,10 @@ def test_a_sink_that_raises_a_cancellation_leaves_exactly_one_record(name, tmp_p
 
     asyncio.run(run())
     decisions = _decisions(_lines(audit))
-    assert [(r["intent"], r["decision"]) for r in decisions] == [(ALLOWED[0], "Allow")]
+    assert [(r["intent"], r["decision"], r.get("reason_code")) for r in decisions] == [
+        (ALLOWED[0], "Allow", None),
+        (ALLOWED[0], "Deny", "cancelled"),
+    ]
 
 
 def test_a_nested_call_in_a_tool_body_never_stands_in_for_the_tools_record(tmp_path):
@@ -2031,8 +2036,9 @@ def test_a_plugin_child_shares_the_halt(name, halted_on, tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("ending", ["halt", "cancel"])
 @pytest.mark.parametrize("name", NAMES)
-def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, tmp_path):
+def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, ending, tmp_path):
     # The backend recorded its Allow, then the run tree halted before the
     # handle acted on it: the handle refuses it, and the trail says so with a
     # value-free Deny (reason_code governance_halted) after the Allow.
@@ -2056,20 +2062,29 @@ def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, tmp_path):
 
             backend.authorize = held
             call = asyncio.ensure_future(handle.authorize_action(*ALLOWED, context=_context(), intent=_intent()))
-            await answered.wait()
-            assert handle.halt("test") is True
-            release.set()
-            with pytest.raises(GovernanceUnavailable):
-                await call
+            await asyncio.wait_for(answered.wait(), 10)
+            if ending == "halt":
+                assert handle.halt("test") is True
+                release.set()
+                with pytest.raises(GovernanceUnavailable):
+                    await asyncio.wait_for(call, 10)
+            else:
+                # The caller cancels the call after the backend's Allow: the
+                # action does not run, and the tree does not halt.
+                call.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(call, 10)
+                assert not handle.is_halted()
 
     asyncio.run(run())
+    code = "governance_halted" if ending == "halt" else "cancelled"
     raw = audit.read_text(encoding="utf-8")
     for canary in CANARIES:
         assert canary not in raw
     decisions = _decisions(_lines(audit))
     assert [(r["intent"], r["resource"], r["decision"], r.get("reason_code")) for r in decisions] == [
         (*ALLOWED, "Allow", None),
-        (*ALLOWED, "Deny", "governance_halted"),
+        (*ALLOWED, "Deny", code),
     ]
     for record in decisions:
         assert set(record) <= ALLOWED_FIELDS

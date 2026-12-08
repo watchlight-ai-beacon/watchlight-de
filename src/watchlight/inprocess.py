@@ -51,6 +51,7 @@ Most users never import this directly — the per-framework helpers
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import functools
 import inspect
@@ -179,6 +180,9 @@ def _not_a_decision_errors() -> Tuple[type, ...]:
 #: The ``reason_code`` of the Deny appended when the handle refused an Allow
 #: that landed after its run tree halted (governance could not be reached).
 GOVERNANCE_HALTED = "governance_halted"
+#: The ``reason_code`` of the Deny appended when the call was cancelled after
+#: the backend answered Allow and before the handle returned it.
+CALL_CANCELLED = "cancelled"
 
 
 def _refused_by_the_halt(exc: BaseException) -> bool:
@@ -188,6 +192,16 @@ def _refused_by_the_halt(exc: BaseException) -> bool:
     except ImportError:  # an SDK without the halt
         return False
     return isinstance(exc, GovernanceHalt) and getattr(exc, "code", None) == GOVERNANCE_UNAVAILABLE
+
+
+def _unran_allow_code(exc: BaseException) -> Optional[str]:
+    """The ``reason_code`` for an Allow the call ended without returning, or
+    ``None`` when ``exc`` is not such an end."""
+    if _refused_by_the_halt(exc):
+        return GOVERNANCE_HALTED
+    if isinstance(exc, asyncio.CancelledError):
+        return CALL_CANCELLED
+    return None
 
 
 #: The decisions the SDK's handle acts on as a halt, whatever the answer's
@@ -786,13 +800,14 @@ class _AuditedRunHandle:
                     self._wl_inner, action, resource, principal,
                     decision="Allow" if ran else "Deny",
                 )
-            elif marker.get("decision") == "Allow" and _refused_by_the_halt(exc):
-                # The backend's Allow landed after the run tree halted, and
-                # the handle refused it: the action did not run. A Deny is
-                # appended, so the trail never reads as an Allow that ran.
+            elif marker.get("decision") == "Allow" and _unran_allow_code(exc) is not None:
+                # The backend answered Allow, but the call did not return it:
+                # the run tree halted first, or the call was cancelled. The
+                # action did not run, so a Deny is appended and the trail
+                # never reads as an Allow that ran.
                 self._wl_backend._wl_record_refusal(
                     self._wl_inner, action, resource, principal,
-                    decision="Deny", reason_code=GOVERNANCE_HALTED,
+                    decision="Deny", reason_code=_unran_allow_code(exc),
                 )
             raise
         finally:

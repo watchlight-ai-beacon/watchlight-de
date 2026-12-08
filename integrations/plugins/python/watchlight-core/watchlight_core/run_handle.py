@@ -566,19 +566,44 @@ def _check_timeout_s(timeout_s: Any) -> float:
     return value
 
 
+#: The message of the cancellation a ``timeout_s`` deadline sends, so it is
+#: told apart from a cancellation the caller sent.
+_DEADLINE_CANCEL_MESSAGE = "watchlight: timeout_s ran out"
+
+
+def _outer_cancel_pending(task: "Optional[asyncio.Task[Any]]", exc: BaseException) -> bool:
+    """After the deadline's own cancellation, whether the caller cancelled
+    the task too (in the same tick, or before it): that cancellation must go
+    on. Python 3.11 and later count cancellations, so the deadline's one is
+    taken back and any left is the caller's. Python 3.10 does not count: the
+    deadline asks twice (see :func:`_await_with_deadline`), which records its
+    message on the task; a caller's cancel after it overwrites the message,
+    and a caller's cancel before it delivers its own message instead."""
+    if task is None:
+        return False
+    uncancel = getattr(task, "uncancel", None)
+    if uncancel is not None:
+        return bool(uncancel() > 0)
+    if exc.args[:1] != (_DEADLINE_CANCEL_MESSAGE,):
+        return True
+    return getattr(task, "_cancel_message", _DEADLINE_CANCEL_MESSAGE) != _DEADLINE_CANCEL_MESSAGE
+
+
 async def _await_with_deadline(
     handle: "BaseRunHandle", source: str, call: Any, timeout_s: float
 ) -> Any:
     """Await ``call`` (a governed call's coroutine) in the caller's own task,
     and halt the run tree when no answer came in ``timeout_s`` seconds.
 
-    The halt is made here, inside the handle, before the cancellation goes
-    on, so a plugin's own ``asyncio.wait_for`` around the call cannot skip
-    it. A call that is cancelled before it answers (the deadline, or the
-    caller's own timeout or cancel) got no decision, so the tree halts; the
-    deadline raises ``GovernanceUnavailable``, and any other cancellation
-    goes on as itself. The call runs in the caller's task, so the context
-    variables it sets (a sub-agent's binding) stay the caller's."""
+    Only the deadline halts: governance gave no answer in time. The halt is
+    made here, inside the handle, before ``GovernanceUnavailable`` is
+    raised. A cancellation the caller sends (its own ``asyncio.wait_for``, a
+    sibling branch that finished first, an interrupt) never halts the tree:
+    it goes on as ``CancelledError``, and the action does not run. When the
+    deadline and a caller's cancellation land together, the tree halts (the
+    deadline did run out) and the ``CancelledError`` goes on. The call runs
+    in the caller's task, so the context variables it sets (a sub-agent's
+    binding) stay the caller's."""
     from .errors import GovernanceUnavailable
 
     loop = asyncio.get_running_loop()
@@ -588,39 +613,40 @@ async def _await_with_deadline(
     def expire() -> None:
         nonlocal expired
         expired = True
-        if task is not None:
-            task.cancel()
+        if task is None:
+            return
+        task.cancel(_DEADLINE_CANCEL_MESSAGE)
+        if not hasattr(task, "uncancel"):
+            # Python 3.10: the second request records the deadline's
+            # message on the task, so a caller's cancel after it is seen.
+            task.cancel(_DEADLINE_CANCEL_MESSAGE)
+
+    def no_answer() -> GovernanceUnavailable:
+        return GovernanceUnavailable(
+            f"{source}: governance gave no answer within timeout_s, so the run "
+            "is halted: no further model call, tool call or sub-agent is allowed"
+        )
 
     timer = loop.call_later(timeout_s, expire)
     try:
         result = await call
-    except asyncio.CancelledError:
-        # No decision came: the tree halts before anything else runs.
+    except asyncio.CancelledError as exc:
+        if not expired:
+            # The caller's cancellation: no outage, no halt.
+            raise
         handle._halt_run(source)
-        if expired:
-            uncancel = getattr(task, "uncancel", None)
-            # Python 3.11 and later count cancellations: only the deadline's
-            # own is taken back, so a caller's cancel still goes on.
-            if uncancel is None or uncancel() == 0:
-                raise GovernanceUnavailable(
-                    f"{source}: governance gave no answer within timeout_s, so "
-                    "the run is halted: no further model call, tool call or "
-                    "sub-agent is allowed"
-                ) from None
-        raise
+        if _outer_cancel_pending(task, exc):
+            raise
+        raise no_answer() from None
     finally:
         timer.cancel()
     if expired:
         # The answer came only after the deadline (the call held its
-        # cancellation back): it is not acted on.
+        # cancellation back): it is not acted on, and the tree halts.
         handle._halt_run(source)
-        uncancel = getattr(task, "uncancel", None)
-        if uncancel is not None:
-            uncancel()
-        raise GovernanceUnavailable(
-            f"{source}: governance gave no answer within timeout_s, so the run "
-            "is halted: no further model call, tool call or sub-agent is allowed"
-        )
+        if _outer_cancel_pending(task, asyncio.CancelledError(_DEADLINE_CANCEL_MESSAGE)):
+            raise asyncio.CancelledError()
+        raise no_answer()
     return result
 
 
@@ -1987,10 +2013,11 @@ class BaseRunHandle:
         (``None``, the default: no bound of the SDK's own). When it runs
         out, the run tree halts and the call raises
         :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
-        wrapping the call in your own ``asyncio.wait_for``: the halt is
-        made inside the handle, before the cancellation, and a call given
-        ``timeout_s`` that is cancelled before it answers halts the tree
-        too.
+        wrapping the call in your own ``asyncio.wait_for``: your own
+        timeout only cancels the call, and a cancellation never halts the
+        tree (it goes on as ``CancelledError``; the action does not run).
+        A plugin that bounds a call another way calls :meth:`halt` from its
+        own timeout handler.
 
         Accepts the framework-agnostic plan shapes documented in
         :func:`watchlight_core.normalize_plan` (``list[str]`` or
@@ -2040,10 +2067,11 @@ class BaseRunHandle:
         (``None``, the default: no bound of the SDK's own). When it runs
         out, the run tree halts and the call raises
         :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
-        wrapping the call in your own ``asyncio.wait_for``: the halt is
-        made inside the handle, before the cancellation, and a call given
-        ``timeout_s`` that is cancelled before it answers halts the tree
-        too.
+        wrapping the call in your own ``asyncio.wait_for``: your own
+        timeout only cancels the call, and a cancellation never halts the
+        tree (it goes on as ``CancelledError``; the action does not run).
+        A plugin that bounds a call another way calls :meth:`halt` from its
+        own timeout handler.
         """
         # A halted run sends nothing.
         self.ensure_not_halted()
@@ -2247,10 +2275,11 @@ class BaseRunHandle:
         (``None``, the default: no bound of the SDK's own). When it runs
         out, the run tree halts and the call raises
         :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
-        wrapping the call in your own ``asyncio.wait_for``: the halt is
-        made inside the handle, before the cancellation, and a call given
-        ``timeout_s`` that is cancelled before it answers halts the tree
-        too.
+        wrapping the call in your own ``asyncio.wait_for``: your own
+        timeout only cancels the call, and a cancellation never halts the
+        tree (it goes on as ``CancelledError``; the action does not run).
+        A plugin that bounds a call another way calls :meth:`halt` from its
+        own timeout handler.
 
         Raises:
             AgentQuarantinedError: when the handle is already
@@ -4981,10 +5010,11 @@ class BaseRunHandle:
         (``None``, the default: no bound of the SDK's own). When it runs
         out, the run tree halts and the call raises
         :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
-        wrapping the call in your own ``asyncio.wait_for``: the halt is
-        made inside the handle, before the cancellation, and a call given
-        ``timeout_s`` that is cancelled before it answers halts the tree
-        too.
+        wrapping the call in your own ``asyncio.wait_for``: your own
+        timeout only cancels the call, and a cancellation never halts the
+        tree (it goes on as ``CancelledError``; the action does not run).
+        A plugin that bounds a call another way calls :meth:`halt` from its
+        own timeout handler.
 
         Calls the spawn request with the canonical
         envelope. On 200 OK, mints a new sub-agent

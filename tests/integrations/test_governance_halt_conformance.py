@@ -15,7 +15,14 @@ This file reads the source of every framework plugin in the repository:
   ``code`` of its own, so none reads as ``governance_unavailable`` (the run
   halted) when it is a refusal of another kind;
 - no plugin adds a bare ``raise GovernanceUnavailable(...)``: the ones made
-  today are listed, and the list may only shrink.
+  today are listed, and the list may only shrink;
+- no plugin adds an ``asyncio.wait_for`` around a governed handle call
+  (``authorize_action``, ``authorize_action_detailed``, ``spawn_subagent``,
+  ``submit_plan``, ``preflight_step``), directly or through a function of
+  its own module that makes one. A cancellation never halts the run tree,
+  so the plugin passes ``timeout_s`` to the call instead, or calls
+  ``handle.halt()`` from its own timeout handler. The ones made today are
+  listed, and the list may only shrink.
 """
 
 from __future__ import annotations
@@ -222,3 +229,88 @@ def test_the_known_bare_raises_only_shrink():
         if found.get(key, 0) < count
     }
     assert not gone, f"remove these from KNOWN_BARE_GOVERNANCE_UNAVAILABLE: {gone}"
+
+
+#: Every ``asyncio.wait_for`` around a governed handle call in a plugin
+#: today, by file and function, with how many. This set may only shrink.
+KNOWN_WAIT_FOR_AROUND_A_GOVERNED_CALL = {
+    ("watchlight-bedrock/watchlight_bedrock/agent_runtime.py", "_authorize_versions"): 1,
+    ("watchlight-bedrock/watchlight_bedrock/runtime.py", "_authorize_tool_use"): 1,
+    ("watchlight-claude-agent/watchlight_claude_agent/hooks.py", "pre_tool_use"): 1,
+    ("watchlight-langchain/watchlight_langchain/middleware.py", "_decide_and_run"): 1,
+    ("watchlight-langchain/watchlight_langchain/middleware.py", "_govern_spawn"): 1,
+    ("watchlight-strands/watchlight_strands/plugin.py", "_authorize"): 1,
+    ("watchlight-strands/watchlight_strands/plugin.py", "_authorize_memory_writes"): 1,
+}
+
+GOVERNED_CALLS = frozenset(
+    {"authorize_action", "authorize_action_detailed", "spawn_subagent", "submit_plan", "preflight_step"}
+)
+
+
+def _callee(call):
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return func.id if isinstance(func, ast.Name) else None
+
+
+def _wait_for_around_a_governed_call(trees):
+    found = {}
+    for path, tree in trees:
+        functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        # The module's own functions that make a governed call, directly or
+        # through another of them.
+        governs = set(GOVERNED_CALLS)
+        changed = True
+        while changed:
+            changed = False
+            for fn in functions:
+                if fn.name in governs:
+                    continue
+                if any(isinstance(n, ast.Call) and _callee(n) in governs for n in ast.walk(fn)):
+                    governs.add(fn.name)
+                    changed = True
+
+        def visit(node, function):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function = node.name
+            if (
+                isinstance(node, ast.Call)
+                and _callee(node) == "wait_for"
+                and node.args
+                and isinstance(node.args[0], ast.Call)
+                and _callee(node.args[0]) in governs
+            ):
+                key = (path.relative_to(PLUGINS).as_posix(), function)
+                found[key] = found.get(key, 0) + 1
+            for child in ast.iter_child_nodes(node):
+                visit(child, function)
+
+        visit(tree, "<module>")
+    return found
+
+
+def test_no_plugin_adds_a_wait_for_around_a_governed_call():
+    found = _wait_for_around_a_governed_call(list(_plugin_trees()))
+    # Positive control: the scan sees the ones listed today.
+    assert found, "the scan found no wait_for at all"
+    new = {
+        key: count
+        for key, count in found.items()
+        if count > KNOWN_WAIT_FOR_AROUND_A_GOVERNED_CALL.get(key, 0)
+    }
+    assert not new, (
+        "a plugin wraps a governed call in asyncio.wait_for; a cancellation "
+        f"never halts the run tree, so pass timeout_s or call handle.halt(): {new}"
+    )
+
+
+def test_the_known_wait_for_sites_only_shrink():
+    found = _wait_for_around_a_governed_call(list(_plugin_trees()))
+    gone = {
+        key: count
+        for key, count in KNOWN_WAIT_FOR_AROUND_A_GOVERNED_CALL.items()
+        if found.get(key, 0) < count
+    }
+    assert not gone, f"remove these from KNOWN_WAIT_FOR_AROUND_A_GOVERNED_CALL: {gone}"

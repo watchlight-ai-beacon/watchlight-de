@@ -211,10 +211,11 @@ reviewer will check.
    on; end the run when `handle.is_halted()` is `True`. To bound how long a
    governed call waits, pass `timeout_s=` to it (`authorize_action_detailed`,
    `spawn_subagent`, `submit_plan`, `preflight_step`) rather than wrapping
-   it in `asyncio.wait_for`: the handle halts the tree before the
-   cancellation, and raises `GovernanceUnavailable`. If you bound a call
-   some other way, call `handle.halt("<what timed out>")` when no decision
-   came.
+   it in `asyncio.wait_for`: when `timeout_s` runs out the handle halts the
+   tree and raises `GovernanceUnavailable`, while your own timeout only
+   cancels the call, and a cancellation never halts the tree. If you bound
+   a call some other way, call `handle.halt("<what timed out>")` from your
+   own timeout handler.
 6. **Delegate the minimum.** A sub-agent gets only the tools listed for it. An
    empty list grants nothing, and a child can never be given more than its
    parent has. The grant is the sub-agent's [scope](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/glossary.md#terms).
@@ -1507,7 +1508,7 @@ pip install watchlight-agent-sdk
 
 - It gives `InProcessClient`, sessions, preflight and local lineage.
 - There is no `watchlight-core` package on PyPI. That module ships inside `watchlight-agent-sdk`.
-- From 0.12.7, governance giving no answer halts the run tree (the root and every sub-agent): an authorize result with `refusal == "unreachable"`, no decision in time at the provider-hosted tool gate, a start record the server did not accept, no answer to `submit_plan` or `preflight_step`, or a sub-agent spawn with no answer or one the SDK refuses. `handle.is_halted()` returns `True` from then on, on every handle of the tree: it is the test for "the run halted". `handle.halt(reason)` halts the tree (idempotent; `True` only for the call that halted it), for a plugin whose own bound on a call ran out. `authorize_action`, `authorize_action_detailed`, `spawn_subagent`, `submit_plan` and `preflight_step` take `timeout_s`: when no answer comes in time the tree halts and the call raises `GovernanceUnavailable`, and a call given `timeout_s` that is cancelled before it answers halts the tree too. `handle.ensure_not_halted()`, and every later `authorize_action`, `authorize_action_detailed`, `spawn_subagent`, `submit_plan`, `preflight_step` and hosted-tool decision, raise `GovernanceUnavailable` before anything is sent; so does a call in flight when the tree halts, even with an Allow. A policy deny, an invalid request, a scope refusal, a spawn the server refused (`GovernanceRefused`), a run refused for its missing credential (`RunUncredentialed`) and a missing intent never halt a run.
+- From 0.12.7, governance giving no answer halts the run tree (the root and every sub-agent): an authorize result with `refusal == "unreachable"`, no decision in time at the provider-hosted tool gate, a start record the server did not accept, no answer to `submit_plan` or `preflight_step`, or a sub-agent spawn with no answer or one the SDK refuses. `handle.is_halted()` returns `True` from then on, on every handle of the tree: it is the test for "the run halted". `handle.halt(reason)` halts the tree (idempotent; `True` only for the call that halted it), for a plugin whose own bound on a call ran out. `authorize_action`, `authorize_action_detailed`, `spawn_subagent`, `submit_plan` and `preflight_step` take `timeout_s`: when no answer comes in time the tree halts and the call raises `GovernanceUnavailable`. A cancellation (the caller's own `asyncio.wait_for`, a sibling that finished first) never halts the tree: the call ends with `CancelledError` and the action does not run. A plugin that bounds a call itself calls `handle.halt()` from its own timeout handler. `handle.ensure_not_halted()`, and every later `authorize_action`, `authorize_action_detailed`, `spawn_subagent`, `submit_plan`, `preflight_step` and hosted-tool decision, raise `GovernanceUnavailable` before anything is sent; so does a call in flight when the tree halts, even with an Allow. A policy deny, an invalid request, a scope refusal, a spawn the server refused (`GovernanceRefused`), a run refused for its missing credential (`RunUncredentialed`) and a missing intent never halt a run.
 - `GovernanceUnavailable` is a subclass of `GovernanceHalt` (and still of `WatchlightError`); a run handle raises it, with `code` `"governance_unavailable"`, only once the tree has halted. `GovernanceRefused` and `RunUncredentialed` are subclasses of `WatchlightError` only. Every other `GovernanceHalt` subclass, in the SDK and in each plugin, has a `code` of its own and names a refusal of another kind. Branch on the class or on `code`, never on the message.
 - A halted run ends with one `execution_failed` event whose `payload.reason_code` is `governance_unavailable`, never `execution_completed`. The event is held and sent again until the service accepts it; `await handle.flush_lineage(timeout_s=...)` waits for it.
 
@@ -10508,7 +10509,7 @@ broke. This line comes from the
 | `decision` | `Allow`, `Deny` or `NeedsApproval`. |
 | `decision_id` | A unique id for the decision. Use it to join this record to your own logs. A decision made by a framework plugin has none. |
 | `actor_chain` | Only on a call through a delegated governor: the chain of agent names, root first. |
-| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason (`scope_violation`, `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the parts of the scope it broke. A delegated governor's refusal to create new authority has the `reason_code` `authority_refused`. A Python framework plugin's handle that refused an `Allow` because its run halted (governance could not be reached) adds a `Deny` with the `reason_code` `governance_halted` after that `Allow`. |
+| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason (`scope_violation`, `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the parts of the scope it broke. A delegated governor's refusal to create new authority has the `reason_code` `authority_refused`. A Python framework plugin's call that did not return the engine's `Allow` adds a `Deny` after it: `reason_code` `governance_halted` when the handle refused it because its run halted (governance could not be reached), `cancelled` when the call was cancelled first. |
 | `approved` | Only when an approval token turned a `NeedsApproval` into an `Allow`. Always `true`. |
 | `execution_id` | Only on a decision a Python framework plugin made inside a run: the run's id. |
 | `refused_term`, `refused_principal` | Only on a `Deny` a Python framework plugin recorded for a call whose action, resource, execution id or principal broke a name rule. Always `true`; the field holds a value-free marker instead of the name. |
@@ -15221,8 +15222,9 @@ watchlight_core.errors.GovernanceUnavailable: governance could not be reached, s
   (`ScopeAttenuationDenied`), a spawn the server refused
   (`GovernanceRefused`), a run refused for its missing credential
   (`RunUncredentialed`) and a missing intent. Report them to the agent; the
-  run goes on. The in-process backend of `watchlight` answers a principal,
-  action or resource that breaks a naming rule with an invalid-request Deny
+  run goes on. A cancelled call never halts either: it ends with
+  `CancelledError` and the action does not run. The in-process backend of
+  `watchlight` answers a principal, action or resource that breaks a naming rule with an invalid-request Deny
   (in 0.15.1 it raised `TypeError`, which the SDK read as `"unreachable"`).
 - *The terminal event.* A halted run ends with one `execution_failed` whose
   `payload.reason_code` is `governance_unavailable`, never

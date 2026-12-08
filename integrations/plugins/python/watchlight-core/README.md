@@ -358,13 +358,14 @@ answer comes in time, the run tree halts and the call raises
 result = await handle.authorize_action_detailed("read", "dataset", timeout_s=10)
 ```
 
-Pass `timeout_s` instead of wrapping the call in your own
-`asyncio.wait_for`. The halt is made inside the handle, before the
-cancellation goes on, so it cannot be skipped. A call given `timeout_s` that
-is cancelled before it answers (by an outer `asyncio.wait_for`, say) halts
-the tree too, and the cancellation goes on as itself. A plugin that bounds a
-call some other way calls `handle.halt("authorize_timeout")` when no decision
-came.
+Only the `timeout_s` deadline halts the tree. A cancellation never does:
+your own `asyncio.wait_for`, a sibling branch that finished first, or an
+interrupt cancels the call, it ends with `CancelledError`, the action does
+not run, and the run goes on (and can end normally). So pass `timeout_s`
+instead of wrapping the call in `asyncio.wait_for`. A plugin that bounds a
+call some other way calls `handle.halt("authorize_timeout")` from its own
+timeout handler. When the deadline and a cancellation land at the same
+moment, the tree halts and the call still ends with `CancelledError`.
 
 ## Sub-agents: install once at the root
 

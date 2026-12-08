@@ -290,8 +290,9 @@ watchlight_core.errors.GovernanceUnavailable: governance could not be reached, s
   (`ScopeAttenuationDenied`), a spawn the server refused
   (`GovernanceRefused`), a run refused for its missing credential
   (`RunUncredentialed`) and a missing intent. Report them to the agent; the
-  run goes on. The in-process backend of `watchlight` answers a principal,
-  action or resource that breaks a naming rule with an invalid-request Deny
+  run goes on. A cancelled call never halts either: it ends with
+  `CancelledError` and the action does not run. The in-process backend of
+  `watchlight` answers a principal, action or resource that breaks a naming rule with an invalid-request Deny
   (in 0.15.1 it raised `TypeError`, which the SDK read as `"unreachable"`).
 - *The terminal event.* A halted run ends with one `execution_failed` whose
   `payload.reason_code` is `governance_unavailable`, never

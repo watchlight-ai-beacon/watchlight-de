@@ -523,15 +523,14 @@ async def test_two_tasks_refused_at_once_produce_one_terminal_event() -> None:
     first = asyncio.ensure_future(root.authorize_action_detailed("execute", "Tool::a"))
     second = asyncio.ensure_future(root.authorize_action_detailed("execute", "Tool::b"))
     third = asyncio.ensure_future(child.authorize_action_detailed("execute", "Tool::c"))
-    while in_flight["n"] < 3:
-        await asyncio.sleep(0)
+    await _bounded(_until(lambda: in_flight["n"] >= 3))
     gate.set()
-    results = await asyncio.gather(first, second, third)
+    results = await _bounded(asyncio.gather(first, second, third))
     assert all(r.refusal == "unreachable" for r in results)
     assert root.is_halted()
 
-    await asyncio.gather(root.complete(), root.terminate("x"), root.complete())
-    await asyncio.gather(child.complete(), child.terminate("x"))
+    await _bounded(asyncio.gather(root.complete(), root.terminate("x"), root.complete()))
+    await _bounded(asyncio.gather(child.complete(), child.terminate("x")))
     assert len(_terminals(apdp, root.execution_id)) == 1
     assert len(_terminals(apdp, child.execution_id)) == 1
 
@@ -653,14 +652,13 @@ async def test_an_allow_that_lands_after_the_halt_is_refused() -> None:
 
     apdp.authorize = authorize  # type: ignore[method-assign]
     slow = asyncio.ensure_future(root.authorize_action_detailed("execute", "slow"))
-    while apdp.calls["authorize"] < 2:
-        await asyncio.sleep(0)
-    fast = await root.authorize_action_detailed("execute", "fast")
+    await _bounded(_until(lambda: apdp.calls["authorize"] >= 2))
+    fast = await _bounded(root.authorize_action_detailed("execute", "fast"))
     assert fast.refusal == "unreachable" and root.is_halted()
     allowed_before = root._plugin.last_actions_allowed
     gate.set()
     with pytest.raises(GovernanceUnavailable):
-        await slow
+        await _bounded(slow)
     # The Allow is not counted: the action did not run.
     assert root._plugin.last_actions_allowed == allowed_before
 
@@ -689,7 +687,7 @@ async def test_a_call_waiting_on_its_start_is_not_sent_after_the_halt() -> None:
     sent = apdp.calls["authorize"]
     gate.set()
     with pytest.raises(GovernanceUnavailable):
-        await waiting
+        await _bounded(waiting)
     assert apdp.calls["authorize"] == sent
 
 
@@ -944,6 +942,20 @@ class _Parked(_Backend):
         return await super().preflight_step(*args, **kwargs)
 
 
+#: A test-side bound on every await that could hang, so a regression fails
+#: instead of hanging the suite.
+TEST_BOUND_SECONDS = 10
+
+
+async def _bounded(awaitable: Any) -> Any:
+    return await asyncio.wait_for(awaitable, TEST_BOUND_SECONDS)
+
+
+async def _until(ready: Any) -> None:
+    while not ready():
+        await asyncio.sleep(0)
+
+
 def _bounded_call(handle: BaseRunHandle, call: str, timeout_s: Any = 0.05) -> Any:
     if call == "authorize":
         return handle.authorize_action_detailed("execute", "Tool::search", timeout_s=timeout_s)
@@ -968,7 +980,7 @@ async def test_a_call_parked_past_timeout_s_halts_the_tree_and_sends_nothing_mor
     before = apdp.governed_calls()
 
     with pytest.raises(GovernanceUnavailable, match="timeout_s"):
-        await _bounded_call(root, call)
+        await _bounded(_bounded_call(root, call))
     assert apdp.parked.is_set()
     assert root.is_halted() and child.is_halted()
     sent = apdp.governed_calls()
@@ -978,24 +990,53 @@ async def test_a_call_parked_past_timeout_s_halts_the_tree_and_sends_nothing_mor
     for handle in (root, child):
         for later in ("authorize", "spawn", "plan", "preflight"):
             with pytest.raises(GovernanceUnavailable):
-                await _bounded_call(handle, later, timeout_s=5)
+                await _bounded(_bounded_call(handle, later, timeout_s=5))
     assert apdp.governed_calls() == sent
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("call", ["authorize", "spawn"])
-async def test_an_outer_wait_for_around_a_call_with_timeout_s_still_halts(call: str) -> None:
-    # A plugin's own asyncio.wait_for that runs out first cancels the call:
-    # the halt is made inside the handle before the cancellation goes on.
+async def test_an_outer_wait_for_shorter_than_timeout_s_does_not_halt(call: str) -> None:
+    # The caller's own timeout cancels the call; a cancellation is not an
+    # outage, so the tree goes on and the run ends normally.
     apdp = _Parked(call)
     root = _root(apdp)
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(_bounded_call(root, call, timeout_s=30), timeout=0.05)
-    assert root.is_halted()
-    sent = apdp.governed_calls()
-    with pytest.raises(GovernanceUnavailable):
-        await root.authorize_action_detailed("execute", "Tool::search")
-    assert apdp.governed_calls() == sent
+    assert not root.is_halted()
+    apdp.park = ""
+    assert (await _bounded(root.authorize_action("execute", "Tool::search"))) is True
+    await _bounded(root.complete())
+    assert [e["event_type"] for e in _terminals(apdp, root.execution_id)] == ["execution_completed"]
+
+
+@pytest.mark.asyncio
+async def test_a_sibling_that_finishes_first_cancels_the_call_without_a_halt() -> None:
+    apdp = _Parked("authorize")
+    root = _root(apdp)
+    call = asyncio.ensure_future(_bounded_call(root, "authorize", timeout_s=30))
+    sibling = asyncio.ensure_future(asyncio.sleep(0.01))
+    done, pending = await _bounded(asyncio.wait({call, sibling}, return_when=asyncio.FIRST_COMPLETED))
+    assert done == {sibling} and pending == {call}
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await _bounded(call)
+    assert not root.is_halted()
+    apdp.park = ""
+    await _bounded(root.complete())
+    assert [e["event_type"] for e in _terminals(apdp, root.execution_id)] == ["execution_completed"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_of_a_call_with_timeout_s_does_not_halt() -> None:
+    apdp = _Parked("authorize")
+    root = _root(apdp)
+    task = asyncio.ensure_future(_bounded_call(root, "authorize", timeout_s=30))
+    await _bounded(apdp.parked.wait())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await _bounded(task)
+    assert not root.is_halted()
 
 
 @pytest.mark.asyncio
@@ -1003,20 +1044,68 @@ async def test_an_outer_wait_for_longer_than_timeout_s_sees_governance_unavailab
     apdp = _Parked("authorize")
     root = _root(apdp)
     with pytest.raises(GovernanceUnavailable):
-        await asyncio.wait_for(_bounded_call(root, "authorize", timeout_s=0.05), timeout=5)
+        await asyncio.wait_for(_bounded_call(root, "authorize", timeout_s=0.05), timeout=10)
+    assert root.is_halted()
+
+
+def _cancel_in_the_same_tick(task: "asyncio.Task[Any]", deadline_first: bool) -> None:
+    """Cancel ``task`` in the same pass of the loop as its deadline: from
+    the deadline's own timer callback, just after it (``deadline_first``)
+    or just before it."""
+    loop = asyncio.get_running_loop()
+    real = loop.call_later
+
+    def call_later(delay: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(callback, "__name__", "") != "expire":
+            return real(delay, callback, *args, **kwargs)
+        loop.call_later = real  # type: ignore[method-assign]
+
+        def both() -> None:
+            if deadline_first:
+                callback()
+                task.cancel()
+            else:
+                task.cancel()
+                callback()
+
+        return real(delay, both)
+
+    loop.call_later = call_later  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deadline_first", [True, False], ids=["deadline_then_cancel", "cancel_then_deadline"])
+async def test_a_deadline_and_a_cancel_in_the_same_tick_leave_the_cancel(deadline_first: bool) -> None:
+    # The deadline did run out, so the tree halts; the caller's cancel still
+    # goes on as CancelledError, never turned into GovernanceUnavailable.
+    apdp = _Parked("authorize")
+    root = _root(apdp)
+    task = asyncio.ensure_future(_bounded_call(root, "authorize", timeout_s=0.05))
+    _cancel_in_the_same_tick(task, deadline_first)
+    with pytest.raises(asyncio.CancelledError):
+        await _bounded(task)
     assert root.is_halted()
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_of_a_call_with_timeout_s_halts_and_goes_on_as_a_cancel() -> None:
-    apdp = _Parked("authorize")
+async def test_an_answer_that_comes_after_the_deadline_is_refused_and_halts() -> None:
+    # A backend that holds its cancellation back and answers anyway: the
+    # answer came too late and is not acted on.
+    class _Late(_Backend):
+        async def authorize(self, *args: Any, **kwargs: Any) -> Any:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                pass
+            return await super().authorize(*args, **kwargs)
+
+    apdp = _Late()
     root = _root(apdp)
-    task = asyncio.ensure_future(_bounded_call(root, "authorize", timeout_s=30))
-    await apdp.parked.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    with pytest.raises(GovernanceUnavailable):
+        await _bounded(root.authorize_action_detailed("execute", "Tool::search", timeout_s=0.05))
     assert root.is_halted()
+    # The caller's task carries no leftover cancellation.
+    await asyncio.sleep(0.001)
 
 
 @pytest.mark.asyncio
@@ -1064,7 +1153,7 @@ async def test_a_plugin_override_takes_timeout_s_too() -> None:
     )
     root._aentered = True
     with pytest.raises(GovernanceUnavailable):
-        await root.authorize_action_detailed("execute", "Tool::search", timeout_s=0.05)
+        await _bounded(root.authorize_action_detailed("execute", "Tool::search", timeout_s=0.05))
     assert root.is_halted()
 
 

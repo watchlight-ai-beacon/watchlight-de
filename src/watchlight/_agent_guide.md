@@ -202,10 +202,11 @@ reviewer will check.
    on; end the run when `handle.is_halted()` is `True`. To bound how long a
    governed call waits, pass `timeout_s=` to it (`authorize_action_detailed`,
    `spawn_subagent`, `submit_plan`, `preflight_step`) rather than wrapping
-   it in `asyncio.wait_for`: the handle halts the tree before the
-   cancellation, and raises `GovernanceUnavailable`. If you bound a call
-   some other way, call `handle.halt("<what timed out>")` when no decision
-   came.
+   it in `asyncio.wait_for`: when `timeout_s` runs out the handle halts the
+   tree and raises `GovernanceUnavailable`, while your own timeout only
+   cancels the call, and a cancellation never halts the tree. If you bound
+   a call some other way, call `handle.halt("<what timed out>")` from your
+   own timeout handler.
 6. **Delegate the minimum.** A sub-agent gets only the tools listed for it. An
    empty list grants nothing, and a child can never be given more than its
    parent has. The grant is the sub-agent's [scope](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/glossary.md#terms).
