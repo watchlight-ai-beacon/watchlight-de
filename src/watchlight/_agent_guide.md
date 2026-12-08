@@ -206,7 +206,9 @@ reviewer will check.
    `watchlight-langchain` and `watchlight-deepagents` govern the same
    LangChain surfaces; use one of them per process.
 10. **Test the policy.** Run `watchlight policy test suite.json` in CI so a
-    policy change that widens access fails the build.
+    policy change that widens access fails the build. From `watchlight`
+    release 0.16.0 on, `watchlight test --ci` runs the suites and also reports
+    which tools are governed ([Running Watchlight in CI](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci.md)).
 
 ## The request each plugin sends
 
@@ -1308,6 +1310,16 @@ hooks (`governedHooks`) are described in the
 - Write golden policy tests and run them in CI with
   `watchlight policy test suite.json`
   ([testing policies](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/testing-policies.md)).
+- From `watchlight` release 0.16.0 on, run `watchlight test --ci` as one CI
+  step instead. It runs the policy suites listed in `watchlight.toml`, scans
+  your source for the tools your agents can call, and reports which of them
+  are governed. `--min-coverage 100` fails the run on any ungoverned tool;
+  `--strict` fails it on unverified items, not on ungoverned ones. It writes
+  an evidence file and a JUnit report
+  ([Running Watchlight in CI](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci.md)).
+- The Node command, `npx --package @watchlight/sdk watchlight test --ci`,
+  runs the same suites but does not scan source code, so it has no coverage
+  and no strict mode.
 - Watch decisions as they happen with `watchlight dev`
   ([the audit trail](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/audit-trail.md)).
 

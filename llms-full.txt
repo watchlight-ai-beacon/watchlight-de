@@ -215,7 +215,9 @@ reviewer will check.
    `watchlight-langchain` and `watchlight-deepagents` govern the same
    LangChain surfaces; use one of them per process.
 10. **Test the policy.** Run `watchlight policy test suite.json` in CI so a
-    policy change that widens access fails the build.
+    policy change that widens access fails the build. From `watchlight`
+    release 0.16.0 on, `watchlight test --ci` runs the suites and also reports
+    which tools are governed ([Running Watchlight in CI](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci.md)).
 
 ## The request each plugin sends
 
@@ -1317,6 +1319,16 @@ hooks (`governedHooks`) are described in the
 - Write golden policy tests and run them in CI with
   `watchlight policy test suite.json`
   ([testing policies](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/testing-policies.md)).
+- From `watchlight` release 0.16.0 on, run `watchlight test --ci` as one CI
+  step instead. It runs the policy suites listed in `watchlight.toml`, scans
+  your source for the tools your agents can call, and reports which of them
+  are governed. `--min-coverage 100` fails the run on any ungoverned tool;
+  `--strict` fails it on unverified items, not on ungoverned ones. It writes
+  an evidence file and a JUnit report
+  ([Running Watchlight in CI](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci.md)).
+- The Node command, `npx --package @watchlight/sdk watchlight test --ci`,
+  runs the same suites but does not scan source code, so it has no coverage
+  and no strict mode.
 - Watch decisions as they happen with `watchlight dev`
   ([the audit trail](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/audit-trail.md)).
 
@@ -2428,6 +2440,18 @@ npx watchlight policy test suite.json
 - Malformed includes a `policyFile` that is missing, malformed or empty, and malformed inline `policies`.
 - It also includes a suite that declares no policies at all.
 - The second command above is the Node form.
+
+### `watchlight test --ci`
+
+From release 0.16.0 on, `watchlight test --ci` checks a project's set-up in one CI step.
+
+- It runs the policy suites listed in `watchlight.toml` (`--config PATH`, default `./watchlight.toml`).
+- The Python command also scans the source for tools and reports which are governed. The Node command does not scan.
+- In the Python command, `--min-coverage N` fails when fewer than N percent of the tools found are governed.
+- In the Python command, `--strict` also fails on any unverified item. It does not fail on ungoverned tools; use `--min-coverage 100` for that.
+- It writes an evidence file and a JUnit report to `--out DIR` (default `.watchlight/ci` under the project root). The evidence is hashed, not signed.
+- It exits 0 when every case passes and every condition holds, 1 when a check fails, and 2 when the run cannot be done as configured.
+- See [Running Watchlight in CI](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci.md) and the [scan rules](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci-scan-rules.md).
 
 ## Govern an MCP server: the `watchlight-mcp` package
 

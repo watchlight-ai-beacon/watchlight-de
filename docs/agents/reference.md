@@ -1093,6 +1093,18 @@ npx watchlight policy test suite.json
 - It also includes a suite that declares no policies at all.
 - The second command above is the Node form.
 
+### `watchlight test --ci`
+
+From release 0.16.0 on, `watchlight test --ci` checks a project's set-up in one CI step.
+
+- It runs the policy suites listed in `watchlight.toml` (`--config PATH`, default `./watchlight.toml`).
+- The Python command also scans the source for tools and reports which are governed. The Node command does not scan.
+- In the Python command, `--min-coverage N` fails when fewer than N percent of the tools found are governed.
+- In the Python command, `--strict` also fails on any unverified item. It does not fail on ungoverned tools; use `--min-coverage 100` for that.
+- It writes an evidence file and a JUnit report to `--out DIR` (default `.watchlight/ci` under the project root). The evidence is hashed, not signed.
+- It exits 0 when every case passes and every condition holds, 1 when a check fails, and 2 when the run cannot be done as configured.
+- See [Running Watchlight in CI](../ci.md) and the [scan rules](../ci-scan-rules.md).
+
 ## Govern an MCP server: the `watchlight-mcp` package
 
 ### Import
