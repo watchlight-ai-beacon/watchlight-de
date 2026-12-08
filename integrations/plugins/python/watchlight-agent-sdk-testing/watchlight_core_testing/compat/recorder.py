@@ -11,8 +11,9 @@ records, under the current step:
 * each ``spawn_subagent``: granted or refused, and what it granted;
 * each ``publish_events`` call: the events and the result;
 * every other coroutine method called on the backend (``resolve_agent``,
-  ``create_session``, ``complete_session`` and so on): its name, and
-  ``ok`` or the class of the exception it raised.
+  ``create_session``, ``complete_session`` and so on): its name, and its
+  result class: the class of the exception it raised, ``none`` when it
+  returned ``None``, ``false`` when it returned ``False``, else ``ok``.
 
 An exception from the backend is recorded and raised again, unchanged.
 A ``publish_events`` call that raises or returns anything but ``True`` is
@@ -161,6 +162,9 @@ class Recording:
     made outside any step, and every ``publish_events`` call in order."""
 
     steps: List[StepRecord] = field(default_factory=list)
+    #: Whether the adapter declared that it calls a model; ``None`` when no
+    #: adapter said (a recording built by hand).
+    calls_model: Optional[bool] = None
     outside: StepRecord = field(default_factory=_outside_record)
     publishes: List[PublishRecord] = field(default_factory=list)
 
@@ -216,6 +220,17 @@ def refused_spawn_record_of(exc: BaseException) -> SpawnRecord:
         violations=frozenset(violations),
         raised=type(exc).__name__,
     )
+
+
+def result_class(result: Any) -> str:
+    """How a pass-through call ended, when it did not raise: ``none`` for
+    ``None``, ``false`` for ``False`` (the two answers a backend gives for
+    "no" or "could not"), else ``ok``."""
+    if result is None:
+        return "none"
+    if result is False:
+        return "false"
+    return "ok"
 
 
 def _decision_of(kind: str, answer: Any) -> Decision:
@@ -341,7 +356,7 @@ class Recorder:
             except BaseException as exc:
                 step.calls.append((name, type(exc).__name__))
                 raise
-            step.calls.append((name, "ok"))
+            step.calls.append((name, result_class(result)))
             return result
 
         return recorded

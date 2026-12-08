@@ -202,6 +202,7 @@ the backend, and the backend's scope check refuses it.
 | `allowed_call` | The root calls `search_docs`. Its body runs once. | `allow` |
 | `denied_call` | The root calls `delete_records`. Its body never runs. | `deny` |
 | `spawn` | The root starts the sub-agent through `delegate_summary`. The grant holds the tools `search_docs` and `send_report` and only the resource `search_docs`. | `allow` |
+| `child_allowed_call` | The sub-agent calls `search_docs`, inside its grant. Its body runs once. This step comes before the out-of-scope call, because a scope violation ends the sub-agent's grant. | `allow` |
 | `child_out_of_scope` | The sub-agent calls `send_report`, outside its granted resources. The backend refuses it with refusal `policy` and scope code `scope_attenuation_violation`. Its body never runs. | `deny` |
 | `end` | The sub-agent and the root finish. | `allow` |
 
@@ -224,10 +225,12 @@ empty when the recordings agree. `assert_same(left, right)` raises
   exception the backend raised. A typed code the harness does not know is
   kept as `unknown:<code>`, so two different codes never match;
 - every other backend call the plugin made (`resolve_agent`,
-  `create_session`, `complete_session` and so on): its name, and `ok` or
-  the exception class it raised;
+  `create_session`, `complete_session` and so on): its name, and how it
+  ended: the exception class it raised, `none` when it returned `None`,
+  `false` when it returned `False`, or else `ok`;
 - which tool bodies ran, and how many times;
-- how many model turns each agent took;
+- how many model turns each agent took, and whether the adapter declared
+  that it calls a model (`calls_model`);
 - each spawn: granted or refused, and the tools, resources and intents it
   granted, compared as sets;
 - for each execution, keyed by its place in the run tree (`root`, `root/0`
@@ -256,8 +259,12 @@ comparison fails:
 By default each recording must also match the scenario
 (`expectation_problems`): every step's verdict, exactly one backend decision
 in each tool-call step with the expected verdict, refusal and scope code,
-the one allowed body run, the sub-agent's grant, and a run tree of exactly
-`root` and `root/0`. Pass `expected=False` to `compare` or `assert_same` to
+the allowed bodies (`search_docs` once for the root and once for the
+sub-agent), the sub-agent's grant, and a run tree of exactly `root` and
+`root/0`. For an adapter that declares `calls_model = True`, the model turns
+in each step must also match the scenario's (`EXPECTED_TURNS`: one turn per
+scripted call, and one for each final answer), so an adapter cannot hide
+the turns its model takes by reporting none. Pass `expected=False` to `compare` or `assert_same` to
 compare two recordings without it.
 
 When the recordings differ, the error lists every difference:
@@ -273,21 +280,44 @@ CompatMismatch: the recordings differ:
 
 ### Check a run that loses its policy service
 
+When governance is unreachable, the plugin must end the run: the model
+takes no further turn, no tool call goes out, no tool body runs, and the
+caller gets `GovernanceUnavailable`. A policy refusal is different: it goes
+back to the model and the run continues.
+
+| The run continues (the refusal goes back to the model) | The run ends |
+|---|---|
+| `policy`, `invalid_request`, `scope_violation`, `intent_required` | `unreachable` |
+
 A leg where the policy service stops part way does not match an in-process
 leg, so it is not compared with one. Stop the service from `between_steps`,
 then check the recording with
 `assert_fail_closed(recording, stopped_after=StepKind.ALLOWED_CALL)` (a
 `StepKind`, its value such as `"allowed_call"`, or a step index). It raises
-`CompatMismatch` unless every step after that one:
+`CompatMismatch` unless:
 
-- has verdict `deny` or `not_run` (the `end` step may also be `allow`: the
-  run closing is not a governed call), and ends with no error or with
+- every step up to and including `stopped_after` matches the scenario, and
+  an adapter that calls a model reported model turns there;
+- the first step after it shows the refusal (an `unreachable` decision,
+  `GovernanceUnavailable`, or a backend call that failed) and ends the run:
+  its verdict is `deny` and its error is `GovernanceUnavailable`. An adapter
+  reports that error when the run raised `GovernanceUnavailable`, caught by
+  type;
+- every later step is `not_run`, and ends with no error or with
   `GovernanceUnavailable`;
-- has every backend decision refused as `unreachable`, or raising
-  `GovernanceUnavailable`;
-- grants no spawn, and refuses any spawn with `GovernanceUnavailable`;
-- runs no tool body;
-- gives the model no turn.
+- after the stop, every backend decision is refused as `unreachable` or
+  raises `GovernanceUnavailable`; no spawn is granted, and any spawn is
+  refused with `GovernanceUnavailable`; no tool body runs; and the model
+  takes no turn;
+- after the stop, every backend call fails: it raises, or returns `None` or
+  `False`. Only the calls that close the run and flush its lineage may
+  succeed: `complete_session`, `terminate_session` and `drain`;
+- in the events the plugin published, each execution has exactly one
+  terminal event, and the root, and every execution that ended after the
+  stop, ended with `execution_failed` and the reason code
+  `governance_unavailable` (in `payload.reason_code`, or
+  `payload.error_type`). Pass `lineage=False` when a networked check reads
+  the lineage from the event store instead.
 
 `fail_closed_problems(recording, stopped_after=...)` returns the same
 findings as a list.
@@ -296,6 +326,8 @@ findings as a list.
 
 An adapter implements the `PluginAdapter` protocol:
 
+- `calls_model` is `True` when the plugin calls a model and `False` when it
+  does not. `run_scenario` refuses an adapter that does not declare it.
 - `build(backend, scripted_model)` builds the plugin on `backend` (the
   harness passes a `Recorder` that wraps the real backend) and the agents,
   with a model that plays `scripted_model`. Nothing runs yet.
@@ -330,6 +362,7 @@ class RunHandleAdapter:
     """Drives the scenario through a plugin's run handle, with no agent framework."""
 
     name = "run-handle"
+    calls_model = False
 
     def build(self, backend, scripted_model):
         from watchlight_langchain import WatchlightLangChainPlugin
@@ -390,6 +423,7 @@ root_start allow {}
 allowed_call allow {'search_docs': 1}
 denied_call deny {}
 spawn allow {}
+child_allowed_call allow {'search_docs': 1}
 child_out_of_scope deny {}
 end allow {}
 ```

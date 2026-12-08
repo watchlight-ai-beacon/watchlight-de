@@ -18,6 +18,7 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..adapter import StepOutcome
+from ..compare import GOVERNANCE_UNAVAILABLE
 from ..scenario import (
     CHILD_AGENT,
     CHILD_SCOPE,
@@ -82,6 +83,7 @@ class LangChainAdapter:
     ``watchlight-langchain``."""
 
     name = "langchain"
+    calls_model = True
 
     def __init__(self) -> None:
         self._bodies: Counter = Counter()
@@ -89,13 +91,14 @@ class LangChainAdapter:
         self._agent: Any = None
         self._task: Optional["asyncio.Task[Any]"] = None
         self._blocked: Optional[Arrival] = None
+        self._governance_unavailable: Optional[type] = None
 
     # ── PluginAdapter ──────────────────────────────────────────────────
 
     def build(self, backend: Any, scripted_model: Script) -> None:
         try:
             from langchain_core.tools import StructuredTool
-            from watchlight_core import RequestedScope
+            from watchlight_core import GovernanceUnavailable, RequestedScope
             from watchlight_langchain import (
                 WatchlightLangChainPlugin,
                 create_governed_agent,
@@ -110,6 +113,7 @@ class LangChainAdapter:
             ) from exc
 
         self._conductor = _Conductor()
+        self._governance_unavailable = GovernanceUnavailable
 
         def make_tool(name: str) -> Any:
             def body(text: str) -> str:
@@ -216,7 +220,15 @@ class LangChainAdapter:
         if task.cancelled():
             return "CancelledError"
         exc = task.exception()
-        return None if exc is None else type(exc).__name__
+        if exc is None:
+            return None
+        # Caught by type, never by name: any GovernanceUnavailable (or a
+        # subclass) is reported under the one name the harness checks.
+        if self._governance_unavailable is not None and isinstance(exc, self._governance_unavailable):
+            return GOVERNANCE_UNAVAILABLE
+        name = type(exc).__name__
+        # Another class that only shares the name is not that error.
+        return f"{type(exc).__module__}.{name}" if name == GOVERNANCE_UNAVAILABLE else name
 
     async def _advance(self, verdict_of: Any) -> StepOutcome:
         """Release the waiting turn and wait for the next turn or the end of

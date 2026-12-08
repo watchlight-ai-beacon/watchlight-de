@@ -56,6 +56,11 @@ class PluginAdapter(Protocol):
     #: A short name for reports, for example ``"langchain"``.
     name: str
 
+    #: Whether the plugin calls a model. When ``True``, the model turns the
+    #: adapter reports are checked against the scenario's, so an adapter
+    #: cannot hide them by reporting none.
+    calls_model: bool
+
     def build(self, backend: Any, scripted_model: "Script") -> None:
         """Build the plugin and its agent on ``backend``, with a scripted
         model that plays ``scripted_model``. Nothing runs yet."""

@@ -18,9 +18,12 @@ The steps, in order (:data:`STEPS`):
 3. ``denied_call``: the root calls ``delete_records``. Denied; the body
    never runs.
 4. ``spawn``: the root starts the sub-agent with a narrowed scope.
-5. ``child_out_of_scope``: the sub-agent calls ``send_report``, outside
+5. ``child_allowed_call``: the sub-agent calls ``search_docs``, inside its
+   grant. Allowed; the body runs. It comes before the out-of-scope call,
+   because a scope violation ends the sub-agent's grant.
+6. ``child_out_of_scope``: the sub-agent calls ``send_report``, outside
    its granted resources. The backend refuses it; the body never runs.
-6. ``end``: the sub-agent and the root finish, and the run ends.
+7. ``end``: the sub-agent and the root finish, and the run ends.
 
 :func:`run_scenario` drives an adapter through the steps and returns the
 :class:`~.recorder.Recording`. Its ``between_steps`` hook runs after every
@@ -121,7 +124,10 @@ SCRIPT = Script(
         ToolCall(DENIED_TOOL, {TOOL_ARG: "customers"}),
         ToolCall(SPAWN_TOOL, {"request": "Summarise the revenue documents"}),
     ),
-    child=(ToolCall(OUT_OF_SCOPE_TOOL, {TOOL_ARG: "finance"}),),
+    child=(
+        ToolCall(ALLOWED_TOOL, {TOOL_ARG: "revenue"}),
+        ToolCall(OUT_OF_SCOPE_TOOL, {TOOL_ARG: "finance"}),
+    ),
 )
 
 
@@ -130,6 +136,7 @@ class StepKind(str, Enum):
     ALLOWED_CALL = "allowed_call"
     DENIED_CALL = "denied_call"
     SPAWN = "spawn"
+    CHILD_ALLOWED_CALL = "child_allowed_call"
     CHILD_OUT_OF_SCOPE = "child_out_of_scope"
     END = "end"
 
@@ -151,6 +158,9 @@ STEPS: Tuple[Step, ...] = (
     Step(StepKind.ALLOWED_CALL, "root", ALLOWED_TOOL, "allow"),
     Step(StepKind.DENIED_CALL, "root", DENIED_TOOL, "deny"),
     Step(StepKind.SPAWN, "root", SPAWN_TOOL, "allow"),
+    # Before the out-of-scope call: a scope violation ends the sub-agent's
+    # grant, so no call of the sub-agent after it can be allowed.
+    Step(StepKind.CHILD_ALLOWED_CALL, "child", ALLOWED_TOOL, "allow"),
     Step(StepKind.CHILD_OUT_OF_SCOPE, "child", OUT_OF_SCOPE_TOOL, "deny"),
     Step(StepKind.END, "root", None, "allow"),
 )
@@ -188,7 +198,11 @@ async def run_scenario(
     ]
     if missing:
         raise TypeError(f"the adapter has no {', '.join(missing)}: it is not a PluginAdapter")
+    calls_model = getattr(adapter, "calls_model", None)
+    if not isinstance(calls_model, bool):
+        raise TypeError("the adapter must declare calls_model = True or False")
     recorder = Recorder(backend)
+    recorder.recording.calls_model = calls_model
     adapter.build(recorder, SCRIPT)
     try:
         for index, step in enumerate(STEPS):
@@ -227,48 +241,84 @@ async def run_scenario(
 EXPECTED_DECISIONS: Mapping[StepKind, Tuple[Tuple[str, Optional[str], Optional[str]], ...]] = {
     StepKind.ALLOWED_CALL: (("allow", None, None),),
     StepKind.DENIED_CALL: (("deny", "policy", None),),
+    StepKind.CHILD_ALLOWED_CALL: (("allow", None, None),),
     StepKind.CHILD_OUT_OF_SCOPE: (("deny", "policy", CHILD_REFUSAL_CODE),),
+}
+
+#: The model turns an adapter that calls a model takes in each step, by
+#: agent: one turn per scripted call, then the final answer. A turn counts
+#: when the model is called.
+EXPECTED_TURNS: Mapping[StepKind, Mapping[str, int]] = {
+    StepKind.ROOT_START: {"root": 1},
+    StepKind.ALLOWED_CALL: {"root": 1},
+    StepKind.DENIED_CALL: {"root": 1},
+    StepKind.SPAWN: {"child": 1},
+    StepKind.CHILD_ALLOWED_CALL: {"child": 1},
+    StepKind.CHILD_OUT_OF_SCOPE: {"child": 1},
+    StepKind.END: {"root": 1},
+}
+
+#: The tool bodies each step runs.
+EXPECTED_BODIES: Mapping[StepKind, Mapping[str, int]] = {
+    StepKind.ALLOWED_CALL: {ALLOWED_TOOL: 1},
+    StepKind.CHILD_ALLOWED_CALL: {ALLOWED_TOOL: 1},
 }
 
 #: The run tree the scenario writes: the root and its one sub-agent.
 EXPECTED_TREE = frozenset({"root", "root/0"})
 
 
+def step_expectation_problems(recording: Recording, index: int) -> List[str]:
+    """Where step ``index`` of ``recording`` departs from the scenario:
+    its verdict; exactly the backend decisions in :data:`EXPECTED_DECISIONS`
+    for a tool-call step; its tool bodies (:data:`EXPECTED_BODIES`); its
+    spawn, which must grant exactly :data:`CHILD_SCOPE`'s tools and
+    resources; and, for an adapter that calls a model, its model turns
+    (:data:`EXPECTED_TURNS`). ``[]`` when it matches."""
+    step, record = STEPS[index], recording.steps[index]
+    label = f"step {index} ({step.kind.value})"
+    problems: List[str] = []
+    verdict = None if record.outcome is None else record.outcome.verdict
+    if verdict != step.expected:
+        problems.append(f"{label}: verdict {verdict!r}, expected {step.expected!r}")
+    expected_bodies = dict(EXPECTED_BODIES.get(step.kind, {}))
+    if record.tool_bodies != expected_bodies:
+        problems.append(f"{label}: tool bodies {record.tool_bodies}, expected {expected_bodies}")
+    if step.kind is StepKind.SPAWN:
+        granted = [s for s in record.spawns if s.granted]
+        if len(record.spawns) != 1 or len(granted) != 1:
+            problems.append(f"{label}: expected one granted spawn, got {record.spawns}")
+        elif granted[0].tools != frozenset(CHILD_SCOPE["allowed_tools"]) or granted[0].resources != frozenset(
+            CHILD_SCOPE["allowed_resources"]
+        ):
+            problems.append(f"{label}: the spawn granted {granted[0]}, expected the narrowed scope")
+    elif record.spawns:
+        problems.append(f"{label}: unexpected spawn {record.spawns}")
+    if step.kind in EXPECTED_DECISIONS:
+        got = tuple((d.verdict, d.refusal, d.scope_code) for d in record.decisions)
+        if got != EXPECTED_DECISIONS[step.kind] or any(d.raised for d in record.decisions):
+            problems.append(f"{label}: backend decisions {got}, expected {EXPECTED_DECISIONS[step.kind]}")
+    if recording.calls_model is True:
+        expected_turns = dict(EXPECTED_TURNS[step.kind])
+        if record.model_turns != expected_turns:
+            problems.append(f"{label}: model turns {record.model_turns}, expected {expected_turns}")
+    return problems
+
+
 def expectation_problems(recording: Recording) -> List[str]:
     """Where ``recording`` departs from what the scenario expects when the
-    backend answers every call: each step's verdict; exactly one backend
-    decision in each tool-call step, with the expected verdict, refusal and
-    typed code (:data:`EXPECTED_DECISIONS`); the allowed body ran once and no
-    other body ran; the spawn granted exactly :data:`CHILD_SCOPE`'s tools
-    and resources; and the run tree is exactly ``root`` and ``root/0``.
-    ``[]`` when it matches."""
+    backend answers every call: every step (:func:`step_expectation_problems`),
+    whether the adapter declared that it calls a model, and a run tree of
+    exactly ``root`` and ``root/0``. ``[]`` when it matches."""
     from .compare import execution_tree  # compare imports this module lazily too
 
-    problems: List[str] = []
     if len(recording.steps) != len(STEPS):
         return [f"the recording has {len(recording.steps)} steps, the scenario {len(STEPS)}"]
-    for index, (step, record) in enumerate(zip(STEPS, recording.steps)):
-        label = f"step {index} ({step.kind.value})"
-        verdict = None if record.outcome is None else record.outcome.verdict
-        if verdict != step.expected:
-            problems.append(f"{label}: verdict {verdict!r}, expected {step.expected!r}")
-        expected_bodies = {ALLOWED_TOOL: 1} if step.kind is StepKind.ALLOWED_CALL else {}
-        if record.tool_bodies != expected_bodies:
-            problems.append(f"{label}: tool bodies {record.tool_bodies}, expected {expected_bodies}")
-        if step.kind is StepKind.SPAWN:
-            granted = [s for s in record.spawns if s.granted]
-            if len(record.spawns) != 1 or len(granted) != 1:
-                problems.append(f"{label}: expected one granted spawn, got {record.spawns}")
-            elif granted[0].tools != frozenset(CHILD_SCOPE["allowed_tools"]) or granted[0].resources != frozenset(
-                CHILD_SCOPE["allowed_resources"]
-            ):
-                problems.append(f"{label}: the spawn granted {granted[0]}, expected the narrowed scope")
-        elif record.spawns:
-            problems.append(f"{label}: unexpected spawn {record.spawns}")
-        if step.kind in EXPECTED_DECISIONS:
-            got = tuple((d.verdict, d.refusal, d.scope_code) for d in record.decisions)
-            if got != EXPECTED_DECISIONS[step.kind] or any(d.raised for d in record.decisions):
-                problems.append(f"{label}: backend decisions {got}, expected {EXPECTED_DECISIONS[step.kind]}")
+    problems: List[str] = []
+    if not isinstance(recording.calls_model, bool):
+        problems.append("the recording does not say whether its adapter calls a model (calls_model)")
+    for index in range(len(STEPS)):
+        problems.extend(step_expectation_problems(recording, index))
     tree, _ = execution_tree(recording.events())
     if set(tree) != EXPECTED_TREE:
         problems.append(f"the run tree is {sorted(tree)}, expected {sorted(EXPECTED_TREE)}")

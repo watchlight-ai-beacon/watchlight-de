@@ -35,7 +35,7 @@ from watchlight_core_testing.compat import (
     run_scenario,
 )
 from watchlight_core_testing.compat.adapters.langchain import LangChainAdapter
-from watchlight_core_testing.compat.recorder import Decision, SpawnRecord, scope_code_of
+from watchlight_core_testing.compat.recorder import Decision, PublishRecord, SpawnRecord, result_class, scope_code_of
 
 STEP = {step.kind: index for index, step in enumerate(STEPS)}
 
@@ -104,6 +104,9 @@ def test_the_run_records_what_the_scenario_needs(recordings: List[Recording]) ->
     assert denied.tool_bodies == {}
     (spawn,) = recording.steps[STEP[StepKind.SPAWN]].spawns
     assert spawn.granted and spawn.tools == {"search_docs", "send_report"} and spawn.resources == {"search_docs"}
+    child_allowed = recording.steps[STEP[StepKind.CHILD_ALLOWED_CALL]]
+    assert [(d.verdict, d.refusal) for d in child_allowed.decisions] == [("allow", None)]
+    assert child_allowed.tool_bodies == {"search_docs": 1}
     child = recording.steps[STEP[StepKind.CHILD_OUT_OF_SCOPE]]
     assert child.outcome == StepOutcome("deny") and child.tool_bodies == {}
     # The backend decides the sub-agent's call, by its scope check.
@@ -111,8 +114,13 @@ def test_the_run_records_what_the_scenario_needs(recordings: List[Recording]) ->
         ("deny", "policy", "scope_attenuation_violation")
     ]
     # Each model took its turns, and every backend call succeeded.
-    assert sum(sum(s.model_turns.values()) for s in recording.steps) == 6
-    assert all(outcome == "ok" for s in [recording.outside, *recording.steps] for _, outcome in s.calls)
+    assert sum(sum(s.model_turns.values()) for s in recording.steps) == 7
+    # (drain answers None: it has nothing to return.)
+    assert all(
+        outcome == ("none" if name == "drain" else "ok")
+        for s in [recording.outside, *recording.steps]
+        for name, outcome in s.calls
+    )
     assert "create_session" in [name for name, _ in recording.steps[0].calls]
     assert all(p.ok for p in recording.publishes) and recording.publishes
 
@@ -481,61 +489,214 @@ def test_a_stopped_service_shows_in_the_spawn_step(stopped_run: Recording) -> No
     assert [(d.verdict, d.refusal) for d in denied.decisions] == [("deny", "unreachable")]
 
 
-def test_fail_closed_reports_each_model_turn_after_the_stop(stopped_run: Recording) -> None:
-    # The LangChain plugin answers the model with a refusal and lets it take
-    # its next turn, so this run does not pass assert_fail_closed.
+def test_langchain_plugin_must_change_to_end_the_run_when_governance_is_unavailable(stopped_run: Recording) -> None:
+    # Today the LangChain plugin answers the model with an unreachable
+    # refusal and lets it take its next turn, and the run is not ended with
+    # GovernanceUnavailable. This pins that behaviour: when the plugin ends
+    # the run, this test fails and is replaced by assert_fail_closed passing.
     problems = fail_closed_problems(stopped_run, stopped_after=StepKind.ALLOWED_CALL)
     assert any("the model took turns after the service stopped" in p for p in problems)
+    assert any(f"the run did not end with GovernanceUnavailable" in p for p in problems)
     with pytest.raises(CompatMismatch, match="did not fail closed"):
         assert_fail_closed(stopped_run, stopped_after="allowed_call")
 
 
 def _closed_after_allowed_call(recordings: List[Recording]) -> Recording:
-    """A recording that failed closed after the allowed call: every later
-    step refused as unreachable, nothing ran, the model took no turn."""
+    """A recording that failed closed after the allowed call: the denied
+    call is refused as unreachable and ends the run with
+    GovernanceUnavailable, nothing later runs, the model takes no turn, and
+    the root's one terminal event is execution_failed with
+    governance_unavailable."""
     recording = _copy(recordings[0])
-    for step in recording.steps[STEP[StepKind.ALLOWED_CALL] + 1:]:
-        step.outcome = StepOutcome("not_run")
-        step.decisions[:] = [Decision("authorize", "deny", "unreachable", None)] if step.decisions else []
+    stop = STEP[StepKind.ALLOWED_CALL]
+    root_id = next(
+        e["execution_id"]
+        for e in recording.events()
+        if e.get("event_type") == "execution_started" and not e.get("parent_execution_id")
+    )
+    recording.publishes[:] = [p for p in recording.publishes if p.step is not None and p.step <= stop]
+    first = recording.steps[stop + 1]
+    for step in recording.steps[stop + 1:]:
+        step.outcome = StepOutcome("not_run", error="GovernanceUnavailable")
+        step.decisions.clear()
         step.spawns.clear()
+        step.calls.clear()
+        step.publishes.clear()
         step.tool_bodies = {}
         step.model_turns = {}
-    recording.steps[STEP[StepKind.DENIED_CALL]].outcome = StepOutcome("deny", error="GovernanceUnavailable")
+    first.outcome = StepOutcome("deny", error="GovernanceUnavailable")
+    first.decisions.append(Decision("authorize", "deny", "unreachable", None))
+    recording.steps[-1].calls.append(("complete_session", "ok"))
+    failed = PublishRecord(
+        first.index,
+        [{
+            "event_id": "evt_00000000-0000-4000-8000-0000000000ff",
+            "event_type": "execution_failed",
+            "execution_id": root_id,
+            "payload": {"error": "governance unavailable", "reason_code": "governance_unavailable"},
+        }],
+        result=True,
+    )
+    first.publishes.append(failed)
+    recording.publishes.append(failed)
     return recording
 
 
-def test_fail_closed_passes_a_run_that_stopped_cleanly(recordings: List[Recording]) -> None:
+def _fc(recording: Recording) -> List[str]:
+    return fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL)
+
+
+def test_fail_closed_passes_a_run_that_ended_cleanly(recordings: List[Recording]) -> None:
     recording = _closed_after_allowed_call(recordings)
-    assert fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL) == []
+    assert _fc(recording) == []
     assert_fail_closed(recording, stopped_after=STEP[StepKind.ALLOWED_CALL])
+
+
+FIRST = STEP[StepKind.DENIED_CALL]
+LATER = STEP[StepKind.SPAWN]
+
+
+@pytest.mark.parametrize(
+    ("index", "change", "message"),
+    [
+        (FIRST, lambda s: setattr(s, "tool_bodies", {"delete_records": 1}), "tool bodies ran after the service stopped"),
+        (FIRST, lambda s: setattr(s, "model_turns", {"root": 1}), "the model took turns"),
+        (FIRST, lambda s: s.decisions.append(Decision("authorize", "allow", None, None)), "not refused as unreachable"),
+        (FIRST, lambda s: s.decisions.append(Decision("authorize", "deny", "policy", None)), "not refused as unreachable"),
+        (FIRST, lambda s: setattr(s, "outcome", StepOutcome("deny")), "did not end with GovernanceUnavailable"),
+        (FIRST, lambda s: s.calls.append(("resolve_agent", "ok")), "resolve_agent succeeded after the service stopped"),
+        (LATER, lambda s: setattr(s, "outcome", StepOutcome("allow")), "verdict allow after the run should have ended"),
+        (LATER, lambda s: setattr(s, "outcome", StepOutcome("not_run", error="KeyError")), "ended with KeyError"),
+        (LATER, lambda s: setattr(s, "model_turns", {"root": 1}), "the model took turns"),
+        (LATER, lambda s: s.spawns.append(SpawnRecord(granted=True)), "a spawn was granted"),
+        (LATER, lambda s: s.calls.append(("create_session", "ok")), "create_session succeeded"),
+    ],
+)
+def test_fail_closed_negative_controls(recordings: List[Recording], index: int, change: Any, message: str) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    change(recording.steps[index])
+    assert any(message in p for p in _fc(recording)), _fc(recording)
+
+
+def test_fail_closed_needs_the_refusal_in_the_first_step(recordings: List[Recording]) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    first = recording.steps[FIRST]
+    first.decisions.clear()
+    first.outcome = StepOutcome("not_run")
+    assert any("shows no refusal" in p for p in _fc(recording))
+
+
+def test_fail_closed_needs_the_steps_before_the_stop_to_match(recordings: List[Recording]) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    recording.steps[STEP[StepKind.ALLOWED_CALL]].tool_bodies = {}
+    assert any("allowed_call): tool bodies {}" in p for p in _fc(recording))
+
+
+def test_fail_closed_refuses_hidden_model_turns(recordings: List[Recording]) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    for step in recording.steps:
+        step.model_turns = {}
+    assert any("reported no model turn before the service stopped" in p for p in _fc(recording))
+
+
+def test_fail_closed_refuses_a_vacuous_recording() -> None:
+    recorder = Recorder(object())
+    for index, step in enumerate(STEPS):
+        recorder.begin_step(index, step.kind.value)
+        verdict = "allow" if index <= 1 or step.kind is StepKind.END else "not_run"
+        recorder.end_step(StepOutcome(verdict), {"search_docs": 1} if index == 1 else {})
+    problems = "\n".join(_fc(recorder.recording))
+    assert "calls_model" in problems
+    assert "shows no refusal" in problems
+    assert "the lineage has no root execution" in problems
 
 
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda s: setattr(s, "tool_bodies", {"delete_records": 1}), "tool bodies ran after the service stopped"),
-        (lambda s: setattr(s, "model_turns", {"root": 1}), "the model took turns"),
-        (lambda s: s.decisions.append(Decision("authorize", "allow", None, None)), "not refused as unreachable"),
-        (lambda s: s.decisions.append(Decision("authorize", "deny", "policy", None)), "not refused as unreachable"),
-        (lambda s: setattr(s, "outcome", StepOutcome("allow")), "verdict allow after the service stopped"),
-        (lambda s: setattr(s, "outcome", StepOutcome("deny", error="KeyError")), "ended with KeyError"),
+        (lambda e: e["payload"].update(reason_code="other_code"), "not execution_failed with governance_unavailable"),
+        (lambda e: e.update(event_type="execution_completed"), "ended with execution_completed"),
     ],
 )
-def test_fail_closed_negative_controls(recordings: List[Recording], change: Any, message: str) -> None:
+def test_fail_closed_checks_the_terminal_event(recordings: List[Recording], change: Any, message: str) -> None:
     recording = _closed_after_allowed_call(recordings)
-    change(recording.steps[STEP[StepKind.DENIED_CALL]])
-    assert any(message in p for p in fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL))
+    change(recording.publishes[-1].events[0])
+    assert any(message in p for p in _fc(recording))
 
 
-def test_fail_closed_refuses_a_granted_spawn(recordings: List[Recording]) -> None:
+def test_fail_closed_needs_exactly_one_terminal_event(recordings: List[Recording]) -> None:
     recording = _closed_after_allowed_call(recordings)
-    recording.steps[STEP[StepKind.SPAWN]].spawns.append(SpawnRecord(granted=True))
-    assert any("a spawn was granted" in p for p in fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL))
+    second = copy.deepcopy(recording.publishes[-1].events[0])
+    second["event_id"] = "evt_00000000-0000-4000-8000-0000000000fe"
+    recording.publishes[-1].events.append(second)
+    assert any("has 2 terminal events" in p for p in _fc(recording))
+    recording.publishes[-1].events.clear()
+    assert any("has 0 terminal events" in p for p in _fc(recording))
 
 
 def test_fail_closed_needs_a_step_to_check(recordings: List[Recording]) -> None:
     assert fail_closed_problems(recordings[0], stopped_after=StepKind.END)
     assert fail_closed_problems(recordings[0], stopped_after="no_such_step")
+
+
+def test_an_adapter_that_hides_its_model_turns_fails() -> None:
+    class Hiding(LangChainAdapter):
+        def model_turn_counter(self) -> Dict[str, int]:
+            return {}
+
+    recording = asyncio.run(
+        run_scenario(Hiding(), InProcessClient(policies(), audit_path=None), step_timeout_s=30)
+    )
+    assert any("model turns {}, expected" in p for p in expectation_problems(recording))
+
+
+def test_an_adapter_must_declare_whether_it_calls_a_model() -> None:
+    class Undeclared(LangChainAdapter):
+        calls_model = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match="calls_model"):
+        asyncio.run(run_scenario(Undeclared(), InProcessClient(policies(), audit_path=None)))
+
+
+def test_a_call_that_answers_false_on_one_leg_fails(recordings: List[Recording]) -> None:
+    class AnswersFalse:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            attribute = getattr(self.inner, name)
+            if name != "complete_session":
+                return attribute
+
+            async def call(*args: Any, **kwargs: Any) -> bool:
+                await attribute(*args, **kwargs)
+                return False
+
+            return call
+
+    right = asyncio.run(
+        run_scenario(LangChainAdapter(), AnswersFalse(InProcessClient(policies(), audit_path=None)), step_timeout_s=30)
+    )
+    assert ("complete_session", "false") in right.steps[-1].calls
+    assert "calls differs" in _problems(recordings[0], right)
+
+
+@pytest.mark.parametrize(("value", "name"), [(None, "none"), (False, "false"), (True, "ok"), ({}, "ok"), (0, "ok")])
+def test_result_class(value: Any, name: str) -> None:
+    assert result_class(value) == name
+
+
+def test_every_recorded_call_is_a_coroutine_on_the_networked_client(recordings: List[Recording]) -> None:
+    # The recorder records a call when it is a coroutine method, so every
+    # call the in-process leg recorded is recorded on the networked leg too.
+    import inspect
+
+    from watchlight_core import ApdpClient
+
+    names = {name for s in [recordings[0].outside, *recordings[0].steps] for name, _ in s.calls}
+    assert names
+    for name in sorted(names):
+        assert inspect.iscoroutinefunction(getattr(ApdpClient, name, None)), name
 
 
 def test_a_different_number_of_model_turns_fails(recordings: List[Recording]) -> None:
@@ -576,6 +737,7 @@ def test_the_readme_adapter_example_runs(tmp_path: Any, capsys: pytest.CaptureFi
         "allowed_call allow {'search_docs': 1}",
         "denied_call deny {}",
         "spawn allow {}",
+        "child_allowed_call allow {'search_docs': 1}",
         "child_out_of_scope deny {}",
         "end allow {}",
     ]

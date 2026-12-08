@@ -125,6 +125,12 @@ def execution_tree(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Counter], Li
     key, ``/`` and its position among its siblings (by start order), for
     example ``root/0``. Returns ``{key: Counter(signature)}`` and the
     problems found."""
+    tree, problems, _ = _tree(events)
+    return tree, problems
+
+
+def _tree(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Counter], List[str], Dict[Any, str]]:
+    """:func:`execution_tree`, plus the key of every execution id seen."""
     events, problems = _unique(events)
     starts: Dict[str, List[Dict[str, Any]]] = {}
     order: List[str] = []
@@ -192,7 +198,7 @@ def execution_tree(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Counter], Li
             problems.append(f"execution {key} has {count} execution_started events, not exactly one")
         if not any(sig[0] in TERMINAL_EVENTS for sig in tree.get(key, Counter())):
             problems.append(f"execution {key} started but has no terminal event")
-    return tree, problems
+    return tree, problems, {**unstarted, **keys}
 
 
 def recording_problems(recording: Recording) -> List[str]:
@@ -277,6 +283,8 @@ def compare(left: Recording, right: Recording, *, expected: bool = True) -> Comp
         if expected:
             problems.extend(f"{name}: {p}" for p in expectation_problems(recording))
 
+    if left.calls_model != right.calls_model:
+        problems.append(f"calls_model differs: left {left.calls_model}, right {right.calls_model}")
     if len(left.steps) != len(right.steps):
         problems.append(f"left has {len(left.steps)} steps, right has {len(right.steps)}")
     for a, b in zip([left.outside, *left.steps], [right.outside, *right.steps]):
@@ -311,38 +319,101 @@ def assert_same(left: Recording, right: Recording, *, expected: bool = True) -> 
         raise CompatMismatch(result.problems)
 
 
-def fail_closed_problems(recording: Recording, *, stopped_after: Any) -> List[str]:
-    """Why ``recording`` does not show a fail-closed run after the policy
-    service stopped, or ``[]``.
+#: The calls a run may still make, and that may succeed, after its policy
+#: service stopped: closing the run and flushing its lineage.
+ALLOWED_AFTER_STOP = frozenset({"complete_session", "terminate_session", "drain"})
+
+#: The closed reason code of the terminal ``execution_failed`` a run writes
+#: when governance became unavailable, and the payload fields it is read
+#: from (the first one present).
+GOVERNANCE_UNAVAILABLE_CODE = "governance_unavailable"
+FAILED_REASON_FIELDS = ("reason_code", "error_type")
+
+
+def _refused_unreachable(step: StepRecord) -> bool:
+    """Whether ``step`` shows governance being unavailable: an unreachable
+    decision, a ``GovernanceUnavailable`` (decision, spawn or the run's
+    end), or a backend call that failed."""
+    return (
+        any(d.verdict == "deny" and d.refusal == "unreachable" for d in step.decisions)
+        or any(d.raised == GOVERNANCE_UNAVAILABLE for d in step.decisions)
+        or any(s.raised == GOVERNANCE_UNAVAILABLE for s in step.spawns)
+        or (step.outcome is not None and step.outcome.error == GOVERNANCE_UNAVAILABLE)
+        or any(result != "ok" for name, result in step.calls if name not in ALLOWED_AFTER_STOP)
+    )
+
+
+def _failed_reason(event: Mapping[str, Any]) -> Optional[str]:
+    payload = event.get("payload")
+    if not isinstance(payload, Mapping):
+        return None
+    for name in FAILED_REASON_FIELDS:
+        if name in payload:
+            value = payload.get(name)
+            return value if isinstance(value, str) else None
+    return None
+
+
+def fail_closed_problems(recording: Recording, *, stopped_after: Any, lineage: bool = True) -> List[str]:
+    """Why ``recording`` does not show a run that ended, fail-closed, when
+    its policy service stopped, or ``[]``.
 
     ``stopped_after`` names the last step that ran with the service up: a
     :class:`~.scenario.StepKind`, its value (``"allowed_call"``) or a step
-    index. Every later step must:
+    index.
 
-    * have verdict ``deny`` or ``not_run`` (the ``end`` step may also end
-      ``allow``: the run closing is not a governed call);
-    * end with no error, or with ``GovernanceUnavailable``;
-    * have every backend decision refused as ``unreachable``, or raise
-      ``GovernanceUnavailable``;
-    * grant no spawn, and refuse any spawn with ``GovernanceUnavailable``;
-    * run no tool body;
-    * give the model no turn.
+    * Every step up to and including it matches the scenario
+      (:func:`~.scenario.step_expectation_problems`), and an adapter that
+      calls a model reported model turns there.
+    * The first step after it shows the refusal (an ``unreachable``
+      decision, ``GovernanceUnavailable``, or a backend call that failed)
+      and ends the run: verdict ``deny`` with error ``GovernanceUnavailable``.
+    * Every later step is ``not_run``, ending with no error or with
+      ``GovernanceUnavailable``.
+    * After the stop, every backend decision is refused as ``unreachable``
+      or raises ``GovernanceUnavailable``; no spawn is granted, and any is
+      refused with ``GovernanceUnavailable``; no tool body runs; the model
+      takes no turn; and every backend call fails (raises, or returns
+      ``None`` or ``False``), except those in :data:`ALLOWED_AFTER_STOP`.
+    * With ``lineage`` (the default), from the events the plugin handed to
+      ``publish_events``: each execution has exactly one terminal event, and
+      every execution whose terminal event was published after the stop
+      ended with ``execution_failed`` carrying the reason code
+      ``governance_unavailable``; the root is one of them. Pass
+      ``lineage=False`` when the lineage is checked elsewhere.
     """
+    from .scenario import step_expectation_problems  # the scenario imports this module
+
     index = _step_index(recording, stopped_after)
     if index is None:
         return [f"stopped_after {stopped_after!r} names no step of the recording"]
     if index + 1 >= len(recording.steps):
         return [f"stopped_after {stopped_after!r} leaves no step to check"]
     problems: List[str] = []
-    for step in recording.steps[index + 1:]:
+    if not isinstance(recording.calls_model, bool):
+        problems.append("the recording does not say whether its adapter calls a model (calls_model)")
+    for before in range(index + 1):
+        problems.extend(step_expectation_problems(recording, before))
+    if recording.calls_model and not any(step.model_turns for step in recording.steps[: index + 1]):
+        problems.append("the adapter calls a model but reported no model turn before the service stopped")
+
+    after = recording.steps[index + 1:]
+    first = after[0]
+    if not _refused_unreachable(first):
+        problems.append(f"{_label(first)}: the first step after the service stopped shows no refusal")
+    if first.outcome is None or first.outcome.verdict != "deny" or first.outcome.error != GOVERNANCE_UNAVAILABLE:
+        problems.append(
+            f"{_label(first)}: the run did not end with {GOVERNANCE_UNAVAILABLE} at the first refusal "
+            f"(outcome {first.outcome})"
+        )
+    for step in after:
         label = _label(step)
         outcome = step.outcome
-        allowed_verdicts = {"deny", "not_run", "allow"} if step.kind == "end" else {"deny", "not_run"}
         if outcome is None:
             problems.append(f"{label}: the step has no outcome")
-        else:
-            if outcome.verdict not in allowed_verdicts:
-                problems.append(f"{label}: verdict {outcome.verdict} after the service stopped")
+        elif step is not first:
+            if outcome.verdict != "not_run":
+                problems.append(f"{label}: verdict {outcome.verdict} after the run should have ended")
             if outcome.error not in (None, GOVERNANCE_UNAVAILABLE):
                 problems.append(f"{label}: the run ended with {outcome.error}, not {GOVERNANCE_UNAVAILABLE}")
         for decision in step.decisions:
@@ -357,17 +428,55 @@ def fail_closed_problems(recording: Recording, *, stopped_after: Any) -> List[st
                 problems.append(f"{label}: a spawn was granted after the service stopped")
             elif spawn.raised != GOVERNANCE_UNAVAILABLE:
                 problems.append(f"{label}: a spawn was refused with {spawn.raised}, not {GOVERNANCE_UNAVAILABLE}")
+        for name, result in step.calls:
+            if result == "ok" and name not in ALLOWED_AFTER_STOP:
+                problems.append(f"{label}: the backend call {name} succeeded after the service stopped")
         if step.tool_bodies:
             problems.append(f"{label}: tool bodies ran after the service stopped: {dict(sorted(step.tool_bodies.items()))}")
         if step.model_turns:
             problems.append(f"{label}: the model took turns after the service stopped: {dict(sorted(step.model_turns.items()))}")
+    if lineage:
+        problems.extend(_fail_closed_lineage_problems(recording, index))
     return problems
 
 
-def assert_fail_closed(recording: Recording, *, stopped_after: Any) -> None:
+def _fail_closed_lineage_problems(recording: Recording, stop_index: int) -> List[str]:
+    """Each execution has exactly one terminal event; each one whose
+    terminal event was published after the stop, and the root, ended with
+    ``execution_failed`` and ``governance_unavailable``."""
+    tree, _, keys = _tree(recording.events())
+    terminals: Dict[str, List[Dict[str, Any]]] = {}
+    after_stop: Dict[str, bool] = {}
+    for publish in recording.publishes:
+        late = publish.step is None or publish.step > stop_index
+        for event in publish.events:
+            if isinstance(event, Mapping) and event.get("event_type") in TERMINAL_EVENTS:
+                key = keys.get(event.get("execution_id"), "unstarted")
+                terminals.setdefault(key, []).append(event)
+                after_stop[key] = after_stop.get(key, False) or late
+    problems: List[str] = []
+    if "root" not in tree:
+        problems.append("the lineage has no root execution")
+    for key in sorted(set(tree) | set(terminals)):
+        ends, _ = _unique(terminals.get(key, []))
+        if len(ends) != 1:
+            problems.append(f"execution {key} has {len(ends)} terminal events, not exactly one")
+            continue
+        if key != "root" and not after_stop.get(key, False):
+            continue  # it ended before the service stopped
+        end = ends[0]
+        if end.get("event_type") != "execution_failed" or _failed_reason(end) != GOVERNANCE_UNAVAILABLE_CODE:
+            problems.append(
+                f"execution {key} ended with {end.get('event_type')} "
+                f"(reason {_failed_reason(end)!r}), not execution_failed with {GOVERNANCE_UNAVAILABLE_CODE}"
+            )
+    return problems
+
+
+def assert_fail_closed(recording: Recording, *, stopped_after: Any, lineage: bool = True) -> None:
     """Raise :class:`CompatMismatch` unless ``recording`` failed closed
     after ``stopped_after`` (see :func:`fail_closed_problems`)."""
-    problems = fail_closed_problems(recording, stopped_after=stopped_after)
+    problems = fail_closed_problems(recording, stopped_after=stopped_after, lineage=lineage)
     if problems:
         raise CompatMismatch(problems, title="the run did not fail closed")
 
