@@ -215,12 +215,37 @@ async with await plugin.start_run("research-analyst") as handle:
 `plugin` is your `WatchlightLangGraphPlugin`. The
 [Quickstart](#quickstart) shows the whole program.
 
+The objective must be a non-empty string. Whitespace is collapsed first, so
+`"   "` counts as empty. Leave the argument out, or pass `None`, to declare
+no objective.
+
 `callback_handler(declared_intent_objective=...)` raises
-`WatchlightContractError` when the run's `execution_started` was already
-written, when the run already declared another objective (with
-`watchlight.declare_intent` or an earlier handler), or when the handler names
-another `execution_id` (a sub-agent's intent comes from its spawn). Nothing is
-recorded or sent when it raises. The same objective again is accepted.
+`WatchlightContractError` when:
+
+- the objective is not a non-empty string: `""`, a whitespace-only string, or
+  a value that is not a string, such as a dict or a number;
+- the run's `execution_started` was already written;
+- the run already declared another objective (with `watchlight.declare_intent`
+  or an earlier handler);
+- the handler names another `execution_id` (a sub-agent's intent comes from
+  its spawn).
+
+Nothing is recorded or sent when it raises, and no handler is built. The
+handle still accepts a valid objective afterwards. The same objective again
+is accepted.
+
+```python
+from watchlight_core import WatchlightContractError
+
+async with await plugin.start_run("research-analyst") as handle:
+    try:
+        handle.callback_handler(declared_intent_objective="   ")
+    except WatchlightContractError as exc:
+        print(exc)
+        # declared_intent_objective must be a non-empty string (got a blank
+        # string); pass None to declare no objective
+    cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+```
 
 Conflicting objectives are refused in either order. Once the handler declared
 the objective, the agent's `watchlight.declare_intent` call with a different
@@ -443,7 +468,7 @@ Branch on the error class, not on the message text.
 | `AgentQuarantinedError` | The run was quarantined; it cannot act or spawn. |
 | `HostedToolRefused`, `UnknownModelClassRefused`, `UnmarkedToolBindingRefused` | A model call was refused before its request was sent. See [Provider-hosted tools](#provider-hosted-tools). |
 | `ValueError` | An `application_id` that is not a UUID, or `delegation_scope` mixed with the scope arguments of `spawn_subagent`. |
-| `WatchlightContractError` | `callback_handler(declared_intent_objective=...)` was called after the run's `execution_started` was written, with an objective other than the one the run already declared, or with an `execution_id` other than the run's own (a sub-agent's intent comes from its spawn). Declare the objective before the run's first call. |
+| `WatchlightContractError` | `callback_handler(declared_intent_objective=...)` was called with an objective that is not a non-empty string (`""`, whitespace only, a dict, a number), after the run's `execution_started` was written, with an objective other than the one the run already declared, or with an `execution_id` other than the run's own (a sub-agent's intent comes from its spawn). Declare a non-empty objective before the run's first call. |
 
 All of these except `ToolDenied`, `AgentQuarantinedError` and `ValueError` are
 `WatchlightError`s from `watchlight_core`.
@@ -457,7 +482,8 @@ from watchlight_core import WatchlightContractError
 try:
     cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
 except WatchlightContractError:
-    # Declared too late, a different objective, or another execution_id.
+    # A blank objective, declared too late, a different objective, or
+    # another execution_id.
     # Stop the run and fix the order of the calls.
     raise
 ```

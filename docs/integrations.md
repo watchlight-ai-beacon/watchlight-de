@@ -154,8 +154,19 @@ If you declare a second, different objective in the same run, it raises:
 watchlight_core.errors.WatchlightContractError: the run already holds a different declared objective; a run declares one objective
 ```
 
-The same objective twice is accepted. If you declare no objective, the run
-has none. Watchlight never guesses one from the graph's input. To move code
+The objective must be a non-empty string. Whitespace is collapsed first, so a
+string of spaces counts as empty. An empty string, a whitespace-only string,
+or a value that is not a string (a dict, a number) raises this error, and
+nothing is recorded:
+
+```text
+watchlight_core.errors.WatchlightContractError: declared_intent_objective must be a non-empty string (got a blank string); pass None to declare no objective
+```
+
+The handle still accepts a valid objective after that error.
+
+The same objective twice is accepted. If you declare no objective (leave the
+argument out, or pass `None`), the run has none. Watchlight never guesses one from the graph's input. To move code
 written for `watchlight-langgraph` 0.6, see
 [breaking changes, 0.16.0](breaking-changes.md#0160).
 

@@ -129,14 +129,14 @@ Install the package for the agent's framework by its own name.
 
 | Framework | Install | Python | Framework versions | Enforces |
 |---|---|---|---|---|
-| LangGraph | `watchlight-langgraph` 0.7.0 | 3.10+ | `langgraph` 1.0.10+, `langchain-core` 1.3.3 to 1.x | Yes: every tool `ToolNode` runs |
+| LangGraph | `watchlight-langgraph` 0.7.1 | 3.10+ | `langgraph` 1.0.10+, `langchain-core` 1.3.3 to 1.x | Yes: every tool `ToolNode` runs |
 | LangChain | `watchlight-langchain` 0.2.1 | 3.10+ | `langchain` 1.4.5 to 1.x | Yes |
 | Deep Agents | `watchlight-deepagents` 0.2.1 | 3.11+ | `deepagents` 0.7.x | Yes |
 | Pydantic AI | `watchlight-pydantic-ai` 0.5.1 | 3.11+ | `pydantic-ai` 2.61 to 2.x | Yes |
 | Claude Agent SDK | `watchlight-claude-agent` 0.3.2 (with the `[claude]` extra) | 3.10+ | `claude-agent-sdk` 0.2.140+ | Yes |
 | Google ADK | `watchlight-adk` 0.4.5 | 3.11+ | `google-adk` 2.5 to 2.x | Yes |
 | Strands Agents | `watchlight-strands` 0.1.3 | 3.10+ | `strands-agents` 1.55 to 1.62 | Yes |
-| Amazon Bedrock Agents | `watchlight-bedrock` 0.4.0 | 3.10+ | `boto3` and `botocore` 1.35.74+ | Yes |
+| Amazon Bedrock Agents | `watchlight-bedrock` 0.4.1 | 3.10+ | `boto3` and `botocore` 1.35.74+ | Yes |
 | Microsoft Agent Framework | `watchlight-msaf` 0.1.2 | 3.10+ | `agent-framework-core` 1.19 | **No: lineage only** |
 | CrewAI, AutoGen, OpenAI Agents SDK, plain Python | `watchlight` 0.15.1 | 3.9+ | any | Yes: each decorated tool |
 | An MCP server | `watchlight-mcp` 0.4.4 | 3.9+ | any MCP server | Yes: every `tools/call` |
@@ -332,7 +332,9 @@ Build the callback handler first, at the top of the `async with` block, and
 declare the operator's [objective](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/glossary.md#terms) there.
 `watchlight-langgraph` 0.7 raises `WatchlightContractError` for an objective
 declared after the run's first call, or one that conflicts with the run's
-declared objective ([breaking changes](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md)).
+declared objective ([breaking changes](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md)). From 0.7.1 it
+also raises `WatchlightContractError` for an objective that is not a non-empty
+string (`""`, whitespace only, a dict, a number). Pass `None` to declare none.
 
 <!-- snippet: examples/recipes/langgraph/authz_delegation_audit.py#run -->
 ```python

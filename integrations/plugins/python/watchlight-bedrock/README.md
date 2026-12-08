@@ -362,6 +362,23 @@ The `bedrock-agent` client needs these read-only IAM actions on the agents you i
 }
 ```
 
+### Declaring the run's objective
+
+The objective is one sentence that says what the run is for. To declare it from your own orchestrator, pass it to `start_run` with the declared provenance. The run's `execution_started` event carries it with provenance `declared`:
+
+```python
+from watchlight_core import IntentProvenance
+
+async with await plugin.start_run(
+    "research-agent",
+    intent_objective="Collect the Q3 filings",
+    intent_provenance=IntentProvenance.DECLARED,
+) as handle:
+    ...
+```
+
+A declared objective must be a non-empty string. With `IntentProvenance.DECLARED`, an `intent_objective` that is empty once stripped raises `ValueError`. An `intent_objective` that is not a string raises `TypeError`, whatever the provenance. Both are raised before the agent is resolved or a session is opened, so nothing is sent. Leave `intent_objective` out, or pass `None`, to declare none. A blank objective with any other provenance, or none, is treated as extracted from an empty prompt and records none.
+
 ### Two backends, same code
 
 |  | Backend | Runs |

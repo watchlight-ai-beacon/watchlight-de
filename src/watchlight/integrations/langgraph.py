@@ -101,9 +101,11 @@ def governed_plugin(
         execution_started was already written; declare the run's objective
         before the run's first call
 
-    A second, different objective raises ``WatchlightContractError`` too. With
-    no objective declared, the run has none: none is guessed from the graph's
-    input. Requires ``watchlight-langgraph`` 0.7.0 or later.
+    A second, different objective raises ``WatchlightContractError`` too, and
+    so does an objective that is not a non-empty string (``""``, whitespace
+    only, a dict, a number; from ``watchlight-langgraph`` 0.7.1). With no
+    objective declared (``None``), the run has none: none is guessed from the
+    graph's input. Requires ``watchlight-langgraph`` 0.7.0 or later.
 
     :param policies: local Cedar policies — a path to a JSON policy file or an
         in-memory list of ``{"name", "code"}`` objects. ``None`` → fail-closed.

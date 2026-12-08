@@ -119,6 +119,7 @@ With `watchlight-langgraph` 0.6 or later, every tool a LangGraph `ToolNode` runs
 - Declare it at the top of the `async with` block, before the run's first call.
 - A declaration after the run has started raises `WatchlightContractError`.
 - So does one that conflicts with the run's declared objective. See `docs/breaking-changes.md`.
+- From 0.7.1, so does an objective that is not a non-empty string (`""`, whitespace only, a dict, a number). `None` declares none.
 
 ### `watchlight-mcp`
 
