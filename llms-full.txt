@@ -13051,8 +13051,9 @@ The `watchlight:` lines are the dev-mode decision log. The TypeScript lane
 > ['tickets/123'] refused: ScopeAttenuationDenied - 1 resource(s) not in parent.allowed_resources (e.g. ["tickets/123"])
 > ```
 >
-> On that path, give a sub-agent the parent's matcher unchanged, or `*` at
-> the root, or list exact resources from the start.
+> On that path, name the sub-agent's exact resources when the root spawns it,
+> or give it its parent's matcher unchanged. `*` cannot be granted to a
+> sub-agent.
 
 ## Delegated governor matching
 

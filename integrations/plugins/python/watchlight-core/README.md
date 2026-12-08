@@ -530,6 +530,8 @@ sends the model call. Call `require_hosted_request_allowed` as the last step
 before every model call, with the full request you are about to send:
 
 ```python
+# A fragment: it runs inside your plugin's async model-call code, where
+# `handle` is the run handle, `request` the request and `client` your model client.
 from watchlight_core import HostedToolTurn, require_hosted_request_allowed
 
 turn = HostedToolTurn()  # one per model call
@@ -996,6 +998,8 @@ exports nothing; later runs skip the build and log at debug.
 ### Pass an exporter explicitly
 
 ```python
+# A fragment: `receiver_key` is your receiver's key, read from your secret
+# store (never written in code), and `plugin` is your Watchlight plugin.
 from watchlight_core import OtlpConfig, OtlpProfile, WatchlightOtlpExporter
 
 exporter = WatchlightOtlpExporter(
