@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (unreleased)
+
+Requires `watchlight-agent-sdk>=0.12.3,<0.13`.
+
+- A sub-agent call that Watchlight stops, while it is running, because a decision in a sibling sub-agent ended the run raises that same decision (for example `ExecutionTerminatedError`) on Python 3.11 and later. So the caller gets the decision, not LangGraph's `NodeCancelledError`, whichever call finishes first. On Python 3.10 the stopped call ends with a cancel. Any other cancel, for example your code cancelling the task that runs the agent, or a cancel that reaches a call after Watchlight's tool gate has returned, stays `asyncio.CancelledError`.
+
 ## 0.2.0 (unreleased)
 
 Requires `watchlight-agent-sdk>=0.12.3,<0.13`.

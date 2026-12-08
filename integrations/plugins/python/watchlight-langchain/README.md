@@ -340,6 +340,10 @@ A refused tool call is not an exception: the model gets an error tool message an
 | `AgentQuarantinedError` | The backend quarantined the run, and the agent stops. Raised by a sub-agent, it ends the whole tree. |
 | `ExecutionTerminatedError`, `AgentRevokedError`, `SubtreeSeveredError` | From `watchlight_core`. The backend ended the run; raised by a sub-agent, they end the whole tree. |
 
+**When a sub-agent's decision ends the run.** A quarantine, terminate, revoke or sever decision in one sub-agent ends the whole tree. Watchlight stops the other sub-agent calls that are still running. On Python 3.11 and later, a call Watchlight stops while it is running raises that same decision: `AgentQuarantinedError`, `ExecutionTerminatedError`, `AgentRevokedError` or `SubtreeSeveredError`. So `ainvoke` raises the decision, not LangGraph's `NodeCancelledError`. On Python 3.10, the stopped call ends with a cancel instead. The run is closed. A retry of a tool call is refused with `RunNotOpen`. Do not retry the run: start a new one only after you know why the backend ended it.
+
+**When you cancel the run.** If your code cancels the task that runs the agent, you get `asyncio.CancelledError`, as with any task. Watchlight closes the run and its sub-agents, and changes nothing about the cancel. Any cancel Watchlight did not send, or one that reaches a call after Watchlight's tool gate has returned, stays a plain `asyncio.CancelledError`.
+
 ## Moving to Watchlight Beacon (Enterprise)
 
 The Developer Edition decides with the engine inside your process. Watchlight Beacon is the Enterprise server. Your agent code stays the same: set `WATCHLIGHT_APDP_URL`, a credential (`WATCHLIGHT_PLUGIN_TOKEN`) and its tenant (`WATCHLIGHT_TENANT_ID`, required with a plugin token), and leave out `plugin=`, so the factory builds the plugin with `WatchlightLangChainPlugin.from_env()`. What changes when you move is described in the SDK README: [Moving to Watchlight Beacon (Enterprise)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise).

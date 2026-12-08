@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight-langchain"
-version = "0.2.0"
+version = "0.2.1"
 description = "Independent Watchlight governance for LangChain v1 create_agent agents: every tool call decided before it runs and every model call checked before it is sent, fail-closed. Not affiliated with or endorsed by LangChain."
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).

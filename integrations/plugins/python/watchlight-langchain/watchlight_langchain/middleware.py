@@ -532,12 +532,20 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
         try:
             return await self._decide_and_run(handle, request, handler)
         except (Exception, asyncio.CancelledError) as exc:
+            # A sub-agent call this plugin cancelled because a decision in a
+            # sibling ended the tree leaves as that decision, not as a
+            # cancel: LangGraph can report the cancel as a failed node and
+            # raise it in place of the decision. Any other cancel is
+            # raised unchanged.
+            ended = lc.ended_by_decision(exc)
             # Recorded where it is raised: a middleware placed before the
             # gate that swallows it cannot keep a sub-agent's tree alive.
             lc.note_tree_ending(handle, exc)
             await lc.publish_backstop_refusals(handle)
             if lc.ends_run(exc) or (isinstance(exc, RUN_ENDING_ERRORS) and not lc.pausing(exc)):
                 await lc.close_on_escape(state, exc)
+            if ended is not None:
+                raise ended from None
             raise
         finally:
             await lc.publish_backstop_refusals(handle)

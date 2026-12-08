@@ -32,6 +32,7 @@ import asyncio
 import contextvars
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -317,17 +318,56 @@ def untrack_spawn(parent: Any, task: Optional["asyncio.Task[Any]"]) -> None:
         _SPAWNS.pop(id(parent), None)
 
 
+#: The spawn tasks this plugin cancelled because a decision ended their
+#: parent's tree, with that decision. Read by :func:`ended_by_decision`.
+_CANCELLED_BY_DECISION: "weakref.WeakKeyDictionary[asyncio.Task[Any], BaseException]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def _cancel_spawns(parent: Any) -> None:
     """Cancel the sub-agent calls still running under ``parent``, which has
-    closed: nothing of its tree keeps running."""
+    closed: nothing of its tree keeps running. When a decision ended the
+    tree, each cancelled task records it, so the cancel can surface as that
+    decision (:func:`ended_by_decision`)."""
     current = None
     try:
         current = asyncio.current_task()
     except RuntimeError:  # no running loop
         pass
+    ended = tree_ended(parent)
     for task in list(_SPAWNS.pop(id(parent), ())):
         if task is not current and not task.done():
             task.cancel()
+            if ended is not None:
+                _CANCELLED_BY_DECISION.setdefault(task, ended)
+
+
+def ended_by_decision(exc: BaseException) -> Optional[BaseException]:
+    """The tree-ending decision to raise in place of ``exc``, or ``None``.
+
+    Only when ``exc`` is the cancel this plugin itself sent to the current
+    task because a decision ended its parent's tree, and nothing else asked
+    to cancel the task too. The cancel is then taken back (``uncancel``) and
+    the caller raises the decision instead: the task still stops, and the
+    caller sees the documented error rather than a cancel the framework may
+    report as a failed node. Any other cancel returns ``None`` and
+    propagates unchanged, as does every cancel on Python 3.10, which cannot
+    count cancel requests."""
+    if not isinstance(exc, asyncio.CancelledError):
+        return None
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # no running loop
+        return None
+    if task is None:
+        return None
+    ended = _CANCELLED_BY_DECISION.pop(task, None)
+    cancelling = getattr(task, "cancelling", None)
+    if ended is None or cancelling is None or cancelling() != 1:
+        return None
+    task.uncancel()
+    return ended
 
 
 def pausing(exc: BaseException) -> bool:
