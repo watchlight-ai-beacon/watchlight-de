@@ -74,7 +74,7 @@ agent that created it:
 |---|---|---|
 | `allowed_tools` | **Enforced** | Child must be a subset of the parent's. |
 | `allowed_intents` | **Enforced** | Child must be a subset. |
-| `allowed_resources` | **Enforced** | Each child matcher must be within one of the parent's: an equal matcher, an exact resource the parent admits, or a narrower prefix. See [Resource matchers in a scope](#resource-matchers-in-a-scope). |
+| `allowed_resources` | **Enforced** | The engine compares matchers as **exact strings**: each child matcher must equal one of the parent's, or the parent must hold `*`. The `watchlight` governor checks narrower prefixes itself first; see [Resource matchers in a scope](#resource-matchers-in-a-scope). |
 | `max_depth` | **Enforced** | A **decrementing budget**: a child's `max_depth` must be ≤ parent − 1; `0` means the scope cannot delegate further. |
 | `time_budget_seconds` | **Enforced** | Omitted, the child inherits the whole seconds its parent has left. A named budget is granted exactly or refused (`TimeBudget`), never shortened: one larger than the parent's own budget or its remaining time is refused. |
 | `depth` | **Advisory** | Carried into the granted scope for lineage. In DE it is **not** cross-checked against `max_depth` — don't rely on it as a ceiling; `max_depth`, and the governor's `max_delegation_depth` (8 by default), are the enforced controls. |
@@ -86,11 +86,11 @@ prefix that ends in one `*`. A scope that holds `tickets/*` admits
 `tickets/123` and `tickets/1/42`. It does not admit `tickets/1/../2`: a
 resource with a `..` segment is refused by every matcher.
 
-A sub-agent's scope can name a narrower prefix. `tickets/1/*` is within
-`tickets/*`, so `attenuate` and `delegate` grant it. A matcher outside every
-parent matcher is refused with `AttenuationDenied` (`AllowedResources`), and
-never dropped. The SDK makes this check in both lanes before it asks the
-engine. The full rules are in
+With the `watchlight` governor (`Watchlight`, in both lanes), a sub-agent's
+scope can name a narrower prefix. `tickets/1/*` is within `tickets/*`, so
+`attenuate` and `delegate` grant it. A matcher outside every parent matcher is
+refused with `AttenuationDenied` (`AllowedResources`), and never dropped. The
+governor makes this check before it asks the engine. The full rules are in
 [Delegated governor matching](#delegated-governor-matching).
 
 ```python
@@ -98,6 +98,7 @@ engine. The full rules are in
 from watchlight import AttenuationDenied, Watchlight
 
 govern = Watchlight(agent="support-agent")
+# Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action == Action::"read_ticket", resource);')
 
 root = govern.scope(tools=["read_ticket"], resources=["tickets/*"])
@@ -134,6 +135,26 @@ The `watchlight:` lines are the dev-mode decision log. The TypeScript lane
 (`root.attenuate({ resources: ["tickets/1/*"] })`, `govern.delegate(child,
 "ticket-reader")`) prints the same decisions.
 
+> [!CAUTION]
+> **The engine and the framework plugins compare resource matchers as exact strings**
+>
+> Narrower prefixes are a rule of the `watchlight` governor only. The engine's
+> `attenuate_scope`, and a framework plugin's run handle
+> (`spawn_subagent(..., allowed_resources=...)`), accept a child matcher only
+> when it equals one of the parent's, or the parent holds `*`. Under a parent
+> that holds `tickets/*`, a child asking for `tickets/*` is granted, and a
+> child asking for `tickets/1/*` or `tickets/123` is refused with
+> `ScopeAttenuationDenied`:
+>
+> ```text
+> ['tickets/*'] granted
+> ['tickets/1/*'] refused: ScopeAttenuationDenied - 1 resource(s) not in parent.allowed_resources (e.g. ["tickets/1/*"])
+> ['tickets/123'] refused: ScopeAttenuationDenied - 1 resource(s) not in parent.allowed_resources (e.g. ["tickets/123"])
+> ```
+>
+> On that path, give a sub-agent the parent's matcher unchanged, or `*` at
+> the root, or list exact resources from the start.
+
 ## Delegated governor matching
 
 A governor from `delegate` checks every call against its scope before any
@@ -169,39 +190,52 @@ A resource is checked against the scope's resource matchers as follows:
 
 ## What a delegated governor refuses
 
-A call outside the scope is a `Deny`. It never reaches the engine, no principal
-or context binding or body runs (the resource binding runs before the resource
-is checked), an approval token cannot admit it, and its decision record
-carries a `reason_code` (`scope_violation`, `intent_required`,
-`time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the
-`violations` it broke. A tool, resource or intent outside the scope also
-invalidates the governor: every later call through it, or through a governor
-delegated from it, is denied, and it cannot delegate further or mint a scope
-token. Invalidation is local to the process. A call that passed the scope check
-before a concurrent call invalidated the governor can still complete.
+**Calls outside the scope.**
 
-A delegated governor acts only under the scope it was delegated. It cannot make
-new authority: `scope`, `preview_scope` / `previewScope`, `scope_from_token` /
-`scopeFromToken`, `mint_approval` / `mintApproval` and `as_` / `as` raise a
-`TypeError`, and `delegate` from it accepts only its own scope or a scope
-minted under it. `delegate` on any governor refuses a scope the SDK did not
-mint (a `Scope` built by hand), and such a scope mints no token. Each refusal
-is recorded as a `Deny` with the `reason_code` `authority_refused`.
+- A call outside the scope is a `Deny`. It never reaches the engine.
+- No principal or context binding or body runs. The resource binding runs
+  before the resource is checked.
+- An approval token cannot admit it.
+- Its decision record carries a `reason_code` (`scope_violation`,
+  `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or
+  `scope_missing`) and the `violations` it broke.
+- A tool, resource or intent outside the scope also invalidates the governor.
+  Every later call through it, or through a governor delegated from it, is
+  denied, and it cannot delegate further or mint a scope token.
+- Invalidation is local to the process. A call that passed the scope check
+  before a concurrent call invalidated the governor can still complete.
 
-A sub-agent never approves its own call. A delegated governor refuses an
-approval hook when the tool is wrapped (`tool` with `on_needs_approval` /
-`onNeedsApproval`, and the TypeScript `governedHooks` with `onNeedsApproval`).
-Its `NeedsApproval` surfaces as the usual `NeedsApproval` error; the human
-approves it through the root governor, which mints the approval naming the
-sub-agent's principal (`mint_approval` / `mintApproval`), and the call is made
-again with that token.
+**No new authority.** A delegated governor acts only under the scope it was
+delegated.
 
-A delegated governor cannot change policies, the audit sink or the backend;
-only the root governor can. Who it is and what it may do come from what the SDK
-recorded when it minted the scope and the governor, never from the object: its
-name, actor chain and scope, and every field of a scope, cannot be changed (a
-write raises a `TypeError` and is recorded), its class or prototype cannot be
-replaced, and a copy of a governor has no engine and cannot decide.
+- `scope`, `preview_scope` / `previewScope`, `scope_from_token` /
+  `scopeFromToken`, `mint_approval` / `mintApproval` and `as_` / `as` raise a
+  `TypeError`.
+- `delegate` from it accepts only its own scope or a scope minted under it.
+- `delegate` on any governor refuses a scope the SDK did not mint (a `Scope`
+  built by hand), and such a scope mints no token.
+- Each refusal is recorded as a `Deny` with the `reason_code`
+  `authority_refused`.
+
+**Approvals.** A sub-agent never approves its own call.
+
+- A delegated governor refuses an approval hook when the tool is wrapped
+  (`tool` with `on_needs_approval` / `onNeedsApproval`, and the TypeScript
+  `governedHooks` with `onNeedsApproval`).
+- Its `NeedsApproval` surfaces as the usual `NeedsApproval` error.
+- The human approves it through the root governor, which mints the approval
+  naming the sub-agent's principal (`mint_approval` / `mintApproval`), and the
+  call is made again with that token.
+
+**Immutability.** A delegated governor cannot change policies, the audit sink
+or the backend; only the root governor can.
+
+- Who it is and what it may do come from what the SDK recorded when it minted
+  the scope and the governor, never from the object.
+- Its name, actor chain and scope, and every field of a scope, cannot be
+  changed. A write raises a `TypeError` and is recorded.
+- Its class or prototype cannot be replaced.
+- A copy of a governor has no engine and cannot decide.
 
 ## Scope tokens (`to_token` / `scope_from_token`)
 
@@ -244,7 +278,8 @@ enforcement point (PEP) in front of an MCP server: `serve()` for an HTTP
 server, `serve_background()` for the same thing on a background thread, and
 `serve_stdio()` for a server that speaks over standard input and output. The
 full walkthrough, configuration and error codes are on
-**[Govern an MCP server](mcp-server.md)**. These are the signatures:
+**[Govern an MCP server](mcp-server.md)**. These are the signatures; they do not run as
+written:
 
 ```python
 # Front a Streamable-HTTP MCP server (HTTP↔HTTP proxy). tls_cert/tls_key
@@ -345,6 +380,8 @@ Map per tool with `resourceFor`, returning `undefined` to keep the default.
 published framework plugin and hands it the in-process engine. Every per-call
 term goes on its run handle, the subject included:
 
+In this fragment, `plugin` is a framework plugin from `governed_plugin()`.
+
 ```python
 from watchlight import principals
 
@@ -424,6 +461,8 @@ carries structured attributes so you can report exactly why.
 | `PolicyCompileError` | `RuntimeError` | `allow`, `load` or `reload` is given a policy the engine cannot compile. Nothing from that call is added, and `reload` keeps the old set. In TypeScript it surfaces at `await govern.ready()` or the next decision, and every decision throws it until a `reload` succeeds. Since 0.13.0. | `.policy`, `.source` |
 | `ScopeTokenError` | `PermissionError` | `Scope.to_token()` / `Watchlight.scope_from_token()` cannot mint or refuses a token: no secret configured, malformed, unknown version, bad signature, wrong agent, future `iat`, expired, over-long lifetime, or an engine grant that differs from the claim. | `.code` (`no_secret`, `weak_secret`, `too_large`, `malformed`, `version`, `signature`, `identity`, `future_iat`, `expired`, `lifetime`, `mismatch`) |
 
+In this fragment, `web_search` is a governed tool.
+
 ```python
 from watchlight import Denied, AttenuationDenied, DelegationDepthExceeded
 
@@ -459,6 +498,8 @@ Two things decide where a token is valid, and **both defaults are per-process**:
 Both defaults are correct for an agent that runs as a single process. They are
 wrong for an agent that runs as several replicas, and the SDK never switches to
 a shared setting on its own, so a replicated agent must configure both.
+
+This class is a sketch: `redis` is your Redis client.
 
 ```python
 class RedisApprovalStore:
@@ -530,6 +571,8 @@ const govern = new Watchlight({ agent: "my-agent", auditSink: (record) => store.
 The sink is called inside the decision, before your tool body returns, so
 anything durable is too slow to sit there. Configure batching and a background
 worker hands the sink a **list** instead:
+
+In these fragments, `insert_many` (`insertMany`) is your store's bulk insert, as in the [batching example](audit-trail.md#keep-the-sink-off-the-request-path).
 
 ```python
 Watchlight(agent="my-agent", audit_sink=insert_many, audit_sink_batch=100, audit_sink_interval=2.0)
@@ -607,6 +650,8 @@ The trail is also an **input**. Cedar is stateless, so a quota policy —
 `govern.counters(...)` folds the local `audit.jsonl` into it, right before the
 decision it feeds:
 
+In these fragments, `govern` is your governor.
+
 ```python
 c = govern.counters(principal='User::"u1"', intent="read", window="1h")
 govern.authorize(action="read", principal='User::"u1"', context={"reads_this_hour": c["count"]})
@@ -645,6 +690,8 @@ counts any audit file. Pattern:
 A counter source is the read side of the [audit sink](#audit-sink). The sink
 writes the records and the source answers the same question over them, so a
 quota spans every replica and survives a deploy.
+
+In this fragment, `db` stands for your database client.
 
 ```python
 govern = Watchlight(
@@ -701,6 +748,8 @@ what happens for each combination of counter source and binding:
 | **async source** | **synchronous** | `CounterSourceError`, naming `counters_async` / `countersAsync` — never a quiet fall back to the local file |
 | **async source** | **async** | the store's count feeds the policy, through `tool()` |
 
+In this fragment, `govern` is your governor and `user` returns the principal for a call.
+
 ```python
 async def quota(o):
     c = await govern.counters_async(principal=user(o), intent="read", window="1h")
@@ -716,6 +765,8 @@ The async form belongs to the tool binding. `authorize` takes a context you have
 already resolved. Handing it an unresolved promise raises
 `UnresolvedContextError` before anything reaches the engine and writes no
 decision record — a programming error is not a decision. Resolve first:
+
+In this fragment, `govern` is your governor and `user_id` is the caller's principal. It runs inside an `async` function.
 
 ```python
 counts = await govern.counters_async(principal=user_id, intent="read", window="1h")
