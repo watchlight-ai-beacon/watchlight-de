@@ -5981,6 +5981,47 @@ It also prints a one-time note that no audit sink is configured: the default
 governor writes only to the local audit file until you pass
 `configure_default(audit_sink=...)`.
 
+**TypeScript / Node.** The same program, with the same policy. Save it as
+`agent.mts` in a project where you ran `npm install @watchlight/sdk`, and run
+`node agent.mts`. Node 22.18 or later runs a TypeScript file directly; on an
+earlier Node 22, run `node --experimental-strip-types agent.mts`.
+
+```ts
+import { govern, configureDefault, Denied } from "@watchlight/sdk";
+
+configureDefault({ agent: "research-agent" });
+
+// Permit ONLY "research". Fail-closed: everything else is denied.
+govern.allow('permit(principal, action == Action::"research", resource);');
+
+async function webSearch(query: string) { return `results for: ${query}`; }
+async function transferFunds(to: string, amount: number) { return `sent $${amount} to ${to}`; }
+
+const search   = govern.tool(webSearch,     { intent: "research" });
+const transfer = govern.tool(transferFunds, { intent: "transfer" });   // nothing permits it
+
+console.log(await search("watchlight docs"));   // ALLOW → the body runs
+try {
+  await transfer("mallory", 1000);              // DENY → refused before the body runs
+} catch (e) {
+  if (e instanceof Denied) console.log(e.message);
+  else throw e;
+}
+```
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/webSearch
+results for: watchlight docs
+watchlight: DENY   transfer  tool/transferFunds     not authorized
+watchlight denied intent 'transfer' on tool/transferFunds: not authorized
+```
+
+The decisions are the same. Node names each tool after its function, so the
+resources are `tool/webSearch` and `tool/transferFunds`. `govern.tool` returns
+an async function, so you `await` each call. Node prints the same one-time
+audit-sink note, after the first decision.
+
 The `transfer_funds` body never ran. `@govern.tool` declares the **intent** a
 function serves; the engine authorizes that intent before entering the body,
 and writes the verdict to `.watchlight/audit.jsonl`.
@@ -5999,15 +6040,10 @@ happens. Run your agent in one terminal and this in another.
 
 ## 4. Load policies from a file
 
-`govern.allow(...)` is fine for one rule. Past that, keep them in a file and
-[test them](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/testing-policies.md):
+`govern.allow(...)` is fine for one rule. Past that, keep your policies in a
+file and [test them](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/testing-policies.md).
 
-```python
-govern.load("watchlight.policy.json")
-assert govern.has_policies, "no policies loaded — every call would be denied"
-```
-
-`watchlight.policy.json`:
+Save this as `watchlight.policy.json`, next to `agent.py`:
 
 ```json
 [
@@ -6015,6 +6051,39 @@ assert govern.has_policies, "no policies loaded — every call would be denied"
     "code": "permit(principal, action == Action::\"research\", resource);" }
 ]
 ```
+
+In `agent.py`, replace the `govern.allow(...)` line with these two lines:
+
+```python
+govern.load("watchlight.policy.json")
+assert govern.has_policies, "no policies loaded — every call would be denied"
+```
+
+In `agent.mts`, the same two lines are:
+
+```ts
+govern.load("watchlight.policy.json");
+if (!govern.hasPolicies) throw new Error("no policies loaded — every call would be denied");
+```
+
+Run it again. The file holds the same rule, so you get the same `ALLOW` and
+`DENY` as in step 2:
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/web_search
+results for: watchlight docs
+watchlight: DENY   transfer  tool/transfer_funds     not authorized
+watchlight denied intent 'transfer' on tool/transfer_funds: not authorized
+```
+
+`agent.mts` prints the same decisions with the TypeScript tool names,
+`tool/webSearch` and `tool/transferFunds`, as in step 2.
+
+`load` raises if the file is missing, is not valid JSON or holds no
+policies, so a bad file stops the program at start-up. The check after it is a
+guard for the case where loading was skipped: with no policies, every call is
+denied.
 
 ## Where to go next
 
@@ -7355,8 +7424,79 @@ different name is not a reason.
 
 ## A delegated governor checks its scope
 
-A governor from `delegate` checks every `authorize` and `tool` call against the
-scope it was delegated under, before the policy is consulted:
+Give a sub-agent a governor that can do only part of what you can. A call
+outside its scope is denied before any policy runs.
+
+`govern.scope(...)` makes a **scope**: the tools, resources, intents and time a
+governor may use (see [scope attenuation](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/scope-attenuation.md)).
+`govern.delegate(scope, name, ...)` gives the sub-agent named `name` its own
+governor, limited to a part of that scope. Here the policy allows both
+`search` and `book`, but the seat picker's scope holds only `search`:
+
+```python
+from watchlight import Watchlight
+
+govern = Watchlight(agent="travel-agent")
+# Short for the example: this policy admits any principal and any resource.
+govern.allow('permit(principal, action in [Action::"search", Action::"book"], resource);')  # the policy allows both
+
+root = govern.scope(tools=["search", "book"])
+
+picker = govern.delegate(root, "seat-picker", tools=["search"])
+print(picker.authorize(action="search")["decision"])  # Allow: in scope, so the policy decides
+print(picker.authorize(action="book")["decision"])    # Deny, reason_code "scope_violation"
+print(picker.authorize(action="search")["decision"])  # Deny, reason_code "delegation_invalidated"
+
+fresh = govern.delegate(root, "seat-picker-2", tools=["search"])
+print(fresh.authorize(action="book", resource="tool/search")["decision"])  # Deny, "scope_violation": the action is a tool too
+```
+
+```ts
+import { Watchlight } from "@watchlight/sdk";
+
+const govern = new Watchlight({ agent: "travel-agent" });
+// Short for the example: this policy admits any principal and any resource.
+govern.allow('permit(principal, action in [Action::"search", Action::"book"], resource);');  // the policy allows both
+
+const root = await govern.scope({ tools: ["search", "book"] });
+
+const picker = govern.delegate(root, "seat-picker", { tools: ["search"] });
+console.log((await picker.authorize({ action: "search" })).decision);  // Allow: in scope, so the policy decides
+console.log((await picker.authorize({ action: "book" })).decision);    // Deny, reason_code "scope_violation"
+console.log((await picker.authorize({ action: "search" })).decision);  // Deny, reason_code "delegation_invalidated"
+
+const fresh = govern.delegate(root, "seat-picker-2", { tools: ["search"] });
+console.log((await fresh.authorize({ action: "book", resource: "tool/search" })).decision);  // Deny, "scope_violation": the action is a tool too
+```
+
+Both lanes print the same lines. The `watchlight:` lines are the governor's
+own log, and each plain `Allow` or `Deny` is what the program printed:
+
+```text
+watchlight: governing 'seat-picker' (dev mode, in-process engine)
+watchlight: ALLOW  search    resource
+Allow
+watchlight: DENY   book      resource     not authorized
+Deny
+watchlight: DENY   search    resource     not authorized
+Deny
+watchlight: DENY   book      tool/search     not authorized
+Deny
+```
+
+On `authorize`, the action is checked as a tool name: `action="book"` needs
+`book` in the scope's tools. The second call asks for `book`, which is
+outside the scope, so it is denied even though the policy allows it. That call also invalidates `picker`, so the
+third call is denied too, although `search` is in scope. Each denied call's
+record in `.watchlight/audit.jsonl` carries its `reason_code`:
+`scope_violation`, then `delegation_invalidated`. The last call uses a fresh
+delegate: an `authorize` call with a `tool/<name>` resource is checked as two
+tools, the action and `<name>`, and `book` is not in scope.
+
+A denied call does not run. Treat it as the answer: do not retry it through
+another governor.
+
+The rules:
 
 - **tool**: a `tool` call checks the function's name; its action is the
   intent. A plain `authorize` call checks its action and, for a `tool/<name>`
@@ -7369,19 +7509,13 @@ scope it was delegated under, before the policy is consulted:
   resource. A matcher is an exact, case-sensitive string, or a prefix ending in
   one `*` (`docs/*`). A scope holding a matcher of any other form admits no
   resource. Matchers and resources are opaque strings, never paths: the
-  governor does not decode or canonicalise them, so a tool that reads a path
-  must canonicalise it itself. Any matcher refuses a resource holding a control
-  character (C0, DEL, C1, NUL) or a lone surrogate, or, after NFKC
-  normalisation, a segment anywhere that is `..` or starts with `..;`
-  (segments split on `/` and `\`); this holds for an exact matcher too, so
-  `docs/../x` is never admitted. An exact matcher otherwise keeps `%` and `\`
-  as characters of the name. A prefix match also refuses a resource holding a
-  `%` or a `\`, and applies the same checks to the remainder past the prefix.
-  When a scope is delegated, each matcher the child names must be within one
-  of the parent's, or the delegation is refused; a child that names none holds
-  the parent's. A narrower prefix is within when what it adds to the parent's
-  prefix passes those checks and does not end in a run of dots (`docs/a/*` is
-  within `docs/*`; `docs/.*` is not).
+  governor does not decode them, so a tool that reads a path must
+  canonicalise it itself. Some resources are refused by every matcher, such as
+  one with a `..` segment, so `docs/../x` is never admitted. When a scope is
+  delegated, each matcher the child names must be within one of the parent's,
+  or the delegation is refused; a child that names none holds the parent's.
+  The exact rules are in
+  [delegated governor matching](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/reference.md#delegated-governor-matching).
 - **intent**: when the scope lists intents, the intent must be one of them; a
   call that names none is denied.
 - **time budget**: a spent scope denies every call. The budget is checked when
@@ -7420,22 +7554,6 @@ recorded when it minted the scope and the governor, never from the object: its
 name, actor chain and scope, and every field of a scope, cannot be changed (a
 write raises a `TypeError` and is recorded), its class or prototype cannot be
 replaced, and a copy of a governor has no engine and cannot decide.
-
-```python
-root = govern.scope(tools=["search", "book"])
-picker = govern.delegate(root, "seat-picker", tools=["search"])
-picker.authorize(action="search")   # the policy decides
-picker.authorize(action="book")     # Deny, reason_code "scope_violation"
-picker.authorize(action="book", resource="tool/search")   # Deny: the action is a tool too
-```
-
-```ts
-const root = await govern.scope({ tools: ["search", "book"] });
-const picker = govern.delegate(root, "seat-picker", { tools: ["search"] });
-await picker.authorize({ action: "search" });   // the policy decides
-await picker.authorize({ action: "book" });     // Deny, reason_code "scope_violation"
-await picker.authorize({ action: "book", resource: "tool/search" });   // Deny: the action is a tool too
-```
 
 ## In a request handler
 
@@ -10602,20 +10720,56 @@ Everything below has a Python equivalent under a `snake_case` name.
 
 ## Govern a tool
 
-```ts
-import { govern, principals } from "@watchlight/sdk";
+Wrap your function with `govern.tool`. Each call is then decided by your
+policies before the function runs. This example lets `pro` users search and
+denies everyone else. Save it as `tool.mts` and run `node tool.mts`, as in the
+[quickstart](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/quickstart.md):
 
-govern.allow('permit(principal, action == Action::"research", resource);');
+```ts
+import { govern, configureDefault, principals, Denied } from "@watchlight/sdk";
+
+configureDefault({ agent: "research-agent" });
+
+// Research is allowed only on the "pro" tier.
+govern.allow('permit(principal, action == Action::"research", resource) when { context.tier == "pro" };');
+
+type Query = { userId: string; tier: string; text: string };
+
+async function webSearch(q: Query) {
+  return `results for: ${q.text}`;
+}
 
 const search = govern.tool(webSearch, {
   intent: "research",
-  principal: (q) => principals.user(q.userId),   // who the call is for
+  principal: (q: Query) => principals.user(q.userId), // who the call is for
   resource: "index/web",
-  context: (q) => ({ tier: q.tier }),        // what a policy reads as context.*
+  context: (q: Query) => ({ tier: q.tier }),          // what a policy reads as context.*
 });
 
-await search({ userId: "u1", tier: "pro" }); // Allow runs the body; anything else throws Denied
+console.log(await search({ userId: "u1", tier: "pro", text: "watchlight" }));
+try {
+  await search({ userId: "u2", tier: "free", text: "watchlight" });
+} catch (e) {
+  if (!(e instanceof Denied)) throw e;
+  console.log(`denied: ${e.message}`); // the body did not run
+}
 ```
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  index/web
+results for: watchlight
+watchlight: DENY   research  index/web     not authorized
+denied: watchlight denied intent 'research' on tool/webSearch: not authorized
+```
+
+(The one-time audit-sink note is left out here.) A deny throws `Denied`
+before `webSearch` runs. The `Denied` message names the function
+(`tool/webSearch`), while the log line and the audit record name the resource
+(`index/web`). The message says only *not authorized*; the reason
+stays in the audit trail. Catch `Denied` to tell the user, and let any other
+error through. Do not retry a denied call or reach the function another
+way.
 
 Each option can be either a fixed value or a function that receives the call's
 arguments. If you omit them all, the agent itself is the subject, the resource
@@ -10718,10 +10872,73 @@ under `result["obligations"]`.
 
 ## Frameworks
 
+Both adapters take `intentFor`, which maps a tool's name to the **intent** a
+policy names (the `action` in `Action::"<intent>"`). Keep the mapping in one
+object, here `TOOL_INTENTS`. A tool name that is not in it is used as its own
+intent.
+
+For LangChain and LangGraph.js, `governTools` returns governed copies of your
+tools. This program runs offline; `myTools` stands in for your own
+`StructuredTool`s:
+
 ```ts
-const { hooks } = governedHooks({ intentFor: (name) => TOOL_INTENTS[name] ?? name });   // Claude Agent SDK
+import { govern, configureDefault, governTools, Denied } from "@watchlight/sdk";
+
+configureDefault({ agent: "research-agent" });
+govern.allow('permit(principal, action == Action::"research", resource);');
+
+// Map each tool name to the intent a policy names. A name not listed is its own intent.
+const TOOL_INTENTS: Record<string, string> = { search_web: "research", send_email: "notify" };
+
+// Your LangChain StructuredTools. Any object with a `name` and an async
+// `invoke` has the same shape; these two stand in for yours.
+const myTools = [
+  { name: "search_web", invoke: async (input: Record<string, string>) => `results for: ${input.query}` },
+  { name: "send_email", invoke: async (input: Record<string, string>) => `sent to ${input.to}` },
+];
+
 const tools = governTools(myTools, { intentFor: (name) => TOOL_INTENTS[name] ?? name });
+
+console.log(await tools[0].invoke({ query: "Q3 filings" }));
+try {
+  await tools[1].invoke({ to: "cfo@example.com" });
+} catch (e) {
+  if (!(e instanceof Denied)) throw e;
+  console.log(`denied: ${e.message}`); // send_email's body did not run
+}
 ```
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/search_web
+results for: Q3 filings
+watchlight: DENY   notify    tool/send_email     not authorized
+denied: watchlight denied intent 'notify' on tool/send_email: not authorized
+```
+
+Pass the governed `tools`, not `myTools`, to your agent.
+
+For the Claude Agent SDK, `governedHooks` returns hooks to pass to `query`:
+
+```ts
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { govern, governedHooks } from "@watchlight/sdk";
+
+govern.load("watchlight.policy.json");
+const TOOL_INTENTS: Record<string, string> = { WebSearch: "research", TransferFunds: "transfer" };
+const { hooks } = governedHooks({ intentFor: (name) => TOOL_INTENTS[name] ?? name });
+
+for await (const message of query({ prompt: "Research the Q3 filings", options: { hooks } })) {
+  console.log(message);
+}
+```
+
+This one needs `npm install @anthropic-ai/claude-agent-sdk` and a model API
+key. When a policy denies a tool call, the hook answers `deny` and the tool
+does not run; the model is told the call was refused. If no decision can be
+made, the hook also answers `deny`.
+[`ts/examples/claude-agent.mjs`](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/ts/examples/claude-agent.mjs) calls the
+hook directly, so you can see both answers offline.
 
 `governedHooks` gates every Claude Agent SDK tool call with a `PreToolUse` hook
 and, given `onResult`, a `PostToolUse` hook over the raw output. `governTool` /
@@ -10924,8 +11141,9 @@ with a fixed reason. A parent whose time has run out refuses every child.
 engine there checks again that it really is a subset. A token needs a shared
 [signing secret](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/signing-secret.md) at both ends.
 
-Setting `WATCHLIGHT_APDP_URL` moves the same code, unchanged, onto the
-networked control plane, with no policy or code change. `govern.mode` reports
+`WATCHLIGHT_APDP_URL` is the address of a Watchlight Enterprise policy
+service; when unset, decisions run in-process. Setting it moves the same code,
+unchanged, onto that networked control plane, with no policy or code change. `govern.mode` reports
 `"in-process"` or `"networked"`, and networked mode is fail-closed. In
 networked mode `govern.scope()` throws, because attenuation is then enforced by
 the control plane on the server side. See the
@@ -10966,8 +11184,18 @@ strict mode, run the Python command (`pip install watchlight`) on the same
 ## Upgrading
 
 Every change that can flip a verdict or raise where it used to return is in
-[breaking changes](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md). Two that affect this lane:
+[breaking changes](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md). These affect this lane:
 
+- **0.15.1**: `await govern.flushAudit(timeoutMs = 5000)` delivers the audit
+  records still queued for a batching `auditSink`; call it before a
+  deliberate shutdown. `govern.auditDropped` counts the records a full queue
+  dropped; above zero, the trail has holes. A delegated governor (from
+  `govern.delegate(...)`) now checks every call against its scope before any
+  policy runs: a call outside the scope is a `Deny`, and it invalidates that
+  governor and every governor delegated from it. A delegated governor also
+  throws `TypeError` for `allow`, `load`, `reload`, renaming and minting a
+  scope, token or approval. See
+  [using the governor](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/using-the-governor.md#a-delegated-governor-checks-its-scope).
 - **0.9.1**: before this release, only the Claude Agent path had a deadline on
   the `onResult` hook. Now an `onResult` hook slower than 8 seconds also
   withholds the result on `govern.tool()` and the LangChain adapters, where it
@@ -12102,6 +12330,23 @@ agent that created it:
 > `tickets/*` does **not** match `tickets/123`. Model `allowed_resources` as an
 > **enumeration** of exact values (or `*` for "any"), not as glob patterns.
 
+## Delegated governor matching
+
+A governor from `delegate` checks a call's resource against the resource
+matchers of its scope (see
+[a delegated governor checks its scope](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/using-the-governor.md#a-delegated-governor-checks-its-scope)).
+These are the exact rules, the same in both lanes.
+
+| Rule | Detail |
+|---|---|
+| Matcher forms | An exact, case-sensitive string, or a prefix ending in one `*` (`docs/*`). A scope holding a matcher of any other form admits no resource. |
+| No decoding | Matchers and resources are opaque strings, never paths. The governor does not decode or canonicalise them, so a tool that reads a path must canonicalise it itself. |
+| Refused by every matcher | A resource holding a control character (C0, DEL, C1, NUL) or a lone surrogate. Also a resource that, after NFKC normalisation, has a segment anywhere that is `..` or starts with `..;` (segments split on `/` and `\`). This holds for an exact matcher too, so `docs/../x` is never admitted. |
+| Exact matcher | Otherwise keeps `%` and `\` as characters of the name. |
+| Prefix matcher | Also refuses a resource holding a `%` or a `\`, and applies the same checks to the remainder past the prefix. |
+| Delegating a scope | Each matcher the child names must be within one of the parent's, or the delegation is refused (`AttenuationDenied`, recorded). A child that names none holds the parent's matchers. |
+| A narrower prefix | Within the parent's when what it adds to the parent's prefix passes the checks above and does not end in a run of dots: `docs/a/*` is within `docs/*`; `docs/.*` is not. |
+
 ## Scope tokens (`to_token` / `scope_from_token`)
 
 `Scope.to_token()` serialises an attenuated scope for another process;
@@ -12444,8 +12689,8 @@ With batching configured, the sink behaves as follows:
 |---|---|---|
 | What the sink receives | **A list, not a record** | Setting either option changes the shape, so a sink written for one record has to be adapted. TypeScript names it `BatchAuditSink`. |
 | The cost to a decision | **A queue put** | 50 decisions against a 50ms sink cost 3ms rather than 2.5 seconds. |
-| Under pressure | **Bounded, oldest dropped** | A destination that stops responding must not become unbounded memory growth in the application it is auditing. The drop is reported once and `trail.dropped` counts them — non-zero means the trail has holes, and where they are is not recoverable. |
-| On exit | **Flushed** | Queued records are delivered when the process ends normally; call `flush()` before a deliberate shutdown to wait for them. |
+| Under pressure | **Bounded, oldest dropped** | A destination that stops responding must not become unbounded memory growth in the application it is auditing. The drop is reported once, and `govern.audit_dropped` (TypeScript: `govern.auditDropped`) counts the dropped records. Above zero means the trail has holes, and where they are is not recoverable. |
+| On exit | **Flushed** | Queued records are delivered when the process ends normally. Before a deliberate shutdown, call `govern.flush_audit(timeout=5.0)` (TypeScript: `await govern.flushAudit()`) to wait for them. |
 | A sink that raises | **Logged once, worker survives** | Otherwise the trail would stop for the life of the process. |
 
 These rules apply to every sink, batched or not:
