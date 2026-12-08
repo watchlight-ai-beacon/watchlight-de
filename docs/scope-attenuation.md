@@ -1,8 +1,129 @@
 # Sub-agent scope attenuation
 
-A sub-agent's blast radius is exactly the set of tools it holds. Attenuation is
-the guarantee that a child can only ever do *less* than the agent that spawned
-it — never more.
+A **scope** is the authority an agent holds: the tools, resources and intents
+it may use, and for how long. **Attenuation** means a sub-agent gets a scope
+cut down from its parent's. A sub-agent can only ever do *less* than the agent
+that started it, never more.
+
+`govern.delegate(scope, name, ...)` gives a sub-agent named `name` its own
+governor, holding a part of `scope`. Words used here are in the
+[glossary](glossary.md).
+
+## What happens when a sub-agent asks for more than its parent has
+
+It is refused. No sub-agent is created, and the refusal is recorded. This
+program asks for a tool the parent does not hold, then for more time than the
+parent has left, then for a strict subset.
+
+Save it as `delegate.py` and run `python delegate.py`:
+
+```python
+# delegate.py: a sub-agent asks for more than its parent has, and is refused.
+from watchlight import AttenuationDenied, Watchlight
+
+govern = Watchlight(agent="orchestrator")
+govern.allow('permit(principal, action in [Action::"read_file", Action::"web_search", Action::"send_email"], resource);')
+
+# The orchestrator's own authority: two tools, for ten minutes.
+root = govern.scope(tools=["read_file", "web_search"], time_budget_seconds=600)
+
+# 1. A tool the parent does not hold: refused, and no sub-agent is created.
+try:
+    govern.delegate(root, "researcher", tools=["read_file", "send_email"])
+except AttenuationDenied as denied:
+    print("refused:", ", ".join(denied.violations), "-", denied.reason)
+
+# 2. More time than the parent has left: refused, never shortened to fit.
+try:
+    govern.delegate(root, "researcher", tools=["read_file"], time_budget_seconds=3600)
+except AttenuationDenied as denied:
+    print("refused:", ", ".join(denied.violations), "-", denied.reason)
+
+# 3. A strict subset: granted. Each call is checked against it before any policy runs.
+researcher = govern.delegate(root, "researcher", tools=["read_file"])
+print(researcher.authorize(action="read_file")["decision"])   # in scope: the policy decides
+print(researcher.authorize(action="web_search")["decision"])  # outside the scope: denied
+```
+
+Or save this as `delegate.mjs` and run `node delegate.mjs`:
+
+```ts
+// delegate.mjs: a sub-agent asks for more than its parent has, and is refused.
+import { AttenuationDenied, Watchlight } from "@watchlight/sdk";
+
+const govern = new Watchlight({ agent: "orchestrator" });
+govern.allow('permit(principal, action in [Action::"read_file", Action::"web_search", Action::"send_email"], resource);');
+
+// The orchestrator's own authority: two tools, for ten minutes.
+const root = await govern.scope({ tools: ["read_file", "web_search"], timeBudgetSeconds: 600 });
+
+function tryDelegate(options) {
+  try {
+    return govern.delegate(root, "researcher", options);
+  } catch (e) {
+    if (!(e instanceof AttenuationDenied)) throw e;
+    console.log("refused:", e.violations.join(", "), "-", e.reason);
+  }
+}
+
+// 1. A tool the parent does not hold: refused, and no sub-agent is created.
+tryDelegate({ tools: ["read_file", "send_email"] });
+
+// 2. More time than the parent has left: refused, never shortened to fit.
+tryDelegate({ tools: ["read_file"], timeBudgetSeconds: 3600 });
+
+// 3. A strict subset: granted. Each call is checked against it before any policy runs.
+const researcher = tryDelegate({ tools: ["read_file"] });
+console.log((await researcher.authorize({ action: "read_file" })).decision);   // in scope: the policy decides
+console.log((await researcher.authorize({ action: "web_search" })).decision);  // outside the scope: denied
+```
+
+Both print the same lines:
+
+```text
+refused: AllowedTools - 1 tool(s) not in parent.allowed_tools (e.g. ["send_email"])
+refused: TimeBudget - time_budget_seconds exceeds the parent's remaining time; at most 599 seconds are available
+watchlight: governing 'researcher' (dev mode, in-process engine)
+watchlight: ALLOW  read_file resource
+Allow
+watchlight: DENY   web_search resource     not authorized
+Deny
+```
+
+What each step shows:
+
+1. **A tool the parent lacks is refused.** `delegate` raises
+   `AttenuationDenied`. Its `violations` names the part of the scope that
+   asked for too much, here `AllowedTools`. The extra tool is never quietly
+   dropped.
+2. **A named time budget above the parent's is refused, never shortened.** The
+   parent has 600 seconds, and the child asks for 3600, so the request is
+   refused with a `TimeBudget` violation. The reason says how many whole
+   seconds are left. A scope's start time is rounded down to the second, so a
+   child asked for right away can have at most 599 here; the number can be
+   lower when you run it. Leave `time_budget_seconds` out and the child gets
+   all the time its parent has left.
+3. **A strict subset is granted.** The researcher's governor checks every call
+   against its scope before any policy runs. `read_file` is in scope, so the
+   policy decides, and it allows. `web_search` is outside the scope, so it is
+   denied even though the policy allows it. That denial also invalidates the
+   researcher's governor: every later call through it is denied. See
+   [a delegated governor checks its scope](using-the-governor.md#a-delegated-governor-checks-its-scope).
+
+Each refused delegation is written to `.watchlight/audit.jsonl` as an
+`attenuation` record with `"decision": "Deny"`. The first refusal above
+writes:
+
+```text
+{"ts": "2026-12-08T02:45:18.840765+00:00", "agent": "orchestrator", "intent": "attenuate", "event": "attenuation", "node_id": "90f1a7d7", "resource": "scope for researcher", "decision": "Deny", "depth": 1, "tools": ["read_file", "send_email"], "parent_id": "e21950f8", "reason": "1 tool(s) not in parent.allowed_tools (e.g. [\"send_email\"])", "actor_chain": ["orchestrator", "researcher"]}
+```
+
+## Narrow a scope step by step
+
+`govern.scope(...)` declares the root authority, the most that any agent in the
+tree can hold. `.attenuate(...)` derives a child from it: every dimension you
+pass (tools, intents, resources) is checked against the parent, and any
+dimension you leave out is inherited unchanged.
 
 ```python
 from watchlight import govern
@@ -16,18 +137,6 @@ reader     = researcher.attenuate(tools=["read_file"])           # narrower stil
 print(researcher.allowed_tools)  # ['read_file', 'web_search']
 print(reader.allowed_tools)      # ['read_file']
 ```
-
-Hand each sub-agent its own scope's `allowed_tools` and it is structurally
-incapable of reaching for anything else.
-
-`govern.scope(...)` declares the root authority, the most that any agent in
-the tree can hold. `.attenuate(...)` derives a child from it: every dimension
-you pass (tools, intents, resources) is checked against the parent, and any
-dimension you leave out is inherited unchanged.
-
-A governor from `govern.delegate(scope, "name")` holds that scope and checks
-each of its calls against it before the policy, so a sub-agent that reaches for
-a tool outside its scope is denied, not just left without the tool.
 
 To see what the child actually received, read `.allowed_tools`,
 `.allowed_intents`, `.allowed_resources` and `.depth`. These report the grant
