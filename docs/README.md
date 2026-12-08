@@ -10,6 +10,7 @@ repository: every link between them is a relative link to a file beside it.
 |---|---|
 | [Overview](overview.md) | You want to know what the Developer Edition is, which package does what, and where it fits. |
 | [Quickstart](quickstart.md) | You want a governed tool and your first `ALLOW` and `DENY` in a few minutes. |
+| [Add Watchlight to an agent you already have](integrations.md) | Your agent is built on LangChain, LangGraph, DeepAgents, Pydantic AI, the Claude Agent SDK, Google ADK, Strands, AWS Bedrock or the Microsoft Agent Framework, or calls an MCP server: the install line, a complete program with an allowed and a denied call, and the error to catch. |
 | [Using the governor](using-the-governor.md) | You are placing the governor in a real app — a request handler, a worker, a test. |
 | [The TypeScript / Node lane](typescript.md) | You are governing a Node app: approvals, egress hooks, obligations, the framework adapters. |
 
@@ -37,8 +38,8 @@ repository: every link between them is a relative link to a file beside it.
 | Page | Read it when |
 |---|---|
 | [The identity model](identity-model.md) | You need a decision to say *who it was for*: the subject, the acting runtime, the delegation chain. |
-| [Govern an agent you already have](governed-agents.md) | You are governing an agent's lifecycle in-process with the agent SDK's `InProcessClient`. |
-| [Governing an agent you already have](integrations.md) | You want to govern a framework agent or an MCP server without changing its code. |
+| [What a plugin run records and refuses](integrations.md#what-a-plugin-run-records-and-refuses) | You need the details of a framework plugin's run: its audit records, a sub-agent's grant, typed intents and per-call principals. |
+| [Governed agents: link page](governed-agents.md) | You followed a link to `governed-agents.md`. It lists where each framework is covered on the integration page. |
 | [Sub-agent scope attenuation](scope-attenuation.md) | Your agent spawns sub-agents, and each must get a strict subset of its parent's authority. |
 | [Govern an MCP server](mcp-server.md) | You are putting the MCP PEP in front of an MCP server, over HTTP or stdio. |
 | [Using Watchlight with an MCP gateway you already run](existing-mcp-gateway.md) | Your agents reach MCP servers through a gateway, and you want each tool call decided by policy without re-routing traffic. |
@@ -50,6 +51,7 @@ repository: every link between them is a relative link to a file beside it.
 | Page | Read it when |
 |---|---|
 | [Field and behaviour reference](reference.md) | You need every option, every record field and every error, and what is enforced versus advisory. |
+| [Read the editions table from code](reference.md#read-the-editions-table-from-code) | You want the Developer Edition and Enterprise capability table as data, from Python or Node. |
 | [Extending Watchlight](extending.md) | You are plugging your own code in — a detector, a screening rule, an audit sink, a counter source. |
 | [Glossary](glossary.md) | A word is doing more work than you expected and you want it pinned down. |
 | [Watchlight and the Cedar ecosystem](ecosystem.md) | You already know Cedar and want to see where Watchlight sits beside the other Cedar tools. |
