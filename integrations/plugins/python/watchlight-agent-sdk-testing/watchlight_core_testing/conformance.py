@@ -449,9 +449,15 @@ INVARIANTS: List[Tuple[int, str, str]] = [
         "code execution, file search, remote MCP, ...) has an Allow "
         "decision in that turn before the call is made, and a hosted tool "
         "refused in a turn (deny, approval required, error, timeout) means "
-        "the model is not called in that turn. Checked by "
-        "check_hosted_tools_authorized_before_model_call on a recorded "
-        "trace of the plugin's model turns (not part of run_conformance).",
+        "the model is not called in that turn. run_conformance checks it "
+        "when the plugin sets supports_hosted_tools = True: "
+        "check_hosted_tool_gate_wired drives the plugin's "
+        "conformance_hosted_tool_call hook once with every hosted tool "
+        "allowed and once with every hosted tool denied, and "
+        "check_hosted_tools_authorized_before_model_call reads the recorded "
+        "trace. A plugin that does not set it is reported as SKIP, "
+        "except one named in HOSTED_TOOL_PLUGINS_PENDING (reported as "
+        "PENDING) or in HOSTED_TOOL_PLUGINS_REQUIRED (a failure).",
     ),
     (20, "one_start_per_execution", _ONE_START_PER_EXECUTION_DESCRIPTION),
 ]
