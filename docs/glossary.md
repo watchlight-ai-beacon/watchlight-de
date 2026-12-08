@@ -24,6 +24,7 @@ verifier — it authorizes the identity your application asserts.
 | **Scope vs goal** | A scope bounds what a delegated agent may *hold*, and a delegated governor checks each of its calls against it. | A goal bounds what a *run* may do: its actions, its spend, its progress. Goals are Enterprise. |
 | **Sanitizing vs screening** | Sanitizing strips personal data out of what leaves. | Screening decides whether what arrives is safe to act on. |
 | **Approval token vs scope token** | An approval token records that a human confirmed one action, once. | A scope token carries a sub-agent's narrowed authority. |
+| **Policy deny vs governance halt** | A policy deny is an answer: the action does not run, the refusal goes back to the agent, and the run goes on. Never retry it. | A governance halt means no answer could be had: the run ends, with no further model or tool call. |
 
 ## Terms
 
@@ -56,6 +57,7 @@ verifier — it authorizes the identity your application asserts.
 | **Execution** | An execution is one governed run of an agent or a sub-agent, named by its `execution_id`. The decision records and lifecycle lines of that run carry the id. | [what the plugin records](integrations.md#what-the-plugin-records) |
 | **Fail closed** | Failing closed means that no matching policy denies, and that an evaluation which cannot be reached denies too. | |
 | **Framework scanner** | A framework scanner is the part of the `watchlight test --ci` code scan that reads one framework's wiring (Watchlight decorators, LangChain, LangGraph, MCP). A file that imports a framework without one gets a `no_detector` item. | [scan rules](ci-scan-rules.md) |
+| **Governance halt** | A governance halt ends a run when governance cannot be reached: an authorize call with no decision behind it (`refusal` `"unreachable"`), or a sub-agent spawn governance did not answer. It covers the root run and every sub-agent, and is never cleared. The agent makes no further model or tool call, every later governed call raises `GovernanceUnavailable` (a `GovernanceHalt`, `code` `"governance_unavailable"`), and the run ends with one `execution_failed` whose `reason_code` is `governance_unavailable`. A policy deny never halts a run. | [the SDK README](../integrations/plugins/python/watchlight-core/README.md#when-governance-cannot-be-reached-the-run-halts) |
 | **Governed tool** | A governed tool is a function wrapped so the engine authorizes before the body runs. On a Deny the body is never entered. | [denied before execute](../examples/showcase/denied-before-execute/README.md) |
 | **Intent** | The intent is the purpose you declare for a governed tool, and the action a policy matches. You declare it; it is never inferred. | |
 | **Lineage** | Lineage is the record of how an execution ran: its `execution_started` and `execution_completed` lines and the tool and model events between them, written to the audit trail with no argument values. | [what the plugin records](integrations.md#what-the-plugin-records) |

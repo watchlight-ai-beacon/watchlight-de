@@ -29,6 +29,7 @@ This module exposes:
 
 import asyncio
 import contextvars
+import threading
 import time
 import uuid
 import weakref
@@ -56,7 +57,7 @@ from .decision import (
     TerminateDecision,
     parse_authorization_decision,
 )
-from .errors import WatchlightError
+from .errors import GOVERNANCE_UNAVAILABLE, WatchlightError
 from .kill_signal import (
     LLM_CALL_INTERRUPTED_REASON_POLICY_TERMINATE,
     LLM_CALL_INTERRUPTED_REASON_QUARANTINE,
@@ -129,6 +130,51 @@ _TERMINAL_LIFECYCLE_EVENTS = frozenset(
 
 # Background ends of severed descendants, referenced until they finish.
 _BACKGROUND_RUN_ENDS: "Set[asyncio.Task[None]]" = set()
+
+#: How long a halted run's end (:meth:`BaseRunHandle.complete` /
+#: :meth:`BaseRunHandle.terminate`) waits for its terminal event to be
+#: accepted before it returns. The event stays held and is sent again
+#: after the wait (see :meth:`BaseRunHandle.flush_lineage`).
+HALT_END_WAIT_SECONDS = 5.0
+#: First and largest wait between two sends of a halted run's held
+#: terminal event (the wait doubles from the first up to the largest).
+HALT_RESEND_FIRST_DELAY_SECONDS = 0.25
+HALT_RESEND_MAX_DELAY_SECONDS = 30.0
+
+# Deliveries of halted runs' terminal events, referenced until accepted.
+_HALT_DELIVERIES: "Set[asyncio.Task[bool]]" = set()
+
+
+class _RunTreeHalt:
+    """The halt flag of one governed run tree, shared by the root handle
+    and every handle spawned under it. Once set it is never cleared.
+    Thread-safe: the flag is set under a lock, so of several callers that
+    halt the tree at once exactly one is told it was first."""
+
+    __slots__ = ("_lock", "_halted", "_source")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._halted = False
+        self._source: Optional[str] = None
+
+    @property
+    def halted(self) -> bool:
+        return self._halted
+
+    @property
+    def source(self) -> Optional[str]:
+        return self._source
+
+    def set(self, source: str) -> bool:
+        """Halt the tree. ``True`` for the call that halted it, ``False``
+        when it was already halted."""
+        with self._lock:
+            if self._halted:
+                return False
+            self._halted = True
+            self._source = source
+            return True
 
 
 # Tag used in the ``metadata.source`` field of the
@@ -870,6 +916,21 @@ class BaseRunHandle:
         # time so the data-structure overhead is bounded by the number
         # of currently-live sub-agents.
         self._child_handle_refs: List[weakref.ReferenceType] = []
+
+        # The run tree's halt flag: a sub-agent shares its parent's, so a
+        # halt anywhere in the tree halts the root and every descendant.
+        # Set when governance cannot be reached (see :meth:`ensure_not_halted`);
+        # never cleared.
+        parent_halt = (
+            getattr(parent_handle, "_halt_state", None)
+            if parent_handle is not None
+            else None
+        )
+        self._halt_state: _RunTreeHalt = (
+            parent_halt if isinstance(parent_halt, _RunTreeHalt) else _RunTreeHalt()
+        )
+        # The send of this run's held terminal event once a halted run ends.
+        self._halt_delivery: "Optional[asyncio.Task[bool]]" = None
 
         # If this handle was constructed with a parent, register
         # ourselves on the parent so the parent CAN walk downward to
@@ -1712,6 +1773,8 @@ class BaseRunHandle:
         a manifest was previously fetched.
         """
         normalized = normalize_plan(plan)
+        # A halted run sends nothing.
+        self.ensure_not_halted()
         self._plugin.last_proposed_plan = normalized
 
         # A run that defers its start writes it before its first request.
@@ -1739,6 +1802,8 @@ class BaseRunHandle:
         for surfacing diagnostics in the customer's UI before invoking
         a tool.
         """
+        # A halted run sends nothing.
+        self.ensure_not_halted()
         # A run that defers its start writes it before its first request
         # (one direct attempt; a failure raises, nothing is sent).
         await self._mint_deferred_start()
@@ -1920,13 +1985,48 @@ class BaseRunHandle:
         is the request body the server has always received; a typed one
         is left alone. See :mod:`watchlight_core._cedar_entities`.
 
+        **Governance halt**: a Deny with ``refusal == "unreachable"``
+        (no decision was made) halts the run tree; see
+        :meth:`ensure_not_halted`. This call returns that Deny; every
+        later governed call on the tree raises
+        :class:`~watchlight_core.GovernanceUnavailable` before anything
+        is sent. Other Denies never halt the run.
+
         Raises:
             AgentQuarantinedError: when the handle is already
                 quarantined or the server returns Quarantine. The
                 error carries the full anomaly attribution
                 (reason, anomaly_score, contributing_features,
                 model_version, policy_id).
+            GovernanceUnavailable: when the run tree has halted.
         """
+        result = await self._authorize_action_detailed_once(
+            action=action,
+            resource=resource,
+            execution_id=execution_id,
+            intent=intent,
+            context=context,
+            principal=principal,
+            allow_no_run_handle=allow_no_run_handle,
+        )
+        if result.refusal == REFUSAL_UNREACHABLE:
+            # No decision was made: governance is unreachable, so the run
+            # tree halts. The run's end records it.
+            self._halt_run("authorize")
+        return result
+
+    async def _authorize_action_detailed_once(
+        self,
+        action: str,
+        resource: str,
+        execution_id: Optional[str] = None,
+        intent: Optional[Dict[str, Any]] = None,
+        context: Optional[Dict[str, Any]] = None,
+        *,
+        principal: Optional[str] = None,
+        allow_no_run_handle: bool = False,
+    ) -> AuthorizeResult:
+        """One authorize call (see :meth:`authorize_action_detailed`)."""
         # ── fail-closed lineage contract guard ─────
         # A Cedar evaluation requested via this handle WITHOUT first
         # entering the ``async with`` block produces a
@@ -2011,6 +2111,13 @@ class BaseRunHandle:
         if self._run_end_decision is not None:
             self._plugin.last_actions_denied += 1
             self._raise_if_run_ended()
+
+        # ── governance-halt short-circuit ─────────────────────────
+        # A run tree that halted because governance could not be reached
+        # never calls the backend again, even once it is reachable.
+        if self._halt_state.halted:
+            self._plugin.last_actions_denied += 1
+            self.ensure_not_halted()
 
         # ── reserved governance action names ───────────────────────
         # ``GOVERNANCE_ACTIONS`` are the decisions a run makes before it can
@@ -2177,6 +2284,23 @@ class BaseRunHandle:
                 # its VERIFIED claims so the PolicyDecisionMade nests under this
                 # execution's tree (never from spoofable body/context).
                 run=self.run,
+            )
+        except TypeError as exc:
+            # The backend refused the request's terms before deciding (an
+            # in-process backend raises TypeError for a principal, action or
+            # resource that breaks a naming rule). Governance answered: a
+            # Deny for an invalid request, which does not halt the run. Any
+            # other exception (a ValueError such as an unreadable answer
+            # included) is an outage.
+            logger.warning(
+                "governance backend refused the request's terms (%s); authorize denied",
+                type(exc).__name__,
+            )
+            self._plugin.last_actions_denied += 1
+            return AuthorizeResult(
+                "deny",
+                reason=f"governance backend refused the request ({type(exc).__name__}); authorize denied",
+                refusal=REFUSAL_INVALID_REQUEST,
             )
         except Exception as exc:  # noqa: BLE001 — an unknown decision is a Deny
             # A backend that raises (a custom backend's bug, an exception
@@ -2576,7 +2700,9 @@ class BaseRunHandle:
                 "`async with await client.start_run(...) as handle:`."
             )
 
-        # A run ended by a policy decision publishes nothing further.
+        # A run ended by a policy decision publishes nothing further. A
+        # halted run still records what happened (its refusals): lineage
+        # is not a governed call.
         self._raise_if_run_ended()
 
         # Refuse a publish whose explicit ``execution_id`` does not
@@ -2779,7 +2905,9 @@ class BaseRunHandle:
                 "`async with await client.start_run(...) as handle:`."
             )
 
-        # A run ended by a policy decision publishes nothing further.
+        # A run ended by a policy decision publishes nothing further. A
+        # halted run still records what happened (its refusals): lineage
+        # is not a governed call.
         self._raise_if_run_ended()
 
         # NOTE: NO ``execution_id == self.execution_id`` check — that
@@ -3355,6 +3483,176 @@ class BaseRunHandle:
             self._fire_kill_signal(reason=LLM_CALL_INTERRUPTED_REASON_REVOKE)
             raise AgentRevokedError.from_decision(decision)
 
+    # ─── governance halt ───────────────────────────────────
+
+    def is_halted(self) -> bool:
+        """``True`` once this run tree has halted because governance could
+        not be reached. The root and every sub-agent of the tree share the
+        flag. It never goes back to ``False``, not even when governance is
+        reachable again."""
+        return self._halt_state.halted
+
+    def ensure_not_halted(self) -> None:
+        """Raise :class:`~watchlight_core.GovernanceUnavailable` when this
+        run tree has halted.
+
+        A run halts when governance cannot be reached: an authorize answer
+        with ``refusal == "unreachable"``, or a sub-agent spawn refused
+        because governance did not answer. The halt covers the root run
+        and every sub-agent in its tree. Call this before every model call:
+        a halted run makes no further model call and no tool call.
+
+        After the halt every governed call on the tree (``authorize_action``,
+        ``authorize_action_detailed``, ``spawn_subagent``, ``submit_plan``,
+        ``preflight_step``) raises the same error before anything is sent.
+        What still works is lineage: recording what happened
+        (``publish_observation``, a plugin's own events), the run's end
+        (:meth:`complete`, :meth:`terminate`, or leaving ``async with``)
+        and :meth:`flush_lineage`.
+
+        A policy deny never halts a run.
+        """
+        if self._halt_state.halted:
+            from .errors import GovernanceUnavailable
+
+            raise GovernanceUnavailable(
+                "governance could not be reached, so the run is halted: no "
+                "further model call, tool call or sub-agent is allowed"
+            )
+
+    def _halt_run(self, source: str) -> None:
+        """Halt this run tree (``source``: what found governance
+        unreachable, ``authorize`` or ``spawn``). Idempotent."""
+        if self._halt_state.set(source):
+            logger.warning(
+                "governance could not be reached (%s); the run tree is halted "
+                "(session=%s)",
+                source,
+                self.session_id,
+            )
+
+    async def flush_lineage(self, timeout_s: Optional[float] = None) -> bool:
+        """Wait until this run's held terminal event has been accepted.
+
+        A run that halted holds its terminal ``execution_failed`` event
+        (reason code ``governance_unavailable``) from its end until the
+        governance service accepts it, sending it again with a growing
+        wait (at most :data:`HALT_RESEND_MAX_DELAY_SECONDS`). The event is
+        never dropped while the process runs, so call this before the
+        process exits.
+
+        ``timeout_s`` bounds the wait (``None``: until accepted). Returns
+        ``True`` when the run holds nothing, ``False`` when the wait ended
+        first (the event stays held). The wait never cancels the sending.
+        """
+        task = self._halt_delivery
+        if task is None:
+            return True
+        if not task.done():
+            await asyncio.wait({task}, timeout=timeout_s)
+            if not task.done():
+                return False
+        if task.cancelled() or task.exception() is not None:
+            return False
+        return bool(task.result())
+
+    async def _end_halted_run(self) -> None:
+        """End a halted run. Called under the lifecycle lock by
+        :meth:`complete` and :meth:`terminate`.
+
+        The run's one terminal event is ``execution_failed`` with
+        ``reason_code`` ``governance_unavailable`` (never
+        ``execution_completed``), unless a framework translator already
+        recorded a terminal event for it. The event is held and sent until
+        accepted, then the session is closed (see
+        :meth:`_deliver_halted_end`)."""
+        self._completed = True
+        self._state = RunHandleState.COMPLETED
+        event: Optional[Dict[str, Any]] = None
+        if (
+            "execution_failed" not in self._execution_lifecycle_emitted
+            and "execution_completed" not in self._execution_lifecycle_emitted
+        ):
+            self._execution_lifecycle_emitted.add("execution_failed")
+            event = self._build_execution_failed_event(
+                f"{GOVERNANCE_UNAVAILABLE}: governance could not be reached "
+                f"({self._halt_state.source or 'unknown'}); the run halted",
+                reason_code=GOVERNANCE_UNAVAILABLE,
+            )
+        task = asyncio.get_running_loop().create_task(self._deliver_halted_end(event))
+        _HALT_DELIVERIES.add(task)
+        task.add_done_callback(_HALT_DELIVERIES.discard)
+        self._halt_delivery = task
+        if self._plugin.log_decisions:
+            logger.info("[SESSION] %s -> halted (%s)", self.session_id, GOVERNANCE_UNAVAILABLE)
+
+    async def _send_halted_end(self, event: Optional[Dict[str, Any]]) -> bool:
+        """One send of a halted run's terminal event. ``True`` once the
+        backend accepted it. A run whose start was deferred and is not yet
+        written writes it first, so the terminal event has a started
+        execution (raises when that write fails)."""
+        if (
+            self._start_deferred_at_entry
+            and self.execution_id not in self._emitted_execution_started_for
+        ):
+            await self._ensure_execution_started_emitted(self.execution_id, direct=True)
+        if event is None:
+            return True
+        # One direct attempt: ``True`` only when the backend accepted the
+        # event, never "queued" (a queued event can still be given up).
+        with lineage_direct_attempt():
+            return bool(await self._publish_events([event]))
+
+    async def _deliver_halted_end(self, event: Optional[Dict[str, Any]]) -> bool:
+        """Send a halted run's terminal event until the backend accepts it,
+        with a growing wait between sends, then close the run's session.
+        The same event (same ``event_id``) is sent each time, so a
+        duplicate delivery is harmless. Never drops the event; only a
+        cancel (the event loop closing) stops it, and that is logged."""
+        delay = HALT_RESEND_FIRST_DELAY_SECONDS
+        held_logged = False
+        delivered = False
+        try:
+            while True:
+                try:
+                    ok = await self._send_halted_end(event)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — held and sent again
+                    ok = False
+                if ok:
+                    delivered = True
+                    break
+                if not held_logged:
+                    held_logged = True
+                    logger.warning(
+                        "the halted run's terminal event was not accepted "
+                        "(execution_id=%s); it is held and sent again until "
+                        "governance accepts it",
+                        self.execution_id,
+                    )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, HALT_RESEND_MAX_DELAY_SECONDS)
+        finally:
+            if not delivered:
+                # Only a cancel (the event loop closing) leaves the loop
+                # without delivery; the cancel propagates.
+                logger.error(
+                    "the halted run's terminal event was not accepted before its "
+                    "delivery was cancelled (execution_id=%s); the run's lineage "
+                    "has no terminal event",
+                    self.execution_id,
+                )
+        if held_logged:
+            logger.info(
+                "the halted run's held terminal event was accepted (execution_id=%s)",
+                self.execution_id,
+            )
+        # The run is over: close the server session too, now that the
+        # service is back.
+        await self._close_session_after_run_end()
+        return True
+
     # ─── kill-signal invocation ────────────────────────────
 
     def _fire_kill_signal(
@@ -3614,6 +3912,8 @@ class BaseRunHandle:
     def _build_execution_failed_event(
         self,
         reason: str,
+        *,
+        reason_code: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Construct the canonical ``execution_failed`` envelope for
         this handle.
@@ -3624,6 +3924,9 @@ class BaseRunHandle:
         reason the customer's framework provided (typed as
         ``run_failed: <ExceptionType>`` for the ``__aexit__`` lane,
         free-form for explicit :meth:`terminate` calls).
+        ``reason_code``, when given, is the closed-set reason
+        (``payload.reason_code``, ``governance_unavailable`` for a halted
+        run); it is also the ``error_type`` category.
         """
         tenant_id = getattr(self._plugin, "tenant_id", None)
         timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -3656,6 +3959,9 @@ class BaseRunHandle:
                 "duration_ms": self._run_duration_ms(),
             },
         }
+        if reason_code is not None:
+            event["payload"]["reason_code"] = reason_code
+            event["payload"]["error_type"] = reason_code
         if tenant_id is not None:
             event["tenant_id"] = tenant_id
         if self.parent_execution_id is not None:
@@ -3814,12 +4120,24 @@ class BaseRunHandle:
         """
         self._unbind_subagent_contextvar()
         await self._complete_impl()
+        await self._wait_halted_end()
         await self._drain_client_lineage()
         await self._flush_otlp_at_close()
+
+    async def _wait_halted_end(self) -> None:
+        """When the run halted, wait (at most :data:`HALT_END_WAIT_SECONDS`)
+        for its held terminal event to be accepted. It stays held after."""
+        if self._halt_delivery is not None:
+            await self.flush_lineage(timeout_s=HALT_END_WAIT_SECONDS)
 
     async def _complete_impl(self) -> None:
         async with self._get_lifecycle_lock():
             if self._completed:
+                return
+            # A halted run ends failed, whatever path closes it. (A
+            # quarantined run keeps its quarantine record.)
+            if self._halt_state.halted and self._state != RunHandleState.QUARANTINED:
+                await self._end_halted_run()
                 return
 
             was_quarantined = self._state == RunHandleState.QUARANTINED
@@ -3901,6 +4219,7 @@ class BaseRunHandle:
         """
         self._unbind_subagent_contextvar()
         await self._terminate_impl(reason)
+        await self._wait_halted_end()
         await self._drain_client_lineage()
         await self._flush_otlp_at_close()
 
@@ -3929,6 +4248,9 @@ class BaseRunHandle:
     async def _terminate_impl(self, reason: str) -> None:
         async with self._get_lifecycle_lock():
             if self._completed:
+                return
+            if self._halt_state.halted and self._state != RunHandleState.QUARANTINED:
+                await self._end_halted_run()
                 return
 
             if self._state == RunHandleState.QUARANTINED:
@@ -4134,8 +4456,10 @@ class BaseRunHandle:
             )
             raise SubtreeSeveredError.from_decision(self._sever_decision)
 
-        # A run ended by Terminate / Revoke has no authority to delegate.
+        # A run ended by Terminate / Revoke has no authority to delegate,
+        # nor has a halted run.
         self._raise_if_run_ended()
+        self.ensure_not_halted()
 
         # Every spawn declares the child's own intent and
         # goal, derived from this run's. Refused locally (before any network
@@ -4200,7 +4524,10 @@ class BaseRunHandle:
         # parent run.
         try:
             response_dict = await self._plugin.apdp.spawn_subagent(self.run, body)
-        except WatchlightError:
+        except WatchlightError as exc:
+            if _spawn_refusal_halts(exc):
+                # Governance did not answer the spawn: the tree halts.
+                self._halt_run("spawn")
             raise
         except Exception as exc:  # noqa: BLE001 — the child never runs
             from .errors import GovernanceUnavailable
@@ -4209,6 +4536,7 @@ class BaseRunHandle:
                 "governance backend spawn_subagent raised %s; refusing the spawn",
                 type(exc).__name__,
             )
+            self._halt_run("spawn")
             raise GovernanceUnavailable(
                 f"spawn_subagent: the governance backend failed ({type(exc).__name__}); "
                 "refusing to run the sub-agent."
@@ -4779,6 +5107,19 @@ class BaseRunHandle:
             await self.complete()
         # Returning False re-raises any exception that escaped the body.
         return False
+
+
+def _spawn_refusal_halts(exc: BaseException) -> bool:
+    """``True`` when a spawn refusal means governance did not answer
+    (:class:`~watchlight_core.GovernanceUnavailable`), and so halts the run
+    tree. A decision (:class:`~watchlight_core.GovernanceRefused`, a scope
+    or handle refusal) and a run refused locally for its missing
+    credential (:class:`~watchlight_core.RunUncredentialed`) do not."""
+    from .errors import GovernanceRefused, GovernanceUnavailable, RunUncredentialed
+
+    return isinstance(exc, GovernanceUnavailable) and not isinstance(
+        exc, (GovernanceRefused, RunUncredentialed)
+    )
 
 
 def _spawn_child_uuid(

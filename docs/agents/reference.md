@@ -145,6 +145,9 @@ pip install watchlight-agent-sdk
 
 - It gives `InProcessClient`, sessions, preflight and local lineage.
 - There is no `watchlight-core` package on PyPI. That module ships inside `watchlight-agent-sdk`.
+- From 0.12.7, an authorize result with `refusal == "unreachable"`, or a sub-agent spawn governance did not answer, halts the run tree (the root and every sub-agent). `handle.is_halted()` returns `True` from then on, on every handle of the tree. `handle.ensure_not_halted()`, and every later `authorize_action`, `authorize_action_detailed`, `spawn_subagent`, `submit_plan` and `preflight_step`, raise `GovernanceUnavailable` before anything is sent. A policy deny, an invalid request, a scope refusal and a missing intent never halt a run.
+- `GovernanceUnavailable` is a subclass of `GovernanceHalt` (and still of `WatchlightError`). Branch on the class or on `code` (`"governance_unavailable"`), never on the message.
+- A halted run ends with one `execution_failed` event whose `payload.reason_code` is `governance_unavailable`, never `execution_completed`. The event is held and sent again until the service accepts it; `await handle.flush_lineage(timeout_s=...)` waits for it.
 
 ### `@watchlight/sdk`
 

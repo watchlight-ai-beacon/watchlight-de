@@ -1191,6 +1191,15 @@ HANDLE_METHODS = {
     # later read it for their callback handler and type-check their own
     # ``otlp_exporter`` option (test_langgraph_tool_gate.py).
     "otlp_exporter": "returns the run's telemetry exporter, not a decision",
+    # SDK 0.12.7: once governance could not be reached the run tree halts.
+    # `ensure_not_halted` raises GovernanceUnavailable on a halted run and
+    # decides nothing; every governed call on a halted run raises it before
+    # anything is sent, and the wrapper records that refusal
+    # (HANDLE_EXITS). `flush_lineage` waits for the halted run's held
+    # terminal event.
+    "ensure_not_halted": "raises on a halted run, not a decision",
+    "is_halted": "reads the run tree's halt flag, not a decision",
+    "flush_lineage": "waits for held lineage, not a decision",
     # Synchronous methods: none of them makes or refuses a decision.
     "activate_lineage": "lineage context, not a decision",
     "lineage_snapshot": "lineage context, not a decision",
@@ -1266,6 +1275,11 @@ HANDLE_EXITS = {
         "short-circuit after a Quarantine, SeverSubtree, Terminate or Revoke: "
         "the wrapper records the Deny"
     ),
+    ("call", "self.ensure_not_halted"): (
+        "short-circuit on a run tree halted because governance could not be "
+        "reached (SDK 0.12.7): raises GovernanceUnavailable, the wrapper "
+        "records the Deny"
+    ),
     ("return", "deny", "intent_refused"): (
         "a malformed intent refused locally (SDK 0.10.1): the wrapper records the Deny"
     ),
@@ -1274,6 +1288,11 @@ HANDLE_EXITS = {
         "the wrapper records the Deny"
     ),
     # After the backend is asked.
+    ("return", "deny", "governance backend refused the request"): (
+        "the backend refused a term before deciding (TypeError, SDK 0.12.7: an "
+        "invalid request, which does not halt): it wrote no record, and the "
+        "wrapper records the Deny"
+    ),
     ("return", "deny", "governance backend failed"): (
         "the backend raised: it recorded the Deny before raising, or, for a term "
         "it refused before deciding, wrote none and the wrapper records the Deny"
@@ -1311,6 +1330,7 @@ LOCAL_EXITS = {
     ("raise", "AgentQuarantinedError"),
     ("raise", "SubtreeSeveredError"),
     ("call", "self._raise_if_run_ended"),
+    ("call", "self.ensure_not_halted"),
     ("return", "deny", "intent_refused"),
     ("return", "deny", "reserved_action"),
 }
@@ -1383,7 +1403,9 @@ def _handle_exits():
 
     from watchlight_core.run_handle import BaseRunHandle
 
-    tree = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle.authorize_action_detailed)))
+    # The public method wraps one call of `_authorize_action_detailed_once`,
+    # which holds every exit (test_every_handle_decision_path_is_classified).
+    tree = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle._authorize_action_detailed_once)))
     backend = [
         node.lineno
         for node in ast.walk(tree)
@@ -1398,7 +1420,7 @@ def _handle_exits():
         if isinstance(node, (ast.Return, ast.Raise)) or (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr.startswith("_raise")
+            and (node.func.attr.startswith("_raise") or node.func.attr == "ensure_not_halted")
         ):
             exits.append((_exit_key(node), node.lineno < backend[0]))
     return exits
@@ -1416,6 +1438,9 @@ def test_every_handle_decision_path_is_classified():
     for cls in _handle_classes()[1:]:
         assert cls.authorize_action is BaseRunHandle.authorize_action, cls
         assert cls.authorize_action_detailed is BaseRunHandle.authorize_action_detailed, cls
+        assert (
+            cls._authorize_action_detailed_once is BaseRunHandle._authorize_action_detailed_once
+        ), cls
 
     # `authorize_action` only awaits `authorize_action_detailed`, so it has no
     # refusal path of its own.
@@ -1423,6 +1448,16 @@ def test_every_handle_decision_path_is_classified():
     awaited = [ast.unparse(n.value.func) for n in ast.walk(outer) if isinstance(n, ast.Await)]
     assert awaited == ["self.authorize_action_detailed"], awaited
     assert not [n for n in ast.walk(outer) if isinstance(n, ast.Raise)]
+
+    # `authorize_action_detailed` awaits one call and returns its result; on
+    # an unreachable answer it only marks the run tree halted. It has no
+    # refusal path of its own.
+    detailed = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle.authorize_action_detailed)))
+    awaited = [ast.unparse(n.value.func) for n in ast.walk(detailed) if isinstance(n, ast.Await)]
+    assert awaited == ["self._authorize_action_detailed_once"], awaited
+    assert not [n for n in ast.walk(detailed) if isinstance(n, ast.Raise)]
+    returned = [ast.unparse(n.value) for n in ast.walk(detailed) if isinstance(n, ast.Return)]
+    assert returned == ["result"], returned
 
     exits = _handle_exits()
     found = {key for key, _ in exits}
@@ -1469,8 +1504,8 @@ DECISION_CALL_SITES = {
     ("watchlight_core.run_handle", "BaseRunHandle.authorize_action"): (
         "awaits authorize_action_detailed only (test_every_handle_decision_path_is_classified)"
     ),
-    ("watchlight_core.run_handle", "BaseRunHandle.authorize_action_detailed"): (
-        "the handle's one backend call: recorded by the backend; its own refusals "
+    ("watchlight_core.run_handle", "BaseRunHandle._authorize_action_detailed_once"): (
+        "the handle's one backend call (authorize_action_detailed wraps it): recorded by the backend; its own refusals "
         "are recorded by the wrapper (HANDLE_EXITS)"
     ),
     ("watchlight_core.run_handle", "BaseRunHandle._authorize_governance_action_detailed"): (
@@ -1932,3 +1967,33 @@ def test_a_reserved_action_refused_by_the_handle_is_recorded_once(name, tmp_path
     asyncio.run(run())
     decisions = _decisions(_lines(audit))
     assert [(r["agent"], r["decision"]) for r in decisions] == [("reserved-agent", "Deny")]
+
+
+async def _governance_down(self, *a, **k):
+    """A backend authorize that stands in for a governance outage."""
+    raise ConnectionError("governance is down")
+
+
+def test_a_call_refused_on_a_halted_run_is_recorded_as_a_deny(tmp_path, monkeypatch):
+    # SDK 0.12.7: an outage halts the run tree, and each later governed call
+    # raises GovernanceUnavailable before the backend is asked. The backend
+    # never sees those calls, so the wrapper records each one as a Deny.
+    from watchlight_core import GovernanceUnavailable, InProcessClient
+
+    module = _plugin_module("langgraph")
+    audit = tmp_path / "audit.jsonl"
+    plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
+
+    async def run():
+        async with await plugin.start_run("halt-agent") as handle:
+            assert await handle.authorize_action(*ALLOWED) is True
+            monkeypatch.setattr(InProcessClient, "authorize", _governance_down)
+            result = await handle.authorize_action_detailed(*ALLOWED)
+            assert (result.decision, result.refusal) == ("deny", "unreachable")
+            assert handle.is_halted()
+            with pytest.raises(GovernanceUnavailable):
+                await handle.authorize_action(*ALLOWED)
+
+    asyncio.run(run())
+    verdicts = [record["decision"] for record in _decisions(_lines(audit))]
+    assert verdicts == ["Allow", "Deny", "Deny"], verdicts

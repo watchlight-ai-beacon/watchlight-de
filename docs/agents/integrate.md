@@ -191,7 +191,12 @@ reviewer will check.
    function to get around the decision.
 5. **No decision means no action.** A missing engine, a policy that does not
    compile, an unreachable backend or an unreadable answer refuses the action.
-   Do not wrap governance in a `try` that carries on.
+   Do not wrap governance in a `try` that carries on. With
+   `watchlight-agent-sdk` 0.12.7, an unreachable backend also halts the run
+   tree: every later governed call on the run or its sub-agents raises
+   `GovernanceUnavailable`, and the run ends with one `execution_failed`
+   whose `reason_code` is `governance_unavailable`. Report a policy deny to
+   the model and go on; end the run on `GovernanceUnavailable`.
 6. **Delegate the minimum.** A sub-agent gets only the tools listed for it. An
    empty list grants nothing, and a child can never be given more than its
    parent has. The grant is the sub-agent's [scope](../glossary.md#terms).

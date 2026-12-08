@@ -242,6 +242,77 @@ get the new release, run:
 pip install -U watchlight-agent-sdk
 ```
 
+### SDK: a run halts when governance cannot be reached
+
+**Who is affected:** you use `watchlight-agent-sdk` 0.12.7 directly or through
+a framework plugin, and your code keeps calling a run handle after an
+authorize result with `refusal == "unreachable"` (no decision was made), or
+after a sub-agent spawn raised `GovernanceUnavailable` because governance did
+not answer. It also affects you if a consumer reads a run's terminal event, or
+if a custom backend's `authorize` raises `TypeError`.
+
+**Before** (0.12.6), the run went on. Each later call was sent again, and the
+run's end wrote `execution_completed`:
+
+```python
+result = await handle.authorize_action_detailed("read", "dataset")
+if result.refusal == "unreachable":
+    # Try once more: the service may be back.
+    result = await handle.authorize_action_detailed("read", "dataset")
+```
+
+**After** (0.12.7), the first unreachable result halts the run tree: the root
+run and every sub-agent. The second call raises this error, and nothing is
+sent:
+
+```text
+watchlight_core.errors.GovernanceUnavailable: governance could not be reached, so the run is halted: no further model call, tool call or sub-agent is allowed
+```
+
+- *Which calls raise.* `ensure_not_halted()`, `authorize_action`,
+  `authorize_action_detailed`, `spawn_subagent`, `submit_plan` and
+  `preflight_step`, on the run and on every sub-agent of its tree, before
+  anything is sent. The halt is never cleared, even when the service answers
+  again. Recording still works: `publish_observation`, the run's end and
+  `flush_lineage()`.
+- *What does not halt.* A policy deny, an invalid request, a scope refusal
+  (`ScopeAttenuationDenied`), a refused spawn (`GovernanceRefused`) and a
+  missing intent. Report them to the agent; the run goes on.
+- *A backend that raises `TypeError`.* It refused the request's terms before
+  deciding, as the in-process backend of `watchlight` does for a resource
+  name that breaks a naming rule. The Deny it gives carries
+  `refusal == "invalid_request"` (in 0.12.6, `"unreachable"`) and does not
+  halt. Any other exception from the backend is `"unreachable"` and halts.
+- *The terminal event.* A halted run ends with one `execution_failed` whose
+  `payload.reason_code` is `governance_unavailable` (and `error_type` the
+  same), never `execution_completed`, whichever way it ends. A consumer that
+  counted a run with no failure as completed sees it as failed. The event is
+  held and sent again until the service accepts it; the session is closed
+  after that.
+- *The error classes.* `GovernanceUnavailable` is now a subclass of the new
+  `GovernanceHalt` as well as of `WatchlightError`, so `except WatchlightError`
+  and `except GovernanceUnavailable` catch exactly what they caught before.
+  `GovernanceHalt.code` is a stable code: `"governance_unavailable"` for
+  `GovernanceUnavailable`, and `"run_uncredentialed"`,
+  `"parent_run_uncredentialed"`, `"sidecar_run_active"`, `"egress_refused"`,
+  `"ungoverned_tool_call"`, `"ungoverned_model_call"` and
+  `"other_plugin_governs"` for the core subclasses. `GovernanceRefused.code`
+  is still the server's refusal code.
+
+**What to do:** end the run on an unreachable result and start a new run
+later. In a plugin, call `handle.ensure_not_halted()` before each model call,
+so the model takes no further turn:
+
+```python
+result = await handle.authorize_action_detailed("read", "dataset")
+if result.refusal == "unreachable":
+    handle.ensure_not_halted()  # raises GovernanceUnavailable; the run ends
+```
+
+You see the error the first time a halted run makes another governed call.
+The run's terminal event changes silently: check consumers that read
+`execution_completed`.
+
 ## 0.15.1
 
 The framework extras of `watchlight` 0.15.1 install `watchlight-agent-sdk`

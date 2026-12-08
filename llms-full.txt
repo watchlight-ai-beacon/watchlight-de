@@ -202,7 +202,12 @@ reviewer will check.
    function to get around the decision.
 5. **No decision means no action.** A missing engine, a policy that does not
    compile, an unreachable backend or an unreadable answer refuses the action.
-   Do not wrap governance in a `try` that carries on.
+   Do not wrap governance in a `try` that carries on. With
+   `watchlight-agent-sdk` 0.12.7, an unreachable backend also halts the run
+   tree: every later governed call on the run or its sub-agents raises
+   `GovernanceUnavailable`, and the run ends with one `execution_failed`
+   whose `reason_code` is `governance_unavailable`. Report a policy deny to
+   the model and go on; end the run on `GovernanceUnavailable`.
 6. **Delegate the minimum.** A sub-agent gets only the tools listed for it. An
    empty list grants nothing, and a child can never be given more than its
    parent has. The grant is the sub-agent's [scope](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/glossary.md#terms).
@@ -1495,6 +1500,9 @@ pip install watchlight-agent-sdk
 
 - It gives `InProcessClient`, sessions, preflight and local lineage.
 - There is no `watchlight-core` package on PyPI. That module ships inside `watchlight-agent-sdk`.
+- From 0.12.7, an authorize result with `refusal == "unreachable"`, or a sub-agent spawn governance did not answer, halts the run tree (the root and every sub-agent). `handle.is_halted()` returns `True` from then on, on every handle of the tree. `handle.ensure_not_halted()`, and every later `authorize_action`, `authorize_action_detailed`, `spawn_subagent`, `submit_plan` and `preflight_step`, raise `GovernanceUnavailable` before anything is sent. A policy deny, an invalid request, a scope refusal and a missing intent never halt a run.
+- `GovernanceUnavailable` is a subclass of `GovernanceHalt` (and still of `WatchlightError`). Branch on the class or on `code` (`"governance_unavailable"`), never on the message.
+- A halted run ends with one `execution_failed` event whose `payload.reason_code` is `governance_unavailable`, never `execution_completed`. The event is held and sent again until the service accepts it; `await handle.flush_lineage(timeout_s=...)` waits for it.
 
 ### `@watchlight/sdk`
 
@@ -13905,6 +13913,7 @@ verifier — it authorizes the identity your application asserts.
 | **Scope vs goal** | A scope bounds what a delegated agent may *hold*, and a delegated governor checks each of its calls against it. | A goal bounds what a *run* may do: its actions, its spend, its progress. Goals are Enterprise. |
 | **Sanitizing vs screening** | Sanitizing strips personal data out of what leaves. | Screening decides whether what arrives is safe to act on. |
 | **Approval token vs scope token** | An approval token records that a human confirmed one action, once. | A scope token carries a sub-agent's narrowed authority. |
+| **Policy deny vs governance halt** | A policy deny is an answer: the action does not run, the refusal goes back to the agent, and the run goes on. Never retry it. | A governance halt means no answer could be had: the run ends, with no further model or tool call. |
 
 ## Terms
 
@@ -13937,6 +13946,7 @@ verifier — it authorizes the identity your application asserts.
 | **Execution** | An execution is one governed run of an agent or a sub-agent, named by its `execution_id`. The decision records and lifecycle lines of that run carry the id. | [what the plugin records](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#what-the-plugin-records) |
 | **Fail closed** | Failing closed means that no matching policy denies, and that an evaluation which cannot be reached denies too. | |
 | **Framework scanner** | A framework scanner is the part of the `watchlight test --ci` code scan that reads one framework's wiring (Watchlight decorators, LangChain, LangGraph, MCP). A file that imports a framework without one gets a `no_detector` item. | [scan rules](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci-scan-rules.md) |
+| **Governance halt** | A governance halt ends a run when governance cannot be reached: an authorize call with no decision behind it (`refusal` `"unreachable"`), or a sub-agent spawn governance did not answer. It covers the root run and every sub-agent, and is never cleared. The agent makes no further model or tool call, every later governed call raises `GovernanceUnavailable` (a `GovernanceHalt`, `code` `"governance_unavailable"`), and the run ends with one `execution_failed` whose `reason_code` is `governance_unavailable`. A policy deny never halts a run. | [the SDK README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md#when-governance-cannot-be-reached-the-run-halts) |
 | **Governed tool** | A governed tool is a function wrapped so the engine authorizes before the body runs. On a Deny the body is never entered. | [denied before execute](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/showcase/denied-before-execute/README.md) |
 | **Intent** | The intent is the purpose you declare for a governed tool, and the action a policy matches. You declare it; it is never inferred. | |
 | **Lineage** | Lineage is the record of how an execution ran: its `execution_started` and `execution_completed` lines and the tool and model events between them, written to the audit trail with no argument values. | [what the plugin records](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#what-the-plugin-records) |
@@ -15155,6 +15165,77 @@ get the new release, run:
 ```bash
 pip install -U watchlight-agent-sdk
 ```
+
+### SDK: a run halts when governance cannot be reached
+
+**Who is affected:** you use `watchlight-agent-sdk` 0.12.7 directly or through
+a framework plugin, and your code keeps calling a run handle after an
+authorize result with `refusal == "unreachable"` (no decision was made), or
+after a sub-agent spawn raised `GovernanceUnavailable` because governance did
+not answer. It also affects you if a consumer reads a run's terminal event, or
+if a custom backend's `authorize` raises `TypeError`.
+
+**Before** (0.12.6), the run went on. Each later call was sent again, and the
+run's end wrote `execution_completed`:
+
+```python
+result = await handle.authorize_action_detailed("read", "dataset")
+if result.refusal == "unreachable":
+    # Try once more: the service may be back.
+    result = await handle.authorize_action_detailed("read", "dataset")
+```
+
+**After** (0.12.7), the first unreachable result halts the run tree: the root
+run and every sub-agent. The second call raises this error, and nothing is
+sent:
+
+```text
+watchlight_core.errors.GovernanceUnavailable: governance could not be reached, so the run is halted: no further model call, tool call or sub-agent is allowed
+```
+
+- *Which calls raise.* `ensure_not_halted()`, `authorize_action`,
+  `authorize_action_detailed`, `spawn_subagent`, `submit_plan` and
+  `preflight_step`, on the run and on every sub-agent of its tree, before
+  anything is sent. The halt is never cleared, even when the service answers
+  again. Recording still works: `publish_observation`, the run's end and
+  `flush_lineage()`.
+- *What does not halt.* A policy deny, an invalid request, a scope refusal
+  (`ScopeAttenuationDenied`), a refused spawn (`GovernanceRefused`) and a
+  missing intent. Report them to the agent; the run goes on.
+- *A backend that raises `TypeError`.* It refused the request's terms before
+  deciding, as the in-process backend of `watchlight` does for a resource
+  name that breaks a naming rule. The Deny it gives carries
+  `refusal == "invalid_request"` (in 0.12.6, `"unreachable"`) and does not
+  halt. Any other exception from the backend is `"unreachable"` and halts.
+- *The terminal event.* A halted run ends with one `execution_failed` whose
+  `payload.reason_code` is `governance_unavailable` (and `error_type` the
+  same), never `execution_completed`, whichever way it ends. A consumer that
+  counted a run with no failure as completed sees it as failed. The event is
+  held and sent again until the service accepts it; the session is closed
+  after that.
+- *The error classes.* `GovernanceUnavailable` is now a subclass of the new
+  `GovernanceHalt` as well as of `WatchlightError`, so `except WatchlightError`
+  and `except GovernanceUnavailable` catch exactly what they caught before.
+  `GovernanceHalt.code` is a stable code: `"governance_unavailable"` for
+  `GovernanceUnavailable`, and `"run_uncredentialed"`,
+  `"parent_run_uncredentialed"`, `"sidecar_run_active"`, `"egress_refused"`,
+  `"ungoverned_tool_call"`, `"ungoverned_model_call"` and
+  `"other_plugin_governs"` for the core subclasses. `GovernanceRefused.code`
+  is still the server's refusal code.
+
+**What to do:** end the run on an unreachable result and start a new run
+later. In a plugin, call `handle.ensure_not_halted()` before each model call,
+so the model takes no further turn:
+
+```python
+result = await handle.authorize_action_detailed("read", "dataset")
+if result.refusal == "unreachable":
+    handle.ensure_not_halted()  # raises GovernanceUnavailable; the run ends
+```
+
+You see the error the first time a halted run makes another governed call.
+The run's terminal event changes silently: check consumers that read
+`execution_completed`.
 
 ## 0.15.1
 
