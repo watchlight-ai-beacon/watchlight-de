@@ -29,13 +29,14 @@ from watchlight_core_testing.compat import (
     assert_same,
     compare,
     expectation_problems,
+    fail_closed_lineage_problems,
     fail_closed_problems,
     policies,
     recording_problems,
     run_scenario,
 )
 from watchlight_core_testing.compat.adapters.langchain import LangChainAdapter
-from watchlight_core_testing.compat.compare import is_expected_failure
+from watchlight_core_testing.compat.compare import _compare, is_expected_failure
 from watchlight_core_testing.compat.recorder import (
     Decision,
     PublishRecord,
@@ -358,7 +359,7 @@ def test_two_empty_recordings_fail() -> None:
 
 
 def test_two_recordings_where_nothing_ran_fail() -> None:
-    result = compare(_degenerate(), _degenerate(), expected=False)
+    result = _compare(_degenerate(), _degenerate(), expected=False)
     assert "the recording has no publish_events call" in "\n".join(result.problems)
     assert "verdict 'not_run', expected" in _problems(_degenerate(), _degenerate())
 
@@ -373,7 +374,7 @@ def test_a_body_run_after_a_backend_deny_fails_even_on_both_legs(recordings: Lis
 
     left, right = fail_open(recordings[0]), fail_open(recordings[0])
     assert "the backend did not allow every decision" in "\n".join(recording_problems(left))
-    assert not compare(left, right, expected=False).ok
+    assert not _compare(left, right, expected=False).ok
 
 
 def test_a_body_run_after_a_raised_decision_fails(recordings: List[Recording]) -> None:
@@ -392,7 +393,7 @@ def test_assert_same_checks_the_scenario_by_default(recordings: List[Recording])
         return recording
 
     left, right = allow_everything(recordings[0]), allow_everything(recordings[0])
-    assert compare(left, right, expected=False).ok
+    assert _compare(left, right, expected=False).ok
     with pytest.raises(CompatMismatch, match="verdict 'allow', expected 'deny'"):
         assert_same(left, right)
 
@@ -422,7 +423,7 @@ def test_two_different_unknown_codes_differ(recordings: List[Recording]) -> None
 
     left = with_reason("subagent_tool_not_granted (x)")
     right = with_reason("run_budget_exhausted (y)")
-    assert "decisions differs" in "\n".join(compare(left, right, expected=False).problems)
+    assert "decisions differs" in "\n".join(_compare(left, right, expected=False).problems)
 
 
 def test_one_event_id_with_two_contents_fails(recordings: List[Recording]) -> None:
@@ -679,8 +680,93 @@ def test_exception_class_matches_by_type() -> None:
     assert exception_class(TimeoutError()) == "transport:TimeoutError"
     assert exception_class(ConnectError()) == "ConnectError"
     assert exception_class(KeyError("k")) == "KeyError"
+    assert exception_class(httpx.RemoteProtocolError("dropped")) == "transport:RemoteProtocolError"
+    assert exception_class(httpx.PoolTimeout("busy")) == "transport:PoolTimeout"
+    # An error in the request itself is not a lost service.
+    assert exception_class(httpx.UnsupportedProtocol("ftp")) == "UnsupportedProtocol"
+    assert exception_class(httpx.LocalProtocolError("bad")) == "LocalProtocolError"
     assert not is_expected_failure(exception_class(ConnectError()))
     assert not is_expected_failure(exception_class(GovernanceUnavailableLookalike()))
+
+
+@pytest.mark.parametrize(("result", "raised"), [(False, None), (None, "transport:ConnectError")])
+def test_fail_closed_counts_only_an_accepted_terminal_event(
+    recordings: List[Recording], result: Any, raised: Any
+) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    publish = recording.publishes[-1]
+    publish.result, publish.raised = result, raised
+    problems = "\n".join(_fc(recording))
+    assert "terminal execution_failed (step 2) was not accepted" in problems
+    assert "execution root has 0 terminal events" in problems
+
+
+def test_fail_closed_accepts_a_terminal_event_delivered_later(recordings: List[Recording]) -> None:
+    # Refused while the service was down, then delivered from the buffer
+    # after the restart: the later accepted call carries the same event_id.
+    recording = _closed_after_allowed_call(recordings)
+    refused = recording.publishes[-1]
+    later = PublishRecord(None, copy.deepcopy(refused.events), result=True)
+    refused.result = False
+    recording.publishes.append(later)
+    assert _fc(recording) == []
+
+
+def test_fail_closed_has_no_lineage_opt_out(recordings: List[Recording]) -> None:
+    import inspect
+
+    assert "lineage" not in inspect.signature(fail_closed_problems).parameters
+    assert "lineage" not in inspect.signature(assert_fail_closed).parameters
+    recording = _closed_after_allowed_call(recordings)
+    del recording.publishes[-1].events[0]["payload"]["reason_code"]
+    with pytest.raises(TypeError):
+        fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL, lineage=False)  # type: ignore[call-arg]
+    assert any("not execution_failed with governance_unavailable" in p for p in _fc(recording))
+
+
+def test_the_stored_lineage_check_applies_the_same_rule(recordings: List[Recording]) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    events = [e for p in recording.publishes if p.ok for e in p.events]
+    assert fail_closed_lineage_problems(events) == []
+    failed = next(e for e in events if e.get("event_type") == "execution_failed")
+    failed["payload"] = {"error": "down", "error_type": "governance_unavailable"}
+    failed["metadata"] = {"reason_code": "governance_unavailable"}
+    assert any("(reason None)" in p for p in fail_closed_lineage_problems(events))
+    assert fail_closed_lineage_problems([]) == ["the lineage has no root execution"]
+
+
+def test_the_stored_lineage_check_covers_executions_that_ended_after_the_stop(
+    recordings: List[Recording],
+) -> None:
+    events = recordings[0].events()
+    child = next(
+        e["execution_id"]
+        for e in events
+        if e.get("event_type") == "execution_started" and e.get("parent_execution_id")
+    )
+    problems = fail_closed_lineage_problems(events, ended_after_stop=[child])
+    assert any(p.startswith("execution root/0 ended with execution_completed") for p in problems)
+    assert any(p.startswith("execution root ended with execution_completed") for p in problems)
+
+
+def test_compare_has_no_public_expected_switch() -> None:
+    import inspect
+
+    from watchlight_core_testing.compat import assert_same
+
+    assert list(inspect.signature(compare).parameters) == ["left", "right"]
+    assert list(inspect.signature(assert_same).parameters) == ["left", "right"]
+
+
+def test_the_langchain_adapter_declares_that_it_calls_a_model(recordings: List[Recording]) -> None:
+    assert LangChainAdapter.calls_model is True
+    assert all(r.calls_model is True for r in recordings)
+
+
+def test_compare_needs_the_same_calls_model(recordings: List[Recording]) -> None:
+    right = _copy(recordings[1])
+    right.calls_model = False
+    assert "calls_model differs: left True, right False" in _problems(recordings[0], right)
 
 
 def test_fail_closed_needs_exactly_one_terminal_event(recordings: List[Recording]) -> None:

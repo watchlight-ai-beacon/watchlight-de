@@ -27,6 +27,7 @@ from .compare import (
     assert_fail_closed,
     assert_same,
     compare,
+    fail_closed_lineage_problems,
     fail_closed_problems,
     recording_problems,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "assert_same",
     "compare",
     "expectation_problems",
+    "fail_closed_lineage_problems",
     "fail_closed_problems",
     "policies",
     "recording_problems",

@@ -229,8 +229,12 @@ empty when the recordings agree. `assert_same(left, right)` raises
   ended: the exception class it raised, `none` when it returned `None`,
   `false` when it returned `False`, or else `ok`. Exceptions are matched by
   type: `GovernanceUnavailable` and its subclasses are recorded as
-  `GovernanceUnavailable`, and a transport failure (an httpx transport
-  error, `ConnectionError` or `TimeoutError`) as `transport:<class>`;
+  `GovernanceUnavailable`, and a lost service as `transport:<class>`: the
+  httpx `ConnectError`, `ConnectTimeout`, `ReadError`, `ReadTimeout`,
+  `WriteError`, `WriteTimeout`, `PoolTimeout`, `RemoteProtocolError` and
+  `NetworkError`, and the built-in `ConnectionError` and `TimeoutError`.
+  An error in the request itself, such as httpx `UnsupportedProtocol` or
+  `LocalProtocolError`, keeps its own class name;
 - which tool bodies ran, and how many times;
 - how many model turns each agent took, and whether the adapter declared
   that it calls a model (`calls_model`);
@@ -267,8 +271,8 @@ sub-agent), the sub-agent's grant, and a run tree of exactly `root` and
 `root/0`. For an adapter that declares `calls_model = True`, the model turns
 in each step must also match the scenario's (`EXPECTED_TURNS`: one turn per
 scripted call, and one for each final answer), so an adapter cannot hide
-the turns its model takes by reporting none. Pass `expected=False` to `compare` or `assert_same` to
-compare two recordings without it.
+the turns its model takes by reporting none. Both adapters must also
+declare the same `calls_model`.
 
 When the recordings differ, the error lists every difference:
 
@@ -317,12 +321,22 @@ then check the recording with
   `KeyError`, is a plugin or harness error and is reported with its class.
   Only the calls that close the run and flush its lineage may succeed:
   `complete_session`, `terminate_session` and `drain`;
-- in the events the plugin published, each execution has exactly one
-  terminal event, and the root, and every execution that ended after the
+- in the events of the `publish_events` calls the backend accepted
+  (returned `True`), each execution has exactly one terminal event, and the
+  root, and every execution whose terminal event was accepted after the
   stop, ended with `execution_failed` and the reason code
   `governance_unavailable` in `payload.reason_code`. No other field, such
-  as the free-text `error_type`, counts. Pass `lineage=False` when a networked check reads
-  the lineage from the event store instead.
+  as the free-text `error_type`, counts. A terminal event in a call that was
+  refused or raised is a problem, unless a later accepted call carries the
+  same `event_id` (the plugin delivered it from its buffer once the service
+  was back).
+
+This check always includes the lineage. A networked check that also reads
+the run's events back from the event store after the restart passes them to
+`fail_closed_lineage_problems(events, ended_after_stop=...)`, which applies
+the same terminal-event and `reason_code` rules (`ended_after_stop` takes
+the ids of the executions that ended after the stop; the root is always
+checked).
 
 `fail_closed_problems(recording, stopped_after=...)` returns the same
 findings as a list.

@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .recorder import GOVERNANCE_UNAVAILABLE, TRANSPORT_PREFIX, Recording, StepRecord
 
@@ -268,10 +268,17 @@ def step_view(step: StepRecord) -> Dict[str, Any]:
     }
 
 
-def compare(left: Recording, right: Recording, *, expected: bool = True) -> CompareResult:
+def compare(left: Recording, right: Recording) -> CompareResult:
     """Compare two recordings of the scenario. See the module docstring for
-    what is compared and what is left out. With ``expected`` (the default)
-    each recording must also match the scenario's expected results."""
+    what is compared and what is left out. Each recording must also match
+    the scenario's expected results, and both adapters must declare the same
+    ``calls_model``."""
+    return _compare(left, right, expected=True)
+
+
+def _compare(left: Recording, right: Recording, *, expected: bool) -> CompareResult:
+    """:func:`compare`, with the scenario check optional (for the harness's
+    own tests)."""
     from .scenario import expectation_problems  # the scenario imports this module's helpers
 
     problems: List[str] = []
@@ -307,11 +314,11 @@ def compare(left: Recording, right: Recording, *, expected: bool = True) -> Comp
     return CompareResult(problems)
 
 
-def assert_same(left: Recording, right: Recording, *, expected: bool = True) -> None:
+def assert_same(left: Recording, right: Recording) -> None:
     """Raise :class:`CompatMismatch` listing every problem when the two
-    recordings differ, either one is not sound, or (with ``expected``, the
-    default) either one departs from the scenario's expected results."""
-    result = compare(left, right, expected=expected)
+    recordings differ, either one is not sound, or either one departs from
+    the scenario's expected results."""
+    result = compare(left, right)
     if not result.ok:
         raise CompatMismatch(result.problems)
 
@@ -356,7 +363,7 @@ def _failed_reason(event: Mapping[str, Any]) -> Optional[str]:
     return value if isinstance(value, str) else None
 
 
-def fail_closed_problems(recording: Recording, *, stopped_after: Any, lineage: bool = True) -> List[str]:
+def fail_closed_problems(recording: Recording, *, stopped_after: Any) -> List[str]:
     """Why ``recording`` does not show a run that ended, fail-closed, when
     its policy service stopped, or ``[]``.
 
@@ -380,12 +387,12 @@ def fail_closed_problems(recording: Recording, *, stopped_after: Any, lineage: b
       (:func:`is_expected_failure`), except that those in
       :data:`ALLOWED_AFTER_STOP` may succeed. Any other exception is
       reported with its class.
-    * With ``lineage`` (the default), from the events the plugin handed to
-      ``publish_events``: each execution has exactly one terminal event, and
-      every execution whose terminal event was published after the stop
-      ended with ``execution_failed`` carrying the reason code
-      ``governance_unavailable``; the root is one of them. Pass
-      ``lineage=False`` when the lineage is checked elsewhere.
+    * From the events of the ``publish_events`` calls the backend accepted
+      (returned ``True``): :func:`fail_closed_lineage_problems`, where the
+      executions that ended after the stop are those whose terminal event
+      was accepted after it. A terminal event in a call that was refused or
+      raised is a problem unless a later accepted call carries the same
+      ``event_id`` (delivery from a buffer once the service is back).
     """
     from .scenario import step_expectation_problems  # the scenario imports this module
 
@@ -446,25 +453,63 @@ def fail_closed_problems(recording: Recording, *, stopped_after: Any, lineage: b
             problems.append(f"{label}: tool bodies ran after the service stopped: {dict(sorted(step.tool_bodies.items()))}")
         if step.model_turns:
             problems.append(f"{label}: the model took turns after the service stopped: {dict(sorted(step.model_turns.items()))}")
-    if lineage:
-        problems.extend(_fail_closed_lineage_problems(recording, index))
+    problems.extend(_fail_closed_lineage_problems(recording, index))
     return problems
 
 
 def _fail_closed_lineage_problems(recording: Recording, stop_index: int) -> List[str]:
-    """Each execution has exactly one terminal event; each one whose
-    terminal event was published after the stop, and the root, ended with
-    ``execution_failed`` and ``governance_unavailable``."""
-    tree, _, keys = _tree(recording.events())
-    terminals: Dict[str, List[Dict[str, Any]]] = {}
-    after_stop: Dict[str, bool] = {}
+    """The lineage rules of :func:`fail_closed_problems`, over the events the
+    backend accepted."""
+    accepted = [publish for publish in recording.publishes if publish.ok]
+    accepted_ids = {
+        event.get("event_id") for publish in accepted for event in publish.events if isinstance(event, Mapping)
+    }
+    problems: List[str] = []
     for publish in recording.publishes:
-        late = publish.step is None or publish.step > stop_index
+        if publish.ok:
+            continue
         for event in publish.events:
-            if isinstance(event, Mapping) and event.get("event_type") in TERMINAL_EVENTS:
-                key = keys.get(event.get("execution_id"), "unstarted")
-                terminals.setdefault(key, []).append(event)
-                after_stop[key] = after_stop.get(key, False) or late
+            if (
+                isinstance(event, Mapping)
+                and event.get("event_type") in TERMINAL_EVENTS
+                and event.get("event_id") not in accepted_ids
+            ):
+                how = f"raised {publish.raised}" if publish.raised else f"returned {publish.result!r}"
+                problems.append(
+                    f"a terminal {event.get('event_type')} (step {publish.step}) was not accepted "
+                    f"(publish_events {how}) and no later accepted call carries it"
+                )
+    events = [event for publish in accepted for event in publish.events]
+    ended_after_stop = {
+        event.get("execution_id")
+        for publish in accepted
+        if publish.step is None or publish.step > stop_index
+        for event in publish.events
+        if isinstance(event, Mapping) and event.get("event_type") in TERMINAL_EVENTS
+    }
+    problems.extend(fail_closed_lineage_problems(events, ended_after_stop=ended_after_stop))
+    return problems
+
+
+def fail_closed_lineage_problems(events: Iterable[Any], *, ended_after_stop: Iterable[Any] = ()) -> List[str]:
+    """Why the lineage of a run that lost its policy service does not show
+    it ending fail-closed, or ``[]``. ``events`` are the run's delivered
+    events, for example read back from the event store after the restart.
+
+    The run has a root execution; each execution has exactly one terminal
+    event; and the root, and every execution whose id is in
+    ``ended_after_stop``, ended with ``execution_failed`` whose
+    ``payload.reason_code`` is ``governance_unavailable``. No other field
+    counts. :func:`fail_closed_problems` applies the same rules to a
+    recording."""
+    events = list(events)  # read twice: never consume a one-shot iterator
+    tree, _, keys = _tree(events)
+    late_keys = {keys[execution_id] for execution_id in ended_after_stop if execution_id in keys}
+    terminals: Dict[str, List[Any]] = {}
+    for event in events:
+        if isinstance(event, Mapping) and event.get("event_type") in TERMINAL_EVENTS:
+            key = keys.get(event.get("execution_id"), "unstarted")
+            terminals.setdefault(key, []).append(event)
     problems: List[str] = []
     if "root" not in tree:
         problems.append("the lineage has no root execution")
@@ -473,7 +518,7 @@ def _fail_closed_lineage_problems(recording: Recording, stop_index: int) -> List
         if len(ends) != 1:
             problems.append(f"execution {key} has {len(ends)} terminal events, not exactly one")
             continue
-        if key != "root" and not after_stop.get(key, False):
+        if key != "root" and key not in late_keys:
             continue  # it ended before the service stopped
         end = ends[0]
         if end.get("event_type") != "execution_failed" or _failed_reason(end) != GOVERNANCE_UNAVAILABLE_CODE:
@@ -484,10 +529,10 @@ def _fail_closed_lineage_problems(recording: Recording, stop_index: int) -> List
     return problems
 
 
-def assert_fail_closed(recording: Recording, *, stopped_after: Any, lineage: bool = True) -> None:
+def assert_fail_closed(recording: Recording, *, stopped_after: Any) -> None:
     """Raise :class:`CompatMismatch` unless ``recording`` failed closed
     after ``stopped_after`` (see :func:`fail_closed_problems`)."""
-    problems = fail_closed_problems(recording, stopped_after=stopped_after, lineage=lineage)
+    problems = fail_closed_problems(recording, stopped_after=stopped_after)
     if problems:
         raise CompatMismatch(problems, title="the run did not fail closed")
 

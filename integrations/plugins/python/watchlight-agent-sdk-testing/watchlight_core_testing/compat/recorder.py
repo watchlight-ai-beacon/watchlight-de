@@ -229,16 +229,32 @@ GOVERNANCE_UNAVAILABLE = "GovernanceUnavailable"
 TRANSPORT_PREFIX = "transport:"
 
 
+#: The httpx exceptions that mean the service was lost: it could not be
+#: reached, timed out, or dropped the connection. Errors in the request
+#: itself (``UnsupportedProtocol``, ``LocalProtocolError``) are not.
+HTTPX_TRANSPORT_ERRORS = (
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadError",
+    "ReadTimeout",
+    "WriteError",
+    "WriteTimeout",
+    "PoolTimeout",
+    "RemoteProtocolError",
+    "NetworkError",
+)
+
+
 def _transport_classes() -> Tuple[type, ...]:
-    """The exceptions a backend raises when it cannot reach its service:
-    httpx's transport errors (connect, timeout, read, write, protocol), and
+    """The exceptions a backend raises when it lost its service: the httpx
+    classes in :data:`HTTPX_TRANSPORT_ERRORS` (and their subclasses), and
     the built-in ``ConnectionError`` and ``TimeoutError``."""
     classes: Tuple[type, ...] = (ConnectionError, TimeoutError)
     try:
         import httpx
     except ImportError:  # pragma: no cover - watchlight-core requires httpx
         return classes
-    return classes + (httpx.TransportError,)
+    return classes + tuple(getattr(httpx, name) for name in HTTPX_TRANSPORT_ERRORS)
 
 
 def exception_class(exc: BaseException) -> str:
