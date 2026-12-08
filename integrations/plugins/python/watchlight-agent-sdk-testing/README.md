@@ -334,9 +334,16 @@ then check the recording with
 This check always includes the lineage. A networked check that also reads
 the run's events back from the event store after the restart passes them to
 `fail_closed_lineage_problems(events, ended_after_stop=...)`, which applies
-the same terminal-event and `reason_code` rules (`ended_after_stop` takes
-the ids of the executions that ended after the stop; the root is always
-checked).
+the same rules. `ended_after_stop` is required: the ids of the executions
+that ended after the stop, or `()` when only the root did (the root is
+always checked). A single string raises `TypeError`. It reports events that
+are not objects, an execution with events but no `execution_started`, a
+second `execution_started`, a started execution with no terminal event,
+anything but exactly one root, a listed id with no events, a terminal
+event for an execution that never started, and more than one terminal
+event for an execution. The recording check also needs the scenario's run
+tree, `root` and `root/0`; the sub-agent may be absent only when the
+service stopped before the spawn.
 
 `fail_closed_problems(recording, stopped_after=...)` returns the same
 findings as a list.

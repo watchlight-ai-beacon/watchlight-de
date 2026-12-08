@@ -727,12 +727,12 @@ def test_fail_closed_has_no_lineage_opt_out(recordings: List[Recording]) -> None
 def test_the_stored_lineage_check_applies_the_same_rule(recordings: List[Recording]) -> None:
     recording = _closed_after_allowed_call(recordings)
     events = [e for p in recording.publishes if p.ok for e in p.events]
-    assert fail_closed_lineage_problems(events) == []
+    assert fail_closed_lineage_problems(events, ended_after_stop=()) == []
     failed = next(e for e in events if e.get("event_type") == "execution_failed")
     failed["payload"] = {"error": "down", "error_type": "governance_unavailable"}
     failed["metadata"] = {"reason_code": "governance_unavailable"}
-    assert any("(reason None)" in p for p in fail_closed_lineage_problems(events))
-    assert fail_closed_lineage_problems([]) == ["the lineage has no root execution"]
+    assert any("(reason None)" in p for p in fail_closed_lineage_problems(events, ended_after_stop=()))
+    assert fail_closed_lineage_problems([], ended_after_stop=()) == ["the lineage has no root execution"]
 
 
 def test_the_stored_lineage_check_covers_executions_that_ended_after_the_stop(
@@ -747,6 +747,85 @@ def test_the_stored_lineage_check_covers_executions_that_ended_after_the_stop(
     problems = fail_closed_lineage_problems(events, ended_after_stop=[child])
     assert any(p.startswith("execution root/0 ended with execution_completed") for p in problems)
     assert any(p.startswith("execution root ended with execution_completed") for p in problems)
+
+
+def _ev(number: int, event_type: str, execution_id: str, parent: Any = None, reason_code: Any = None) -> Dict[str, Any]:
+    event: Dict[str, Any] = {"event_id": f"evt_{number}", "event_type": event_type, "execution_id": execution_id}
+    if parent:
+        event["parent_execution_id"] = parent
+    if reason_code:
+        event["payload"] = {"reason_code": reason_code}
+    return event
+
+
+_ROOT_FAILED = [_ev(1, "execution_started", "R"), _ev(2, "execution_failed", "R", reason_code="governance_unavailable")]
+_CHILD_COMPLETED = [_ev(3, "execution_started", "C", parent="R"), _ev(4, "execution_completed", "C")]
+
+
+def test_the_stored_lineage_check_passes_a_root_that_failed_closed() -> None:
+    assert fail_closed_lineage_problems(_ROOT_FAILED, ended_after_stop=()) == []
+    assert fail_closed_lineage_problems(iter(_ROOT_FAILED + _CHILD_COMPLETED), ended_after_stop=()) == []
+
+
+@pytest.mark.parametrize(
+    ("events", "ended_after_stop", "message"),
+    [
+        # S4, S10: a listed execution with no events
+        (_ROOT_FAILED, ["C-missing"], "'C-missing' is listed in ended_after_stop but has no events"),
+        (_ROOT_FAILED, ["C"], "'C' is listed in ended_after_stop but has no events"),
+        # S5: a terminal for an execution that never started, not listed
+        (_ROOT_FAILED + [_ev(5, "execution_completed", "X")], (), "which never started"),
+        (_ROOT_FAILED + [_ev(5, "execution_completed", "X")], (), "has events but no execution_started"),
+        # S6: the child ended after the stop without governance_unavailable
+        (_ROOT_FAILED + _CHILD_COMPLETED, ["C"], "execution root/0 ended with execution_completed"),
+        # S7: a second root
+        (
+            _ROOT_FAILED + [_ev(6, "execution_started", "R2"), _ev(7, "execution_completed", "R2")],
+            (),
+            "2 root executions (root, root~1), not exactly one",
+        ),
+        # S8: a second execution_started for the root
+        (_ROOT_FAILED + [_ev(8, "execution_started", "R")], (), "root has 2 execution_started events"),
+        # S9: events that are not objects
+        (_ROOT_FAILED + ["junk", None], (), "an event is not an object (str)"),
+        (_ROOT_FAILED + ["junk", None], (), "an event is not an object (NoneType)"),
+    ],
+)
+def test_the_stored_lineage_check_negative_controls(events: List[Any], ended_after_stop: Any, message: str) -> None:
+    problems = fail_closed_lineage_problems(events, ended_after_stop=ended_after_stop)
+    assert any(message in p for p in problems), problems
+
+
+def test_the_stored_lineage_check_needs_ended_after_stop() -> None:
+    with pytest.raises(TypeError):
+        fail_closed_lineage_problems(_ROOT_FAILED)  # type: ignore[call-arg]
+    # S11: one string is not a list of ids
+    with pytest.raises(TypeError, match="not one string"):
+        fail_closed_lineage_problems(_ROOT_FAILED + _CHILD_COMPLETED, ended_after_stop="C")
+
+
+def test_fail_closed_refuses_a_second_root_before_the_stop(recordings: List[Recording]) -> None:
+    # B2: a second root that started and completed before the stop.
+    recording = _closed_after_allowed_call(recordings)
+    extra = PublishRecord(
+        1,
+        [_ev(91, "execution_started", "R2"), _ev(92, "execution_completed", "R2")],
+        result=True,
+    )
+    recording.steps[1].publishes.append(extra)
+    recording.publishes.append(extra)
+    problems = "\n".join(_fc(recording))
+    assert "2 root executions" in problems
+    assert "the run tree is ['root', 'root~1']" in problems
+
+
+def test_fail_closed_checks_the_run_tree(recordings: List[Recording]) -> None:
+    # The stop comes before the spawn: the sub-agent may be absent ...
+    assert _fc(_closed_after_allowed_call(recordings)) == []
+    # ... but a stop after the spawn needs it.
+    recording = _closed_after_allowed_call(recordings)
+    problems = fail_closed_problems(recording, stopped_after=StepKind.SPAWN)
+    assert any("the run tree is ['root'], expected ['root', 'root/0']" in p for p in problems), problems
 
 
 def test_compare_has_no_public_expected_switch() -> None:

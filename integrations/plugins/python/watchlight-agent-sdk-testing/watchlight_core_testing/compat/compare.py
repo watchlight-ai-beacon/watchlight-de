@@ -481,39 +481,80 @@ def _fail_closed_lineage_problems(recording: Recording, stop_index: int) -> List
                 )
     events = [event for publish in accepted for event in publish.events]
     ended_after_stop = {
-        event.get("execution_id")
+        execution_id
         for publish in accepted
         if publish.step is None or publish.step > stop_index
         for event in publish.events
         if isinstance(event, Mapping) and event.get("event_type") in TERMINAL_EVENTS
+        for execution_id in (event.get("execution_id"),)
+        if isinstance(execution_id, str)
     }
     problems.extend(fail_closed_lineage_problems(events, ended_after_stop=ended_after_stop))
+    problems.extend(_fail_closed_tree_problems(events, stop_index))
     return problems
 
 
-def fail_closed_lineage_problems(events: Iterable[Any], *, ended_after_stop: Iterable[Any] = ()) -> List[str]:
+def _fail_closed_tree_problems(events: List[Any], stop_index: int) -> List[str]:
+    """The run tree must be the scenario's (``root`` and ``root/0``); the
+    sub-agent may be absent only when the service stopped before the
+    spawn."""
+    from .scenario import EXPECTED_TREE, STEPS, StepKind  # the scenario imports this module
+
+    tree, _ = execution_tree(events)
+    spawn_index = next(i for i, step in enumerate(STEPS) if step.kind is StepKind.SPAWN)
+    allowed = [set(EXPECTED_TREE)]
+    if stop_index < spawn_index:
+        allowed.append({"root"})
+    if set(tree) not in allowed:
+        return [f"the run tree is {sorted(tree)}, expected {' or '.join(str(sorted(a)) for a in allowed)}"]
+    return []
+
+
+def fail_closed_lineage_problems(events: Iterable[Any], *, ended_after_stop: Iterable[str]) -> List[str]:
     """Why the lineage of a run that lost its policy service does not show
     it ending fail-closed, or ``[]``. ``events`` are the run's delivered
     events, for example read back from the event store after the restart.
+    ``ended_after_stop`` (required) holds the ids of the executions that
+    ended after the service stopped; pass ``()`` when only the root did.
 
-    The run has a root execution; each execution has exactly one terminal
-    event; and the root, and every execution whose id is in
-    ``ended_after_stop``, ended with ``execution_failed`` whose
-    ``payload.reason_code`` is ``governance_unavailable``. No other field
-    counts. :func:`fail_closed_problems` applies the same rules to a
-    recording."""
-    events = list(events)  # read twice: never consume a one-shot iterator
-    tree, _, keys = _tree(events)
-    late_keys = {keys[execution_id] for execution_id in ended_after_stop if execution_id in keys}
+    * The events form a sound run tree (:func:`execution_tree`): every
+      event is an object, every execution with events started exactly
+      once, and every started execution has a terminal event.
+    * There is exactly one root execution.
+    * Every id in ``ended_after_stop`` has events.
+    * No terminal event belongs to an execution that never started.
+    * Each execution has exactly one terminal event.
+    * The root, and every execution in ``ended_after_stop``, ended with
+      ``execution_failed`` whose ``payload.reason_code`` is
+      ``governance_unavailable``. No other field counts.
+
+    :func:`fail_closed_problems` applies the same rules to a recording."""
+    if isinstance(ended_after_stop, (str, bytes)):
+        raise TypeError("ended_after_stop takes a collection of execution ids, not one string")
+    late_ids = list(ended_after_stop)
+    events = list(events)  # read more than once: never consume a one-shot iterator
+    tree, problems, keys = _tree(events)
+    roots = sorted(key for key in tree if key == "root" or key.startswith("root~"))
+    if not roots:
+        problems.append("the lineage has no root execution")
+    elif len(roots) != 1:
+        problems.append(f"the lineage has {len(roots)} root executions ({', '.join(roots)}), not exactly one")
+    late_keys = set()
+    for execution_id in late_ids:
+        if execution_id in keys:
+            late_keys.add(keys[execution_id])
+        else:
+            problems.append(f"execution {execution_id!r} is listed in ended_after_stop but has no events")
     terminals: Dict[str, List[Any]] = {}
     for event in events:
         if isinstance(event, Mapping) and event.get("event_type") in TERMINAL_EVENTS:
             key = keys.get(event.get("execution_id"), "unstarted")
             terminals.setdefault(key, []).append(event)
-    problems: List[str] = []
-    if "root" not in tree:
-        problems.append("the lineage has no root execution")
     for key in sorted(set(tree) | set(terminals)):
+        if key.startswith("unstarted"):
+            for event in terminals.get(key, []):
+                problems.append(f"a terminal {event.get('event_type')} belongs to execution {key}, which never started")
+            continue
         ends, _ = _unique(terminals.get(key, []))
         if len(ends) != 1:
             problems.append(f"execution {key} has {len(ends)} terminal events, not exactly one")
