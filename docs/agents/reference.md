@@ -649,6 +649,7 @@ A `Deny` can mark a request that broke a name rule.
 - `"refused_principal": true` marks a call whose principal itself broke a rule. It holds a marker.
 - It counts as a denied decision of every principal, inside its window, and never as allowed.
 - A `refused_term` or `refused_principal` record in a shape the SDK does not write counts toward every query.
+- A `Deny` with `reason_code` `cancelled` or `governance_halted` is a marker a Python framework plugin writes after an `Allow` its call did not return. It never counts, in any outcome; the `Allow` before it counts as allowed. A marker `reason_code` on anything but a `Deny` counts toward every query.
 
 ### `counter_source`
 

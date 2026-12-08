@@ -2012,6 +2012,7 @@ A `Deny` can mark a request that broke a name rule.
 - `"refused_principal": true` marks a call whose principal itself broke a rule. It holds a marker.
 - It counts as a denied decision of every principal, inside its window, and never as allowed.
 - A `refused_term` or `refused_principal` record in a shape the SDK does not write counts toward every query.
+- A `Deny` with `reason_code` `cancelled` or `governance_halted` is a marker a Python framework plugin writes after an `Allow` its call did not return. It never counts, in any outcome; the `Allow` before it counts as allowed. A marker `reason_code` on anything but a `Deny` counts toward every query.
 
 ### `counter_source`
 
@@ -10509,7 +10510,7 @@ broke. This line comes from the
 | `decision` | `Allow`, `Deny` or `NeedsApproval`. |
 | `decision_id` | A unique id for the decision. Use it to join this record to your own logs. A decision made by a framework plugin has none. |
 | `actor_chain` | Only on a call through a delegated governor: the chain of agent names, root first. |
-| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason (`scope_violation`, `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the parts of the scope it broke. A delegated governor's refusal to create new authority has the `reason_code` `authority_refused`. A Python framework plugin's call that did not return the engine's `Allow` adds a `Deny` after it: `reason_code` `governance_halted` when the handle refused it because its run halted (governance could not be reached), `cancelled` when the call was cancelled first. |
+| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason (`scope_violation`, `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the parts of the scope it broke. A delegated governor's refusal to create new authority has the `reason_code` `authority_refused`. A Python framework plugin's call that did not return the engine's `Allow` adds a `Deny` after it: `reason_code` `governance_halted` when the handle refused it because its run halted (governance could not be reached), `cancelled` when the call was cancelled first. That `Deny` is a marker, not a policy decision: `count_audit_records` and `countAuditRecords` never count it, in any outcome, and the `Allow` before it still counts as allowed. |
 | `approved` | Only when an approval token turned a `NeedsApproval` into an `Allow`. Always `true`. |
 | `execution_id` | Only on a decision a Python framework plugin made inside a run: the run's id. |
 | `refused_term`, `refused_principal` | Only on a `Deny` a Python framework plugin recorded for a call whose action, resource, execution id or principal broke a name rule. Always `true`; the field holds a value-free marker instead of the name. |
@@ -10918,8 +10919,10 @@ in TypeScript, previews a child of a live scope the same way.
   deeper than the counters read: those fields hold only their length and a
   digest, and it counts toward every quota. A decision marked
   `"refused_term": true` or `"refused_principal": true` in a shape the SDK
-  does not write counts toward every quota too. `watchlight audit
-  check` lists all four by line number.
+  does not write counts toward every quota too, and so does a marker
+  `reason_code` (`cancelled`, `governance_halted`) on anything but a `Deny`.
+  `watchlight audit check` lists them by line number. The `Deny` markers
+  themselves are not decisions and never count.
 
 ## See also
 

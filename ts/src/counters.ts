@@ -21,6 +21,13 @@
 //     plugin for a call whose principal broke a name rule — counts as a denied
 //     decision of every principal, inside its window like any other: it never
 //     counts as allowed, and a marker field matches every filter on that field.
+//   * a `Deny` whose `reason_code` is `cancelled` or `governance_halted` is a
+//     marker, not a decision: a Python framework plugin writes it after an
+//     `Allow` its call did not return (the call was cancelled, or the run
+//     halted), so the action did not run. It never counts, in any outcome, and
+//     is counted in `records`; the `Allow` before it still counts as allowed.
+//     A marker `reason_code` on anything but a `Deny` is not what the SDK
+//     writes and counts like a line that cannot be read.
 //   * a `Deny` marked `refused_term: true` — written by a Python framework
 //     plugin for a call whose action, resource or execution id broke a name
 //     rule, with a value-free marker in place of the refused term — is a denied
@@ -53,7 +60,8 @@
 //     query, like a line that cannot be read, since a field it replaced might
 //     be the one a query matches on;
 //   * a decision marked `refused_term: true` or `refused_principal: true` that
-//     is not what the SDK writes (see `malformedRefusal`) counts the same way.
+//     is not what the SDK writes (see `malformedRefusal`) counts the same way,
+//     and so does a marker `reason_code` on anything but a `Deny`.
 // All four are counted in `unreadable` (so `count - unreadable` is the number of
 // well-formed matching decisions) and in `skipped`. A well-formed object that
 // is not a decision — a framework run's lifecycle line, or another record kind
@@ -534,6 +542,12 @@ function tallyLine(bytes: Buffer | null, filter: Filter, t: Tally): void {
     t.skipped += 1;
     return;
   }
+  if (isMarker(r)) {
+    // The Deny written after an Allow the call did not return: a marker, not
+    // a policy decision, so it never counts.
+    t.records += 1;
+    return;
+  }
   const allowed = decision === "Allow";
   // A refused-term record (`refused_term: true`) is a Deny the Python SDK
   // recorded for a framework-plugin call whose action, resource or execution id
@@ -569,14 +583,24 @@ function tallyLine(bytes: Buffer | null, filter: Filter, t: Tally): void {
   if (matches && ts > filter.start && ts <= filter.end) t.count += 1;
 }
 
+/** The `reason_code` of the value-free `Deny` a Python framework plugin writes
+ *  after an `Allow` its call did not return. A marker, not a decision. */
+const MARKER_REASON_CODES: ReadonlySet<unknown> = new Set(["cancelled", "governance_halted"]);
+
+function isMarker(r: Record<string, unknown>): boolean {
+  return MARKER_REASON_CODES.has(r.reason_code);
+}
+
 /** A decision marked as a refusal the Python SDK recorded that is not what it
  *  writes. `refused_term: true` must be a `Deny` whose principal is a string;
  *  `refused_principal: true` must be a `Deny` whose principal is a value-free
  *  marker (an object);
- *  a record never carries both. Such a record counts like a line that cannot
- *  be read. */
+ *  a record never carries both; a marker `reason_code` (`cancelled`,
+ *  `governance_halted`) is only ever on a `Deny`. Such a record counts like a
+ *  line that cannot be read. */
 function malformedRefusal(r: Record<string, unknown>): boolean {
   if ("event" in r && r.event !== "decision") return false;
+  if (isMarker(r) && r.decision !== "Deny") return true;
   const term = r.refused_term === true;
   const principal = r.refused_principal === true;
   if (!term && !principal) return false;

@@ -1,0 +1,13 @@
+# An input of ci/regen.sh. The -e lines are this directory's packages, installed
+# editable without their dependencies; everything else comes from the hash-pinned
+# lock next to this file. Paths are relative to this file.
+# The SDK at its Python floor (3.10): the core-py310 job of plugins.yml runs
+# the SDK's governance-halt and lineage-delivery tests on it, since the code
+# that differs on Python 3.10 (no Task.uncancel) runs only there. Only the
+# SDK's own dependencies and pytest; the framework plugins are not installed.
+# python-version: 3.10
+# The build backend of the -e packages (installed with --no-build-isolation).
+setuptools>=77.0
+wheel
+-e ../watchlight-core
+-e ../watchlight-agent-sdk-testing[dev]

@@ -1902,7 +1902,7 @@ def test_a_refused_principal_is_a_windowed_denial_of_every_principal(tmp_path):
 
 
 @pytest.mark.parametrize("name", NAMES)
-def test_a_sink_that_raises_a_cancellation_leaves_exactly_one_record(name, tmp_path):
+def test_a_sink_that_raises_a_cancellation_records_the_allow_once_then_a_cancelled_marker(name, tmp_path):
     # A synchronous sink runs after the file line is written. If it raises a
     # cancellation, the call already has its record: the wrapper never
     # records the call again as a refusal of its own. The call then ends
@@ -2088,7 +2088,9 @@ def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, ending, tmp
     ]
     for record in decisions:
         assert set(record) <= ALLOWED_FIELDS
-    # The refusal counts as a denied decision of the principal.
+    # The Deny is a marker, not a policy decision: the counters never count
+    # it, so a deny count stays a count of decisions. The Allow still counts.
     principal = decisions[0]["principal"]
-    denied = count_audit_records(audit, principal=principal, window="1h", outcome="denied")
-    assert denied["count"] == 1 and denied["skipped"] == 0
+    for outcome, expected in (("denied", 0), ("allowed", 1), ("all", 1)):
+        counted = count_audit_records(audit, principal=principal, window="1h", outcome=outcome)
+        assert (counted["count"], counted["skipped"]) == (expected, 0), outcome

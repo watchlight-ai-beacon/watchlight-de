@@ -3552,6 +3552,212 @@
      "count": 0
     }
    ]
+  },
+  {
+   "name": "marker_cancelled",
+   "record": {
+    "ts": "2026-01-15T11:59:00.000Z",
+    "agent": "a",
+    "event": "decision",
+    "principal": "User::\"mallory\"",
+    "intent": "Action::\"read\"",
+    "resource": "Tool::\"w\"",
+    "decision": "Deny",
+    "execution_id": "exec_1",
+    "reason_code": "cancelled"
+   },
+   "expected": [
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "allowed",
+     "count": 0
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "denied",
+     "count": 0
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "all",
+     "count": 0
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": "Action::\"read\"",
+     "resource": "Tool::\"w\"",
+     "outcome": "denied",
+     "count": 0
+    }
+   ]
+  },
+  {
+   "name": "marker_governance_halted",
+   "record": {
+    "ts": "2026-01-15T11:59:00.000Z",
+    "agent": "a",
+    "event": "decision",
+    "principal": "User::\"mallory\"",
+    "intent": "Action::\"read\"",
+    "resource": "Tool::\"w\"",
+    "decision": "Deny",
+    "execution_id": "exec_1",
+    "reason_code": "governance_halted"
+   },
+   "expected": [
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "allowed",
+     "count": 0
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "denied",
+     "count": 0
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "all",
+     "count": 0
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": "Action::\"read\"",
+     "resource": "Tool::\"w\"",
+     "outcome": "denied",
+     "count": 0
+    }
+   ]
+  },
+  {
+   "name": "marker_on_allow",
+   "record": {
+    "ts": "2026-01-15T11:59:00.000Z",
+    "agent": "a",
+    "event": "decision",
+    "principal": "User::\"mallory\"",
+    "intent": "Action::\"read\"",
+    "resource": "Tool::\"w\"",
+    "decision": "Allow",
+    "execution_id": "exec_1",
+    "reason_code": "cancelled"
+   },
+   "expected": [
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "allowed",
+     "count": 1
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "denied",
+     "count": 1
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "all",
+     "count": 1
+    },
+    {
+     "principal": "User::\"alice\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "denied",
+     "count": 1
+    }
+   ]
+  },
+  {
+   "name": "marker_on_needs_approval",
+   "record": {
+    "ts": "2026-01-15T11:59:00.000Z",
+    "agent": "a",
+    "event": "decision",
+    "principal": "User::\"mallory\"",
+    "intent": "Action::\"read\"",
+    "resource": "Tool::\"w\"",
+    "decision": "NeedsApproval",
+    "execution_id": "exec_1",
+    "reason_code": "governance_halted"
+   },
+   "expected": [
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "allowed",
+     "count": 1
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "denied",
+     "count": 1
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "all",
+     "count": 1
+    }
+   ]
+  },
+  {
+   "name": "other_reason_code_deny",
+   "record": {
+    "ts": "2026-01-15T11:59:00.000Z",
+    "agent": "a",
+    "event": "decision",
+    "principal": "User::\"mallory\"",
+    "intent": "Action::\"read\"",
+    "resource": "Tool::\"w\"",
+    "decision": "Deny",
+    "execution_id": "exec_1",
+    "reason_code": "scope_violation"
+   },
+   "expected": [
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "denied",
+     "count": 1
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "allowed",
+     "count": 0
+    },
+    {
+     "principal": "User::\"mallory\"",
+     "intent": null,
+     "resource": null,
+     "outcome": "all",
+     "count": 1
+    }
+   ]
   }
  ]
 }

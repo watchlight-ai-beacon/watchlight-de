@@ -1185,3 +1185,29 @@ def test_halt_logs_a_reason_that_is_not_a_plain_name_as_plugin(
     assert "(plugin)" in caplog.text
     if isinstance(reason, str) and reason:
         assert reason not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_late_answer_with_a_caller_cancel_halts_and_leaves_the_cancel() -> None:
+    # The call holds the deadline's cancellation back, the caller's cancel
+    # lands, and the call answers anyway: the answer is refused, the tree
+    # halts (the deadline did run out) and the caller's cancel goes on.
+    root = _root()
+
+    async def call() -> str:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            pass
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        return "late answer"
+
+    async def run() -> None:
+        await run_handle_mod._await_with_deadline(root, "authorize", call(), 0.02)
+
+    outcome = asyncio.ensure_future(run())
+    with pytest.raises(asyncio.CancelledError):
+        await _bounded(outcome)
+    assert root.is_halted()
