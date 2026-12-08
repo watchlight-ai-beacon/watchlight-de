@@ -203,7 +203,18 @@ call with its declared intent, as the server does:
   or `approved_by` never clears the requirement.
 - *A malformed intent.* An intent the engine cannot read as a typed
   declaration, such as an unknown `risk_level`, is a `Deny` with `refusal`
-  `invalid_request`.
+  `invalid_request`. So is an `intent` that is not an object (a string or a
+  list, for example), as the server answers 422.
+- *Reserved action names.* `spawn_subagent`, `open_declared_root`, `chat`
+  and `invoke_agent_version` (`watchlight_core.GOVERNANCE_ACTIONS`) are
+  reserved for the decisions the plugins and the SDK make themselves. A
+  Google ADK `action_map` value or a Pydantic AI `guarded_tool(action=...)`
+  that names one raises `watchlight_core.ReservedActionError` (a
+  `WatchlightContractError` and a `ValueError`). A LangChain tool resolver
+  that returns one, or a call to a run handle's `authorize_action` or
+  `authorize_action_detailed` that names one, is a `Deny` with `refusal`
+  `invalid_request`, and the tool does not run. Give the tool another action
+  name.
 - *Every decision carries the provenance.* `context.execution.intent_provenance`
   is `declared` for a validated intent, else `absent`: the DE produces only
   `declared` or `absent`, and every sub-agent is `absent`.

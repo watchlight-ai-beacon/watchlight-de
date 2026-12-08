@@ -510,6 +510,8 @@ from watchlight_core import InProcessClient, greenfield_require_declared_policy
 backend = InProcessClient([*POLICIES, {"name": "greenfield-require-declared-intent", "code": greenfield_require_declared_policy()}])
 ```
 
+The four governance action names are reserved: a tool is never decided under one. `ensure_tool_action(action)` raises `ReservedActionError` for one, in any form (`chat`, `Action::"chat"`), and a run handle's `authorize_action` and `authorize_action_detailed` refuse one before any policy is evaluated (`refusal` `invalid_request`).
+
 What it refuses, what it leaves alone and what each backend sets are in [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield).
 
 ## Errors

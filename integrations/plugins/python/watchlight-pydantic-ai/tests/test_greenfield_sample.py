@@ -23,8 +23,10 @@ from pydantic_ai.models.function import FunctionModel  # noqa: E402
 
 from watchlight_core import (  # noqa: E402
     DECLARE_INTENT_TOOL_NAME,
+    GOVERNANCE_ACTIONS,
     INTENT_ENFORCEMENT_MODE_ENV_VAR,
     InProcessClient,
+    ReservedActionError,
     greenfield_require_declared_policy,
 )
 from watchlight_pydantic_ai import (  # noqa: E402
@@ -113,3 +115,35 @@ def test_every_action_shape_runs_once_the_run_has_declared(tool: str) -> None:
 @pytest.mark.parametrize("tool", sorted(SHAPES))
 def test_without_the_sample_every_action_shape_runs(tool: str) -> None:
     assert _run(tool, declare=False, policies=[PERMIT_ALL]) == [tool]
+
+
+RESERVED_FORMS = [
+    form for name in sorted(GOVERNANCE_ACTIONS) for form in (name, f'Action::"{name}"')
+]
+
+
+@pytest.mark.parametrize("form", RESERVED_FORMS)
+def test_guarded_tool_refuses_a_reserved_action_when_decorating(form: str) -> None:
+    with pytest.raises(ReservedActionError):
+        guarded_tool(action=form)
+    # The deprecated ``RunHandle.guarded_tool`` goes through the same check.
+    from watchlight_pydantic_ai.plugin import RunHandle
+
+    with pytest.warns(DeprecationWarning), pytest.raises(ReservedActionError):
+        RunHandle.guarded_tool(None, action=form)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("reserved", sorted(GOVERNANCE_ACTIONS))
+def test_a_reserved_action_is_refused_at_call_time_too(
+    reserved: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the decoration check switched off, the run handle still refuses
+    the call, even with every action permitted."""
+    import watchlight_core
+
+    monkeypatch.setattr(watchlight_core, "ensure_tool_action", lambda action, **_: action)
+    monkeypatch.setitem(SHAPES, "web_search", reserved)
+    ran: List[str] = []
+    with pytest.raises(PermissionError, match="Watchlight denied"):
+        ran = _run("web_search", declare=False, policies=[PERMIT_ALL])
+    assert ran == []

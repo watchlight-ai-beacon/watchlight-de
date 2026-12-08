@@ -1285,6 +1285,25 @@ declare:
 | `chat` | A model turn, where a plugin authorizes one (Google ADK, before each model call). |
 | `invoke_agent_version` | The run-setup decision before a numbered AWS Bedrock agent version is invoked. |
 
+These four names are reserved: a tool is never decided under one, so the
+policy covers every tool call. A reserved name is refused wherever a tool's
+action is set, in any form (`chat` or `Action::"chat"`), and is never
+replaced by another name:
+
+- Google ADK: an `action_map` value raises `watchlight_core.ReservedActionError`
+  when the plugin is built.
+- Pydantic AI: `guarded_tool(action=...)` raises `ReservedActionError` when
+  the tool is decorated.
+- LangChain: a tool resolver given to `WatchlightGateMiddleware(resolve_tool=...)`
+  that returns one is refused at call time. The tool does not run.
+- Your own code: `authorize_action` and `authorize_action_detailed` on a run
+  handle refuse one before any policy is evaluated. The answer is a deny
+  with `refusal` `invalid_request` (`authorize_action` returns `False`).
+
+Only the plugins and the SDK make the governance decisions themselves.
+`watchlight_core.ensure_tool_action(action)` applies the same check to an
+action your own code configures.
+
 The plugins never send the declare-intent call for a decision, so the policy
 never refuses it.
 
@@ -1294,7 +1313,9 @@ started: `spawn_subagent` is a governance action. If your agents delegate to
 governed sub-agents, use the next policy, which requires a declaration only
 for the resources you name.
 
-To require a declaration only for the resources that matter, name them:
+To require a declaration only for the tools that matter, name their
+resources. This policy is for LangChain, where a tool call is decided on
+`Resource::"<tool name>"`:
 
 ```cedar
 forbid(principal, action, resource)
@@ -1307,6 +1328,20 @@ unless {
     context.execution.intent_provenance == "declared"
 };
 ```
+
+The resource a tool call is decided on is different for each plugin. Write
+the list in your plugin's form:
+
+| Plugin | Resource of a tool call | The list for `send_email` and `transfer_funds` |
+|---|---|---|
+| LangChain, LangGraph, Pydantic AI, Strands, Claude Agent SDK | `Resource::"<tool name>"` | `[Resource::"send_email", Resource::"transfer_funds"]` |
+| Google ADK | `Tool::"<tool name>"` | `[Tool::"send_email", Tool::"transfer_funds"]` |
+| DeepAgents | `Resource::"deepagents://tool/<tool name>"` (a filesystem tool: `deepagents://fs/<path>`) | `[Resource::"deepagents://tool/send_email", Resource::"deepagents://tool/transfer_funds"]` |
+| AWS Bedrock Agents | `Resource::"bedrock://agent/<agent id>/action/<action group><API path>"` | One entry per action-group call, for example `Resource::"bedrock://agent/AGENT12345/action/payments/transfer"` |
+
+A list in another plugin's form matches nothing, and the tool is then allowed
+without a declaration. Test the policy against one call of each tool before
+you rely on it.
 
 **What a deny looks like.** The call is refused like any other policy denial:
 a LangChain agent gets `Watchlight refused this action. The tool did not run.`,

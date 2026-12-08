@@ -57,6 +57,7 @@ from watchlight_core import (
     root_admission,
     summarize_arg_keys,
 )
+from watchlight_core import is_reserved_action
 from watchlight_core import langchain_tool_backstop as backstop
 from watchlight_core import results as _results
 from watchlight_core.hosted_tools import HostedToolRefused, publish_hosted_tool_observed
@@ -587,6 +588,15 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
             return _tool_message(call_id, name, REFUSED_MESSAGE)
 
         action, resource = self._resolve_tool(name, args)
+        if is_reserved_action(action):
+            # A resolver that names a reserved governance action is refused
+            # here, before any decision, and the tool does not run.
+            logger.error(
+                "resolve_tool returned a reserved governance action for a tool; "
+                "the call was refused"
+            )
+            await _emit_tool(handle, name, args, "Deny", extra={"refused": "reserved_action"})
+            return _tool_message(call_id, name, REFUSED_MESSAGE)
         try:
             result = await asyncio.wait_for(
                 handle.authorize_action_detailed(

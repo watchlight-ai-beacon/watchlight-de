@@ -610,3 +610,40 @@ async def test_two_decisions_write_one_record(tmp_path):
 
     with_intent, without = await records(INTENT), await records(None)
     assert with_intent == without == 1
+
+
+MALFORMED_INTENTS = ["research", ["research"], ("o", "c"), 1, True, b"x", "", [], 0, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", MALFORMED_INTENTS, ids=repr)
+@pytest.mark.parametrize("on_run", [True, False], ids=["run", "no-run"])
+async def test_an_intent_that_is_not_an_object_is_an_invalid_request(tmp_path, intent, on_run):
+    """As the server's 422: an ``intent`` that is not an object is refused,
+    never decided as a call without an intent, even where every call is
+    permitted."""
+    client = _client(tmp_path, PERMIT)
+    run = await _root(client) if on_run else None
+    decision = await _decide(client, run, "report", intent=intent)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+    assert "invalid_intent" in decision["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", MALFORMED_INTENTS[:3], ids=repr)
+async def test_preflight_refuses_an_intent_that_is_not_an_object(tmp_path, intent):
+    client = _client(tmp_path, PERMIT)
+    run = await _root(client)
+    answer = await client.preflight_step(run=run, action="execute", resource="report", intent=intent)
+    result = AuthorizeResult.from_apdp(answer["preflight"])
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", [None, {}], ids=repr)
+async def test_no_intent_and_an_empty_object_are_decided_without_one(tmp_path, intent):
+    client = _client(tmp_path, PERMIT)
+    decision = await _decide(client, await _root(client), "report", intent=intent)
+    assert decision["decision"] == "Allow"
+    assert _execution(decision)["intent_provenance"] == "absent"

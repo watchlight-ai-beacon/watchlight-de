@@ -96,6 +96,14 @@ _OTLP_UNRESOLVED: Any = object()
 
 logger = get_logger("watchlight_core.run_handle")
 
+#: Set only by :meth:`BaseRunHandle._authorize_governance_action_detailed`,
+#: around the one governance decision it makes. A call made through the
+#: public authorize methods never sets it, so a reserved governance action
+#: name on the tool path is refused.
+_GOVERNANCE_DECISION: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "watchlight_core.run_handle._governance_decision", default=None
+)
+
 #: Bound on sending a run's held events when a decision ends the run, for
 #: a backend without lanes (a backend with lanes never waits on the
 #: decision path). Well under the time a server keeps accepting the events
@@ -1788,6 +1796,28 @@ class BaseRunHandle:
         )
         return result.is_allow()
 
+    async def _authorize_governance_action_detailed(
+        self,
+        action: str,
+        resource: str,
+        **kwargs: Any,
+    ) -> AuthorizeResult:
+        """A governance decision the SDK or a plugin makes itself (for
+        example AWS Bedrock's ``invoke_agent_version`` before a numbered
+        agent version runs), under a name in
+        :data:`watchlight_core.GOVERNANCE_ACTIONS`. Internal: the public
+        authorize methods refuse those names, so a tool can never be
+        decided under one. Any other name is a programming error."""
+        from .greenfield import GOVERNANCE_ACTIONS
+
+        if action not in GOVERNANCE_ACTIONS:
+            raise ValueError(f"{action!r} is not a governance action")
+        token = _GOVERNANCE_DECISION.set(action)
+        try:
+            return await self.authorize_action_detailed(action, resource, **kwargs)
+        finally:
+            _GOVERNANCE_DECISION.reset(token)
+
     async def authorize_action_detailed(
         self,
         action: str,
@@ -1800,6 +1830,11 @@ class BaseRunHandle:
         allow_no_run_handle: bool = False,
     ) -> AuthorizeResult:
         """Rich-result variant of :meth:`authorize_action`.
+
+        ``action`` must not be a reserved governance action name
+        (:data:`watchlight_core.GOVERNANCE_ACTIONS`, in any form): such a
+        call is refused before any backend call, as a ``deny`` with
+        ``refusal`` ``invalid_request``.
 
         Returns an :class:`AuthorizeResult` carrying one of three
         decisions:
@@ -1964,6 +1999,28 @@ class BaseRunHandle:
         if self._run_end_decision is not None:
             self._plugin.last_actions_denied += 1
             self._raise_if_run_ended()
+
+        # ── reserved governance action names ───────────────────────
+        # ``GOVERNANCE_ACTIONS`` are the decisions a run makes before it can
+        # declare its intent; the greenfield sample leaves them alone. A
+        # tool decided under one would run undeclared, so the name is
+        # refused here, on every tool-path decision, before any backend
+        # call. Only the governance path the SDK makes itself
+        # (``_authorize_governance_action_detailed``) may name one.
+        from .greenfield import is_reserved_action
+
+        if is_reserved_action(action) and _GOVERNANCE_DECISION.get() != action:
+            self._plugin.last_actions_denied += 1
+            logger.error(
+                "refused a tool-path decision named with a reserved governance "
+                "action (%r); configure the tool with another action",
+                action if isinstance(action, str) else type(action).__name__,
+            )
+            return AuthorizeResult(
+                "deny",
+                reason="reserved_action: a reserved governance action name cannot be a tool's action",
+                refusal=REFUSAL_INVALID_REQUEST,
+            )
 
         context_payload: Dict[str, Any] = dict(context) if context else {}
         context_payload["tenant_id"] = self._plugin.tenant_id

@@ -419,6 +419,13 @@ async def _authorize(
     session = await backend.create_session(agent_id=agent["id"])
     handle = stub_handle(_Plugin(backend), agent_uuid=agent["id"], session_id=session.session_id)
     async with handle:
+        from watchlight_core import is_reserved_action
+
+        if is_reserved_action(action):
+            # A governance decision the plugin makes itself (ADK's model
+            # turn, Bedrock's agent-version check): the internal path.
+            result = await handle._authorize_governance_action_detailed(action, resource)
+            return result.is_allow()
         return await handle.authorize_action(action, resource)
 
 

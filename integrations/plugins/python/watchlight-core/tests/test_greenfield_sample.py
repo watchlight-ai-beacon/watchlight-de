@@ -23,7 +23,9 @@ from watchlight_core.greenfield import (  # noqa: E402
     greenfield_require_declared_policy,
 )
 from watchlight_core.in_process_client import InProcessClient  # noqa: E402
-from watchlight_core.results import REFUSAL_POLICY  # noqa: E402
+from watchlight_core.errors import ReservedActionError, WatchlightContractError  # noqa: E402
+from watchlight_core.greenfield import ensure_tool_action, is_reserved_action  # noqa: E402
+from watchlight_core.results import REFUSAL_INVALID_REQUEST, REFUSAL_POLICY  # noqa: E402
 from watchlight_core_testing.action_census import register_tool_actions  # noqa: E402
 
 PERMIT_ALL = "permit(principal, action, resource);"
@@ -122,8 +124,65 @@ async def test_every_tool_shape_is_refused_until_the_run_declares(action: str) -
 )
 async def test_the_governance_actions_are_left_alone(action: str) -> None:
     handle = _handle(_client(PERMIT_ALL, greenfield_require_declared_policy()))
-    result = await handle.authorize_action_detailed(action=action, resource="report")
+    result = await handle._authorize_governance_action_detailed(action, "report")
     assert result.decision == "allow"
+
+
+RESERVED_FORMS = [
+    form
+    for name in sorted(GOVERNANCE_ACTIONS)
+    for form in (name, f'Action::"{name}"', f'Ns::Action::"{name}"', f" {name} ")
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", RESERVED_FORMS)
+async def test_a_reserved_name_on_the_tool_path_is_refused(action: str) -> None:
+    """Even with every action permitted and no greenfield policy, a tool-path
+    decision named with a governance action is refused before the backend."""
+    client = _client(PERMIT_ALL)
+    calls: list = []
+    original = client.authorize
+
+    async def spy(*a, **k):
+        calls.append(k.get("action"))
+        return await original(*a, **k)
+
+    client.authorize = spy  # type: ignore[method-assign]
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action=action, resource="report")
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+    assert await handle.authorize_action(action, "report") is False
+    assert calls == []
+
+
+@pytest.mark.parametrize("action", RESERVED_FORMS)
+def test_ensure_tool_action_refuses_every_reserved_form(action: str) -> None:
+    with pytest.raises(ReservedActionError) as excinfo:
+        ensure_tool_action(action, where="action_map")
+    assert isinstance(excinfo.value, WatchlightContractError)
+    assert isinstance(excinfo.value, ValueError)
+
+
+@pytest.mark.parametrize("action", ["execute", "read", 'Action::"write"', "chatter", "grp/chat", "archive"])
+def test_ensure_tool_action_passes_a_tool_action(action: str) -> None:
+    assert ensure_tool_action(action) == action
+    assert not is_reserved_action(action)
+
+
+@pytest.mark.asyncio
+async def test_the_governance_path_takes_only_governance_names() -> None:
+    handle = _handle(_client(PERMIT_ALL))
+    with pytest.raises(ValueError):
+        await handle._authorize_governance_action_detailed("execute", "report")
+
+
+@pytest.mark.asyncio
+async def test_the_governance_path_does_not_leak_into_a_later_tool_call() -> None:
+    handle = _handle(_client(PERMIT_ALL))
+    assert (await handle._authorize_governance_action_detailed("chat", "m")).decision == "allow"
+    result = await handle.authorize_action_detailed(action="chat", resource="m")
+    assert result.refusal == REFUSAL_INVALID_REQUEST
 
 
 @pytest.mark.asyncio

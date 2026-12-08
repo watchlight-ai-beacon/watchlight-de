@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
@@ -31,6 +31,7 @@ from google.genai import types
 
 from watchlight_core import (
     DECLARE_INTENT_TOOL_NAME,
+    GOVERNANCE_ACTIONS,
     InProcessClient,
     greenfield_require_declared_policy,
     resolve_action,
@@ -96,7 +97,13 @@ def _clean() -> None:
     RAN.clear()
 
 
-async def _run(tmp_path: Path, *, declare: bool, policies: List[str]) -> None:
+async def _run(
+    tmp_path: Path,
+    *,
+    declare: bool,
+    policies: List[str],
+    action_map: Optional[Dict[str, str]] = None,
+) -> None:
     turns = []
     if declare:
         turns.append(
@@ -110,6 +117,10 @@ async def _run(tmp_path: Path, *, declare: bool, policies: List[str]) -> None:
         log_decisions=False,
         intent_enforcement_mode="greenfield",
     )
+    if action_map is not None:
+        # Set after construction, which refuses a reserved name: the
+        # call-time refusal is what is under test.
+        plugin.action_map = action_map
     plugin.apdp = InProcessClient(
         [{"name": f"p{i}", "code": code} for i, code in enumerate(policies)],
         audit_path=str(tmp_path / "audit.jsonl"),
@@ -152,3 +163,20 @@ async def test_every_action_shape_runs_once_the_run_has_declared(tmp_path: Path)
 async def test_without_the_sample_every_action_shape_runs(tmp_path: Path) -> None:
     await _run(tmp_path, declare=False, policies=[PERMIT_ALL])
     assert RAN == list(SHAPES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reserved", sorted(GOVERNANCE_ACTIONS))
+async def test_a_tool_mapped_to_a_reserved_name_is_refused_at_call_time(
+    tmp_path: Path, reserved: str
+) -> None:
+    """Every action is permitted and there is no greenfield policy: the tool
+    mapped to a governance name still does not run, while the model turns
+    (``chat``, decided by the plugin itself) and the other tools do."""
+    await _run(
+        tmp_path,
+        declare=False,
+        policies=[PERMIT_ALL],
+        action_map={"read_report": reserved},
+    )
+    assert RAN == [name for name in SHAPES if name != "read_report"]

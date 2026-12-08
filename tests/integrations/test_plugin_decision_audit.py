@@ -1269,6 +1269,10 @@ HANDLE_EXITS = {
     ("return", "deny", "intent_refused"): (
         "a malformed intent refused locally (SDK 0.10.1): the wrapper records the Deny"
     ),
+    ("return", "deny", "reserved_action"): (
+        "a tool decision named with a reserved governance action, refused locally: "
+        "the wrapper records the Deny"
+    ),
     # After the backend is asked.
     ("return", "deny", "governance backend failed"): (
         "the backend raised: it recorded the Deny before raising, or, for a term "
@@ -1308,6 +1312,7 @@ LOCAL_EXITS = {
     ("raise", "SubtreeSeveredError"),
     ("call", "self._raise_if_run_ended"),
     ("return", "deny", "intent_refused"),
+    ("return", "deny", "reserved_action"),
 }
 
 
@@ -1436,6 +1441,10 @@ DECISION_CALL_SITES = {
     ("watchlight_core.run_handle", "BaseRunHandle.authorize_action_detailed"): (
         "the handle's one backend call: recorded by the backend; its own refusals "
         "are recorded by the wrapper (HANDLE_EXITS)"
+    ),
+    ("watchlight_core.run_handle", "BaseRunHandle._authorize_governance_action_detailed"): (
+        "awaits authorize_action_detailed only, for a decision under a reserved "
+        "governance action name the plugin or SDK makes itself"
     ),
     ("watchlight_core.in_process_client", "InProcessClient._decide"): (
         "the engine call inside the backend's authorize: recorded by the override around it"
@@ -1871,3 +1880,22 @@ def test_a_nested_call_in_a_tool_body_never_stands_in_for_the_tools_record(tmp_p
         ('Tool::"g2"', "Deny"),
         ("body", "Allow"),
     ])
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_a_reserved_action_refused_by_the_handle_is_recorded_once(name, tmp_path):
+    # A governance action name is never a tool's action: the handle refuses it
+    # before any request, and the wrapper records that refusal as a Deny.
+    module = _plugin_module(name)
+    audit = tmp_path / "audit.jsonl"
+    plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
+
+    async def run():
+        async with await plugin.start_run("reserved-agent") as handle:
+            detailed = await handle.authorize_action_detailed("chat", ALLOWED[1])
+            assert (detailed.decision, detailed.refusal) == ("deny", "invalid_request")
+            assert detailed.reason.startswith("reserved_action")
+
+    asyncio.run(run())
+    decisions = _decisions(_lines(audit))
+    assert [(r["agent"], r["decision"]) for r in decisions] == [("reserved-agent", "Deny")]

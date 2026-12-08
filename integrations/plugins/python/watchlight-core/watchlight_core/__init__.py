@@ -61,7 +61,9 @@ from .credentials import (
 )
 from .greenfield import (
     GOVERNANCE_ACTIONS,
+    ensure_tool_action,
     greenfield_require_declared_policy,
+    is_reserved_action,
 )
 from .declare_intent import (
     BROWNFIELD,
@@ -114,6 +116,7 @@ from .errors import (
     GovernanceUnavailable,
     NestedRunEscapedError,
     ParentRunUncredentialed,
+    ReservedActionError,
     RunUncredentialed,
     SidecarRunActive,
     SpawnRefusedRootRunError,
@@ -286,7 +289,10 @@ from .hosted_tools import (
 __all__ = [
     # Greenfield sample policy
     "GOVERNANCE_ACTIONS",
+    "ReservedActionError",
+    "ensure_tool_action",
     "greenfield_require_declared_policy",
+    "is_reserved_action",
     # Client
     "ApdpClient",
     "TRUSTED_AGENT_STATES",

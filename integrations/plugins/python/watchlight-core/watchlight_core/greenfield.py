@@ -16,7 +16,7 @@ plugin's suite keeps that census: an action name that is in neither
 from __future__ import annotations
 
 import re
-from typing import FrozenSet, Optional
+from typing import Any, FrozenSet, Optional
 
 from .actions import ACTION_CONVENTIONS, DEFAULT_ACTION
 
@@ -63,6 +63,35 @@ def classify_action(action: str) -> Optional[str]:
     return None
 
 
+def _action_name(action: Any) -> Optional[str]:
+    """The name an action reference ends in: ``x`` for ``x``,
+    ``Action::"x"`` and ``Ns::Action::"x"``; ``None`` for anything that
+    is not a string."""
+    if not isinstance(action, str):
+        return None
+    match = re.fullmatch(r'(?:[A-Za-z_][A-Za-z0-9_]*::)*Action::"(.*)"', action.strip())
+    return match.group(1) if match else action.strip()
+
+
+def is_reserved_action(action: Any) -> bool:
+    """Whether ``action`` names one of :data:`GOVERNANCE_ACTIONS`, in any
+    form (``chat``, ``Action::"chat"``, ``Ns::Action::"chat"``, with
+    surrounding whitespace)."""
+    return _action_name(action) in GOVERNANCE_ACTIONS
+
+
+def ensure_tool_action(action: Any, *, where: str = "tool action") -> Any:
+    """Return ``action`` unchanged when it can be a tool's action; raise
+    :class:`~watchlight_core.errors.ReservedActionError` when it names a
+    governance action. Called wherever a tool's action is configured (at
+    construction) and on every tool-path authorization (at call time)."""
+    if is_reserved_action(action):
+        from .errors import ReservedActionError
+
+        raise ReservedActionError(str(action), where)
+    return action
+
+
 #: The ``@id`` of the sample policy.
 GREENFIELD_POLICY_ID = "greenfield-require-declared-intent"
 
@@ -95,5 +124,7 @@ __all__ = [
     "TOOL",
     "TOOL_ACTIONS",
     "classify_action",
+    "ensure_tool_action",
     "greenfield_require_declared_policy",
+    "is_reserved_action",
 ]

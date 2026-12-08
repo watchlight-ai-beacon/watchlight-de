@@ -887,6 +887,13 @@ def _resolve_governing_handle(
 def _make_guarded_tool(
     action: str, fallback: Optional["RunHandle"] = None
 ) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
+    # A reserved governance action name cannot be a tool's action: refused
+    # when the tool is decorated, never remapped. The run handle refuses
+    # it again on every call.
+    from watchlight_core import ensure_tool_action
+
+    ensure_tool_action(action, where="guarded_tool(action=)")
+
     def decorator(
         fn: Callable[..., Awaitable[Any]],
     ) -> Callable[..., Awaitable[Any]]:

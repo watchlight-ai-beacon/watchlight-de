@@ -214,6 +214,17 @@ def _approval_is_the_only_failure(validation: Any) -> bool:
     )
 
 
+#: The reason a call whose ``intent`` is not an object is refused with.
+_MALFORMED_INTENT_REASON = "invalid_intent: intent must be an object"
+
+
+def _malformed_intent(intent: Any) -> bool:
+    """Whether ``intent`` is present but not an object (``None`` is no
+    intent). Such a call is refused as ``invalid_request``, never decided
+    as a call without an intent."""
+    return intent is not None and not isinstance(intent, dict)
+
+
 def _combine_subagent_decisions(
     validated: Dict[str, Any], authorizing: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -649,6 +660,9 @@ class InProcessClient:
     ) -> Dict[str, Any]:
         if run is not None and not self._live(run):
             return invalid_request_deny("unknown or ended run", details={})
+        if _malformed_intent(intent):
+            # As the server, which answers 422: an intent is an object.
+            return invalid_request_deny(_MALFORMED_INTENT_REASON, details={})
         # A sub-agent's time budget is enforced here, as the server enforces it:
         # once its granted deadline has passed, every call it makes is denied.
         mismatch = self._handle_ownership_refusal(run, context)
@@ -781,6 +795,8 @@ class InProcessClient:
         # sub-agent whose run has ended cannot skip its deadline check.
         if run is not None and not self._live(run):
             return {"preflight": invalid_request_deny("unknown or ended run")}
+        if _malformed_intent(intent):
+            return {"preflight": invalid_request_deny(_MALFORMED_INTENT_REASON)}
         mismatch = self._handle_ownership_refusal(run, context)
         if mismatch is not None:
             return {"preflight": {"decision": "Deny", "reason": mismatch}}
