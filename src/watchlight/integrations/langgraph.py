@@ -4,6 +4,8 @@
 
     plugin = governed_plugin("watchlight.policy.json")
     async with await plugin.start_run("research-agent") as handle:
+        # Declare the run's objective before the run's first call.
+        handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
         if not await handle.authorize_action("read", "tool/web_search"):
             raise PermissionError("denied before it executed")
         ...  # run the tool
@@ -12,6 +14,11 @@ The returned object is a standard ``WatchlightLangGraphPlugin`` wired to the
 in-process engine (local Cedar policies, local value-free audit). Set
 ``WATCHLIGHT_APDP_URL`` to a networked policy service and the same code runs
 against a remote APDP.
+
+Declare the run's objective (one sentence that says what the run is for)
+before the run's first call, as above. Declared later, ``callback_handler``
+raises ``watchlight_core.WatchlightContractError``. Requires
+``watchlight-langgraph`` 0.7.0 or later.
 
 Requires the LangGraph extra: ``pip install 'watchlight[langgraph]>=0.15.1'``.
 """
@@ -77,6 +84,26 @@ def governed_plugin(
     ``watchlight_langgraph.governed_tool_call(handle, tool_name, intent=...,
     context=...)`` carries the same per-call ``context`` into a tool node, and
     the same limit applies to it.
+
+    **Declare the run's objective before the run's first call.** The
+    objective is one sentence that says what the run is for. Build the
+    callback handler with it on the first line of the ``async with`` block::
+
+        async with await plugin.start_run("research-agent") as handle:
+            handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+            ok = await handle.authorize_action("read", "tool/web_search")
+
+    The run's first call writes its one start record, ``execution_started``,
+    and that record carries the objective. Declared after the first call, the
+    handler raises, and nothing is recorded::
+
+        watchlight_core.errors.WatchlightContractError: the run's
+        execution_started was already written; declare the run's objective
+        before the run's first call
+
+    A second, different objective raises ``WatchlightContractError`` too. With
+    no objective declared, the run has none: none is guessed from the graph's
+    input. Requires ``watchlight-langgraph`` 0.7.0 or later.
 
     :param policies: local Cedar policies — a path to a JSON policy file or an
         in-memory list of ``{"name", "code"}`` objects. ``None`` → fail-closed.

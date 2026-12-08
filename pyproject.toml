@@ -42,7 +42,8 @@ dependencies = [
 # that adds a decision method must be classified before it is installed (see
 # tests/integrations/test_plugin_decision_audit.py).
 # Each floor is the current plugin release, and the SDK floor is the release
-# every plugin here installs with. scripts/check_extras.py (the scheduled
+# that plugin installs with (0.12.6 for watchlight-langgraph 0.7, 0.12.5 for
+# the others); [all] takes the highest. scripts/check_extras.py (the scheduled
 # "Plugins (newest provider SDKs)" workflow) fails when an extra resolves a
 # watchlight-* release older than the newest of its line, or when a newer
 # minor is published outside a range declared here.
@@ -52,7 +53,7 @@ dependencies = [
 # line in the docs gives it, pip refuses the install on an older Python.
 # Without a version, pip may pick an older `watchlight` whose extras install
 # older plugins; always pin `>=0.15.1`.
-langgraph = ["watchlight-langgraph>=0.6.0,<0.7", "watchlight-agent-sdk>=0.12.5,<0.13"]
+langgraph = ["watchlight-langgraph>=0.7.0,<0.8", "watchlight-agent-sdk>=0.12.6,<0.13"]
 pydantic-ai = ["watchlight-pydantic-ai>=0.5.1,<0.6", "watchlight-agent-sdk>=0.12.5,<0.13"]
 claude-agent = ["watchlight-claude-agent>=0.3.2,<0.4", "watchlight-agent-sdk>=0.12.5,<0.13"]
 # Govern an MCP server: the Watchlight MCP Runtime PEP — a policy enforcement
@@ -75,8 +76,8 @@ sdk = ["watchlight-agent-sdk>=0.12.5,<0.13"]
 # Pulls the SDK, every framework plugin, and the MCP PEP so every example on
 # docs.watchlight.ai/de runs without hunting for the right package.
 all = [
-    "watchlight-agent-sdk>=0.12.5,<0.13",
-    "watchlight-langgraph>=0.6.0,<0.7",
+    "watchlight-agent-sdk>=0.12.6,<0.13",
+    "watchlight-langgraph>=0.7.0,<0.8",
     "watchlight-pydantic-ai>=0.5.1,<0.6",
     "watchlight-claude-agent>=0.3.2,<0.4",
     "watchlight-deepagents>=0.2.1,<0.3",

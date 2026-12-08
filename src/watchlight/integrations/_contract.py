@@ -62,9 +62,12 @@ BACKEND_KEYS: FrozenSet[str] = frozenset({"governance", "apdp_url"})
 
 
 #: The first `watchlight` release whose framework extras install the current
-#: plugin releases (watchlight-langgraph 0.6.0, watchlight-pydantic-ai 0.5.1,
-#: watchlight-claude-agent 0.3.2, watchlight-agent-sdk 0.12.5). Every install
-#: hint names it, so following a hint never installs an older plugin.
+#: plugin lines: watchlight-pydantic-ai 0.5, watchlight-claude-agent 0.3 and
+#: watchlight-agent-sdk 0.12. Its [langgraph] extra installs watchlight-langgraph
+#: 0.6; from watchlight 0.16.0 that extra installs watchlight-langgraph 0.7 with
+#: watchlight-agent-sdk 0.12.6. Every install hint names it as the floor, so
+#: following a hint never installs a `watchlight` whose extras predate these
+#: lines.
 MIN_EXTRAS_RELEASE = "0.15.1"
 
 @dataclass(frozen=True)

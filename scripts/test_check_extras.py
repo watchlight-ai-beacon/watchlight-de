@@ -194,8 +194,8 @@ class RequirementTest(unittest.TestCase):
 #: lists for every watchlight-* package the extras name (offline).
 CURRENT = {
     "watchlight-engine": releases("0.2.4", "0.2.5", requires_python=">=3.9"),
-    "watchlight-agent-sdk": releases("0.10.1", "0.11.0", "0.12.4", "0.12.5"),
-    "watchlight-langgraph": releases("0.5.1", "0.5.6", "0.6.0"),
+    "watchlight-agent-sdk": releases("0.10.1", "0.11.0", "0.12.4", "0.12.5", "0.12.6"),
+    "watchlight-langgraph": releases("0.5.1", "0.5.6", "0.6.0", "0.7.0"),
     "watchlight-pydantic-ai": releases("0.4.1", "0.5.0", "0.5.1", requires_python=">=3.11"),
     "watchlight-claude-agent": releases("0.2.1", "0.3.2"),
     "watchlight-deepagents": releases("0.1.2", "0.2.1", requires_python=">=3.11"),
@@ -213,10 +213,11 @@ class RepositoryTest(unittest.TestCase):
                 for package in ce.declared_ranges([*base, *requirements])
             }
             if "watchlight-agent-sdk" not in pins and name != "mcp":
-                pins["watchlight-agent-sdk"] = Version("0.12.5")
+                pins["watchlight-agent-sdk"] = Version("0.12.6")
             self.assertEqual(ce.evaluate(name, base, requirements, pins, CURRENT, "3.12"), [], name)
 
-class RepositoryTest(unittest.TestCase):
+
+class RepositoryExtrasTest(unittest.TestCase):
     def test_every_extra_of_this_repository_reads(self) -> None:
         base, extras = ce.read_extras(ce.ROOT / "pyproject.toml")
         self.assertTrue(base)
