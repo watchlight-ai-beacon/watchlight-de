@@ -71,7 +71,9 @@ permit(principal is Agent, action == Action::"read", resource)
 when { principal.name == "research-agent" };
 ```
 
-- To allow every governed agent, write `principal is Agent`.
+- Match each agent by name, as above: `principal.name == "<agent slug>"` in the
+  `when` clause. Never write `principal is Agent` without that condition: on its
+  own it permits every governed agent.
 - A `forbid` scoped by name or slug applies to that agent. Still prefer a `forbid`
   for every principal, for example
   `forbid(principal, action == Action::"delete", resource);`, and narrow the
