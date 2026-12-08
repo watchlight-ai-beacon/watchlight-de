@@ -2028,9 +2028,9 @@ govern.counters("u1")   # {"count": 4, "unreadable": 1, ...}
   principal, intent, resource and outcome it matches, whatever the window.
 
 Both kinds are reported in the `unreadable` field, and `count` includes them.
-A trail written only by the SDK has no line the counters cannot read. It holds
-an oversized record (see the next entry) only if an entry point let through a
-name it should have refused. So on such a trail `unreadable` is `0`.
+A trail written only by the SDK has no line the counters cannot read. When
+the counters meet an oversized record (see the next entry), they count it in
+the same way: toward every query, and in `unreadable`.
 `count - unreadable` is the number of
 well-formed matching decisions. Lines that are well-formed but are not
 decisions, such as a framework run's lifecycle lines, never count.
