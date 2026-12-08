@@ -52,7 +52,7 @@ pip install "watchlight[langgraph]>=0.15.1"
 pip install "watchlight[all]>=0.15.1"
 ```
 
-- `[langgraph]` installs `watchlight-langgraph` 0.6.
+- `[langgraph]` installs `watchlight-langgraph` 0.6 with `watchlight` 0.15.1, and 0.7 from `watchlight` release 0.16.0 on.
 - `[pydantic-ai]` installs `watchlight-pydantic-ai` 0.5.
 - `[claude-agent]` installs `watchlight-claude-agent` 0.3.
 - `[deepagents]` installs `watchlight-deepagents` 0.2 with `deepagents`: `WatchlightDeepAgentsPlugin(governance=InProcessClient(policies))`.
@@ -61,7 +61,7 @@ pip install "watchlight[all]>=0.15.1"
 - The extras need Python 3.10 or later. `[pydantic-ai]`, `[deepagents]` and `[all]` need 3.11.
 - `[all]` installs the SDK, the LangGraph, Pydantic AI, Claude Agent SDK and Deep Agents plugins, and the MCP policy enforcement point.
 - `[all]` has no LangChain, ADK, Strands, Bedrock or Microsoft Agent Framework plugin.
-- An extra holds a plugin to the release line it names: `[langgraph]` installs `watchlight-langgraph` 0.6, not 0.7.
+- An extra holds a plugin to the release line it names: with `watchlight` 0.15.1, `[langgraph]` installs `watchlight-langgraph` 0.6, not 0.7.
 - To use the plugin release these recipes use, install the plugin by name.
 
 ### A plugin wired to the in-process engine

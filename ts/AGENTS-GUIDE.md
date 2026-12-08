@@ -155,9 +155,10 @@ pip install watchlight-langgraph "watchlight-engine>=0.2.5,<0.3"
   `principal.name` decides as it does on the server. The `watchlight` package
   on its own needs 0.2.4 or later and installs it for you.
 - Install a plugin by its own name. The `watchlight[...]` extras hold each
-  plugin to the release line that `watchlight` release names:
-  `watchlight[langgraph]` installs `watchlight-langgraph` 0.6, not the 0.7
-  these recipes use.
+  plugin to the release line that `watchlight` release names. With
+  `watchlight` 0.15.1, `watchlight[langgraph]` installs `watchlight-langgraph`
+  0.6, not the 0.7 these recipes use; from `watchlight` release 0.16.0 on, it
+  installs 0.7 ([breaking changes](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md#0160)).
 - If you use an extra, pin `watchlight>=0.15.1`, as in
   `pip install "watchlight[langgraph]>=0.15.1"`. Without a version, pip may
   pick an older `watchlight` whose extras install older plugins.
