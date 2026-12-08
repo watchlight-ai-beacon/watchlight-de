@@ -10,8 +10,9 @@ governor: both write the same record, through the same code.
 
 Run the [complete example](using-the-governor.md#a-complete-example) on the
 governor page. It makes one allowed call and one denied call, and
-`.watchlight/audit.jsonl` then holds these two lines, exactly as the governor
-wrote them:
+`.watchlight/audit.jsonl` then holds these two lines, exactly as the Python
+governor wrote them. The Node governor writes the same fields, with no spaces
+and a time in milliseconds:
 
 ```text
 {"ts": "2026-12-08T02:43:52.324803+00:00", "agent": "statements-api", "principal": "User::\"db:4412\"", "intent": "read_statement", "event": "decision", "resource": "account/acct-100", "decision": "Allow", "decision_id": "3397598d-72cf-47e9-8c9e-428c20693cd9"}
@@ -38,10 +39,19 @@ broke. This line comes from the
 | `decision` | `Allow`, `Deny` or `NeedsApproval`. |
 | `decision_id` | A unique id for the decision. Use it to join this record to your own logs. A decision made by a framework plugin has none. |
 | `actor_chain` | Only on a call through a delegated governor: the chain of agent names, root first. |
-| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason, such as `scope_violation`, and the parts of the scope it broke. |
+| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason (`scope_violation`, `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the parts of the scope it broke. A delegated governor's refusal to create new authority has the `reason_code` `authority_refused`. |
 | `approved` | Only when an approval token turned a `NeedsApproval` into an `Allow`. Always `true`. |
+| `execution_id` | Only on a decision a Python framework plugin made inside a run: the run's id. |
+| `refused_term`, `refused_principal` | Only on a `Deny` a Python framework plugin recorded for a call whose action, resource, execution id or principal broke a name rule. Always `true`; the field holds a value-free marker instead of the name. |
 
-No record holds the call's argument values or the reason text of a deny.
+This table covers the fields of a decision record. The
+[audit forensics reference](../examples/showcase/audit-forensics/README.md)
+lists every field of every record kind.
+
+No decision record holds the call's argument values or the reason text of a
+deny. A refused attenuation record carries the refusal's reason in `reason`,
+which can name the refused tools (see
+[scope attenuation](scope-attenuation.md#what-happens-when-a-sub-agent-asks-for-more-than-its-parent-has)).
 There is nothing secret in the samples above: they are the whole lines.
 
 ## Watch decisions land
@@ -54,6 +64,8 @@ That command tails the audit file and streams every ALLOW and DENY as it
 happens. Run your agent in another terminal. It shows this machine only.
 
 ## Send records to your own store
+
+Here `my_store` stands for your own store's client.
 
 ```python
 govern = Watchlight(agent="my-agent", audit_sink=lambda record: my_store.insert(record))
@@ -94,11 +106,12 @@ import json
 from watchlight import Watchlight
 
 
+stored = []  # stands in for your store
+
+
 def insert_many(records):
     # Your store's bulk insert. It receives a list of records, never one record.
-    print(f"sink received {len(records)} records")
-    for record in records:
-        print(json.dumps(record))
+    stored.extend(records)
 
 
 govern = Watchlight(
@@ -113,6 +126,9 @@ govern.authorize(action="read_statement", principal='User::"db:4412"', resource=
 govern.authorize(action="read_statement", principal='User::"db:9001"', resource="account/acct-100")
 
 govern.flush_audit(timeout=5.0)  # wait for the queued records before you exit
+print(f"stored {len(stored)} records")
+for record in stored:
+    print(json.dumps(record))
 print("dropped:", govern.audit_dropped)
 ```
 
@@ -122,10 +138,11 @@ Or save this as `batch.mjs` and run `node batch.mjs`:
 // batch.mjs: hand audit records to your store in batches, off the request path.
 import { Watchlight } from "@watchlight/sdk";
 
+const stored = []; // stands in for your store
+
 function insertMany(records) {
   // Your store's bulk insert. It receives an array of records, never one record.
-  console.log(`sink received ${records.length} records`);
-  for (const record of records) console.log(JSON.stringify(record));
+  stored.push(...records);
 }
 
 const govern = new Watchlight({
@@ -139,7 +156,9 @@ govern.allow('permit(principal == User::"db:4412", action == Action::"read_state
 await govern.authorize({ action: "read_statement", principal: 'User::"db:4412"', resource: "account/acct-100" });
 await govern.authorize({ action: "read_statement", principal: 'User::"db:9001"', resource: "account/acct-100" });
 
-await govern.flushAudit();   // wait for the queued records before you exit
+await govern.flushAudit();   // required before you exit: see below
+console.log(`stored ${stored.length} records`);
+for (const record of stored) console.log(JSON.stringify(record));
 console.log("dropped:", govern.auditDropped);
 ```
 
@@ -150,7 +169,7 @@ their fields written without spaces and a time in milliseconds:
 watchlight: governing 'statements-api' (dev mode, in-process engine)
 watchlight: ALLOW  read_statement account/acct-100
 watchlight: DENY   read_statement account/acct-100     not authorized
-sink received 2 records
+stored 2 records
 {"ts": "2026-12-08T02:40:32.421378+00:00", "agent": "statements-api", "principal": "User::\"db:4412\"", "intent": "read_statement", "event": "decision", "resource": "account/acct-100", "decision": "Allow", "decision_id": "8d6fd9d7-5bdc-40c9-bdf3-f753767bb021"}
 {"ts": "2026-12-08T02:40:32.422113+00:00", "agent": "statements-api", "principal": "User::\"db:9001\"", "intent": "read_statement", "event": "decision", "resource": "account/acct-100", "decision": "Deny", "decision_id": "70c36011-e465-4cb4-94ce-0e7537d033e8"}
 dropped: 0
@@ -162,19 +181,27 @@ How batching works:
   `audit_sink_interval` (`auditSinkBatch`, `auditSinkInterval`) turns batching
   on and changes what your sink receives, so a sink written for one record has
   to be adapted. TypeScript names the type `BatchAuditSink`.
+- **When a batch is handed over.** Python hands the sink whatever is queued
+  as soon as its worker is free, so under light load a batch can hold one
+  record. TypeScript waits up to `auditSinkInterval`, and hands a batch over
+  at once when it reaches `auditSinkBatch`.
 - **The decision does not wait for the sink.** 50 decisions against a 50ms
-  sink cost 3ms rather than 2.5 seconds.
+  sink cost 3ms rather than 2.5 seconds. One TypeScript exception: when a
+  batch fills, a synchronous sink runs inline, inside the decision that
+  filled it.
 - **The local file is written first.** Batching changes only when your sink is
   called. Each record still goes to `.watchlight/audit.jsonl` at once, unless
   you turned the file off.
-- **Flush before a deliberate shutdown.** Queued records are delivered when the
+- **Flush before you exit.** In Python, queued records are delivered when the
   process exits normally. To wait for them yourself, call
   `govern.flush_audit(timeout=5.0)`; no new delivery starts after the timeout.
-  In TypeScript, `await govern.flushAudit()` delivers them and waits up to
-  5000 milliseconds, or the number you pass, for an asynchronous sink to
-  settle.
-- **A sink that raises is reported once.** The worker keeps running, so the
-  trail does not stop for the rest of the process.
+  In TypeScript, queued records are not delivered at exit, so call
+  `await govern.flushAudit()` before the process ends. It delivers them and
+  waits up to 5000 milliseconds, or the number you pass, for an asynchronous
+  sink to settle.
+- **A sink that raises is reported once per kind of error.** Only the error's
+  class name is printed. The worker keeps running, so the trail does not stop
+  for the rest of the process.
 
 ### Check for dropped records: `audit_dropped`
 
@@ -212,6 +239,8 @@ field table for each record kind is in
 
 ## Configure the default governor
 
+Here `my_store` stands for your own store's client.
+
 ```python
 from watchlight import govern, configure_default
 
@@ -244,6 +273,8 @@ Precedence is option, then environment, then default. `watchlight dev` reads
 
 ## Count past decisions for a quota
 
+In this fragment, `govern` is your governor.
+
 ```python
 c = govern.counters(principal='User::"u1"', intent="read", window="1h")
 govern.authorize(action="read", principal='User::"u1"', context={"reads_this_hour": c["count"]})
@@ -257,6 +288,8 @@ most 64 MiB of it.
 That file belongs to one container and does not survive a deploy. The
 `counter_source` option (`counterSource` in TypeScript) answers the same query
 from the durable store your sink writes to, so the quota covers every replica:
+
+In this fragment, `my_store` stands for your own store's client.
 
 ```python
 govern = Watchlight(
@@ -292,6 +325,8 @@ is configured, counting never falls back to the local file.
 Reading a durable store is a network call, so use `counters_async(...)` in
 Python or `countersAsync(...)` in TypeScript, and call it from an async context
 binding (an `async` function passed as `context`):
+
+In this fragment, `govern` is your governor and `user` returns the principal for a call.
 
 ```python
 async def quota(o):
@@ -370,6 +405,8 @@ record per decision. They write no run lifecycle lines.
 `scope()` and `attenuate()` grant authority, and every grant is recorded. To show
 what an agent or a sub-agent would hold — on an admin page, say — preview it
 instead. A preview runs the same engine check and records nothing:
+
+In these fragments, `govern` is your governor.
 
 ```python
 preview = govern.preview_scope(tools=["read_document", "get_results"])
