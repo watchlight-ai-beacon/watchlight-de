@@ -142,6 +142,18 @@ SCENARIOS: List[dict] = [
         "denied": ["read"],
     },
     {
+        "file": "watchlight-core/README.md",
+        "policy": (
+            'permit(principal is Agent, action == Action::"execute", '
+            'resource == Resource::"search") '
+            'when { principal.name == "orchestrator" };'
+        ),
+        "agent": "orchestrator",
+        "action": "execute",
+        "resource": "search",
+        "denied": ["read"],
+    },
+    {
         "file": "watchlight-claude-agent/README.md",
         "policy": (
             'permit(principal is Agent, action == Action::"execute", resource) '

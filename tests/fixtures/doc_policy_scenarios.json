@@ -30,6 +30,7 @@
   {"file": "docs/rbac.md", "policy": "permit(principal, action == Action::\"read_ledger\", resource) when { context.role == \"accountant\" };", "action": "read_ledger", "context": {"role": "accountant"}},
   {"file": "docs/rbac.md", "policy": "permit(principal, action == Action::\"read_ledger\", resource) when { context.roles.contains(\"accountant\") };", "action": "read_ledger", "context": {"roles": ["accountant"]}},
   {"file": "docs/rbac.md", "policy": "forbid(principal, action == Action::\"delete_ledger\", resource) when { context.roles.contains(\"contractor\") };", "action": "delete_ledger", "context": {"roles": ["contractor"]}},
+  {"file": "docs/reference.md", "policy": "permit(principal, action == Action::\"read_ticket\", resource);", "agent": "ticket-reader", "action": "read_ticket", "resource": "tickets/1/42"},
   {"file": "docs/scope-attenuation.md", "policy": "permit(principal, action in [Action::\"read_file\", Action::\"web_search\", Action::\"send_email\"], resource);", "agent": "researcher", "action": "read_file"},
   {"file": "docs/testing-policies.md", "policy": "@enforcement_effect(\"require_approval\") permit(principal, action == Action::\"wire\", resource) when { context.amount > 1000 };", "action": "wire", "context": {"amount": 5000}, "expect": "NeedsApproval"},
   {"file": "docs/testing-policies.md", "policy": "permit(principal, action == Action::\"book\", resource) when { context.amount <= context.limit && context.refundable };", "action": "book", "context": {"amount": 200, "limit": 500, "refundable": true}},

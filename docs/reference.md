@@ -74,17 +74,65 @@ agent that created it:
 |---|---|---|
 | `allowed_tools` | **Enforced** | Child must be a subset of the parent's. |
 | `allowed_intents` | **Enforced** | Child must be a subset. |
-| `allowed_resources` | **Enforced** | Subset by **exact string**; see the matcher note below. |
+| `allowed_resources` | **Enforced** | Each child matcher must be within one of the parent's: an equal matcher, an exact resource the parent admits, or a narrower prefix. See [Resource matchers in a scope](#resource-matchers-in-a-scope). |
 | `max_depth` | **Enforced** | A **decrementing budget**: a child's `max_depth` must be ≤ parent − 1; `0` means the scope cannot delegate further. |
 | `time_budget_seconds` | **Enforced** | Omitted, the child inherits the whole seconds its parent has left. A named budget is granted exactly or refused (`TimeBudget`), never shortened: one larger than the parent's own budget or its remaining time is refused. |
 | `depth` | **Advisory** | Carried into the granted scope for lineage. In DE it is **not** cross-checked against `max_depth` — don't rely on it as a ceiling; `max_depth`, and the governor's `max_delegation_depth` (8 by default), are the enforced controls. |
 
-> [!CAUTION]
-> **Resource matchers are exact strings, not globs**
->
-> Only the bare `*` is a wildcard. `tickets/*` is treated as a **literal** string —
-> `tickets/*` does **not** match `tickets/123`. Model `allowed_resources` as an
-> **enumeration** of exact values (or `*` for "any"), not as glob patterns.
+### Resource matchers in a scope
+
+A resource matcher is an exact string, the bare `*` (any resource), or a
+prefix that ends in one `*`. A scope that holds `tickets/*` admits
+`tickets/123` and `tickets/1/42`. It does not admit `tickets/1/../2`: a
+resource with a `..` segment is refused by every matcher.
+
+A sub-agent's scope can name a narrower prefix. `tickets/1/*` is within
+`tickets/*`, so `attenuate` and `delegate` grant it. A matcher outside every
+parent matcher is refused with `AttenuationDenied` (`AllowedResources`), and
+never dropped. The SDK makes this check in both lanes before it asks the
+engine. The full rules are in
+[Delegated governor matching](#delegated-governor-matching).
+
+```python
+# prefix.py: a prefix matcher in a scope, and a narrower one for a sub-agent.
+from watchlight import AttenuationDenied, Watchlight
+
+govern = Watchlight(agent="support-agent")
+govern.allow('permit(principal, action == Action::"read_ticket", resource);')
+
+root = govern.scope(tools=["read_ticket"], resources=["tickets/*"])
+
+# A narrower prefix is within tickets/*, so the sub-agent scope is granted.
+child = root.attenuate(resources=["tickets/1/*"])
+print("granted:", child.allowed_resources)
+
+# A matcher outside tickets/* is refused, never dropped.
+try:
+    root.attenuate(resources=["orders/*"])
+except AttenuationDenied as denied:
+    print("refused:", ", ".join(denied.violations), "-", denied.reason)
+
+# A delegated governor checks each resource against the scope's matchers.
+helper = govern.delegate(child, "ticket-reader")
+for resource in ["tickets/1/42", "tickets/2/7", "tickets/1/../2"]:
+    print(resource, helper.authorize(action="read_ticket", resource=resource)["decision"])
+```
+
+```text
+granted: ['tickets/1/*']
+refused: AllowedResources - a requested resource is not within the parent scope's resources
+watchlight: governing 'ticket-reader' (dev mode, in-process engine)
+watchlight: ALLOW  read_ticket tickets/1/42
+tickets/1/42 Allow
+watchlight: DENY   read_ticket tickets/2/7     not authorized
+tickets/2/7 Deny
+watchlight: DENY   read_ticket tickets/1/../2     not authorized
+tickets/1/../2 Deny
+```
+
+The `watchlight:` lines are the dev-mode decision log. The TypeScript lane
+(`root.attenuate({ resources: ["tickets/1/*"] })`, `govern.delegate(child,
+"ticket-reader")`) prints the same decisions.
 
 ## Delegated governor matching
 

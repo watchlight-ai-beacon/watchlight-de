@@ -419,17 +419,50 @@ print(session.agent_id)
 ```
 
 Spawn a sub-agent by its label, the name your framework already gives it (a
-deepagents or Claude `subagent_type`, an ADK `agent.name`, a Strands node id):
+deepagents or Claude `subagent_type`, an ADK `agent.name`, a Strands node id).
+This program uses the Claude Agent SDK plugin (`pip install
+watchlight-claude-agent "watchlight-engine>=0.2.5,<0.3"`) and runs offline:
 
 ```python
-from watchlight_core import ChildIntent
+import asyncio
 
-child = await handle.spawn_subagent(
-    child_label="research-agent",
-    child_intent=ChildIntent("research", "collect the filings"),
-    allowed_tools=["search"],
-)
+from watchlight_claude_agent import WatchlightClaudeAgentSDKPlugin
+from watchlight_core import ChildIntent, InProcessClient
+
+# The orchestrator may run search. The child runs as its parent's agent.
+POLICIES = [{"name": "search", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"search") when { principal.name == "orchestrator" };'}]
+
+
+async def main():
+    plugin = WatchlightClaudeAgentSDKPlugin(governance=InProcessClient(POLICIES, agent="orchestrator"))
+
+    async with await plugin.start_run("orchestrator") as handle:
+        child = await handle.spawn_subagent(
+            child_label="research-agent",  # the Claude subagent_type
+            child_intent=ChildIntent("research", "collect the filings"),
+            allowed_tools=["search"],
+        )
+        print("search:", await child.authorize_action("execute", "search"))
+        print("send_email:", await child.authorize_action("execute", "send_email"))
+
+asyncio.run(main())
 ```
+
+```text
+search: True
+send_email: False
+```
+
+The child holds only `search`, so `send_email` is refused by its scope
+(`out_of_scope_tool_call` in `.watchlight/audit.jsonl`) before any policy runs.
+
+`spawn_subagent(child_label=...)` is the shared run handle's method. The run
+handles of `watchlight-langgraph`, `watchlight-langchain`,
+`watchlight-deepagents` and `watchlight-pydantic-ai` take the child agent's slug
+as the first argument instead, with no `child_label`:
+`await handle.spawn_subagent("research-agent", child_intent=..., allowed_tools=[...])`.
+That child runs as the agent the slug names, so its policies match
+`principal.name == "research-agent"`.
 
 `child_intent` is required: the child's own intent category, within the
 parent's intent bounds, and the objective the parent gives it. A call without
@@ -826,15 +859,15 @@ Plan, intent, quarantine and anomaly logs carry only these attributes, plus the 
   at its event's time. A tool or model span starts the event's
   `payload.duration_ms` before that when the plugin sets it; the others have no
   length. `watchlight-langchain` records its tool and model calls before they
-  run, with no duration, so its tool and model spans are under the root but
-  have no length for now.
+  run, with no duration, so its tool and model spans are under the root and
+  have no length.
 - **One record per tool call.** A plugin that publishes a tool call in two
   halves marks them with `metadata.phase`: the `started` half makes no span,
   and the `completed` half (or an event with no phase) is the call's one span.
   The rule for plugins: a call the plugin lets run is recorded `started`, then
   `completed` when it returns or raises; a cancelled call keeps only its
   `started` record; a call recorded once because it was refused is unphased.
-  `watchlight-langgraph` 0.5.x does not mark its halves yet, so each of its
+  `watchlight-langgraph` marks its halves from 0.6.0; before that, each of its
   tool calls shows as two spans and counts twice in `wl.tool.calls`.
 - **Sub-agents.** A sub-agent's run is its own trace. Its root and its
   `agent.started` link to the parent run's root span.
@@ -855,20 +888,17 @@ Plan, intent, quarantine and anomaly logs carry only these attributes, plus the 
   counted from each call's decision record (an unphased or `started`
   event). That is a tool call's `payload.decision` or a model call's
   `metadata.decision`, when it is `Allow`, `Deny` or `needs_approval`.
-  `needs_approval` is now its own `decision` value; it used to be `none`. A
-  later resolution of the approval (`Allow` or `Deny`) is counted again,
-  because two decisions happened. A `completed` record is
-  not counted. A `policy_decision_made` event is a `policy.decision` span,
-  not a count. Runs of `watchlight-langchain`, `watchlight-langgraph` 0.6.0
-  and later, `watchlight-strands`, `watchlight-claude-agent`,
-  `watchlight-pydantic-ai`, `watchlight-deepagents` and `watchlight-bedrock`
-  feed it.
-- Known limitation: `watchlight-adk` and `watchlight-msaf`, up to their
-  current versions, mark their only tool record `completed`, so their tool
-  decisions (including ADK's hosted-tool and provider-API refusals) are not
-  counted in `wl.authz.requests` until their next patch releases. Those
-  calls still appear in `wl.tool.calls` and `wl.tool.duration_ms`, and their
-  spans carry `wl.tool.decision`.
+  A decision that requires approval is counted with the `needs_approval`
+  label. A later resolution of the approval (`Allow` or `Deny`) is counted
+  again, because two decisions happened. A `completed` record is not counted.
+  A `policy_decision_made` event is a `policy.decision` span, not a count.
+- Runs of `watchlight-langchain`, `watchlight-langgraph` 0.6.0 and later,
+  `watchlight-strands`, `watchlight-claude-agent`, `watchlight-pydantic-ai`,
+  `watchlight-deepagents` and `watchlight-bedrock` feed it.
+  `watchlight-adk` 0.4.5 and later feeds it when you pass `otlp_exporter=`
+  (including its hosted-tool and provider-API refusals), and
+  `watchlight-msaf` 0.1.2 and later when your code exports its events. Each
+  writes one unphased record per tool call.
 - `wl.tool.calls` counts each tool call once (its `started` half is not
   counted), and `wl.tool.duration_ms` records the call's duration when the
   plugin sets one.
