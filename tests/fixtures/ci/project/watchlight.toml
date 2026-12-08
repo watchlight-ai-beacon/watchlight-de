@@ -1,0 +1,4 @@
+# watchlight test --ci reads this file from the project root.
+[test]
+suites = ["policies/suite.json"]
+scan = ["src"]

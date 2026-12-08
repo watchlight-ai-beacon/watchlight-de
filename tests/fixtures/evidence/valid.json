@@ -1,0 +1,145 @@
+{
+  "digest": "73a7342a3ed04fb4718921b8cdb895fe7286d758cb703829f379208b10c73f8b",
+  "edition": "de",
+  "generated_at": "2026-01-01T00:00:00Z",
+  "inputs": [
+    {
+      "path": "policies/policy.json",
+      "role": "policy",
+      "sha256": "711e0afd0baf7ab04ac9017c5ae9cde5daf3f076eaa1cf3880fe2b94ecd3b55d"
+    },
+    {
+      "path": "policies/suite.json",
+      "role": "suite",
+      "sha256": "b5baed240374bf47c86d852d026bf34c29896eedc4aa6b3cf6cfd9fa87ed426a"
+    },
+    {
+      "path": "watchlight.toml",
+      "role": "config",
+      "sha256": "11572c616cc6e721da650a1b39da11ef39c79b1cf0b25f85e2c3b215c1f3ecb6"
+    }
+  ],
+  "items": [
+    {
+      "basis": "tested",
+      "basis_refs": {
+        "policy_ids": [
+          "read-invoices",
+          "refund-small",
+          "wire-approval"
+        ],
+        "rule": "policy_test",
+        "test_ids": [
+          "policies/suite.json#3"
+        ]
+      },
+      "category": "approval_requirement",
+      "caveat": "decided by the Watchlight engine with this project's policies; wiring found by static scan",
+      "detail_args": {
+        "fixture": "big wire needs approval",
+        "tool": "wire"
+      },
+      "detail_code": "approval_required",
+      "id": "4febfbd1642341e33b2362d430c15b1a",
+      "source": "policies/suite.json#3",
+      "status": "pass",
+      "subject": "wire"
+    },
+    {
+      "basis": "configured",
+      "basis_refs": {
+        "policy_ids": [],
+        "rule": "de.gov_tool",
+        "test_ids": []
+      },
+      "category": "governance_coverage",
+      "detail_args": {
+        "rule": "de.gov_tool",
+        "tool": "read_invoice"
+      },
+      "detail_code": "tool_governed",
+      "id": "fe3c36cac96bea0ec0352c305791e9cd",
+      "source": "src/app.py:13",
+      "status": "not_run",
+      "subject": "read_invoice"
+    },
+    {
+      "basis": "tested",
+      "basis_refs": {
+        "policy_ids": [
+          "read-invoices",
+          "refund-small",
+          "wire-approval"
+        ],
+        "rule": "policy_test",
+        "test_ids": [
+          "policies/suite.json#0"
+        ]
+      },
+      "category": "policy_regression",
+      "caveat": "decided by the Watchlight engine with this project's policies; wiring found by static scan",
+      "detail_args": {
+        "fixture": "small refund allows",
+        "verdict": "Allow"
+      },
+      "detail_code": "case_passed",
+      "id": "76b2509319c869b3787cd95fe86984a2",
+      "source": "policies/suite.json#0",
+      "status": "pass",
+      "subject": "small refund allows"
+    },
+    {
+      "basis": "unverified",
+      "basis_refs": {
+        "policy_ids": [],
+        "rule": "deny_case",
+        "test_ids": []
+      },
+      "category": "unauthorized_tool",
+      "detail_args": {
+        "tool": "read_invoice"
+      },
+      "detail_code": "no_deny_case",
+      "id": "434d4a1e190f287a1e74dd996ad63291",
+      "source": "src/app.py:13",
+      "status": "not_run",
+      "subject": "read_invoice"
+    },
+    {
+      "basis": "tested",
+      "basis_refs": {
+        "policy_ids": [
+          "read-invoices",
+          "refund-small",
+          "wire-approval"
+        ],
+        "rule": "deny_case",
+        "test_ids": [
+          "policies/suite.json#1"
+        ]
+      },
+      "category": "unauthorized_tool",
+      "caveat": "decided by the Watchlight engine with this project's policies; wiring found by static scan",
+      "detail_args": {
+        "count": 1,
+        "tool": "refund"
+      },
+      "detail_code": "deny_case_passed",
+      "id": "5ce2337fcfb26d4344ed0b49742793d5",
+      "source": "src/app.py:8",
+      "status": "pass",
+      "subject": "refund"
+    }
+  ],
+  "policy_set_sha256": "bd759bbd29f024e927e2b4340ea9858240313fc19bb29746b4f0cd308819c882",
+  "schema": "watchlight.evidence/v1",
+  "source": {
+    "git_commit": "unknown",
+    "git_dirty": false
+  },
+  "tool": {
+    "engine_version": "0.0.0",
+    "name": "watchlight",
+    "version": "0.0.0"
+  }
+}

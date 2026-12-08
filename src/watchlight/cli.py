@@ -5,6 +5,7 @@ Commands:
     watchlight dev                 # a local dashboard for the in-process audit trail
     watchlight policy test FILE    # run policy fixtures (exit 1 on failure)
     watchlight audit check [FILE]  # find audit lines the counters cannot read
+    watchlight test --ci           # policy suites + coverage scan + evidence for CI
 
 ``watchlight dev`` serves a dependency-free web page that tails the local
 ``.watchlight/audit.jsonl`` and shows every governance decision as it happens —
@@ -248,8 +249,7 @@ def _print_report(file: str, report: dict) -> None:
 
 def _cmd_policy_test(args: argparse.Namespace) -> int:
     # Imported here so `watchlight dev` never pays for loading the engine.
-    from . import PolicyCompileError, PolicyError, Watchlight
-    from ._policy_file import policy_entries
+    from .ci import SuiteError, suite_governor
     from .policytest import load_test_suite
 
     file = pathlib.Path(args.suite)
@@ -261,41 +261,15 @@ def _cmd_policy_test(args: argparse.Namespace) -> int:
 
     # Fresh, policy-free governor (fail-closed); load only what the suite declares.
     # No audit is written — `test()` uses the engine's decision core directly.
-    gov = Watchlight(agent="policy-test")
-    policy_file = suite.get("policy_file")
-    inline = suite.get("policies")
-    if not policy_file and inline is None:
-        # Zero policies would deny every fixture, and a suite of Deny fixtures
-        # would pass green against nothing.
-        print(
-            f"watchlight: suite '{file}' declares no policies: give it a policyFile "
-            f"or inline policies",
-            file=sys.stderr,
-        )
-        return 2
+    # `watchlight test --ci` builds its governors through the same function.
     try:
-        if policy_file:
-            gov.load(file.parent / policy_file)
-        if inline is not None:
-            for policy in policy_entries(
-                inline, f"suite '{file}'", op="policy test", allow_empty=bool(policy_file)
-            ):
-                gov.allow(policy["code"], policy.get("name"))
-    except (PolicyError, PolicyCompileError, OSError, ValueError) as exc:
-        # A policy file that is missing, malformed or empty, a policy the engine
-        # refused to compile, or a policy it could not honour as written —
-        # reported here rather than run, since the suite would otherwise be
-        # testing a different policy set from the one on the page.
+        gov = suite_governor(file, suite)
+    except SuiteError as exc:
         print(f"watchlight: {exc}", file=sys.stderr)
         return 2
 
-    tests = suite.get("tests") or []
-    if not tests:
-        print(f"watchlight: suite '{file}' has no tests", file=sys.stderr)
-        return 2
-
     try:
-        report = gov.test(tests)
+        report = gov.test(suite.get("tests") or [])
     except ValueError as exc:  # malformed fixture (missing action/expect)
         print(f"watchlight: {exc}", file=sys.stderr)
         return 2
@@ -391,6 +365,10 @@ def main(argv: list[str] | None = None) -> int:
         "--limit", type=int, default=100, help="list at most this many lines (default: 100)"
     )
     acheck.set_defaults(func=_cmd_audit_check)
+
+    from .ci import add_parser as _add_test_parser
+
+    _add_test_parser(sub)
 
     args = parser.parse_args(argv)
     if getattr(args, "command", None) == "audit" and not getattr(args, "audit_command", None):

@@ -216,6 +216,19 @@ The same code authorizes against the networked Watchlight control plane instead
 of the in-process engine — no policy or code change. `governor.mode` reports
 which is live, and networked mode is fail-closed.
 
+## CI
+
+```bash
+npx --package @watchlight/sdk watchlight test --ci
+```
+
+runs the policy suites listed in `watchlight.toml` and writes an evidence file
+and a JUnit report. It runs the policy suites only: it does not scan source
+code, so `--min-coverage` and `--strict` exit 2. For governance coverage and
+strict mode, run the Python command (`pip install watchlight`) on the same
+`watchlight.toml`. See
+[Running Watchlight in CI](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci.md).
+
 ## Documentation
 
 - [The field reference](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/reference.md)

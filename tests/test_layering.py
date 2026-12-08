@@ -67,6 +67,9 @@ LAYERS: Dict[str, str] = {
     "watchlight.scope_token": "foundation",
     "watchlight.attenuation": "foundation",
     "watchlight.policytest": "foundation",
+    "watchlight.evidence": "foundation",
+    "watchlight.scan": "foundation",
+    "watchlight._ci_config": "foundation",
     # the backend seam framework plugins are wired to
     "watchlight.inprocess": "seam",
     # the governor: the decorator / guard API over the engine
@@ -77,6 +80,7 @@ LAYERS: Dict[str, str] = {
     "watchlight.claude_agent": "integration",
     # the command line sits on top of everything
     "watchlight.cli": "cli",
+    "watchlight.ci": "cli",
 }
 
 ALLOWED: Dict[str, Set[str]] = {
@@ -85,7 +89,7 @@ ALLOWED: Dict[str, Set[str]] = {
     "seam": {"foundation"},
     "governor": {"foundation"},
     "integration": {"seam", "integration"},
-    "cli": {"foundation", "seam", "governor", "integration"},
+    "cli": {"foundation", "seam", "governor", "integration", "cli"},
 }
 
 # The compiled engine and the published framework/SDK packages, and the only
@@ -434,14 +438,15 @@ def test_the_package_keeps_its_layers():
 def test_every_module_was_seen():
     # Guards the walker itself: a checker that finds nothing passes everything.
     sources, packages = package_sources()
-    assert {"watchlight", "watchlight.integrations._contract", "watchlight.cli"} <= set(sources)
+    assert {"watchlight", "watchlight.integrations._contract", "watchlight.cli", "watchlight.ci"} <= set(sources)
     # ... and resolves the edges it judges: the engine boundary, a relative
     # import two levels up, and a lazy import inside a function.
     known = set(sources)
     assert "watchlight_engine" in imports_of("watchlight", sources["watchlight"], True, known)
     contract = "watchlight.integrations._contract"
     assert "watchlight.inprocess" in imports_of(contract, sources[contract], False, known)
-    assert "watchlight" in imports_of("watchlight.cli", sources["watchlight.cli"], False, known)
+    assert "watchlight" in imports_of("watchlight.ci", sources["watchlight.ci"], False, known)
+    assert "watchlight.ci" in imports_of("watchlight.cli", sources["watchlight.cli"], False, known)
 
 
 def test_the_source_tree_is_what_is_checked():

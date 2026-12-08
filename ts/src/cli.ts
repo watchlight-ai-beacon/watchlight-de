@@ -3,6 +3,9 @@
 //
 //   npx watchlight policy test <suite.json>
 //   npx watchlight audit check [audit.jsonl] [--limit N]
+//   npx watchlight test --ci [--out DIR] [--no-strict] [--config PATH]
+//
+// (--min-coverage and --strict are refused here with exit 2: this lane has no scanner.)
 //
 // Runs a policy test suite (golden fixtures → expected Allow/Deny/NeedsApproval)
 // against the DE engine and exits non-zero if any fixture fails — drop it into
@@ -21,8 +24,8 @@
 
 import * as path from "node:path";
 import * as fs from "node:fs";
-import { AuditTrailUnreadable, findUnreadableLines, UNREADABLE_REASONS, Watchlight } from "./index";
-import { policyEntries } from "./policy-file";
+import { AuditTrailUnreadable, findUnreadableLines, UNREADABLE_REASONS } from "./index";
+import { STRICT_HELP, suiteGovernor, testCommand } from "./ci";
 import { loadTestSuite, type PolicyTestReport } from "./policytest";
 
 const USAGE = `watchlight — Watchlight Developer Edition (Node)
@@ -34,6 +37,14 @@ usage:
                                         exit 1 if there are any (default file:
                                         $WATCHLIGHT_AUDIT_DIR/audit.jsonl, else
                                         .watchlight/audit.jsonl)
+  watchlight test --ci [--out DIR] [--no-strict] [--config PATH]
+                                        run the suites in watchlight.toml and write
+                                        evidence JSON and JUnit XML; exit 1 on a
+                                        failure, 2 on a usage or config error.
+                                        --min-coverage and --strict need the
+                                        Python package: this lane has no scanner
+
+${STRICT_HELP}
 
 suite.json:
   { "policyFile": "watchlight.policy.json",
@@ -82,40 +93,12 @@ async function policyTest(file: string | undefined): Promise<number> {
   }
   // Fresh, policy-free governor (fail-closed); load only what the suite declares.
   // No audit is written — `test()` uses the engine's decision core directly.
-  const gov = new Watchlight({ agent: "policy-test" });
-  if (!suite.policyFile && suite.policies == null) {
-    // Zero policies would deny every fixture, and a suite of Deny fixtures
-    // would pass green against nothing.
-    console.error(
-      `watchlight: suite '${file}' declares no policies: give it a policyFile or inline policies`
-    );
-    return 2;
-  }
+  // `watchlight test --ci` builds its governors through the same function.
+  let gov;
   try {
-    if (suite.policyFile) {
-      gov.load(path.resolve(path.dirname(file), suite.policyFile));
-    }
-    if (suite.policies != null) {
-      const inline = policyEntries(suite.policies, `suite '${file}'`, {
-        op: "policy test",
-        allowEmpty: Boolean(suite.policyFile),
-      });
-      for (const p of inline) gov.allow(p.code, p.name);
-    }
-    // Compile now, so a Cedar error is reported as itself rather than as the
-    // first fixture's failure.
-    await gov.ready();
+    gov = await suiteGovernor(file, suite);
   } catch (e) {
-    // A policy file that is missing, malformed or empty, a policy the engine
-    // refused to compile, or a policy it could not honour as written —
-    // reported here rather than run, since the suite would otherwise be
-    // testing a different policy set from the one on the page.
     console.error(`watchlight: ${errorText(e)}`);
-    return 2;
-  }
-
-  if (!suite.tests || suite.tests.length === 0) {
-    console.error(`watchlight: suite '${file}' has no tests`);
     return 2;
   }
   let report;
@@ -201,6 +184,13 @@ async function main(argv: string[]): Promise<number> {
   const [cmd, sub, ...rest] = argv;
   if (cmd === "policy" && sub === "test") return policyTest(rest[0]);
   if (cmd === "audit" && sub === "check") return auditCheck(rest);
+  if (cmd === "test") {
+    if (sub === "--help" || sub === "-h") {
+      console.log(USAGE);
+      return 0;
+    }
+    return testCommand(argv.slice(1));
+  }
   if (cmd === "audit" && sub === undefined) {
     console.error("watchlight audit: missing subcommand (check)\n");
     console.error(USAGE);

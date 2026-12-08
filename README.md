@@ -201,6 +201,9 @@ with OIDC and mTLS, and your policies stay the same.
 ## Where to go next
 
 - [Documentation index](docs/README.md): every page, and when to read it.
+- [Running Watchlight in CI](docs/ci.md): `watchlight test --ci` runs your
+  policy suites, finds the tools your code defines, reports which are
+  governed, and writes an evidence file and a JUnit report.
 - [`examples/`](examples/): runnable programs. Start with
   [`governed_research_agent.py`](examples/governed_research_agent.py) or
   [`ts/examples/agent.mjs`](ts/examples/agent.mjs).
