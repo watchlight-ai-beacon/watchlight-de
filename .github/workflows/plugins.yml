@@ -233,6 +233,13 @@ jobs:
               case "$d" in watchlight-core | watchlight-agent-sdk-testing) ;; *) dirs+=("$d") ;; esac
             done
           fi
+          # The test package's suite runs the cross-backend conformance
+          # harness's in-process leg through each plugin that has an adapter
+          # (watchlight_core_testing.compat.adapters), so its job installs
+          # those plugins too. Their third-party dependencies are in the lock.
+          if [ "$PACKAGE" = "watchlight-agent-sdk-testing" ]; then
+            dirs+=(watchlight-langchain)
+          fi
           for dir in "${dirs[@]}"; do
             if [ -f "$base/$dir/pyproject.toml" ]; then
               "${pip[@]}" --no-deps --no-build-isolation -e "$base/$dir"
