@@ -29,7 +29,7 @@ Save this next to it as `app.py`, and run `python app.py`:
 # app.py: one governor, one governed function, one allowed call and one denied call.
 from pathlib import Path
 
-from watchlight import DENY_REASON, Denied, Watchlight, principals
+from watchlight import Denied, Watchlight, principals
 
 POLICIES = Path(__file__).parent / "watchlight.policy.json"
 
@@ -52,8 +52,8 @@ def read_statement(user_id, account):
 print(read_statement(4412, "acct-100"))  # the account owner: allowed
 try:
     read_statement(9001, "acct-100")     # another user: denied
-except Denied:
-    print("denied:", DENY_REASON)
+except Denied as denied:
+    print("denied:", denied)
 ```
 
 Or save this as `app.mjs`, and run `node app.mjs`:
@@ -62,7 +62,7 @@ Or save this as `app.mjs`, and run `node app.mjs`:
 // app.mjs: one governor, one governed function, one allowed call and one denied call.
 import { fileURLToPath } from "node:url";
 
-import { DENY_REASON, Denied, Watchlight, principals } from "@watchlight/sdk";
+import { Denied, Watchlight, principals } from "@watchlight/sdk";
 
 const POLICIES = fileURLToPath(new URL("watchlight.policy.json", import.meta.url));
 
@@ -72,7 +72,11 @@ if (!govern.hasPolicies) throw new Error("no policies loaded: every call would b
 
 const STATEMENTS = { "acct-100": "closing balance 42.00" };
 
-const readStatement = govern.tool((userId, account) => STATEMENTS[account], {
+function read_statement(userId, account) {
+  return STATEMENTS[account]; // runs only after the policy allowed the call
+}
+
+const readStatement = govern.tool(read_statement, {
   intent: "read_statement",
   principal: (userId) => principals.user(`db:${userId}`),       // who the call is for
   resource: (userId, account) => `account/${account}`,          // what it touches
@@ -83,7 +87,7 @@ try {
   await readStatement(9001, "acct-100");            // another user: denied
 } catch (e) {
   if (!(e instanceof Denied)) throw e;
-  console.log("denied:", DENY_REASON);
+  console.log("denied:", e.message);
 }
 ```
 
@@ -95,7 +99,7 @@ watchlight: governing 'statements-api' (dev mode, in-process engine)
 watchlight: ALLOW  read_statement account/acct-100
 closing balance 42.00
 watchlight: DENY   read_statement account/acct-100     not authorized
-denied: not authorized
+denied: watchlight denied intent 'read_statement' on tool/read_statement: not authorized
 ```
 
 What happened:
@@ -106,8 +110,9 @@ What happened:
   allows it, so the body runs.
 - The second call is for `User::"db:9001"`. No policy allows it, so the
   governor denies it, the body does not run, and the call raises `Denied`.
-  The message is always the same `not authorized`, so a caller learns nothing
-  about which rule stopped it.
+  The reason is always the same `not authorized` (`DENY_REASON`), so a caller
+  learns nothing about which rule stopped it. The message adds the intent and
+  the tool.
 - Both decisions are written to `.watchlight/audit.jsonl`. See
   [the audit trail](audit-trail.md).
 
@@ -565,6 +570,8 @@ page.
 
 ### Configuring it twice
 
+This continues the example above.
+
 ```python
 configure_default(agent="report-cli", audit_sink=records.append)   # again, same options → no-op
 configure_default(agent="other")                                   # RuntimeError: agent would change …
@@ -581,6 +588,8 @@ closure or a fresh `fn.bind(obj)` is a different sink and conflicts. Bind once,
 and pass the result around.
 
 To ask before calling:
+
+This continues the example above: `records` is the list from there.
 
 ```python
 from watchlight import can_configure_default, configure_default
@@ -713,6 +722,8 @@ Because `load` and `allow` only add, a live reload built on them could add a
 permit but never remove one — it could only ever widen authority. `reload`
 replaces:
 
+In these fragments, `govern` is your governor and `edited_bundle` is a policy set you hold.
+
 ```python
 govern.reload("watchlight.policy.json")      # from a file
 govern.reload(policies=edited_bundle)        # or a set you hold in memory
@@ -763,6 +774,8 @@ effects: `attenuate`, `escalate`, `observe`, `quarantine`, `require_approval`,
 `revoke`, `sever_subtree` and `terminate`. The engine refuses any other value,
 and an annotation name that is a near miss for `enforcement_effect`, and the SDK
 raises `PolicyError` (in TypeScript, at `ready()` or the next decision):
+
+In this fragment, `govern` is your governor.
 
 ```python
 govern.allow('@enforcement_effect("needs_approval")\npermit(principal, action, resource);')

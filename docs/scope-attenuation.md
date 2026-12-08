@@ -22,6 +22,7 @@ Save it as `delegate.py` and run `python delegate.py`:
 from watchlight import AttenuationDenied, Watchlight
 
 govern = Watchlight(agent="orchestrator")
+# Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action in [Action::"read_file", Action::"web_search", Action::"send_email"], resource);')
 
 # The orchestrator's own authority: two tools, for ten minutes.
@@ -52,6 +53,7 @@ Or save this as `delegate.mjs` and run `node delegate.mjs`:
 import { AttenuationDenied, Watchlight } from "@watchlight/sdk";
 
 const govern = new Watchlight({ agent: "orchestrator" });
+// Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action in [Action::"read_file", Action::"web_search", Action::"send_email"], resource);');
 
 // The orchestrator's own authority: two tools, for ten minutes.
@@ -144,6 +146,8 @@ the engine accepted, never the request you made.
 
 ## It refuses to widen
 
+This continues the example above: `researcher` is the scope derived there.
+
 ```python
 from watchlight import AttenuationDenied
 
@@ -180,6 +184,8 @@ Attenuation tree — authority narrowing per sub-agent, bounded by max_delegatio
 natively. Run each declared tool set through attenuation before the agent is
 built — configuration only, no framework code changes:
 
+In this fragment, `govern` is your governor.
+
 ```python
 root = govern.scope(tools=["web_search", "read_file", "write_file"], intents=["research"])
 
@@ -203,6 +209,8 @@ A `Scope` lives in one process. Work that runs elsewhere — a queue worker, a
 scheduler — must not re-assert the child's limits from the job payload, which is
 just a claim. Serialise the scope as a **scope token** and let the receiving
 engine re-prove the subset:
+
+In this fragment, `root` is a scope, `queue` is your job queue, and `job` and `msg` are the job and the message the worker received.
 
 ```python
 # orchestrator
@@ -244,6 +252,8 @@ authority can be delegated, however narrow each hop is. It is set on the
 governor, is available in every edition, and defaults to **8**. The root agent is
 depth 0; each `attenuate()` adds one.
 
+These fragments leave out the imports.
+
 ```python
 govern = Watchlight(agent="orchestrator", max_delegation_depth=4)
 root = govern.scope(tools=["read", "search"])           # limit 4
@@ -282,6 +292,8 @@ Enterprise enforces the same control server-side: a per-tenant default
 show what an agent or a sub-agent would hold — on an admin page, say — preview
 it instead. A preview runs the same engine check and records nothing
 (`watchlight` / `@watchlight/sdk` 0.13.0 and later):
+
+In these fragments, `govern` is your governor.
 
 ```python
 preview = govern.preview_scope(tools=["read_document", "get_results"])

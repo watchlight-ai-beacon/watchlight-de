@@ -365,6 +365,7 @@ Save this as `sanitize.mts` and run `node sanitize.mts`:
 import { Watchlight, principals } from "@watchlight/sdk";
 
 const govern = new Watchlight({ agent: "support-agent" });
+// Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action == Action::"read", resource);');
 
 const principal = principals.user("db:4412"); // whose data this is
@@ -560,6 +561,7 @@ import { Denied, Watchlight, principals } from "@watchlight/sdk";
 const govern = new Watchlight({ agent: "docs-agent", auditDir: mkdtempSync(join(tmpdir(), "quota-")) });
 
 // Each user may read at most 2 documents an hour.
+// Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action == Action::"read", resource) when { context.reads_this_hour < 2 };');
 
 type Request = { userId: string; docId: string };
@@ -681,6 +683,7 @@ Save this as `policy-test.mts` and run `node policy-test.mts`. It prints
 import { Watchlight } from "@watchlight/sdk";
 
 const govern = new Watchlight({ agent: "travel-agent" });
+// Short for the example: this policy admits any principal and any resource.
 govern.allow('permit(principal, action == Action::"book", resource) when { context.amount <= context.limit && context.refundable };');
 govern.allow('@enforcement_effect("require_approval") permit(principal, action == Action::"wire", resource) when { context.amount > 1000 };');
 
