@@ -4,7 +4,7 @@ When an agent spawns a sub-agent, the child must receive a **strict subset** of
 the parent's authority — never more. That strict-subset validation is performed
 by the Watchlight engine (``watchlight_engine.attenuate_scope``): a child that
 asks for a tool, intent, or resource the parent does not hold is denied, and a
-valid request comes back **clamped** to what the parent actually has.
+valid request is granted as asked, never more than the parent holds.
 
 Every tree is bounded by ``max_delegation_depth`` — a governance control, like a
 privilege-escalation depth limit in traditional IAM. It defaults to

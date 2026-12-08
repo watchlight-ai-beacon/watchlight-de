@@ -56,6 +56,17 @@ FIXTURE = ROOT / "tests" / "fixtures" / "doc_policy_scenarios.json"
 #: Markdown read for policies, relative to the repository root.
 DOC_GLOBS = ("README.md", "ts/README.md", "docs/**/*.md", "examples/**/*.md")
 
+#: Markdown whose code is generated from runnable recipes (scripts/gen_llms.py).
+#: Those policies are checked by running the recipes (examples/recipes/run.py,
+#: each asserting its allows and denials), so they are not scenarios here.
+GENERATED_FROM_RECIPES = ("docs/agents/integrate.md",)
+
+#: Markdown whose inline code (single backticks, outside a fence) also holds
+#: complete policies. The API reference states its policy shapes inline, so
+#: every one of them gets a scenario too. A ``permit(...)`` placeholder is not
+#: a policy and is skipped.
+INLINE_POLICY_FILES = ("docs/agents/reference.md",)
+
 #: Fences whose policies are not examples to load. A ``diff`` shows an edit
 #: (in ``policy-tests-ci``, the weakening the CI gate catches), not a policy set.
 SKIPPED_FENCES = {"diff"}
@@ -63,6 +74,11 @@ SKIPPED_FENCES = {"diff"}
 FENCE = re.compile(r"^(`{3,})([^\s`]*)[^\n]*\n(.*?)^\1[ \t]*$", re.S | re.M)
 STATEMENT_START = re.compile(r"\b(?:permit|forbid)\s*\(")
 QUOTED = re.compile(r"'((?:[^'\\\n]|\\.)*)'")
+#: Python joins adjacent string literals: ``'permit(...) '`` on one line and
+#: ``'when { ... };'`` on the next are one policy.
+ADJACENT_LITERALS = re.compile(r"'[ \t]*\n[ \t]*'")
+INLINE_CODE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+PLACEHOLDER = "(...)"
 EFFECT_ANNOTATION = re.compile(r'@enforcement_effect\(\s*"[^"]*"\s*\)\s*')
 CATCH_ALL = "permit(principal, action, resource);"
 
@@ -70,6 +86,7 @@ VERDICTS = {"Allow", "Deny", "NeedsApproval"}
 CASE_KEYS = {"actor", "principal", "resource", "context", "approved"}
 SCENARIO_KEYS = CASE_KEYS | {
     "file", "policy", "path", "agent", "action", "expect", "why", "substitute",
+    "principal_attributes",
 }
 
 
@@ -152,8 +169,25 @@ def _fence_statements(lang: str, body: str) -> List[str]:
     if lang == "json":
         texts = _json_codes(json.loads(body))
     else:
+        body = ADJACENT_LITERALS.sub("", body)
         texts = [m.group(1) for m in QUOTED.finditer(body) if STATEMENT_START.search(m.group(1))]
     return [s for text in texts for s in _split_statements(text)]
+
+
+def _inline_statements(text: str) -> List[str]:
+    """Complete policies in inline code outside the fences: the span itself,
+    or a quoted policy inside it (``govern.allow('permit(...);')``)."""
+    outside = FENCE.sub("", text)
+    statements: List[str] = []
+    for match in INLINE_CODE.finditer(outside):
+        span = match.group(1)
+        if not STATEMENT_START.search(span) or PLACEHOLDER in span:
+            continue
+        quoted = [m.group(1) for m in QUOTED.finditer(span) if STATEMENT_START.search(m.group(1))]
+        for candidate in quoted or [span]:
+            if candidate.rstrip().endswith(";"):
+                statements.extend(_split_statements(candidate))
+    return statements
 
 
 def doc_files() -> List[pathlib.Path]:
@@ -162,6 +196,8 @@ def doc_files() -> List[pathlib.Path]:
     for pattern in DOC_GLOBS:
         for path in sorted(ROOT.glob(pattern)):
             if "node_modules" in path.parts or path in seen:
+                continue
+            if path.relative_to(ROOT).as_posix().startswith(GENERATED_FROM_RECIPES):
                 continue
             seen.add(path)
             files.append(path)
@@ -189,6 +225,9 @@ def extract() -> Dict[Tuple[str, str], int]:
                 f"`{lang}` block that has {expected}; teach this test the block's shape"
             )
             for statement in statements:
+                found[(rel, statement)] = found.get((rel, statement), 0) + 1
+        if rel in INLINE_POLICY_FILES:
+            for statement in _inline_statements(text):
                 found[(rel, statement)] = found.get((rel, statement), 0) + 1
     return found
 
@@ -238,6 +277,8 @@ def test_the_reader_finds_policies_in_every_shape():
     assert "docs/policies.md" in langs_seen  # cedar blocks
     assert "docs/existing-mcp-gateway.md" in langs_seen  # json "code" values
     assert "README.md" in langs_seen  # a quoted policy in a code sample
+    assert "docs/agents/reference.md" in langs_seen  # inline code
+    assert not any(f == "docs/agents/integrate.md" for f in langs_seen)  # recipes check it
     assert len(found) >= 60
 
 
@@ -267,6 +308,10 @@ def _decide_governor(scenario: dict, policies: List[str], tmp_path) -> str:
 
 def _decide_engine(scenario: dict, policies: List[str]) -> str:
     engine = watchlight_engine.PolicyEngine()
+    if "principal_attributes" in scenario:
+        # What InProcessClient registers for a plugin's agent: its trusted
+        # name and slug, so a policy on principal.name decides as on that path.
+        engine.set_principal_attributes(scenario["principal"], json.dumps(scenario["principal_attributes"]))
     for i, code in enumerate(policies):
         engine.add_policy(json.dumps({"id": f"p{i}", "name": f"p{i}", "code": code}))
     request = {

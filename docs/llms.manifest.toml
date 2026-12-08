@@ -1,0 +1,307 @@
+# The ordered manifest scripts/gen_llms.py builds llms.txt and llms-full.txt from.
+#
+#   python scripts/gen_llms.py           # regenerate
+#   python scripts/gen_llms.py --check   # CI: fail if the committed files differ
+#
+# llms.txt follows the llms.txt convention: an H1 (title), a blockquote
+# (summary), free text (intro), then one H2 per [[section]] with a link list,
+# and an "Optional" section ([[optional]]) of links a reader may skip. Each
+# link names a file in this repository (path) or an https:// page (url), with
+# a one-line description. Keep llms.txt under about 5,000 tokens; the generator
+# fails above that. Text here is checked like the docs: no code blocks.
+#
+# llms-full.txt is the full text of the files [full] include names, in order.
+
+title = "Watchlight Developer Edition"
+
+summary = """
+Deterministic, fail-closed authorization, delegation limits and a value-free audit trail for AI agents. Every tool call is decided by Cedar policies before it runs, by an engine inside the process: no server, no database, no account.
+"""
+
+intro = """
+Use Watchlight when an agent's tool calls must be allowed or denied by policy rather than by the model, when sub-agents must be held to a subset of their parent's tools, or when every action needs an audit record. A denied tool raises an error and its body never runs. A decision that cannot be made is a denial.
+
+How to integrate, in short:
+
+- Install the plugin for the agent's framework by its own name, with the engine: `pip install watchlight-langgraph "watchlight-engine>=0.2.5,<0.3"`. Plugins exist for LangGraph, LangChain, Deep Agents, Pydantic AI, Claude Agent SDK, Google ADK, Strands Agents and Amazon Bedrock Agents (Python 3.10 or later; 3.11 for Deep Agents, Pydantic AI and ADK). `watchlight-msaf` (Microsoft Agent Framework) records lineage only and does not enforce.
+- CrewAI, AutoGen and the OpenAI Agents SDK have no plugin: `pip install watchlight` (Python 3.9 or later) and decorate each tool with `@govern.tool`. Node and TypeScript: `npm install @watchlight/sdk` (Node 22 or later).
+- The `watchlight[...]` extras hold each plugin to the release line that `watchlight` release names (with `watchlight` 0.15.1, `watchlight[langgraph]` installs `watchlight-langgraph` 0.6, not 0.7; from `watchlight` release 0.16.0 on, it installs 0.7). With an extra, always pin `>=0.15.1`, as in `pip install "watchlight[langgraph]>=0.15.1"`: 0.15.1 is the first release whose extras install the current plugins with `watchlight-agent-sdk` 0.12, and without a version pip may pick an older `watchlight` whose extras install older plugins. The extras need Python 3.10 or later (3.11 for `[pydantic-ai]`, `[deepagents]` and `[all]`). `watchlight[all]` installs the SDK, the LangGraph, Pydantic AI, Claude Agent SDK and Deep Agents plugins and the MCP policy enforcement point.
+- Every `spawn_subagent` call passes `child_intent={"category": ..., "objective": ...}`, or the spawn is refused. With `watchlight-langgraph` 0.7, declare the operator's objective with `handle.callback_handler(declared_intent_objective=...)` before the run's first call. A plugin agent name is 1 to 256 bytes with no control character or surrounding whitespace, or `start_run` raises `ValueError`.
+- A sub-agent made with `govern.delegate` is checked against its scope before the policy, by the decorated function's name: a call outside it is denied and invalidates that governor.
+- Write only `permit` policies; everything else is denied. A plugin authorizes as `Agent::"<uuid>"`: match the agent with `principal.name == "<agent slug>"`, never `principal is Agent` alone, which permits every agent. Copy the action and resource shape from the framework's recipe.
+- Audit records hold names, ids, decisions and counts, never argument values.
+- `watchlight agents-guide` prints the integration guide from an installed Python `watchlight` package, 0.16.0 or later. The Node CLI has no such command; `@watchlight/sdk` ships the guide as `AGENTS-GUIDE.md`.
+"""
+
+[[section]]
+title = "Start here"
+
+[[section.link]]
+title = "Integration guide for coding agents"
+path = "docs/agents/integrate.md"
+description = "Install matrix with current versions, the fail-closed rules, and a tested recipe for every supported framework."
+
+[[section.link]]
+title = "API reference for coding agents"
+path = "docs/agents/reference.md"
+description = "Every option, audit record field and error of the watchlight and @watchlight/sdk packages, with the gotchas that make generated code fail."
+
+[[section.link]]
+title = "AGENTS.md"
+path = "AGENTS.md"
+description = "How to work in this repository: layout, checks, and the rules for documentation and recipes."
+
+[[section]]
+title = "Recipes"
+note = "Each recipe runs offline with the framework's test or fake model, and CI runs every one; each asserts at least one denial."
+
+[[section.link]]
+title = "LangGraph: authorization, delegation and audit"
+path = "examples/recipes/langgraph/authz_delegation_audit.py"
+description = "A StateGraph with a ToolNode governed by watchlight-langgraph: an allowed tool, a denied tool, a sub-agent held to one tool, and the audit trail."
+
+[[section.link]]
+title = "LangChain"
+path = "examples/recipes/langchain/authz_subagent_audit.py"
+description = "A governed LangChain create_agent with a denied tool and a confined sub-agent (watchlight-langchain)."
+
+[[section.link]]
+title = "Deep Agents"
+path = "examples/recipes/deepagents/authz_subagent_audit.py"
+description = "A deep agent whose task sub-agent is held to one tool (watchlight-deepagents)."
+
+[[section.link]]
+title = "Pydantic AI"
+path = "examples/recipes/pydantic_ai/authz_subagent_audit.py"
+description = "Guarded Pydantic AI tools with an allow, a deny and a sub-agent's scope check (watchlight-pydantic-ai)."
+
+[[section.link]]
+title = "Claude Agent SDK"
+path = "examples/recipes/claude_agent/authz_subagent_audit.py"
+description = "The plugin's tool and sub-agent hooks deciding MCP tool calls (watchlight-claude-agent)."
+
+[[section.link]]
+title = "Google ADK"
+path = "examples/recipes/adk/authz_subagent_audit.py"
+description = "An ADK runner with a scripted model, a denied tool and a transferred sub-agent (watchlight-adk)."
+
+[[section.link]]
+title = "Strands Agents"
+path = "examples/recipes/strands/authz_subagent_audit.py"
+description = "A Strands agent with an agent-as-tool sub-agent held to one tool (watchlight-strands)."
+
+[[section.link]]
+title = "Amazon Bedrock"
+path = "examples/recipes/bedrock/converse_tool_use_authz.py"
+description = "Tool calls in a Converse response decided before your code runs them, with a stubbed boto3 client (watchlight-bedrock)."
+
+[[section.link]]
+title = "Microsoft Agent Framework"
+path = "examples/recipes/msaf/lineage_and_your_own_gate.py"
+description = "Lineage from watchlight-msaf, which does not enforce, plus a fail-closed gate you add as function middleware."
+
+[[section.link]]
+title = "Any Python agent (CrewAI, AutoGen, OpenAI Agents SDK)"
+path = "examples/recipes/core/govern_tool.py"
+description = "The @govern.tool decorator, delegation with an actor chain, and the audit trail, with the watchlight package."
+
+[[section]]
+title = "Skills"
+
+[[section.link]]
+title = "Coding-agent skills"
+path = "skills"
+description = "Agent Skills (SKILL.md) for adding Watchlight governance, one for each supported framework plus a general one."
+
+[[section]]
+title = "Documentation"
+
+[[section.link]]
+title = "Documentation index"
+path = "docs/README.md"
+description = "Which page to read for which task."
+
+[[section.link]]
+title = "Overview"
+path = "docs/overview.md"
+description = "What the Developer Edition is, the package map, and where it fits the progressive-deployment model."
+
+[[section.link]]
+title = "Quickstart"
+path = "docs/quickstart.md"
+description = "Install, govern a tool, and print a first allow and deny in under five minutes."
+
+[[section.link]]
+title = "Developer Edition and Enterprise"
+path = "docs/editions.md"
+description = "What each edition includes, generated from docs/editions.yaml."
+
+[[section.link]]
+title = "How policy works"
+path = "docs/policies.md"
+description = "The request shape, default deny, and the Cedar the engine resolves."
+
+[[section.link]]
+title = "The identity model"
+path = "docs/identity-model.md"
+description = "The subject principal, the reserved context.actor and context.actor_chain keys, and where each value comes from."
+
+[[section.link]]
+title = "Governing an agent you already have"
+path = "docs/integrations.md"
+description = "Framework plugins and the MCP policy enforcement point."
+
+[[section.link]]
+title = "Using the governor"
+path = "docs/using-the-governor.md"
+description = "Where the governor lives in an application: request handlers, workers and tests."
+
+[[section.link]]
+title = "Governed agents (in-process)"
+path = "docs/governed-agents.md"
+description = "Govern an agent lifecycle with InProcessClient from watchlight-agent-sdk (watchlight_core)."
+
+[[section.link]]
+title = "Sub-agent scope attenuation"
+path = "docs/scope-attenuation.md"
+description = "Strict-subset confinement, max_delegation_depth and the per-call scope check of a delegated governor."
+
+[[section.link]]
+title = "Govern an MCP server"
+path = "docs/mcp-server.md"
+description = "The watchlight-mcp policy enforcement point: serve (HTTP) and serve_stdio (stdio) transports."
+
+[[section.link]]
+title = "Policy files"
+path = "docs/policy-files.md"
+description = "The JSON shapes govern.load and watchlight-mcp read."
+
+[[section.link]]
+title = "The audit trail"
+path = "docs/audit-trail.md"
+description = "watchlight dev, the audit sink, the audit environment variables and counters()."
+
+[[section.link]]
+title = "Testing your policies"
+path = "docs/testing-policies.md"
+description = "Golden fixtures and the watchlight policy test command for CI."
+
+[[section.link]]
+title = "Running Watchlight in CI"
+path = "docs/ci.md"
+description = "`watchlight test --ci` runs the policy suites, reports which tools are governed (`--min-coverage 100` fails on any ungoverned tool; `--strict` fails on unverified items, not on ungoverned ones), and writes hashed, not signed, evidence JSON and JUnit XML. The scan rules are in docs/ci-scan-rules.md."
+
+[[section.link]]
+title = "Enforcement effects"
+path = "docs/enforcement-effects.md"
+description = "Human approval, monitor mode and the other effects a policy can carry."
+
+[[section.link]]
+title = "The TypeScript / Node lane"
+path = "docs/typescript.md"
+description = "@watchlight/sdk: approvals, egress hooks, obligations and the framework adapters."
+
+[[section.link]]
+title = "Field reference"
+path = "docs/reference.md"
+description = "The request and response shape, and what is enforced and what is advisory."
+
+[[section.link]]
+title = "Breaking changes"
+path = "docs/breaking-changes.md"
+description = "What to change when upgrading, and which changes turn an Allow into a Deny."
+
+[[optional]]
+title = "Role-based access control"
+path = "docs/rbac.md"
+description = "Carrying a user's roles into a decision."
+
+[[optional]]
+title = "Attribute-based access control"
+path = "docs/abac.md"
+description = "Deciding on runtime facts such as an amount or a region."
+
+[[optional]]
+title = "Using Watchlight with an existing MCP gateway"
+path = "docs/existing-mcp-gateway.md"
+description = "Each MCP tool call decided by policy behind a gateway you already run."
+
+[[optional]]
+title = "The signing secret"
+path = "docs/signing-secret.md"
+description = "Scope and approval tokens across processes, and rotating the secret."
+
+[[optional]]
+title = "Extending Watchlight"
+path = "docs/extending.md"
+description = "Your own detector, screening rule, audit sink or counter source."
+
+[[optional]]
+title = "Glossary"
+path = "docs/glossary.md"
+description = "Every term the documentation uses, with the easily confused pairs contrasted."
+
+[[optional]]
+title = "Patterns"
+path = "examples/patterns/README.md"
+description = "Verified policy patterns: destructive actions, data egress, quotas, kill switch, sub-agent confinement and more."
+
+[[optional]]
+title = "Showcases"
+path = "examples/showcase/README.md"
+description = "End-to-end programs in Python and TypeScript: denied before execute, human in the loop, identity, RAG, red team, web backend."
+
+[[optional]]
+title = "Plugin READMEs"
+path = "integrations/plugins/python"
+description = "The full reference for each framework plugin and for watchlight-agent-sdk."
+
+[[optional]]
+title = "Changelog"
+path = "CHANGELOG.md"
+description = "What each release of the packages in this repository changed."
+
+[[optional]]
+title = "Ecosystem"
+path = "docs/ecosystem.md"
+description = "How Watchlight relates to Cedar and the other projects that use Cedar to authorize AI agents."
+
+[[optional]]
+title = "Progressive deployment"
+url = "https://docs.watchlight.ai/docs/platform/progressive-deployment"
+description = "How the same code moves from the Developer Edition to the governed control plane."
+
+[full]
+# The guide, the API reference, every recipe, then the documentation pages.
+include = [
+    "docs/agents/integrate.md",
+    "docs/agents/reference.md",
+    "examples/recipes/*/*.py",
+    "docs/README.md",
+    "docs/overview.md",
+    "docs/quickstart.md",
+    "docs/editions.md",
+    "docs/policies.md",
+    "docs/identity-model.md",
+    "docs/integrations.md",
+    "docs/using-the-governor.md",
+    "docs/governed-agents.md",
+    "docs/scope-attenuation.md",
+    "docs/mcp-server.md",
+    "docs/policy-files.md",
+    "docs/audit-trail.md",
+    "docs/testing-policies.md",
+    "docs/ci.md",
+    "docs/ci-scan-rules.md",
+    "docs/enforcement-effects.md",
+    "docs/typescript.md",
+    "docs/rbac.md",
+    "docs/abac.md",
+    "docs/existing-mcp-gateway.md",
+    "docs/signing-secret.md",
+    "docs/extending.md",
+    "docs/glossary.md",
+    "docs/reference.md",
+    "docs/ecosystem.md",
+    "docs/breaking-changes.md",
+]

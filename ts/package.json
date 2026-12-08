@@ -11,7 +11,8 @@
   "files": [
     "dist",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "AGENTS-GUIDE.md"
   ],
   "engines": {
     "node": ">=22"

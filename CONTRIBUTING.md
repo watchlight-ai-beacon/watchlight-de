@@ -20,7 +20,7 @@ The repository is laid out like this:
 | `tests/` | the Python suite for `watchlight` |
 | `examples/` | runnable examples, patterns and showcases |
 | `docs/` | the Developer Edition documentation |
-| `scripts/` | the preflight, the editions table generator, the adversarial harness, the scope wording check and the docs check |
+| `scripts/` | the preflight, the editions table generator, the adversarial harness, the scope wording check, the docs check, and the agent docs generator (`gen_llms.py`) with its checks (`check_snippets.py`, `check_skills.py`, `check_agent_pointers.py`, `check_metadata.py`) |
 
 Each package under `integrations/plugins/` is built, tested and released on its
 own, and none of them is part of the `watchlight` package. See
@@ -139,6 +139,26 @@ convention:
 In both cases the runner fails on an example that declares no check, because an
 example nothing runs will drift, and a check nothing runs is indistinguishable
 from a check that passes.
+
+### Agent docs, recipes and skills
+
+`docs/agents/`, `skills/` and `AGENTS.md` quote their code from the recipes
+under `examples/recipes/<framework>/` (`.py`, or `.mjs` for the Node lane;
+`examples/recipes/README.md` indexes them). A recipe marks each quoted region
+with `# [start:<id>]` and `# [end:<id>]` (`//` in `.mjs`), and the Markdown
+quotes it between
+`<!-- snippet: examples/recipes/<framework>/<recipe>.py#<id> -->` and
+`<!-- /snippet -->`. Edit the recipe, never the quoted copy, then regenerate:
+
+```bash
+python scripts/gen_llms.py           # snippets, the packaged guide, llms.txt, llms-full.txt
+python examples/recipes/run.py       # run every recipe; each must assert a denial
+                                     # .mjs recipes need Node 22+ and ts/ built
+```
+
+`llms.txt` and `llms-full.txt` are built from `docs/llms.manifest.toml`; do not
+edit them by hand. CI runs `python scripts/gen_llms.py --check` and the other
+checks in `.github/workflows/agent-docs.yml`.
 
 ### Adding a framework integration
 

@@ -6,6 +6,7 @@ Commands:
     watchlight policy test FILE    # run policy fixtures (exit 1 on failure)
     watchlight audit check [FILE]  # find audit lines the counters cannot read
     watchlight test --ci           # policy suites + coverage scan + evidence for CI
+    watchlight agents-guide        # print the integration guide for coding agents
 
 ``watchlight dev`` serves a dependency-free web page that tails the local
 ``.watchlight/audit.jsonl`` and shows every governance decision as it happens —
@@ -313,6 +314,24 @@ def _cmd_audit_check(args: argparse.Namespace) -> int:
     return 1
 
 
+#: The integration guide for coding agents: package data, next to this module.
+_AGENT_GUIDE = pathlib.Path(__file__).resolve().with_name("_agent_guide.md")
+
+
+def _cmd_agents_guide(args: argparse.Namespace) -> int:
+    """Print the integration guide for coding agents that ships in the package
+    (``docs/agents/integrate.md`` in the repository): the install matrix, the
+    fail-closed rules and one recipe per framework. Exit 2, with one line on
+    stderr, if the installed package has no readable guide."""
+    try:
+        text = _AGENT_GUIDE.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        print("watchlight agents-guide: this installation has no readable packaged guide", file=sys.stderr)
+        return 2
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    return 0
+
+
 def _default_audit_path() -> str:
     """The file ``watchlight dev`` tails when ``--audit`` names none: the same
     directory ``WATCHLIGHT_AUDIT_DIR`` sends the default governor's trail to, so
@@ -369,6 +388,16 @@ def main(argv: list[str] | None = None) -> int:
     from .ci import add_parser as _add_test_parser
 
     _add_test_parser(sub)
+    guide = sub.add_parser(
+        "agents-guide",
+        help="print the integration guide for coding agents (install matrix, rules, recipes)",
+        description=(
+            "Print the integration guide for coding agents that ships in this package: "
+            "the install matrix, the fail-closed rules and a tested recipe per framework. "
+            "Python package only; @watchlight/sdk ships the same guide as AGENTS-GUIDE.md."
+        ),
+    )
+    guide.set_defaults(func=_cmd_agents_guide)
 
     args = parser.parse_args(argv)
     if getattr(args, "command", None) == "audit" and not getattr(args, "audit_command", None):

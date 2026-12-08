@@ -81,8 +81,8 @@ def governed_plugin(
     a ``User`` and never matches a policy of another type, so write the type to
     name an agent, a group or a role.
 
-    ``watchlight_langgraph.governed_tool_call(handle, tool_name, intent=...,
-    context=...)`` carries the same per-call ``context`` into a tool node, and
+    ``watchlight_langgraph.governance.governed_tool_call(handle, tool_name,
+    intent=..., context=...)`` carries the same per-call ``context`` into a tool node, and
     the same limit applies to it.
 
     **Declare the run's objective before the run's first call.** The

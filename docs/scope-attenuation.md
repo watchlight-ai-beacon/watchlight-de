@@ -204,8 +204,9 @@ a child of a live scope the same way.
 - A delegated governor acts only under its scope. It cannot mint a root scope,
   a scope token or an approval, rename itself with `as`, delegate a scope from
   outside its own lineage, change policies, the audit sink or the backend, or
-  take an approval hook; each refusal is recorded. A child's limits are taken
-  from its parent's recorded grant and clamped to it.
+  take an approval hook; each refusal is recorded. A request for more than
+  the parent holds is refused (`AttenuationDenied`), and a time budget is
+  granted exactly or refused, never shortened.
 - A token's claims are readable by anyone holding it. Do not put anything
   confidential in a scope.
 - An attenuation for a named sub-agent (`attenuate(agent=…)` or `delegate()`)
