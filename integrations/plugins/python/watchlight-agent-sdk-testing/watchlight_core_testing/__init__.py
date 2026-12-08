@@ -1,4 +1,5 @@
-"""Test doubles and the conformance runner for Watchlight plugins.
+"""Test doubles, the conformance runner and the cross-backend conformance
+harness (:mod:`watchlight_core_testing.compat`) for Watchlight plugins.
 
 This distribution (``watchlight-agent-sdk-testing``) is for tests only.
 It depends on ``watchlight-agent-sdk``; the SDK never depends on it, and

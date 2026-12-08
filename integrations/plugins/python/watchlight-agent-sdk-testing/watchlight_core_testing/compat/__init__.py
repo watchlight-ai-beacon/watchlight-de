@@ -1,0 +1,54 @@
+"""Cross-backend conformance harness.
+
+The harness runs one standard scenario through a plugin twice: once against
+the in-process engine (``InProcessClient``) and once against a networked
+policy service (``ApdpClient``). It records what each backend decided and
+what the plugin did, and :func:`compare` checks that the two runs agree,
+step by step.
+
+* :mod:`.scenario`: the scenario (policies, agent names, steps and
+  the model script) and :func:`run_scenario`, which drives it.
+* :mod:`.adapter`: the :class:`PluginAdapter` protocol an adapter for one
+  plugin implements.
+* :mod:`.recorder`: :class:`Recorder`, which wraps a backend and records
+  every decision, spawn and ``publish_events`` call.
+* :mod:`.compare`: the equality rules.
+* :mod:`.adapters`: one adapter per plugin. Each needs its own extra, for
+  example ``watchlight-agent-sdk-testing[compat-langchain]``.
+"""
+
+from __future__ import annotations
+
+from .adapter import PluginAdapter, StepOutcome
+from .compare import CompareResult, CompatMismatch, assert_same, compare, recording_problems
+from .recorder import Recorder, Recording
+from .scenario import (
+    STEPS,
+    Script,
+    ScenarioError,
+    Step,
+    StepKind,
+    expectation_problems,
+    policies,
+    run_scenario,
+)
+
+__all__ = [
+    "CompareResult",
+    "CompatMismatch",
+    "PluginAdapter",
+    "Recorder",
+    "Recording",
+    "STEPS",
+    "ScenarioError",
+    "Script",
+    "Step",
+    "StepKind",
+    "StepOutcome",
+    "assert_same",
+    "compare",
+    "expectation_problems",
+    "policies",
+    "recording_problems",
+    "run_scenario",
+]

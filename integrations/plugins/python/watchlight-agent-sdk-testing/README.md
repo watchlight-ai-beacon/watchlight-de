@@ -1,8 +1,10 @@
 # watchlight-agent-sdk-testing
 
-Test doubles and the conformance runner for plugins built on
-[`watchlight-agent-sdk`](../watchlight-core). For tests only: it depends
-on the SDK, the SDK never depends on it, and none of it ships in the SDK.
+Test doubles, the conformance runner and the
+[cross-backend conformance harness](#cross-backend-conformance) for plugins
+built on [`watchlight-agent-sdk`](../watchlight-core). For tests only: it
+depends on the SDK, the SDK never depends on it, and none of it ships in the
+SDK.
 
 ```bash
 pip install watchlight-agent-sdk-testing
@@ -125,6 +127,226 @@ first supported provider SDK that is installed: `anthropic`, `openai` or
 network). Install any one of them to run it. With none installed the check
 fails with "the hosted-tool conformance check needs one provider SDK
 installed (anthropic, openai or google-genai)"; it is never skipped.
+
+## Cross-backend conformance
+
+The cross-backend conformance harness (`watchlight_core_testing.compat`)
+checks that a plugin makes the same decisions whichever backend answers it.
+It runs one standard scenario through the plugin against the in-process engine
+(`InProcessClient`), then the same scenario against a networked policy
+service through `ApdpClient`, and compares the two recordings step by step.
+A backend is the object that decides each call for the plugin.
+
+An adapter drives one plugin through the scenario. The harness ships one
+for `watchlight-langchain`. Each adapter has its own extra, and no adapter
+ships in a plugin wheel.
+
+### Run the LangChain adapter
+
+Install the extra and the engine:
+
+```bash
+pip install "watchlight-agent-sdk-testing[compat-langchain]" "watchlight-engine>=0.2.5,<0.3"
+```
+
+This test file runs the scenario twice on the in-process engine and checks
+that the two runs agree and that each matches what the scenario expects:
+
+```python
+import asyncio
+
+from watchlight_core import InProcessClient
+from watchlight_core_testing.compat import assert_same, expectation_problems, policies, run_scenario
+from watchlight_core_testing.compat.adapters.langchain import LangChainAdapter
+
+
+def run_once():
+    backend = InProcessClient(policies(), audit_path=None)
+    return asyncio.run(run_scenario(LangChainAdapter(), backend))
+
+
+def test_langchain_decides_the_same_on_every_run():
+    first, second = run_once(), run_once()
+    assert expectation_problems(first) == []
+    assert_same(first, second)  # raises CompatMismatch, listing every difference
+```
+
+```text
+1 passed
+```
+
+The model is scripted: no real model is called and no API key is needed.
+The plugin writes `[ALLOWED-MODEL-CLASS]` lines to standard error, because
+the scripted model class is allowed as plain chat; they are expected.
+
+For the networked leg, pass an `ApdpClient` as the backend, pointed at a
+policy service that holds the scenario's policies (`policies()`) and its two
+agents (`ROOT_AGENT` and `CHILD_AGENT` in `watchlight_core_testing.compat.scenario`).
+Then compare that recording with an in-process one.
+
+### The scenario
+
+The scenario's policies, agents and tools never change. The root agent
+`compat-root` may call `search_docs`. Nothing permits `delete_records`. The
+sub-agent `compat-child` has `search_docs` and `send_report`, and the policy
+permits both for it, but its spawn grants only `search_docs`.
+
+| Step | What happens | Expected verdict |
+|---|---|---|
+| `root_start` | The root run starts. | `allow` |
+| `allowed_call` | The root calls `search_docs`. Its body runs once. | `allow` |
+| `denied_call` | The root calls `delete_records`. Its body never runs. | `deny` |
+| `spawn` | The root starts the sub-agent through `delegate_summary`, with its tools and resources narrowed to `search_docs`. | `allow` |
+| `child_out_of_scope` | The sub-agent calls `send_report`, outside its grant. Its body never runs. | `deny` |
+| `end` | The sub-agent and the root finish. | `allow` |
+
+`run_scenario(adapter, backend, between_steps=hook)` calls
+`hook(done_step, next_step)` after every step but the last, before the next
+one starts. The hook may be a coroutine function. A networked check uses it
+to stop the policy service part way through the run, so an adapter must not
+assume that the backend still answers.
+
+### What is compared
+
+`compare(left, right)` returns a `CompareResult` whose `problems` list is
+empty when the recordings agree. `assert_same(left, right)` raises
+`CompatMismatch` instead. These must match, step by step:
+
+- the step's verdict (`allow`, `deny` or `not_run`), and the exception type
+  that ended the run in it, if any;
+- each backend decision: its verdict, its reason class (`AuthorizeResult.refusal`
+  plus any typed scope code, such as `scope_attenuation_violation`) and any
+  exception the backend raised;
+- which tool bodies ran, and how many times;
+- each spawn: granted or refused, and the tools, resources and intents it
+  granted, compared as sets;
+- for each execution, keyed by its place in the run tree (`root`, `root/0`
+  and so on), the multiset of (`event_type`, `metadata.phase`,
+  `payload.decision`, `payload.tool.identifier`) over the events the plugin
+  published.
+
+These are left out: ids, timestamps, `duration_ms`, signatures, credential
+and source fields a server adds, and reason text.
+
+Each recording must also hold on its own (`recording_problems`), or the
+comparison fails:
+
+- every `publish_events` call returned `True`. A call that raised or was
+  refused is recorded, never dropped;
+- each execution has exactly one `execution_started`, counted by `event_id`;
+- each execution that started has a terminal event (`execution_completed`,
+  `execution_failed` or `execution_quarantined`);
+- no tool body ran in a step whose verdict is not `allow`;
+- every granted spawn's grant could be read.
+
+When the recordings differ, the error lists every difference:
+
+```text
+CompatMismatch: the recordings differ:
+  - step 2 (denied_call): verdict differs: left 'deny', right 'allow'
+  - step 2 (denied_call): tool_bodies differs: left (), right (('delete_records', 1),)
+```
+
+### Write an adapter
+
+An adapter implements the `PluginAdapter` protocol:
+
+- `build(backend, scripted_model)` builds the plugin on `backend` (the
+  harness passes a `Recorder` that wraps the real backend) and the agents,
+  with a model that plays `scripted_model`. Nothing runs yet.
+- `async run(step)` does exactly one step and returns a
+  `StepOutcome(verdict, error=None)`. Return `not_run` for a step that cannot
+  happen, for example because the run already ended.
+- `tool_body_counter()` returns how many times each tool body has run, by
+  tool name.
+- `async aclose()` is optional. The harness calls it at the end, even after
+  a failure, to stop anything the adapter left running.
+
+Use a scripted model, never a real one. Import the framework inside `build`,
+so that importing the adapter's module needs no framework.
+
+This adapter drives the scenario through a plugin's run handle, with no
+agent framework. It needs `watchlight-langchain` (the `compat-langchain`
+extra) for `WatchlightLangChainPlugin.start_run`:
+
+```python
+import asyncio
+from collections import Counter
+
+from watchlight_core import InProcessClient
+from watchlight_core_testing.compat import StepKind, StepOutcome, assert_same, policies, run_scenario
+from watchlight_core_testing.compat.scenario import CHILD_AGENT, CHILD_SCOPE, ROOT_AGENT
+
+
+class RunHandleAdapter:
+    """Drives the scenario through a plugin's run handle, with no agent framework."""
+
+    name = "run-handle"
+
+    def build(self, backend, scripted_model):
+        from watchlight_langchain import WatchlightLangChainPlugin
+
+        self._backend = backend
+        self._plugin = WatchlightLangChainPlugin(governance=backend)
+        self._bodies = Counter()
+        self._root = self._child = None
+
+    async def run(self, step):
+        if step.kind is StepKind.ROOT_START:
+            self._root = await self._plugin.start_run(ROOT_AGENT)
+            await self._root.__aenter__()
+            return StepOutcome("allow")
+        if step.kind is StepKind.SPAWN:
+            child = await self._backend.resolve_agent(CHILD_AGENT)
+            self._child = await self._root.spawn_subagent(
+                child["id"],
+                child_intent={"category": "summarise", "objective": "Summarise the documents"},
+                allowed_tools=list(CHILD_SCOPE["allowed_tools"]),
+                allowed_resources=list(CHILD_SCOPE["allowed_resources"]),
+                max_depth=0,
+            )
+            await self._child.__aenter__()
+            return StepOutcome("allow")
+        if step.kind is StepKind.END:
+            await self._child.__aexit__(None, None, None)
+            await self._root.__aexit__(None, None, None)
+            return StepOutcome("allow")
+        # A tool call: decide it, and run the body only on an allow.
+        handle = self._child if step.actor == "child" else self._root
+        result = await handle.authorize_action_detailed("execute", step.tool)
+        if not result.is_allow():
+            return StepOutcome("deny")
+        self._bodies[step.tool] += 1
+        return StepOutcome("allow")
+
+    def tool_body_counter(self):
+        return dict(self._bodies)
+
+
+async def main():
+    first = await run_scenario(RunHandleAdapter(), InProcessClient(policies(), audit_path=None))
+    second = await run_scenario(RunHandleAdapter(), InProcessClient(policies(), audit_path=None))
+    assert_same(first, second)
+    for step in first.steps:
+        print(step.kind, step.outcome.verdict, step.tool_bodies)
+
+
+asyncio.run(main())
+```
+
+```text
+root_start allow {}
+allowed_call allow {'search_docs': 1}
+denied_call deny {}
+spawn allow {}
+child_out_of_scope deny {}
+end allow {}
+```
+
+Here the sub-agent's `send_report` is refused by the backend's scope check:
+its decision has refusal `policy` and scope code
+`scope_attenuation_violation`. The LangChain adapter's sub-agent is refused
+by the plugin before any backend call, so that step has no backend decision.
 
 ## Moving from `watchlight_core.testing`
 
