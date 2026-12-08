@@ -1436,6 +1436,7 @@ A plugin call carries the intent, the acting subject, the resource and Cedar `co
 - The category is one of `customer_support`, `data_analysis`, `content_generation`, `system_administration`, `financial_operation`, `external_integration`, `research`, `code_generation`, `security_compliance`, or `custom:<name>`.
 - An untyped intent is refused locally as a Deny.
 - The `watchlight.declare_intent` tool requires `category` too.
+- Every decision carries `context.execution.intent_provenance` (`declared` or `absent` on the in-process engine) and `context.execution.intent_declared`. A greenfield policy reads them: `forbid(principal, action == Action::"execute", resource) when { context.execution.intent_provenance != "declared" && resource != Resource::"watchlight.declare_intent" && resource != Resource::"watchlight_declare_intent" };`.
 - A plugin agent name must be 1-256 bytes, with no control character and no surrounding whitespace. Otherwise `start_run` raises `ValueError`.
 
 ### Entity types in a plugin call
@@ -4867,6 +4868,142 @@ if __name__ == "__main__":
 
 ---
 
+Source: https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/recipes/langchain/greenfield_declared_intent.py
+
+## examples/recipes/langchain/greenfield_declared_intent.py
+
+```python
+"""Require a declared intent before a LangChain agent's tool calls run.
+
+    pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"
+    python examples/recipes/langchain/greenfield_declared_intent.py
+
+What it shows, with the Developer Edition engine running in this process (no
+server, no network, no API key):
+
+1. Greenfield mode: the agent is given the ``watchlight.declare_intent`` tool.
+2. A ``forbid`` policy that reads ``context.execution.intent_provenance``. The
+   engine sets it on every decision: ``declared`` once the run has declared
+   its intent through the tool, else ``absent``. So a tool call made before a
+   declaration is refused, and the same call after one is allowed.
+3. The declare-intent call itself is never decided by policy, and the policy
+   names it anyway, so it stays allowed whatever else the policy says.
+
+The model is a scripted subclass of LangChain's deterministic
+``GenericFakeChatModel``: it replays scripted tool calls and binds no tools.
+In your application, use a supported chat model class; the gate is the same.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List
+
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import tool
+from watchlight_core import DECLARE_INTENT_TOOL_NAME, InProcessClient
+from watchlight_langchain import WatchlightLangChainPlugin, create_governed_agent
+
+# The plugin asks for Action::"execute" on Resource::"<tool name>".
+POLICIES = [
+    {
+        "name": "research-search",
+        "code": (
+            'permit(principal is Agent, action == Action::"execute", '
+            'resource == Resource::"search_docs") '
+            'when { principal.name == "research-agent" };'
+        ),
+    },
+    {
+        # Greenfield: refuse every tool call until the run has declared its
+        # intent. The declare-intent tool is named so that it always stays
+        # allowed.
+        "name": "greenfield-require-declared-intent",
+        "code": (
+            'forbid(principal, action == Action::"execute", resource) '
+            'when { context.execution.intent_provenance != "declared" && '
+            'resource != Resource::"watchlight.declare_intent" && '
+            'resource != Resource::"watchlight_declare_intent" };'
+        ),
+    },
+]
+
+REFUSED = "Watchlight refused this action. The tool did not run."
+
+#: The tool bodies that actually ran, to prove a refused body never runs.
+RAN: List[str] = []
+
+
+@tool
+def search_docs(query: str) -> str:
+    """Search the internal documentation."""
+    RAN.append("search_docs")
+    return f"3 documents match {query!r}"
+
+
+class ScriptedChatModel(GenericFakeChatModel):
+    """Replays scripted tool calls; binds no tools."""
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self
+
+
+def scripted(*calls: Dict[str, Any]) -> ScriptedChatModel:
+    turns = [
+        AIMessage(content="", tool_calls=[{**call, "type": "tool_call"}]) for call in calls
+    ]
+    return ScriptedChatModel(messages=iter(turns + [AIMessage(content="done")]))
+
+
+SEARCH = {"name": "search_docs", "args": {"query": "retention policy"}, "id": "c1"}
+DECLARE = {
+    "name": DECLARE_INTENT_TOOL_NAME,
+    "args": {"objective": "Find the retention policy", "category": "research"},
+    "id": "d1",
+}
+
+
+async def run(plugin: WatchlightLangChainPlugin, *calls: Dict[str, Any]) -> List[ToolMessage]:
+    agent = create_governed_agent(
+        scripted(*calls), [search_docs], agent_slug="research-agent", plugin=plugin
+    )
+    out = await agent.ainvoke({"messages": [{"role": "user", "content": "Find the retention policy."}]})
+    return [m for m in out["messages"] if isinstance(m, ToolMessage)]
+
+
+async def main() -> None:
+    audit = Path(tempfile.mkdtemp()) / "audit.jsonl"
+    plugin = WatchlightLangChainPlugin(
+        governance=InProcessClient(POLICIES, audit_path=str(audit)),
+        intent_enforcement_mode="greenfield",
+        # Only for this recipe: the scripted model is listed as plain chat.
+        allowed_model_classes=[f"{__name__}:ScriptedChatModel"],
+        log_decisions=False,
+    )
+
+    # 1. No declaration: the policy permits search_docs, and the greenfield
+    #    forbid refuses it, because the run's intent provenance is "absent".
+    (search,) = await run(plugin, SEARCH)
+    assert search.content == REFUSED, "an undeclared call must be refused"
+    assert RAN == [], "a refused tool body never runs"
+    print("before a declaration:", search.name, search.status)
+
+    # 2. Declared first: the declaration is allowed, and the same call runs.
+    declare, search = await run(plugin, DECLARE, SEARCH)
+    assert declare.status == "success", "the declare-intent call is never refused"
+    assert search.status == "success" and RAN == ["search_docs"]
+    print("after a declaration: ", search.name, search.status)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+---
+
 Source: https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/recipes/langgraph/authz_delegation_audit.py
 
 ## examples/recipes/langgraph/authz_delegation_audit.py
@@ -8153,6 +8290,65 @@ category of a call's `intent` is ever written to the audit trail. (A LangGraph
 run's declared objective is different: from `watchlight` 0.16.0, the run's
 `execution_started` record carries it. See
 [breaking changes, 0.16.0](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md#0160).)
+
+### Require a declared intent (greenfield)
+
+In greenfield mode (`intent_enforcement_mode="greenfield"` or
+`WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`), a plugin gives the agent the
+`watchlight.declare_intent` tool. Whether a tool call needs a declaration
+first is up to your policies. Every decision carries two values you can test
+in a policy:
+
+| Key | Values |
+|---|---|
+| `context.execution.intent_provenance` | `declared` once the run has declared its intent, else `absent`. On Enterprise it can also be `plugin_derived` or `proxy_inferred`. |
+| `context.execution.intent_declared` | `true` when the call carries the run's declared intent, else `false`. |
+
+Both keys are on every decision, so a policy can read them without a `has`
+check. They come only from the run's own record of a declaration: the
+`watchlight.declare_intent` tool, `handle.record_declared_intent(...)`, or an
+`intent=` your code passes to `authorize_action`. A tool argument never sets
+them, and a context value named `execution` is replaced. A sub-agent's calls
+are `absent` on the Developer Edition engine. On Enterprise, a sub-agent's
+provenance is derived from its parent's when it is spawned.
+
+To refuse every tool call until the run has declared its intent, load this
+policy next to your permits:
+
+```cedar
+forbid(principal, action == Action::"execute", resource)
+when {
+    context.execution.intent_provenance != "declared" &&
+    resource != Resource::"watchlight.declare_intent" &&
+    resource != Resource::"watchlight_declare_intent"
+};
+```
+
+The plugins never send the declare-intent call for a decision. The policy
+names it anyway, so it stays allowed if a plugin ever does.
+
+To require a declaration only for the actions that matter, name them:
+
+```cedar
+forbid(principal, action == Action::"execute", resource)
+when {
+    context.execution.intent_provenance != "declared" &&
+    [Resource::"send_email", Resource::"transfer_funds"].contains(resource)
+};
+```
+
+**What a deny looks like.** The call is refused like any other policy denial:
+a LangChain agent gets `Watchlight refused this action. The tool did not run.`,
+and `AuthorizeResult.refusal` is `policy`. After the agent calls
+`watchlight.declare_intent`, the same call is allowed.
+
+**Developer Edition and Enterprise.** Enterprise grades intent enforcement by
+the agent's authority tier, on the server. The Developer Edition has no
+authority tiers: you grade by action, with policies like the two above. The
+same policy text decides a root run's calls the same way on both backends. The
+recipe
+[`examples/recipes/langchain/greenfield_declared_intent.py`](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/recipes/langchain/greenfield_declared_intent.py)
+runs the first policy end to end.
 
 ### Framework-created subagents inherit framework tools
 
@@ -14813,6 +15009,44 @@ async with await plugin.start_run("research-agent") as handle:
 ```
 
 You see the error the first time the code runs. Nothing changes silently.
+
+### The in-process engine validates a declared intent
+
+**Who is affected:** you use `InProcessClient` with a framework plugin or a
+run handle, and the run declares an intent (with `watchlight.declare_intent`,
+`record_declared_intent` or `authorize_action(intent=...)`) in the category
+`system_administration`, `financial_operation` or `security_compliance`. The
+change comes with `watchlight-agent-sdk` 0.12.7.
+
+**Before** (`watchlight-agent-sdk` 0.12.6), the in-process engine decided a
+call without the run's intent. A call your policies permitted was allowed
+whatever the declared intent was.
+
+**After** (`watchlight-agent-sdk` 0.12.7), the engine decides a root run's
+call with its declared intent, as the server does:
+
+- *A category that needs a justification.* An intent in
+  `system_administration`, `financial_operation` or `security_compliance`
+  without a `justification` is refused: the call is a `Deny`, with the reason
+  `Intent validation failed: Category '<category>' requires justification`.
+- *A category that needs approval.* `financial_operation` with a
+  justification needs human approval. The Developer Edition has no approver,
+  so the call is a `Deny`.
+- *Every decision carries the provenance.* `context.execution.intent_provenance`
+  is `declared` for a validated intent, else `absent`, and
+  `context.execution.intent_declared` is `true` or `false`. A policy that
+  reads them now decides on the run's declaration. A context value named
+  `execution` is replaced.
+
+A Deny of this kind shows up as a refused tool call, not as an exception.
+
+**What to do:** give a justification when the agent declares one of those
+three categories, or declare another category. On the Developer Edition, a
+call that needs approval cannot run. To get the new release, run:
+
+```bash
+pip install -U watchlight-agent-sdk
+```
 
 ## 0.15.1
 

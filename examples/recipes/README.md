@@ -19,6 +19,7 @@ API key.
 | [`typescript/reference_api.mjs`](typescript/reference_api.mjs) | One short example per topic of the `@watchlight/sdk` API. |
 | [`langgraph/authz_delegation_audit.py`](langgraph/authz_delegation_audit.py) | `watchlight-langgraph`: a governed graph run, a sub-agent, the audit trail and optional OpenTelemetry export. |
 | [`langchain/authz_subagent_audit.py`](langchain/authz_subagent_audit.py) | `watchlight-langchain`: a governed agent and a sub-agent. |
+| [`langchain/greenfield_declared_intent.py`](langchain/greenfield_declared_intent.py) | `watchlight-langchain` in greenfield mode: a policy refuses tool calls until the run has declared its intent. |
 | [`deepagents/authz_subagent_audit.py`](deepagents/authz_subagent_audit.py) | `watchlight-deepagents`: a governed agent and a task sub-agent. |
 | [`pydantic_ai/authz_subagent_audit.py`](pydantic_ai/authz_subagent_audit.py) | `watchlight-pydantic-ai`: `@guarded_tool()` and a sub-agent granted no tools. |
 | [`claude_agent/authz_subagent_audit.py`](claude_agent/authz_subagent_audit.py) | `watchlight-claude-agent`: the `PreToolUse` hooks and a sub-agent. |

@@ -163,6 +163,15 @@ The gate holds the innermost tool and model wraps, so it decides on the call you
 
 With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`) the agent is given a `watchlight.declare_intent` tool. A declaration sets the run's objective and intent category for every later decision. It can only narrow: the goal is set in code with `goal_id=` when the run opens, no tool argument changes it, and the server refuses an action whose declared category the goal does not allow.
 
+Greenfield gives the agent the tool; your policies decide whether a tool call needs a declaration first. Every decision carries `context.execution.intent_provenance` (`declared` once the run has declared, else `absent`) and `context.execution.intent_declared`. To refuse every tool call until the run has declared its intent, add this policy next to your permits:
+
+```python
+GREENFIELD = {"name": "greenfield-require-declared-intent", "code": 'forbid(principal, action == Action::"execute", resource) when { context.execution.intent_provenance != "declared" && resource != Resource::"watchlight.declare_intent" && resource != Resource::"watchlight_declare_intent" };'}
+plugin = WatchlightLangChainPlugin(governance=InProcessClient([*POLICIES, GREENFIELD]), intent_enforcement_mode="greenfield")
+```
+
+A call made before the declaration gets `Watchlight refused this action. The tool did not run.`; after the agent calls `watchlight.declare_intent`, the same call runs. A variant that refuses only named actions, and what each backend sets, are in [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). The recipe [`greenfield_declared_intent.py`](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/recipes/langchain/greenfield_declared_intent.py) runs it end to end.
+
 ## Provider-hosted tools
 
 A provider can run a tool on its own servers inside a model call (web search, code execution, a remote MCP server). Every hosted tool on a governed model call is decided on the request the provider SDK sends, and a refused one is never sent; the refusal is written to the run's events. A chat model class the plugin does not know is refused unless you list it in `allowed_model_classes=` (as plain chat only). The SDK README describes [provider-hosted tools](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-core/README.md) in full.

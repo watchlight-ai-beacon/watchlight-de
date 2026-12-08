@@ -184,6 +184,20 @@ SCENARIOS: List[dict] = [
         "denied": ["read"],
     },
     {
+        # The greenfield forbid: the run has declared no intent, so its
+        # provenance is "absent" and the forbid matches.
+        "file": "watchlight-langchain/README.md",
+        "policy": (
+            'forbid(principal, action == Action::"execute", resource) '
+            'when { context.execution.intent_provenance != "declared" && '
+            'resource != Resource::"watchlight.declare_intent" && '
+            'resource != Resource::"watchlight_declare_intent" };'
+        ),
+        "agent": "research-agent",
+        "action": "execute",
+        "resource": "search_web",
+    },
+    {
         "file": "watchlight-langgraph/README.md",
         "policy": (
             'permit(principal is Agent, action == Action::"execute", resource == Resource::"search_web") '

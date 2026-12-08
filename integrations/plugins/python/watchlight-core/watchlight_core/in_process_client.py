@@ -48,6 +48,11 @@ Developer-Edition semantics (a deliberate subset of the governed platform):
   matched it against any type with that id). Name the type. (This client used
   to strip the type off every term, so nothing discriminated; see
   :mod:`watchlight_core._cedar_entities`.)
+* **Intent provenance.** The engine sets ``context.execution``
+  (``intent_objective``, ``intent_provenance``, ``intent_declared``) on
+  every decision, as the server does, and replaces a caller value for it.
+  A root run's call that carries a typed intent the engine validates is
+  ``declared``; any other call, and every sub-agent call, is ``absent``.
 * **Engine version.** Construction refuses a ``watchlight-engine`` older than
   :data:`REQUIRED_ENGINE_VERSION` with :class:`EngineVersionUnsupported`.
 * **Sub-agent scope attenuation** runs the real strict-subset validator
@@ -612,7 +617,35 @@ class InProcessClient:
         # `Agent::"u1"`. A typed term now keeps its type and discriminates; a
         # bare term reaches the engine bare, where it gets one fixed type for
         # its position (`User` / `Action` / `Resource`).
-        return self._decide(principal, action, resource, self._run_context(run, context))
+        return self._decide(
+            principal, action, resource, self._run_context(run, context),
+            intent=self._engine_intent(handle_id, intent),
+        )
+
+    @staticmethod
+    def _engine_intent(
+        handle_id: Optional[str], intent: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """The intent the engine decides with, which sets
+        ``context.execution``.
+
+        The engine builds ``context.execution`` itself on every decision,
+        with ``intent_objective``, ``intent_provenance`` and
+        ``intent_declared`` always present, and replaces any caller value
+        for ``execution``. A typed intent it validates gives ``declared``;
+        no intent gives ``absent``. The run handle sends an intent only
+        after a declaration recorded on the run (the ``declare_intent``
+        tool or ``record_declared_intent``), or when the calling code
+        passes ``intent=`` itself; never from a tool's arguments.
+
+        A sub-agent's call never takes the ``declared`` path, as on the
+        server: its intent is used for its scope check, and the engine
+        decides it with none (``absent``)."""
+        if handle_id is not None:
+            return None
+        if not isinstance(intent, dict) or not intent:
+            return None
+        return intent
 
     def _run_context(
         self, run: Optional[RunRef], context: Optional[Dict[str, Any]]
@@ -665,7 +698,10 @@ class InProcessClient:
         if principal is None:
             # No session agent to decide for: fail closed.
             return {"preflight": invalid_request_deny("unknown or ended run")}
-        result = self._decide(principal, action, resource, self._run_context(run, context))
+        result = self._decide(
+            principal, action, resource, self._run_context(run, context),
+            intent=self._engine_intent(handle_id, intent),
+        )
         return {"preflight": {"decision": result["decision"]}}
 
     def _subagent_handle_id(
@@ -834,9 +870,15 @@ class InProcessClient:
             pass
 
     def _decide(
-        self, principal: str, action: str, resource: str, context: Dict[str, Any]
+        self,
+        principal: str,
+        action: str,
+        resource: str,
+        context: Dict[str, Any],
+        *,
+        intent: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        request = {
+        request: Dict[str, Any] = {
             "principal": principal,
             "action": action,
             "resource": resource,
@@ -845,6 +887,10 @@ class InProcessClient:
             # the networked server tolerates them, so drop nulls to match.
             "context": _strip_nulls(context),
         }
+        if intent is not None:
+            # The engine validates it as the server does and sets
+            # ``context.execution`` from it (see ``_engine_intent``).
+            request["intent"] = intent
         raw = json.loads(self._engine.authorize(json.dumps(request)))
         decision = raw.get("decision", "Deny")
         return {

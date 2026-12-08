@@ -503,9 +503,9 @@ async def test_de_sets_the_label_as_policy_evidence_never_the_callers(tmp_path: 
     seen: List[Dict[str, Any]] = []
     real = client._decide
 
-    def spy(principal: str, action: str, resource: str, context: Dict[str, Any]) -> Any:
+    def spy(principal: str, action: str, resource: str, context: Dict[str, Any], **kw: Any) -> Any:
         seen.append(dict(context))
-        return real(principal, action, resource, context)
+        return real(principal, action, resource, context, **kw)
 
     client._decide = spy  # type: ignore[method-assign]
     root = await client.create_session()

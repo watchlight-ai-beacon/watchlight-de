@@ -175,6 +175,44 @@ async with await plugin.start_run("research-agent") as handle:
 
 You see the error the first time the code runs. Nothing changes silently.
 
+### The in-process engine validates a declared intent
+
+**Who is affected:** you use `InProcessClient` with a framework plugin or a
+run handle, and the run declares an intent (with `watchlight.declare_intent`,
+`record_declared_intent` or `authorize_action(intent=...)`) in the category
+`system_administration`, `financial_operation` or `security_compliance`. The
+change comes with `watchlight-agent-sdk` 0.12.7.
+
+**Before** (`watchlight-agent-sdk` 0.12.6), the in-process engine decided a
+call without the run's intent. A call your policies permitted was allowed
+whatever the declared intent was.
+
+**After** (`watchlight-agent-sdk` 0.12.7), the engine decides a root run's
+call with its declared intent, as the server does:
+
+- *A category that needs a justification.* An intent in
+  `system_administration`, `financial_operation` or `security_compliance`
+  without a `justification` is refused: the call is a `Deny`, with the reason
+  `Intent validation failed: Category '<category>' requires justification`.
+- *A category that needs approval.* `financial_operation` with a
+  justification needs human approval. The Developer Edition has no approver,
+  so the call is a `Deny`.
+- *Every decision carries the provenance.* `context.execution.intent_provenance`
+  is `declared` for a validated intent, else `absent`, and
+  `context.execution.intent_declared` is `true` or `false`. A policy that
+  reads them now decides on the run's declaration. A context value named
+  `execution` is replaced.
+
+A Deny of this kind shows up as a refused tool call, not as an exception.
+
+**What to do:** give a justification when the agent declares one of those
+three categories, or declare another category. On the Developer Edition, a
+call that needs approval cannot run. To get the new release, run:
+
+```bash
+pip install -U watchlight-agent-sdk
+```
+
 ## 0.15.1
 
 The framework extras of `watchlight` 0.15.1 install `watchlight-agent-sdk`

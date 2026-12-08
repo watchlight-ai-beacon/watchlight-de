@@ -1219,6 +1219,65 @@ run's declared objective is different: from `watchlight` 0.16.0, the run's
 `execution_started` record carries it. See
 [breaking changes, 0.16.0](breaking-changes.md#0160).)
 
+### Require a declared intent (greenfield)
+
+In greenfield mode (`intent_enforcement_mode="greenfield"` or
+`WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`), a plugin gives the agent the
+`watchlight.declare_intent` tool. Whether a tool call needs a declaration
+first is up to your policies. Every decision carries two values you can test
+in a policy:
+
+| Key | Values |
+|---|---|
+| `context.execution.intent_provenance` | `declared` once the run has declared its intent, else `absent`. On Enterprise it can also be `plugin_derived` or `proxy_inferred`. |
+| `context.execution.intent_declared` | `true` when the call carries the run's declared intent, else `false`. |
+
+Both keys are on every decision, so a policy can read them without a `has`
+check. They come only from the run's own record of a declaration: the
+`watchlight.declare_intent` tool, `handle.record_declared_intent(...)`, or an
+`intent=` your code passes to `authorize_action`. A tool argument never sets
+them, and a context value named `execution` is replaced. A sub-agent's calls
+are `absent` on the Developer Edition engine. On Enterprise, a sub-agent's
+provenance is derived from its parent's when it is spawned.
+
+To refuse every tool call until the run has declared its intent, load this
+policy next to your permits:
+
+```cedar
+forbid(principal, action == Action::"execute", resource)
+when {
+    context.execution.intent_provenance != "declared" &&
+    resource != Resource::"watchlight.declare_intent" &&
+    resource != Resource::"watchlight_declare_intent"
+};
+```
+
+The plugins never send the declare-intent call for a decision. The policy
+names it anyway, so it stays allowed if a plugin ever does.
+
+To require a declaration only for the actions that matter, name them:
+
+```cedar
+forbid(principal, action == Action::"execute", resource)
+when {
+    context.execution.intent_provenance != "declared" &&
+    [Resource::"send_email", Resource::"transfer_funds"].contains(resource)
+};
+```
+
+**What a deny looks like.** The call is refused like any other policy denial:
+a LangChain agent gets `Watchlight refused this action. The tool did not run.`,
+and `AuthorizeResult.refusal` is `policy`. After the agent calls
+`watchlight.declare_intent`, the same call is allowed.
+
+**Developer Edition and Enterprise.** Enterprise grades intent enforcement by
+the agent's authority tier, on the server. The Developer Edition has no
+authority tiers: you grade by action, with policies like the two above. The
+same policy text decides a root run's calls the same way on both backends. The
+recipe
+[`examples/recipes/langchain/greenfield_declared_intent.py`](../examples/recipes/langchain/greenfield_declared_intent.py)
+runs the first policy end to end.
+
 ### Framework-created subagents inherit framework tools
 
 Some frameworks automatically create a general-purpose subagent and give it

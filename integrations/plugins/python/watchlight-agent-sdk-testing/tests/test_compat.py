@@ -983,3 +983,39 @@ def test_the_readme_adapter_example_runs(tmp_path: Any, capsys: pytest.CaptureFi
         "child_out_of_scope deny {}",
         "end allow {}",
     ]
+
+
+# ─── The greenfield intent rows ──────────────────────────────────────
+
+
+def _intent_rows() -> Dict[str, Any]:
+    from watchlight_core_testing.compat import intent_policies, run_intent_rows
+
+    return asyncio.run(run_intent_rows(InProcessClient(intent_policies(), audit_path=None)))
+
+
+def test_the_intent_rows_match_on_the_in_process_leg() -> None:
+    from watchlight_core_testing.compat import compare_intent_rows, intent_row_problems
+
+    left, right = _intent_rows(), _intent_rows()
+    assert intent_row_problems(left) == []
+    assert compare_intent_rows(left, right) == []
+    assert left == {"undeclared_call": ("deny", "policy"), "declared_call": ("allow", None)}
+
+
+def test_without_the_greenfield_policy_both_rows_are_allowed() -> None:
+    from watchlight_core_testing.compat import intent_row_problems, run_intent_rows
+
+    results = asyncio.run(run_intent_rows(InProcessClient(policies(), audit_path=None)))
+    assert results == {"undeclared_call": ("allow", None), "declared_call": ("allow", None)}
+    assert intent_row_problems(results) != []
+
+
+def test_a_differing_intent_row_fails() -> None:
+    from watchlight_core_testing.compat import compare_intent_rows
+
+    left = _intent_rows()
+    right = dict(left, undeclared_call=("allow", None))
+    problems = compare_intent_rows(left, right)
+    assert any(p.startswith("undeclared_call:") for p in problems)
+    assert any(p.startswith("right: undeclared_call") for p in problems)
