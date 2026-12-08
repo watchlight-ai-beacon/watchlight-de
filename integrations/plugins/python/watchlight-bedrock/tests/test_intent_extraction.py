@@ -266,6 +266,75 @@ class TestManualHandlePath:
         await plugin.start_run(agent_slug="research-analyst")
         plugin.apdp.publish_events.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("objective", ["", "   \n\t "])
+    async def test_blank_declared_objective_is_refused_before_anything_is_sent(
+        self, plugin: WatchlightBedrockPlugin, objective: str
+    ) -> None:
+        """A declared objective that is blank is refused: no agent is
+        resolved, no session is opened and no event is published."""
+        with pytest.raises(ValueError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=objective,
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provenance", [None, IntentProvenance.DECLARED])
+    @pytest.mark.parametrize("objective", [{"objective": "audit"}, 42])
+    async def test_non_string_objective_is_refused_before_anything_is_sent(
+        self, plugin: WatchlightBedrockPlugin, objective: object, provenance: object
+    ) -> None:
+        with pytest.raises(TypeError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=objective,  # type: ignore[arg-type]
+                intent_provenance=provenance,  # type: ignore[arg-type]
+            )
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refused_declaration_leaves_the_plugin_usable(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        with pytest.raises(ValueError):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=" ",
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        await plugin.start_run(
+            agent_slug="research-analyst",
+            intent_objective="audit Q3 invoices",
+            intent_provenance=IntentProvenance.DECLARED,
+        )
+        (event,) = plugin.apdp.publish_events.await_args.args[1]
+        assert event["payload"]["intent_objective"] == "audit Q3 invoices"
+        assert event["payload"]["intent_provenance"] == "declared"
+
+    @pytest.mark.asyncio
+    async def test_none_declared_objective_declares_none(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        """``None`` means no objective was passed: the run opens."""
+        handle = await plugin.start_run(agent_slug="research-analyst", intent_objective=None)
+        assert handle.session_id == "ses_m46"
+
+    @pytest.mark.asyncio
+    async def test_blank_extracted_objective_records_none(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        """A blank objective that is not declared (extracted from an empty
+        prompt) is accepted and records no objective."""
+        await plugin.start_run(agent_slug="research-analyst", intent_objective="  ")
+        plugin.apdp.publish_events.assert_not_awaited()
+
 
 # ─── Lambda decorator path tests ──────────────────────────────────────
 

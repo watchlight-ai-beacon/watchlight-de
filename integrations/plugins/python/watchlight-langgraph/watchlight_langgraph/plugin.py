@@ -70,6 +70,7 @@ from watchlight_core.scope import ResourceMatcher
 from .callbacks import (
     WatchlightAsyncCallbackHandler,
     WatchlightCallbackHandler,
+    _check_declared_objective,
     _check_otlp_exporter,
     deliver_buffered_events,
     fresh_execution_id,
@@ -1002,12 +1003,18 @@ class RunHandle(BaseRunHandle):
                 set). Anything else raises :class:`TypeError`. Events are
                 exported only once the server accepted them.
             declared_intent_objective: The objective the operator
-                declares for this run. When set, the run's
-                ``execution_started`` carries it with
+                declares for this run: a non-empty string. When set, the
+                run's ``execution_started`` carries it with
                 :attr:`IntentProvenance.DECLARED`. When ``None``
                 (default), the payload carries no intent fields: nothing
                 is derived from the graph's input, so prompt text never
-                becomes the run's objective. Declare it before the
+                becomes the run's objective. Any other value that is not
+                a non-empty string once whitespace is collapsed (``""``,
+                a whitespace-only string, a dict, a number) raises
+                :class:`watchlight_core.WatchlightContractError` naming
+                ``declared_intent_objective``; nothing is recorded or
+                built, and the handle accepts a valid declaration
+                afterwards. Declare it before the
                 run's first call (authorize, preflight, plan, spawn or
                 publish): it is recorded on the run handle when the
                 handler is built, and the run's start is written once.
@@ -1046,6 +1053,9 @@ class RunHandle(BaseRunHandle):
         # one. See the ``execution_id`` arg docstring: a fresh id here
         # splits the run into two root executions.
         exec_id = execution_id or self.execution_id
+        # A declared objective that is not a non-empty string is refused
+        # before anything is recorded or built; None declares none.
+        _check_declared_objective(declared_intent_objective)
         if exec_id != self.execution_id and declared_intent_objective is not None:
             # Another execution (a sub-agent's) takes its intent from its
             # spawn only; nothing is built or sent.

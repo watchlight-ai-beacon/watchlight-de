@@ -144,6 +144,32 @@ def _normalize_intent_objective(text: Optional[str]) -> Optional[str]:
     return encoded[:INTENT_OBJECTIVE_MAX_BYTES].decode("utf-8", errors="ignore")
 
 
+def _check_intent_objective(
+    intent_objective: Any, intent_provenance: Optional[IntentProvenance]
+) -> None:
+    """Refuse an ``intent_objective`` passed to ``start_run`` that cannot be
+    recorded: a value that is not ``None`` and not a string raises
+    :class:`TypeError`; with :attr:`IntentProvenance.DECLARED`, a string
+    that is empty once stripped raises :class:`ValueError`. ``None``
+    declares no objective. An extracted (not declared) objective that is
+    blank records none: an empty prompt has no objective."""
+    if intent_objective is None:
+        return
+    if not isinstance(intent_objective, str):
+        raise TypeError(
+            "intent_objective must be a string or None (got "
+            f"{type(intent_objective).__name__})"
+        )
+    if (
+        intent_provenance == IntentProvenance.DECLARED
+        and _normalize_intent_objective(intent_objective) is None
+    ):
+        raise ValueError(
+            "intent_objective must be a non-empty string when "
+            "intent_provenance is DECLARED; pass None to declare no objective"
+        )
+
+
 def _resolve_intent_provenance(
     normalized_objective: Optional[str],
     explicit_provenance: Optional[IntentProvenance],
@@ -484,10 +510,21 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         - ``None`` / empty ``intent_objective`` →
           :attr:`IntentProvenance.ABSENT`.
 
+        An ``intent_objective`` that is not ``None`` must be a string
+        (anything else raises :class:`TypeError`). With
+        ``intent_provenance=IntentProvenance.DECLARED`` it must be a
+        non-empty string once stripped: ``""`` or a whitespace-only
+        string raises :class:`ValueError`. Both are raised before the
+        agent is resolved or a session is opened, so nothing is sent.
+
         Event emission is best-effort: a transport failure on
         the ``execution_started`` publish is logged at debug and
         swallowed; the session itself remains live.
         """
+        # A declared objective that cannot be recorded is refused before
+        # anything is sent; ``None`` declares none.
+        _check_intent_objective(intent_objective, intent_provenance)
+
         # Reset per-run telemetry.
         self._reset_telemetry()
 

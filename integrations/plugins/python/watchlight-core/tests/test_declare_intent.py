@@ -344,6 +344,38 @@ def test_record_declared_intent_raises_on_empty(handle):
     assert handle.declared_intent_objective is None
 
 
+_UNRECORDABLE_OBJECTIVES = ["", "   \n\t ", {"objective": "audit"}, 42, None]
+
+
+@pytest.mark.parametrize("objective", _UNRECORDABLE_OBJECTIVES)
+def test_declare_intent_tool_refuses_an_objective_that_is_not_a_non_empty_string(
+    handle, objective
+):
+    """``watchlight.declare_intent`` answers ``rejected`` for a blank,
+    whitespace-only, non-string or missing objective, records nothing,
+    and accepts a valid declaration afterwards."""
+    response = handle_declare_intent_call(handle, {"objective": objective, "category": "research"})
+    assert response["status"] == "rejected"
+    assert "objective" in response["reason"]
+    assert handle.declared_intent_objective is None
+    assert handle.declared_intent_category is None
+    assert handle.declared_intent_provenance is None
+    ok = handle_declare_intent_call(handle, {"objective": "audit Q3", "category": "research"})
+    assert ok["status"] == "intent_declared"
+    assert handle.declared_intent_objective == "audit Q3"
+
+
+@pytest.mark.parametrize("objective", _UNRECORDABLE_OBJECTIVES)
+def test_record_declared_intent_refuses_an_objective_that_is_not_a_non_empty_string(
+    handle, objective
+):
+    with pytest.raises(ValueError, match="objective"):
+        handle.record_declared_intent(objective, "research")
+    assert handle.declared_intent_objective is None
+    assert handle.declared_intent_provenance is None
+    assert handle.record_declared_intent("audit Q3", "research") == "audit Q3"
+
+
 def test_record_declared_intent_without_a_category_raises(handle):
     """A programmatic declaration fails loudly, never silently."""
     with pytest.raises(ValueError, match="category"):
