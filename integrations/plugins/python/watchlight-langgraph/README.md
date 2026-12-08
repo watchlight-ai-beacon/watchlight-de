@@ -234,17 +234,14 @@ Nothing is recorded or sent when it raises, and no handler is built. The
 handle still accepts a valid objective afterwards. The same objective again
 is accepted.
 
-```python
-from watchlight_core import WatchlightContractError
+A `WatchlightCallbackHandler` or `WatchlightAsyncCallbackHandler` you build
+yourself with `run_handle=handle` declares its objective on the handle in the
+same way, with the same errors: the run's start carries it.
 
-async with await plugin.start_run("research-analyst") as handle:
-    try:
-        handle.callback_handler(declared_intent_objective="   ")
-    except WatchlightContractError as exc:
-        print(exc)
-        # declared_intent_objective must be a non-empty string (got a blank
-        # string); pass None to declare no objective
-    cb = handle.callback_handler(declared_intent_objective="Collect the Q3 filings")
+For example, `handle.callback_handler(declared_intent_objective="   ")` raises:
+
+```text
+watchlight_core.errors.WatchlightContractError: declared_intent_objective must be a non-empty string (got a blank string); pass None to declare no objective
 ```
 
 Conflicting objectives are refused in either order. Once the handler declared

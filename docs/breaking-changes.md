@@ -89,8 +89,10 @@ This applies to you if you pass `declared_intent_objective` to
 `WatchlightAsyncCallbackHandler`, with a value that can be empty or is not a
 string. For example, an objective read from a config file or a form field that
 can be blank. It also applies to `watchlight-bedrock` 0.4.1:
-`plugin.start_run(intent_objective=..., intent_provenance=IntentProvenance.DECLARED)`.
-`pip install "watchlight[langgraph]>=0.16"` installs the new releases.
+`plugin.start_run(intent_objective=..., intent_provenance=...)`.
+`pip install -U "watchlight[langgraph]>=0.16"` installs the new releases: `-U`
+upgrades the plugin and the SDK too, if an older 0.7 or 0.12 release is
+already installed.
 
 Before (`watchlight-langgraph` 0.7.0), this built the handler, and the run's
 start record carried no objective:
@@ -124,13 +126,17 @@ async with await plugin.start_run("research-agent") as handle:
 - *Nothing is recorded.* No handler is built and nothing is sent. The handle
   still accepts a valid objective afterwards.
 - *Bedrock.* With `IntentProvenance.DECLARED`, `start_run` raises
-  `ValueError` for an `intent_objective` that is missing, `None` or blank. It
-  raises `TypeError` for an `intent_objective` that is not a string. Both are
-  raised before the agent is resolved or a session is opened. A blank
-  objective with no provenance (extracted from an empty prompt) still records
-  none. The recorded objective has each run of whitespace collapsed to one
-  space, as in every other package: `"audit\n\tQ3   invoices"` is recorded
-  as `"audit Q3 invoices"`.
+  `ValueError` for an `intent_objective` that is missing, `None` or blank.
+  With `IntentProvenance.ABSENT`, it raises `ValueError` for a non-empty
+  objective. It raises `TypeError` for an `intent_objective` that is not a
+  string, and for an `intent_provenance` that is not an `IntentProvenance`.
+  All are raised before the agent is resolved or a session is opened. With no
+  provenance, `PLUGIN_DERIVED` or `PROXY_INFERRED`, a missing or blank
+  objective records no objective and no provenance.
+- *Bedrock: the recorded objective.* It is normalised as in every other
+  package. Each run of whitespace becomes one space, so
+  `"audit\n\tQ3   invoices"` is recorded as `"audit Q3 invoices"`. When the
+  256-byte cut ends in whitespace, that whitespace is stripped.
 - *`watchlight.declare_intent` is unchanged.* The agent's tool call with a
   blank or non-string objective returns `rejected`, and
   `handle.record_declared_intent(...)` raises `ValueError`.

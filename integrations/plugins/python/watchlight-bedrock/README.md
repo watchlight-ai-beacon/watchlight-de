@@ -377,7 +377,14 @@ async with await plugin.start_run(
     ...
 ```
 
-A declared objective must be a non-empty string. With `IntentProvenance.DECLARED`, an `intent_objective` that is missing, `None`, or empty once whitespace is collapsed raises `ValueError`. An `intent_objective` that is not a string raises `TypeError`, whatever the provenance. Both are raised before the agent is resolved or a session is opened, so nothing is sent. To declare no objective, leave out both `intent_objective` and `intent_provenance`. A blank objective with any other provenance, or none, is treated as extracted from an empty prompt and records none.
+A provenance is recorded only with its objective. `start_run` refuses a pair it cannot record as given, before the agent is resolved or a session is opened, so nothing is sent:
+
+- With `IntentProvenance.DECLARED`, an `intent_objective` that is missing, `None`, or empty once whitespace is collapsed raises `ValueError`.
+- With `IntentProvenance.ABSENT`, a non-empty `intent_objective` raises `ValueError`.
+- An `intent_objective` that is not a string raises `TypeError`, whatever the provenance.
+- An `intent_provenance` that is not an `IntentProvenance` (or its wire value, such as `"declared"`) raises `TypeError`.
+
+To declare no objective, leave out both `intent_objective` and `intent_provenance`. With no provenance, `PLUGIN_DERIVED` or `PROXY_INFERRED`, an objective that is `None` or blank (for example, extracted from an empty prompt) records no objective and no provenance, and no `execution_started` event is sent for it.
 
 The objective is recorded as every Watchlight package records it (`watchlight_core.truncate_intent_objective`): each run of whitespace, newlines included, becomes one space, the ends are stripped, and the text is cut to its first 256 UTF-8 bytes on a character boundary, with no trailing space. `"audit\n\tQ3   invoices"` is recorded as `"audit Q3 invoices"`. The same applies to the `inputText` the Lambda decorator sends.
 

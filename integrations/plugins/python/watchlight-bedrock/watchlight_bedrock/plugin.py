@@ -115,36 +115,57 @@ def _normalize_intent_objective(text: Optional[str]) -> Optional[str]:
 
 
 def _check_intent_objective(
-    intent_objective: Any, intent_provenance: Optional[IntentProvenance]
-) -> None:
-    """Refuse an ``intent_objective`` passed to ``start_run`` that cannot be
-    recorded: a value that is not ``None`` and not a string raises
-    :class:`TypeError`. With :attr:`IntentProvenance.DECLARED`, an
-    objective that is ``None`` or empty once normalised raises
-    :class:`ValueError`: a declared provenance is never recorded without
-    its objective. Without ``DECLARED``, ``None`` declares no objective,
-    and an extracted objective that is blank records none: an empty
-    prompt has no objective."""
+    intent_objective: Any, intent_provenance: Any
+) -> Optional[IntentProvenance]:
+    """Refuse an ``intent_objective`` / ``intent_provenance`` pair passed to
+    ``start_run`` that cannot be recorded as given, before anything is
+    sent, and return the provenance as an :class:`IntentProvenance`.
+
+    - ``intent_provenance`` that is not ``None``, an
+      :class:`IntentProvenance` or its wire value raises :class:`TypeError`.
+    - ``intent_objective`` that is not ``None`` and not a string raises
+      :class:`TypeError`.
+    - With :attr:`IntentProvenance.DECLARED`, an objective that is ``None``
+      or empty once normalised raises :class:`ValueError`: a declared
+      provenance is never recorded without its objective.
+    - With :attr:`IntentProvenance.ABSENT`, a non-empty objective raises
+      :class:`ValueError`: an objective is never recorded as having no
+      source.
+
+    Otherwise ``None`` declares no objective, and an extracted objective
+    that is blank records none: an empty prompt has no objective."""
+    provenance: Optional[IntentProvenance] = None
+    if intent_provenance is not None:
+        try:
+            provenance = IntentProvenance(intent_provenance)
+        except (ValueError, TypeError):
+            raise TypeError(
+                "intent_provenance must be an IntentProvenance or None"
+            ) from None
     if intent_objective is None:
-        if intent_provenance == IntentProvenance.DECLARED:
+        if provenance == IntentProvenance.DECLARED:
             raise ValueError(
                 "intent_objective is required when intent_provenance is "
                 "DECLARED; pass a non-empty objective, or leave both out"
             )
-        return
+        return provenance
     if not isinstance(intent_objective, str):
         raise TypeError(
             "intent_objective must be a string or None (got "
             f"{type(intent_objective).__name__})"
         )
-    if (
-        intent_provenance == IntentProvenance.DECLARED
-        and _normalize_intent_objective(intent_objective) is None
-    ):
+    normalised = _normalize_intent_objective(intent_objective)
+    if provenance == IntentProvenance.DECLARED and normalised is None:
         raise ValueError(
             "intent_objective must be a non-empty string when "
             "intent_provenance is DECLARED; pass None to declare no objective"
         )
+    if provenance == IntentProvenance.ABSENT and normalised is not None:
+        raise ValueError(
+            "intent_objective must be None or blank when intent_provenance "
+            "is ABSENT; pass the provenance the objective came from"
+        )
+    return provenance
 
 
 def _resolve_intent_provenance(
@@ -154,31 +175,28 @@ def _resolve_intent_provenance(
     """Pick the :class:`IntentProvenance` enum to emit on
     ``execution_started``.
 
-    Rules (matches the Pydantic invariant in
-    :class:`watchlight_core.events_schema.ExecutionStartedPayload` —
-    ``intent_objective is not None ⇒ provenance is set AND not
-    ABSENT``):
+    A provenance above ``absent`` is recorded only with an objective
+    (the invariant of
+    :class:`watchlight_core.events_schema.ExecutionStartedPayload`, read
+    in both directions). ``start_run`` has already refused ``DECLARED``
+    without an objective and ``ABSENT`` with one
+    (:func:`_check_intent_objective`).
 
-    1. If the caller passed an explicit non-Absent
-       :class:`IntentProvenance`, use it verbatim. Forwarding allows
-       the orchestrator-side path (where the customer declared the
-       intent) to stamp ``DECLARED`` directly.
-    2. Caller passed :attr:`IntentProvenance.ABSENT` explicitly →
-       respect it even if an objective was provided. (The objective
-       would be dropped by that same invariant; the helper does NOT
-       silently override the operator's choice.)
-    3. Non-empty normalised objective and no explicit provenance →
+    1. No objective → :attr:`IntentProvenance.ABSENT`, whatever was
+       passed: a ``PLUGIN_DERIVED`` or ``PROXY_INFERRED`` stamp with no
+       objective would read as intent where there is none.
+    2. An objective and an explicit provenance → that provenance, so the
+       orchestrator-side path stamps ``DECLARED`` directly.
+    3. An objective and no provenance →
        :attr:`IntentProvenance.PLUGIN_DERIVED`. This is the Lambda
-       decorator's canonical case: the plugin extracted the prompt
-       from ``event["inputText"]`` and we attribute it to that
-       extraction source.
-    4. No objective → :attr:`IntentProvenance.ABSENT`.
+       decorator's case: the plugin extracted the prompt from
+       ``event["inputText"]``.
     """
+    if not normalized_objective:
+        return IntentProvenance.ABSENT
     if explicit_provenance is not None:
         return explicit_provenance
-    if normalized_objective:
-        return IntentProvenance.PLUGIN_DERIVED
-    return IntentProvenance.ABSENT
+    return IntentProvenance.PLUGIN_DERIVED
 
 
 async def _emit_execution_started_event(
@@ -485,15 +503,19 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
           wants to declare intent explicitly should pass
           :attr:`IntentProvenance.DECLARED`).
         - ``None`` / empty ``intent_objective`` →
-          :attr:`IntentProvenance.ABSENT`.
+          :attr:`IntentProvenance.ABSENT`, whatever provenance was
+          passed: a provenance is recorded only with an objective.
 
-        An ``intent_objective`` that is not ``None`` must be a string
-        (anything else raises :class:`TypeError`). With
-        ``intent_provenance=IntentProvenance.DECLARED`` it must be a
-        non-empty string once normalised: ``None``, ``""`` or a
-        whitespace-only string raises :class:`ValueError`. Both are
-        raised before the agent is resolved or a session is opened, so
-        nothing is sent. The objective is normalised as
+        An ``intent_objective`` that is not ``None`` must be a string,
+        and ``intent_provenance`` must be ``None``, an
+        :class:`IntentProvenance` or its wire value (anything else
+        raises :class:`TypeError`). With
+        ``intent_provenance=IntentProvenance.DECLARED`` the objective
+        must be a non-empty string once normalised: ``None``, ``""`` or
+        a whitespace-only string raises :class:`ValueError`. With
+        ``IntentProvenance.ABSENT``, a non-empty objective raises
+        :class:`ValueError`. All of these are raised before the agent is
+        resolved or a session is opened, so nothing is sent. The objective is normalised as
         :func:`watchlight_core.truncate_intent_objective` does it:
         whitespace runs collapse to one space, then it is cut to 256
         UTF-8 bytes.
@@ -504,7 +526,7 @@ class WatchlightBedrockPlugin(GovernanceTelemetry):
         """
         # A declared objective that cannot be recorded is refused before
         # anything is sent; ``None`` declares none.
-        _check_intent_objective(intent_objective, intent_provenance)
+        intent_provenance = _check_intent_objective(intent_objective, intent_provenance)
 
         # Reset per-run telemetry.
         self._reset_telemetry()

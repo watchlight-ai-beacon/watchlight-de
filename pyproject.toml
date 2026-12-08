@@ -41,9 +41,11 @@ dependencies = [
 # every decision by overriding the SDK client's public methods, and a release
 # that adds a decision method must be classified before it is installed (see
 # tests/integrations/test_plugin_decision_audit.py).
-# Each floor is the current plugin release, and the SDK floor is the release
-# that plugin installs with (0.12.6 for watchlight-langgraph 0.7, 0.12.5 for
-# the others); [all] takes the highest. scripts/check_extras.py (the scheduled
+# Each floor is the first release of the plugin's current minor line, and the
+# SDK floor is the release that plugin needs (0.12.6 for watchlight-langgraph
+# 0.7, 0.12.5 for the others); [all] takes the highest. pip installs the
+# newest release in each range; `pip install -U` upgrades one already
+# installed. scripts/check_extras.py (the scheduled
 # "Plugins (newest provider SDKs)" workflow) fails when an extra resolves a
 # watchlight-* release older than the newest of its line, or when a newer
 # minor is published outside a range declared here.
