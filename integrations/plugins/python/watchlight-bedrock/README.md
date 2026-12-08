@@ -397,18 +397,39 @@ Branch on the error class and its `reason`, never on the message text.
 | `GovernanceUnavailable` | The run could not be opened: the server refused the credential or its licence, or could not be reached, or the egress proxy could not start. `SidecarRunActive` is one kind. |
 | `CredentialNotFound` | A credential is present but cannot be loaded. Raised when the plugin is built. |
 
-The `reason` values of `BedrockRequestRefused` are `agent_version_not_permitted`,
-`draft_not_prepared`, `memory_unsupported`, `return_control_unsupported`,
-`ungoverned_call`, `unreadable_body`, `sdk_model_outdated`,
-`request_changed_after_decision`, `transport_check_missing`,
-`sdk_internals_unsupported` and `custom_orchestration_observed`.
+`BedrockRequestRefused` carries one of these `reason` values:
+
+| `reason` | Meaning |
+|---|---|
+| `agent_version_not_permitted` | No policy grants the agent version the alias resolves to. |
+| `agent_definition_unreadable` | The agent's definition could not be read, or the call names no agent or alias. Check the `bedrock-agent` read permissions. |
+| `custom_orchestration_observed` | The trace showed custom orchestration. The run was ended. |
+| `custom_orchestration_unsupported` | The agent has a custom orchestration Lambda. |
+| `draft_not_prepared` | The working draft is not the prepared draft that `DRAFT` runs. |
+| `knowledge_base_unresolved` | A knowledge base on the call has no valid id. |
+| `malformed` | The agent id is not a Bedrock agent id, or the session state, an action group or the model response could not be read. |
+| `memory_unsupported` | The agent has memory enabled, its memory configuration could not be read, or the call passes `memoryId`. |
+| `prompt_override_lambda_unsupported` | The agent has a prompt override Lambda. |
+| `request_changed_after_decision` | A boto3 event handler changed a decided request. |
+| `return_control_unsupported` | An action group returns control to your code, the call answers a return of control, or the agent returned control. |
+| `sdk_internals_unsupported` | The client's botocore internals are not the ones the check reads. |
+| `sdk_model_outdated` | The client's botocore service model lacks a field the checks read. |
+| `session_attributes_conflict` | The call sets a session attribute whose name starts with `watchlight_`, which Watchlight sets itself. |
+| `stored_prompt` | The model id is a Prompt Management ARN, which can carry its own tools. Pass the model id and the request instead. |
+| `supervisor_unsupported` | The agent is a multi-agent supervisor. |
+| `tool_use_not_covered` | InvokeModel tool use for a model other than Anthropic Claude, or streamed InvokeModel with tools. Use Converse or `converse_stream`. |
+| `transport_check_missing` | The request check is not the client's transport any more. Wrap a fresh client. |
+| `ungoverned_call` | A model or agent call was made on a wrapped client outside the wrapper. |
+| `unreadable_body` | An InvokeModel body is not one JSON object, or repeats a key. |
+| `unreadable_request` | The request parameters could not be copied. |
+
 [Limits](#limits) says when each one applies.
 
 ## OpenTelemetry
 
 The run's own events (its start and end, and the events the run handle
-publishes) are exported as the SDK exports them, from the `WL_OTLP_*`
-environment variables. The trace events this plugin publishes from a Bedrock
+publishes) go through the exporter you pass as `otlp_exporter=`, else the one
+the SDK builds from the `WL_OTLP_*` environment variables. The trace events this plugin publishes from a Bedrock
 agent's response are exported only when you pass `otlp_exporter=` to
 `WatchlightBedrockPlugin`. The `execution_started` it publishes with the run's
 declared intent is never exported. The SDK README describes the
