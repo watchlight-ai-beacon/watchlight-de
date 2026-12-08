@@ -88,10 +88,26 @@ agent that created it:
 
 ## Delegated governor matching
 
-A governor from `delegate` checks a call's resource against the resource
-matchers of its scope (see
+A governor from `delegate` checks every call against its scope before any
+policy runs (see
 [a delegated governor checks its scope](using-the-governor.md#a-delegated-governor-checks-its-scope)).
-These are the exact rules, the same in both lanes.
+These are the exact rules, the same in both lanes:
+
+- **tool**: a `tool` call checks the function's name; its action is the
+  intent. A plain `authorize` call checks its action and, for a `tool/<name>`
+  resource, `<name>` too: both must be in the scope's tools. The TypeScript
+  `check` and `governedHooks` check the named tool, as `tool` does. A lambda or
+  unnamed function has no name to check, so a delegated governor refuses to
+  wrap one. To bound what a delegate can do through `tool()` or `check()`,
+  restrict its intents as well as its tools.
+- **resource**: when the scope lists resources, a matcher must admit the
+  resource. The table below gives the matcher rules.
+- **intent**: when the scope lists intents, the intent must be one of them; a
+  call that names none is denied.
+- **time budget**: a spent scope denies every call. The budget is checked when
+  a call is decided; a body already running is not interrupted.
+
+A resource is checked against the scope's resource matchers as follows:
 
 | Rule | Detail |
 |---|---|
@@ -102,6 +118,42 @@ These are the exact rules, the same in both lanes.
 | Prefix matcher | Also refuses a resource holding a `%` or a `\`, and applies the same checks to the remainder past the prefix. |
 | Delegating a scope | Each matcher the child names must be within one of the parent's, or the delegation is refused (`AttenuationDenied`, recorded). A child that names none holds the parent's matchers. |
 | A narrower prefix | Within the parent's when what it adds to the parent's prefix passes the checks above and does not end in a run of dots: `docs/a/*` is within `docs/*`; `docs/.*` is not. |
+
+## What a delegated governor refuses
+
+A call outside the scope is a `Deny`. It never reaches the engine, no principal
+or context binding or body runs (the resource binding runs before the resource
+is checked), an approval token cannot admit it, and its decision record
+carries a `reason_code` (`scope_violation`, `intent_required`,
+`time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the
+`violations` it broke. A tool, resource or intent outside the scope also
+invalidates the governor: every later call through it, or through a governor
+delegated from it, is denied, and it cannot delegate further or mint a scope
+token. Invalidation is local to the process. A call that passed the scope check
+before a concurrent call invalidated the governor can still complete.
+
+A delegated governor acts only under the scope it was delegated. It cannot make
+new authority: `scope`, `preview_scope` / `previewScope`, `scope_from_token` /
+`scopeFromToken`, `mint_approval` / `mintApproval` and `as_` / `as` raise a
+`TypeError`, and `delegate` from it accepts only its own scope or a scope
+minted under it. `delegate` on any governor refuses a scope the SDK did not
+mint (a `Scope` built by hand), and such a scope mints no token. Each refusal
+is recorded as a `Deny` with the `reason_code` `authority_refused`.
+
+A sub-agent never approves its own call. A delegated governor refuses an
+approval hook when the tool is wrapped (`tool` with `on_needs_approval` /
+`onNeedsApproval`, and the TypeScript `governedHooks` with `onNeedsApproval`).
+Its `NeedsApproval` surfaces as the usual `NeedsApproval` error; the human
+approves it through the root governor, which mints the approval naming the
+sub-agent's principal (`mint_approval` / `mintApproval`), and the call is made
+again with that token.
+
+A delegated governor cannot change policies, the audit sink or the backend;
+only the root governor can. Who it is and what it may do come from what the SDK
+recorded when it minted the scope and the governor, never from the object: its
+name, actor chain and scope, and every field of a scope, cannot be changed (a
+write raises a `TypeError` and is recorded), its class or prototype cannot be
+replaced, and a copy of a governor has no engine and cannot decide.
 
 ## Scope tokens (`to_token` / `scope_from_token`)
 
