@@ -901,3 +901,198 @@ async def test_a_plugin_refusal_with_its_own_code_does_not_halt_the_tree() -> No
     with pytest.raises(_SiblingLive):
         await root.spawn_subagent(child_label="x", child_intent=CHILD_INTENT)
     assert not root.is_halted()
+
+
+# ─── A bound on the wait: timeout_s and halt() ───────────────────────
+
+
+class _Parked(_Backend):
+    """A backend whose calls named in ``park`` never answer."""
+
+    def __init__(self, park: str) -> None:
+        super().__init__()
+        self.park = park
+        self.parked = asyncio.Event()
+
+    async def _maybe_park(self, name: str) -> None:
+        if self.park == name:
+            self.parked.set()
+            await asyncio.Event().wait()
+
+    async def authorize(self, *args: Any, **kwargs: Any) -> Any:
+        if self.park == "authorize":
+            self.calls["authorize"] += 1
+            await self._maybe_park("authorize")
+        return await super().authorize(*args, **kwargs)
+
+    async def spawn_subagent(self, parent: Any, request: Dict[str, Any]) -> Dict[str, Any]:
+        if self.park == "spawn":
+            self.calls["spawn"] += 1
+            await self._maybe_park("spawn")
+        return await super().spawn_subagent(parent, request)
+
+    async def submit_plan(self, *args: Any, **kwargs: Any) -> Any:
+        if self.park == "plan":
+            self.calls["plan"] += 1
+            await self._maybe_park("plan")
+        return await super().submit_plan(*args, **kwargs)
+
+    async def preflight_step(self, *args: Any, **kwargs: Any) -> Any:
+        if self.park == "preflight":
+            self.calls["preflight"] += 1
+            await self._maybe_park("preflight")
+        return await super().preflight_step(*args, **kwargs)
+
+
+def _bounded_call(handle: BaseRunHandle, call: str, timeout_s: Any = 0.05) -> Any:
+    if call == "authorize":
+        return handle.authorize_action_detailed("execute", "Tool::search", timeout_s=timeout_s)
+    if call == "authorize_bool":
+        return handle.authorize_action("execute", "Tool::search", timeout_s=timeout_s)
+    if call == "spawn":
+        return handle.spawn_subagent(
+            child_label="research", child_intent=CHILD_INTENT, timeout_s=timeout_s
+        )
+    if call == "plan":
+        return handle.submit_plan(["search"], timeout_s=timeout_s)
+    return handle.preflight_step("execute", "Tool::search", timeout_s=timeout_s)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["authorize", "authorize_bool", "spawn", "plan", "preflight"])
+async def test_a_call_parked_past_timeout_s_halts_the_tree_and_sends_nothing_more(call: str) -> None:
+    apdp = _Parked("")
+    root = _root(apdp)
+    child = await root.spawn_subagent(child_label="first", child_intent=CHILD_INTENT)
+    apdp.park = call.split("_")[0]
+    before = apdp.governed_calls()
+
+    with pytest.raises(GovernanceUnavailable, match="timeout_s"):
+        await _bounded_call(root, call)
+    assert apdp.parked.is_set()
+    assert root.is_halted() and child.is_halted()
+    sent = apdp.governed_calls()
+    assert sent == before + 1
+
+    # Nothing more is sent on the tree.
+    for handle in (root, child):
+        for later in ("authorize", "spawn", "plan", "preflight"):
+            with pytest.raises(GovernanceUnavailable):
+                await _bounded_call(handle, later, timeout_s=5)
+    assert apdp.governed_calls() == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["authorize", "spawn"])
+async def test_an_outer_wait_for_around_a_call_with_timeout_s_still_halts(call: str) -> None:
+    # A plugin's own asyncio.wait_for that runs out first cancels the call:
+    # the halt is made inside the handle before the cancellation goes on.
+    apdp = _Parked(call)
+    root = _root(apdp)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(_bounded_call(root, call, timeout_s=30), timeout=0.05)
+    assert root.is_halted()
+    sent = apdp.governed_calls()
+    with pytest.raises(GovernanceUnavailable):
+        await root.authorize_action_detailed("execute", "Tool::search")
+    assert apdp.governed_calls() == sent
+
+
+@pytest.mark.asyncio
+async def test_an_outer_wait_for_longer_than_timeout_s_sees_governance_unavailable() -> None:
+    apdp = _Parked("authorize")
+    root = _root(apdp)
+    with pytest.raises(GovernanceUnavailable):
+        await asyncio.wait_for(_bounded_call(root, "authorize", timeout_s=0.05), timeout=5)
+    assert root.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_of_a_call_with_timeout_s_halts_and_goes_on_as_a_cancel() -> None:
+    apdp = _Parked("authorize")
+    root = _root(apdp)
+    task = asyncio.ensure_future(_bounded_call(root, "authorize", timeout_s=30))
+    await apdp.parked.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert root.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_answers_within_timeout_s_does_not_halt() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    result = await root.authorize_action_detailed("execute", "Tool::search", timeout_s=5)
+    assert result.is_allow()
+    child = await root.spawn_subagent(child_label="r", child_intent=CHILD_INTENT, timeout_s=5)
+    # The child's binding is the caller's: the call ran in the caller's task.
+    from watchlight_core import current_subagent_handle
+
+    assert current_subagent_handle() is child
+    await root.submit_plan(["search"], timeout_s=5)
+    await root.preflight_step("execute", "Tool::search", timeout_s=5)
+    await asyncio.sleep(0.01)
+    assert not root.is_halted()
+    assert (await root.authorize_action("execute", "Tool::search")) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_s", [0, -1, float("inf"), float("nan"), "5", True])
+async def test_a_timeout_s_that_is_not_a_positive_number_is_refused_before_sending(timeout_s: Any) -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    with pytest.raises(ValueError, match="timeout_s"):
+        await root.authorize_action_detailed("execute", "Tool::search", timeout_s=timeout_s)
+    assert apdp.governed_calls() == 0 and not root.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_override_takes_timeout_s_too() -> None:
+    class _PluginHandle(BaseRunHandle):
+        async def authorize_action_detailed(self, action: str, resource: str, **kwargs: Any) -> Any:  # type: ignore[override]
+            assert "timeout_s" not in kwargs
+            return await super().authorize_action_detailed(action, resource, **kwargs)
+
+    apdp = _Parked("authorize")
+    session_id = f"ses_{uuid.uuid4()}"
+    root = _PluginHandle(
+        plugin=_Plugin(apdp),
+        agent_uuid="00000000-0000-0000-0000-000000000001",
+        session_id=session_id,
+        run=apdp.open_run(session_id, "00000000-0000-0000-0000-000000000001"),
+    )
+    root._aentered = True
+    with pytest.raises(GovernanceUnavailable):
+        await root.authorize_action_detailed("execute", "Tool::search", timeout_s=0.05)
+    assert root.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_halt_halts_the_whole_tree_once() -> None:
+    apdp = _Backend()
+    root = _root(apdp)
+    child = await _child(root)
+    assert child.halt("authorize_timeout") is True
+    assert root.is_halted() and child.is_halted()
+    assert root.halt("again") is False and child.halt() is False
+    with pytest.raises(GovernanceUnavailable):
+        await root.authorize_action_detailed("execute", "Tool::search")
+    await root.complete()
+    terminals = _terminals(apdp, root.execution_id)
+    assert [(e["event_type"], e["payload"].get("reason_code")) for e in terminals] == [
+        ("execution_failed", "governance_unavailable")
+    ]
+
+
+@pytest.mark.parametrize("reason", ["has space", "x" * 65, "", None, 7, "a\nb"])
+def test_halt_logs_a_reason_that_is_not_a_plain_name_as_plugin(
+    reason: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = _root()
+    with caplog.at_level("WARNING", logger="watchlight_core.run_handle"):
+        assert root.halt(reason) is True
+    assert root.is_halted()
+    assert "(plugin)" in caplog.text
+    if isinstance(reason, str) and reason:
+        assert reason not in caplog.text

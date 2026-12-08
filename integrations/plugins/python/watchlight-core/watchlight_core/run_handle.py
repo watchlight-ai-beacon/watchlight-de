@@ -545,6 +545,85 @@ _HALTING_METHODS: Dict[str, str] = {
 }
 
 
+#: A value-free name a plugin gives :meth:`BaseRunHandle.halt`.
+_HALT_REASON = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+#: The governed calls that take ``timeout_s``: a bound on how long the call
+#: may wait for governance's answer.
+_DEADLINE_METHODS = frozenset(
+    {"authorize_action_detailed", "spawn_subagent", "submit_plan", "preflight_step"}
+)
+
+
+def _check_timeout_s(timeout_s: Any) -> float:
+    """``timeout_s`` as a positive, finite number of seconds; anything else
+    raises ``ValueError`` before anything is sent."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError("timeout_s must be a positive number of seconds")
+    value = float(timeout_s)
+    if not (value > 0 and value != float("inf")):
+        raise ValueError("timeout_s must be a positive number of seconds")
+    return value
+
+
+async def _await_with_deadline(
+    handle: "BaseRunHandle", source: str, call: Any, timeout_s: float
+) -> Any:
+    """Await ``call`` (a governed call's coroutine) in the caller's own task,
+    and halt the run tree when no answer came in ``timeout_s`` seconds.
+
+    The halt is made here, inside the handle, before the cancellation goes
+    on, so a plugin's own ``asyncio.wait_for`` around the call cannot skip
+    it. A call that is cancelled before it answers (the deadline, or the
+    caller's own timeout or cancel) got no decision, so the tree halts; the
+    deadline raises ``GovernanceUnavailable``, and any other cancellation
+    goes on as itself. The call runs in the caller's task, so the context
+    variables it sets (a sub-agent's binding) stay the caller's."""
+    from .errors import GovernanceUnavailable
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    expired = False
+
+    def expire() -> None:
+        nonlocal expired
+        expired = True
+        if task is not None:
+            task.cancel()
+
+    timer = loop.call_later(timeout_s, expire)
+    try:
+        result = await call
+    except asyncio.CancelledError:
+        # No decision came: the tree halts before anything else runs.
+        handle._halt_run(source)
+        if expired:
+            uncancel = getattr(task, "uncancel", None)
+            # Python 3.11 and later count cancellations: only the deadline's
+            # own is taken back, so a caller's cancel still goes on.
+            if uncancel is None or uncancel() == 0:
+                raise GovernanceUnavailable(
+                    f"{source}: governance gave no answer within timeout_s, so "
+                    "the run is halted: no further model call, tool call or "
+                    "sub-agent is allowed"
+                ) from None
+        raise
+    finally:
+        timer.cancel()
+    if expired:
+        # The answer came only after the deadline (the call held its
+        # cancellation back): it is not acted on.
+        handle._halt_run(source)
+        uncancel = getattr(task, "uncancel", None)
+        if uncancel is not None:
+            uncancel()
+        raise GovernanceUnavailable(
+            f"{source}: governance gave no answer within timeout_s, so the run "
+            "is halted: no further model call, tool call or sub-agent is allowed"
+        )
+    return result
+
+
 def _halts_tree_on_governance_halt(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a governed call so that a
     :class:`~watchlight_core.GovernanceUnavailable` it raises (``code``
@@ -555,15 +634,26 @@ def _halts_tree_on_governance_halt(fn: Callable[..., Any]) -> Callable[..., Any]
     A :class:`~watchlight_core.GovernanceHalt` subclass with a code of its
     own (a plugin's local refusal, such as a sibling sub-agent still live)
     names what was refused and does not halt the tree;
-    :meth:`BaseRunHandle.is_halted` says whether the run halted."""
+    :meth:`BaseRunHandle.is_halted` says whether the run halted.
+
+    The public calls also take ``timeout_s`` here (see
+    :func:`_await_with_deadline`), so a plugin's override of one takes it
+    too, whether or not its own signature names it."""
     if getattr(fn, "_wl_halts_tree", False):
         return fn
     source = _HALTING_METHODS.get(fn.__name__, fn.__name__)
+    takes_deadline = fn.__name__ in _DEADLINE_METHODS
 
     @functools.wraps(fn)
     async def governed(self: "BaseRunHandle", *args: Any, **kwargs: Any) -> Any:
+        timeout_s = kwargs.pop("timeout_s", None) if takes_deadline else None
         try:
-            return await fn(self, *args, **kwargs)
+            if timeout_s is None:
+                return await fn(self, *args, **kwargs)
+            bound = _check_timeout_s(timeout_s)
+            return await _await_with_deadline(
+                self, source, fn(self, *args, **kwargs), bound
+            )
         except GovernanceHalt as exc:
             if getattr(exc, "code", None) == GOVERNANCE_UNAVAILABLE:
                 self._halt_run(source)
@@ -1888,8 +1978,19 @@ class BaseRunHandle:
             logger.debug("deferred execution_started could not be scheduled", exc_info=True)
 
     @_halts_tree_on_governance_halt
-    async def submit_plan(self, plan: Any) -> PlanResult:
+    async def submit_plan(
+        self, plan: Any, *, timeout_s: Optional[float] = None
+    ) -> PlanResult:
         """Submit a plan for validation.
+
+        ``timeout_s`` bounds the wait for governance's answer, in seconds
+        (``None``, the default: no bound of the SDK's own). When it runs
+        out, the run tree halts and the call raises
+        :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
+        wrapping the call in your own ``asyncio.wait_for``: the halt is
+        made inside the handle, before the cancellation, and a call given
+        ``timeout_s`` that is cancelled before it answers halts the tree
+        too.
 
         Accepts the framework-agnostic plan shapes documented in
         :func:`watchlight_core.normalize_plan` (``list[str]`` or
@@ -1926,12 +2027,23 @@ class BaseRunHandle:
         action: str,
         resource: str,
         intent: Optional[Dict[str, Any]] = None,
+        *,
+        timeout_s: Optional[float] = None,
     ) -> PreflightResult:
         """Read-only check that this action+resource would be permitted.
 
         Does not consume budget or write to the audit chain — useful
         for surfacing diagnostics in the customer's UI before invoking
         a tool.
+
+        ``timeout_s`` bounds the wait for governance's answer, in seconds
+        (``None``, the default: no bound of the SDK's own). When it runs
+        out, the run tree halts and the call raises
+        :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
+        wrapping the call in your own ``asyncio.wait_for``: the halt is
+        made inside the handle, before the cancellation, and a call given
+        ``timeout_s`` that is cancelled before it answers halts the tree
+        too.
         """
         # A halted run sends nothing.
         self.ensure_not_halted()
@@ -1957,6 +2069,7 @@ class BaseRunHandle:
         *,
         principal: Optional[str] = None,
         allow_no_run_handle: bool = False,
+        timeout_s: Optional[float] = None,
     ) -> bool:
         """Authoritative authorization check via the server's ``/authorize``.
 
@@ -1995,6 +2108,8 @@ class BaseRunHandle:
         ``needs_approval`` decision and the ``approval_request_id``.
         Callers that need to handle the human-approval pause path
         should use :meth:`authorize_action_detailed` instead.
+
+        ``timeout_s``: see :meth:`authorize_action_detailed`.
         """
         result = await self.authorize_action_detailed(
             action=action,
@@ -2004,6 +2119,7 @@ class BaseRunHandle:
             context=context,
             principal=principal,
             allow_no_run_handle=allow_no_run_handle,
+            timeout_s=timeout_s,
         )
         return result.is_allow()
 
@@ -2038,6 +2154,7 @@ class BaseRunHandle:
         *,
         principal: Optional[str] = None,
         allow_no_run_handle: bool = False,
+        timeout_s: Optional[float] = None,
         _governance: Optional[_GovernanceGrant] = None,
     ) -> AuthorizeResult:
         """Rich-result variant of :meth:`authorize_action`.
@@ -2125,6 +2242,15 @@ class BaseRunHandle:
         later governed call on the tree raises
         :class:`~watchlight_core.GovernanceUnavailable` before anything
         is sent. Other Denies never halt the run.
+
+        ``timeout_s`` bounds the wait for governance's answer, in seconds
+        (``None``, the default: no bound of the SDK's own). When it runs
+        out, the run tree halts and the call raises
+        :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
+        wrapping the call in your own ``asyncio.wait_for``: the halt is
+        made inside the handle, before the cancellation, and a call given
+        ``timeout_s`` that is cancelled before it answers halts the tree
+        too.
 
         Raises:
             AgentQuarantinedError: when the handle is already
@@ -3628,7 +3754,8 @@ class BaseRunHandle:
         the SDK refuses. The halt covers the root run and every sub-agent in
         its tree. Call this before every model call: a halted run makes no
         further model call and no tool call. :meth:`is_halted` is the test
-        for "the run halted".
+        for "the run halted". A plugin halts the tree itself with
+        :meth:`halt`, or bounds a call with ``timeout_s``.
 
         After the halt every governed call on the tree (``authorize_action``,
         ``authorize_action_detailed``, ``spawn_subagent``, ``submit_plan``,
@@ -3663,6 +3790,25 @@ class BaseRunHandle:
                 flag.join(parent_flag)
         return flag
 
+    def halt(self, reason: str = "plugin") -> bool:
+        """Halt this run tree: governance gave no answer.
+
+        The way for a plugin to say "no decision came" for a call it bounds
+        itself (prefer ``timeout_s`` on the call, which halts for you). The
+        halt covers the root run and every sub-agent, exactly as an
+        unreachable answer does, and is never cleared: every later governed
+        call raises :class:`~watchlight_core.GovernanceUnavailable`, and the
+        run ends with one ``execution_failed`` whose ``reason_code`` is
+        ``governance_unavailable``.
+
+        ``reason`` is a short, value-free name for what found governance
+        unreachable (letters, digits and ``_``, at most 64), only logged;
+        anything else is logged as ``plugin``. Idempotent: returns ``True``
+        only for the call that halted the tree."""
+        if not isinstance(reason, str) or not _HALT_REASON.fullmatch(reason):
+            reason = "plugin"
+        return self._halt_run(reason)
+
     def _raise_if_halted(self) -> None:
         """Refuse a governed call on a halted tree: counted as denied, then
         :meth:`ensure_not_halted` raises."""
@@ -3670,9 +3816,10 @@ class BaseRunHandle:
             self._plugin.last_actions_denied += 1
             self.ensure_not_halted()
 
-    def _halt_run(self, source: str) -> None:
+    def _halt_run(self, source: str) -> bool:
         """Halt this run tree (``source``: what found governance
-        unreachable, ``authorize`` or ``spawn``). Idempotent."""
+        unreachable, ``authorize`` or ``spawn``). Idempotent: ``True`` only
+        for the call that halted it."""
         if self._halt_state.set(source):
             logger.warning(
                 "governance could not be reached (%s); the run tree is halted "
@@ -3680,6 +3827,8 @@ class BaseRunHandle:
                 source,
                 self.session_id,
             )
+            return True
+        return False
 
     async def flush_lineage(self, timeout_s: Optional[float] = None) -> bool:
         """Wait until this run's held terminal event has been accepted.
@@ -4823,9 +4972,19 @@ class BaseRunHandle:
         allowed_intents: Optional[List[str]] = None,
         max_depth: Optional[int] = None,
         time_budget_seconds: Optional[int] = None,
+        timeout_s: Optional[float] = None,
     ) -> "BaseRunHandle":
         """Spawn a governed sub-agent under this handle with an
         explicit, per-spawn attenuated scope.
+
+        ``timeout_s`` bounds the wait for governance's answer, in seconds
+        (``None``, the default: no bound of the SDK's own). When it runs
+        out, the run tree halts and the call raises
+        :class:`~watchlight_core.GovernanceUnavailable`. Pass it instead of
+        wrapping the call in your own ``asyncio.wait_for``: the halt is
+        made inside the handle, before the cancellation, and a call given
+        ``timeout_s`` that is cancelled before it answers halts the tree
+        too.
 
         Calls the spawn request with the canonical
         envelope. On 200 OK, mints a new sub-agent

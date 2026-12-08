@@ -523,6 +523,14 @@ class _RunCredentials:
     __str__ = __repr__
 
 
+
+def _definitive_refusal(status_code: int) -> bool:
+    """Whether a status answering an event publish says the events can
+    never be accepted as sent: a client error (``401``, ``403``, ``409``,
+    a ``400``), except a timeout (``408``) or a rate limit (``429``). A
+    server error (``5xx``) is transient."""
+    return 400 <= status_code < 500 and status_code not in (408, 429)
+
 class ApdpClient:
     """Lightweight async client for the server.
 
@@ -2023,9 +2031,11 @@ class ApdpClient:
                     )
                     return False
                 resp = outcome.response
-                if resp is not None and not 200 <= resp.status_code < 300:
+                if resp is not None and _definitive_refusal(resp.status_code):
                     # The server's definitive answer (a 401 for a refused
-                    # credential, say): sending it again cannot succeed.
+                    # credential, a 403, a 409, say): sending it again
+                    # cannot succeed. A 5xx is the server failing, not
+                    # refusing: the event is sent again.
                     record_direct_refusal(f"http_{resp.status_code}")
                 return self._publish_result(outcome, events, event_types, lane)
             if on_decision_path() or lane.degraded:

@@ -176,6 +176,20 @@ def _not_a_decision_errors() -> Tuple[type, ...]:
 
     return (WatchlightContractError,)
 
+#: The ``reason_code`` of the Deny appended when the handle refused an Allow
+#: that landed after its run tree halted (governance could not be reached).
+GOVERNANCE_HALTED = "governance_halted"
+
+
+def _refused_by_the_halt(exc: BaseException) -> bool:
+    """Whether ``exc`` is the SDK's refusal of a call on a halted run tree."""
+    try:
+        from watchlight_core import GOVERNANCE_UNAVAILABLE, GovernanceHalt
+    except ImportError:  # an SDK without the halt
+        return False
+    return isinstance(exc, GovernanceHalt) and getattr(exc, "code", None) == GOVERNANCE_UNAVAILABLE
+
+
 #: The decisions the SDK's handle acts on as a halt, whatever the answer's
 #: ``decision`` string says.
 _HALTING_KINDS = frozenset({"quarantine", "terminate", "sever_subtree", "revoke"})
@@ -428,11 +442,13 @@ def _audited_client_class() -> Any:
             resource: Any,
             principal: Any,
             decision: str = "Deny",
+            reason_code: Optional[str] = None,
         ) -> None:
             """Record a decision the plugin's handle made without a record
             from us: a refusal (the default), or, should a handle ever let an
             action proceed without asking, that Allow, so no decision escapes
-            the trail."""
+            the trail. ``reason_code`` is a value-free code for why the
+            handle refused (``governance_halted``)."""
             try:
                 agent_id = str(getattr(handle, "agent_uuid", "") or "")
                 run = getattr(handle, "run", None)
@@ -455,6 +471,7 @@ def _audited_client_class() -> Any:
                 resource,
                 "Allow" if decision == "Allow" else "Deny",
                 execution_id,
+                reason_code=reason_code,
             )
 
         def _wl_record(
@@ -466,6 +483,7 @@ def _audited_client_class() -> Any:
             resource: Any,
             decision: str,
             execution_id: Optional[str],
+            reason_code: Optional[str] = None,
         ) -> None:
             # Names only: the principal, the action and the resource label, as
             # the engine received them. The Cedar `context` and the declared
@@ -476,6 +494,8 @@ def _audited_client_class() -> Any:
                 record = self._wl_build_record(
                     session_id, agent_id, principal, action, resource, decision, execution_id
                 )
+                if reason_code:
+                    record["reason_code"] = reason_code
             except Exception as exc:  # noqa: BLE001 — never let auditing alter a decision
                 self._wl_report_record_failure(exc)
                 # The decision is still recorded: a placeholder that holds no
@@ -491,11 +511,11 @@ def _audited_client_class() -> Any:
                 # A synchronous sink that raises a cancellation or an interrupt
                 # does so after the file line is written: the call has its
                 # record, so it is marked before the exception goes on.
-                _mark_recorded()
+                _mark_recorded(decision)
                 raise
             # The wrapper's call (if any) now has its record, so it must not
             # write a second one. Set only once the record is written.
-            _mark_recorded()
+            _mark_recorded(decision)
 
         def _wl_build_record(
             self,
@@ -595,8 +615,9 @@ def _audited_client_class() -> Any:
     return AuditedInProcessClient
 
 
-def _mark_recorded() -> None:
-    """Mark the innermost wrapped call as recorded. The mark reaches an
+def _mark_recorded(decision: Optional[str] = None) -> None:
+    """Mark the innermost wrapped call as recorded, with the decision its
+    record holds. The mark reaches an
     enclosing call only while that call is a decorated tool whose body has not
     started: a record written then is the tool's own guard decision (made
     through a nested wrapped call). Once the body runs, its calls are separate
@@ -604,6 +625,7 @@ def _mark_recorded() -> None:
     marker = _CALL_MARKER.get()
     while marker is not None:
         marker["recorded"] = True
+        marker["decision"] = decision
         parent = marker["parent"]
         if parent is None or parent["body"] is None or parent["body"].ran:
             return
@@ -763,6 +785,14 @@ class _AuditedRunHandle:
                 self._wl_backend._wl_record_refusal(
                     self._wl_inner, action, resource, principal,
                     decision="Allow" if ran else "Deny",
+                )
+            elif marker.get("decision") == "Allow" and _refused_by_the_halt(exc):
+                # The backend's Allow landed after the run tree halted, and
+                # the handle refused it: the action did not run. A Deny is
+                # appended, so the trail never reads as an Allow that ran.
+                self._wl_backend._wl_record_refusal(
+                    self._wl_inner, action, resource, principal,
+                    decision="Deny", reason_code=GOVERNANCE_HALTED,
                 )
             raise
         finally:

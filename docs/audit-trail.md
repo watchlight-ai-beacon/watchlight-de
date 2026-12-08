@@ -39,7 +39,7 @@ broke. This line comes from the
 | `decision` | `Allow`, `Deny` or `NeedsApproval`. |
 | `decision_id` | A unique id for the decision. Use it to join this record to your own logs. A decision made by a framework plugin has none. |
 | `actor_chain` | Only on a call through a delegated governor: the chain of agent names, root first. |
-| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason (`scope_violation`, `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the parts of the scope it broke. A delegated governor's refusal to create new authority has the `reason_code` `authority_refused`. |
+| `reason_code`, `violations` | Only on a call a delegated governor refused against its scope: the reason (`scope_violation`, `intent_required`, `time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the parts of the scope it broke. A delegated governor's refusal to create new authority has the `reason_code` `authority_refused`. A Python framework plugin's handle that refused an `Allow` because its run halted (governance could not be reached) adds a `Deny` with the `reason_code` `governance_halted` after that `Allow`. |
 | `approved` | Only when an approval token turned a `NeedsApproval` into an `Allow`. Always `true`. |
 | `execution_id` | Only on a decision a Python framework plugin made inside a run: the run's id. |
 | `refused_term`, `refused_principal` | Only on a `Deny` a Python framework plugin recorded for a call whose action, resource, execution id or principal broke a name rule. Always `true`; the field holds a value-free marker instead of the name. |

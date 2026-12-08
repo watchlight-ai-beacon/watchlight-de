@@ -275,8 +275,10 @@ watchlight_core.errors.GovernanceUnavailable: governance could not be reached, s
   `refusal == "unreachable"` (a backend `authorize` that raises any exception
   counts), no decision in time at the provider-hosted tool gate, a run start
   record the server did not accept, no answer to `submit_plan` or
-  `preflight_step`, and a sub-agent spawn with no answer or with an answer
-  the SDK refuses (no child run, the parent's own run, another agent).
+  `preflight_step`, a sub-agent spawn with no answer or with an answer
+  the SDK refuses (no child run, the parent's own run, another agent), a
+  call given `timeout_s` that got no answer in time, and a plugin's
+  `handle.halt()`.
 - *Which calls raise.* `ensure_not_halted()`, `authorize_action`,
   `authorize_action_detailed`, `spawn_subagent`, `submit_plan`,
   `preflight_step` and the provider-hosted tool gate, on the run and on every
@@ -298,8 +300,10 @@ watchlight_core.errors.GovernanceUnavailable: governance could not be reached, s
   consumer that counted a run with no failure as completed sees it as failed.
   The event is held and sent again until the service accepts it; the session
   is closed after that. An event that can never be accepted (the run's
-  credential is gone, or the server answers `401`) is not sent again, and an
-  ERROR is logged, as it is at exit for each event still held.
+  credential is gone, or the server answers `401`, `403`, `409` or another
+  client error) is not sent again, and an ERROR is logged, as it is at exit
+  for each event still held. A `5xx` answer is transient: the event is sent
+  again.
 - *The error classes.* `GovernanceUnavailable` is now a subclass of the new
   `GovernanceHalt` as well as of `WatchlightError`. `GovernanceRefused`
   (with `CredentialBindsNoAgent` and `DeclaredRootRefused`) and

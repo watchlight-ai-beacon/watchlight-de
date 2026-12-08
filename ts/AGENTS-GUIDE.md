@@ -199,7 +199,13 @@ reviewer will check.
    `GovernanceUnavailable`, and the run ends with one `execution_failed`
    whose `reason_code` is `governance_unavailable`. `handle.is_halted()` is
    the test for "the run halted". Report a policy deny to the model and go
-   on; end the run when `handle.is_halted()` is `True`.
+   on; end the run when `handle.is_halted()` is `True`. To bound how long a
+   governed call waits, pass `timeout_s=` to it (`authorize_action_detailed`,
+   `spawn_subagent`, `submit_plan`, `preflight_step`) rather than wrapping
+   it in `asyncio.wait_for`: the handle halts the tree before the
+   cancellation, and raises `GovernanceUnavailable`. If you bound a call
+   some other way, call `handle.halt("<what timed out>")` when no decision
+   came.
 6. **Delegate the minimum.** A sub-agent gets only the tools listed for it. An
    empty list grants nothing, and a child can never be given more than its
    parent has. The grant is the sub-agent's [scope](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/glossary.md#terms).

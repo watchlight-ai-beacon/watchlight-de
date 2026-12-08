@@ -13,7 +13,9 @@ This file reads the source of every framework plugin in the repository:
   links the halt follows;
 - every ``GovernanceUnavailable`` subclass a plugin defines carries a
   ``code`` of its own, so none reads as ``governance_unavailable`` (the run
-  halted) when it is a refusal of another kind.
+  halted) when it is a refusal of another kind;
+- no plugin adds a bare ``raise GovernanceUnavailable(...)``: the ones made
+  today are listed, and the list may only shrink.
 """
 
 from __future__ import annotations
@@ -124,3 +126,99 @@ def test_every_plugin_governance_unavailable_carries_its_own_code():
         if not codes or codes[0] == "governance_unavailable":
             missing.append(f"{path.name}:{node.lineno} {name}")
     assert not missing, f"a plugin GovernanceUnavailable subclass has no code of its own: {missing}"
+
+#: Every bare ``raise GovernanceUnavailable(...)`` a plugin makes today, by
+#: file and function, with how many. ``GovernanceUnavailable`` reads as "the
+#: run tree halted"; a plugin's own refusal raises a subclass with a code of
+#: its own, and a plugin that found governance unreachable calls
+#: ``handle.halt()`` (or passes ``timeout_s``) so the tree halts. This set
+#: may only shrink: a new bare raise fails the test below.
+KNOWN_BARE_GOVERNANCE_UNAVAILABLE = {
+    ("plugin-template/watchlight_template/plugin.py", "start_run"): 1,
+    ("watchlight-adk/watchlight_adk/plugin.py", "_open_session_and_manifest"): 4,
+    ("watchlight-bedrock/watchlight_bedrock/plugin.py", "_open_run_handle"): 2,
+    ("watchlight-bedrock/watchlight_bedrock/plugin.py", "start_run"): 1,
+    ("watchlight-claude-agent/watchlight_claude_agent/plugin.py", "start_run"): 3,
+    ("watchlight-deepagents/watchlight_deepagents/middleware.py", "_child_before_agent"): 1,
+    ("watchlight-deepagents/watchlight_deepagents/middleware.py", "_sync_unsupported"): 1,
+    ("watchlight-deepagents/watchlight_deepagents/middleware.py", "awrap_model_call"): 1,
+    ("watchlight-deepagents/watchlight_deepagents/plugin.py", "_count_live_for_hosted_gate"): 1,
+    ("watchlight-deepagents/watchlight_deepagents/plugin.py", "from_env"): 1,
+    ("watchlight-deepagents/watchlight_deepagents/plugin.py", "start_run"): 3,
+    ("watchlight-deepagents/watchlight_deepagents/subagents.py", "inject_child_governance_middleware"): 3,
+    ("watchlight-langchain/watchlight_langchain/middleware.py", "_require_invocation"): 1,
+    ("watchlight-langchain/watchlight_langchain/middleware.py", "abefore_agent"): 1,
+    ("watchlight-langchain/watchlight_langchain/plugin.py", "_count_live_for_hosted_gate"): 1,
+    ("watchlight-langchain/watchlight_langchain/plugin.py", "_open_run"): 3,
+    ("watchlight-langchain/watchlight_langchain/plugin.py", "from_env"): 1,
+    ("watchlight-langchain/watchlight_langchain/plugin.py", "spawn_subagent"): 1,
+    ("watchlight-langchain/watchlight_langchain/subagents.py", "prepare_tools"): 1,
+    ("watchlight-langgraph/watchlight_langgraph/plugin.py", "_open_run"): 1,
+    ("watchlight-langgraph/watchlight_langgraph/plugin.py", "_open_run_handle"): 2,
+    ("watchlight-langgraph/watchlight_langgraph/plugin.py", "spawn_subagent"): 1,
+    ("watchlight-langgraph/watchlight_langgraph/tool_gate.py", "_tool_node_class"): 1,
+    ("watchlight-langgraph/watchlight_langgraph/tool_gate.py", "install"): 1,
+    ("watchlight-langgraph/watchlight_langgraph/tool_gate.py", "on_run_loop"): 2,
+    ("watchlight-langgraph/watchlight_langgraph/tool_gate.py", "verify"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/hosted_tool_gate.py", "attach"): 2,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/hosted_tool_gate.py", "install"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/instrumentation.py", "_attach_hosted_gate"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/instrumentation.py", "_open_handle_for_call"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/instrumentation.py", "_refuse_after_run_ended"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/instrumentation.py", "_refuse_other_owner"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/instrumentation.py", "refuse_if_terminated"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/plugin.py", "_conformance_hosted_tool_call"): 1,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/plugin.py", "_resolve_governing_handle"): 2,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/plugin.py", "spawn_subagent"): 2,
+    ("watchlight-pydantic-ai/watchlight_pydantic_ai/plugin.py", "start_run"): 3,
+    ("watchlight-strands/watchlight_strands/plugin.py", "_before_model_call"): 1,
+    ("watchlight-strands/watchlight_strands/plugin.py", "_gate_model_call"): 2,
+    ("watchlight-strands/watchlight_strands/plugin.py", "_govern_reachable_models"): 1,
+    ("watchlight-strands/watchlight_strands/plugin.py", "_open_run"): 4,
+    ("watchlight-strands/watchlight_strands/plugin.py", "start_run"): 3,
+}
+
+
+def _bare_governance_unavailable_raises(trees):
+    found = {}
+
+    def visit(path, node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+            func = node.exc.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name == "GovernanceUnavailable":
+                key = (path.relative_to(PLUGINS).as_posix(), function)
+                found[key] = found.get(key, 0) + 1
+        for child in ast.iter_child_nodes(node):
+            visit(path, child, function)
+
+    for path, tree in trees:
+        visit(path, tree, "<module>")
+    return found
+
+
+def test_no_plugin_adds_a_bare_raise_of_governance_unavailable():
+    found = _bare_governance_unavailable_raises(list(_plugin_trees()))
+    # Positive control: the scan sees the raises listed today.
+    assert found, "the scan found no raise at all"
+    new = {
+        key: count
+        for key, count in found.items()
+        if count > KNOWN_BARE_GOVERNANCE_UNAVAILABLE.get(key, 0)
+    }
+    assert not new, (
+        "a plugin raises GovernanceUnavailable directly; raise a subclass "
+        f"with its own code, or call handle.halt(): {new}"
+    )
+
+
+def test_the_known_bare_raises_only_shrink():
+    found = _bare_governance_unavailable_raises(list(_plugin_trees()))
+    gone = {
+        key: count
+        for key, count in KNOWN_BARE_GOVERNANCE_UNAVAILABLE.items()
+        if found.get(key, 0) < count
+    }
+    assert not gone, f"remove these from KNOWN_BARE_GOVERNANCE_UNAVAILABLE: {gone}"

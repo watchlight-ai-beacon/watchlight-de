@@ -252,6 +252,10 @@ What a halted run does:
   run by itself.
 - `handle.ensure_not_halted()` raises `GovernanceUnavailable`. A plugin calls it
   before every model call, so the run ends at the next turn.
+- `handle.halt(reason)` halts the tree. A plugin calls it when a call it
+  bounded itself got no decision. It is idempotent and returns `True` only
+  for the call that halted the tree; `reason` is a short value-free name,
+  only logged.
 - `authorize_action`, `authorize_action_detailed`, `spawn_subagent`,
   `submit_plan` and `preflight_step` raise `GovernanceUnavailable` before
   anything is sent. The call that found governance unreachable returns its
@@ -335,10 +339,32 @@ expires. The run's session stays open until then, and is closed once the event
 is accepted.
 
 An event that can never be accepted is not sent again. When the run's
-credential is gone, or the server refuses the event (a `401`, say), the SDK
-stops, logs an ERROR with the reason (`run_uncredentialed`, `http_401`), closes
-the session and `flush_lineage()` returns `False`. A process that exits while
+credential is gone, or the server refuses the event (a `401`, `403` or `409`,
+or another client error), the SDK stops, logs an ERROR with the reason
+(`run_uncredentialed`, `http_401`), closes the session and `flush_lineage()`
+returns `False`. A server error (`5xx`), a timeout or a rate limit is
+transient: the event is sent again. A process that exits while
 an event is still held logs an ERROR for each one at exit.
+
+### Bound the wait with `timeout_s`
+
+`authorize_action`, `authorize_action_detailed`, `spawn_subagent`,
+`submit_plan` and `preflight_step` take `timeout_s`, in seconds. When no
+answer comes in time, the run tree halts and the call raises
+`GovernanceUnavailable`:
+
+```python
+# A fragment: `handle` is an open run handle.
+result = await handle.authorize_action_detailed("read", "dataset", timeout_s=10)
+```
+
+Pass `timeout_s` instead of wrapping the call in your own
+`asyncio.wait_for`. The halt is made inside the handle, before the
+cancellation goes on, so it cannot be skipped. A call given `timeout_s` that
+is cancelled before it answers (by an outer `asyncio.wait_for`, say) halts
+the tree too, and the cancellation goes on as itself. A plugin that bounds a
+call some other way calls `handle.halt("authorize_timeout")` when no decision
+came.
 
 ## Sub-agents: install once at the root
 

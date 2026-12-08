@@ -869,7 +869,21 @@ def test_parse_retry_after() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,refused", [(401, "http_401"), (403, "http_403"), (202, None), (503, None)])
+@pytest.mark.parametrize(
+    "status,refused",
+    [
+        (401, "http_401"),
+        (403, "http_403"),
+        (409, "http_409"),
+        (400, "http_400"),
+        (202, None),
+        (500, None),
+        (501, None),
+        (503, None),
+        (408, None),
+        (429, None),
+    ],
+)
 async def test_a_direct_attempt_records_a_definitive_refusal(status: int, refused: Optional[str]) -> None:
     from watchlight_core._lineage_retry import lineage_direct_attempt
 
@@ -893,3 +907,34 @@ async def test_a_direct_attempt_records_a_run_whose_credential_is_gone() -> None
             assert await apdp.publish_events(run, _events("execution_failed")) is False
     # An attempt made inside another records on both.
     assert inner.refused == outer.refused == "run_uncredentialed"
+
+
+@pytest.mark.asyncio
+async def test_a_halted_run_resends_its_terminal_event_through_a_server_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A 5xx is the server failing, not refusing: the held terminal event is
+    # sent again, within the resend bounds, until it is accepted.
+    import watchlight_core.run_handle as run_handle_mod
+
+    monkeypatch.setattr(run_handle_mod, "HALT_RESEND_FIRST_DELAY_SECONDS", 0.001)
+    monkeypatch.setattr(run_handle_mod, "HALT_RESEND_MAX_DELAY_SECONDS", 0.005)
+    answers = [500, 500, 202]
+    sent: List[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.read().decode()
+        if request.url.path.endswith("/events") and "execution_failed" in body:
+            status = answers[min(len(sent), len(answers) - 1)]
+            sent.append(status)
+            return httpx.Response(status, json={})
+        return httpx.Response(202, json={})
+
+    apdp = _client(handler, policy=LineageRetryPolicy(max_attempts=1))
+    h = _handle(apdp)
+    h._aentered = True
+    assert h.halt("test") is True
+    await h.complete()
+    assert await h.flush_lineage(timeout_s=5) is True
+    assert sent == [500, 500, 202]
+

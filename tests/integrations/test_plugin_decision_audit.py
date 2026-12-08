@@ -1199,6 +1199,7 @@ HANDLE_METHODS = {
     # terminal event.
     "ensure_not_halted": "raises on a halted run, not a decision",
     "is_halted": "reads the run tree's halt flag, not a decision",
+    "halt": "halts the run tree; every later call is refused and recorded",
     "flush_lineage": "waits for held lineage, not a decision",
     # Synchronous methods: none of them makes or refuses a decision.
     "activate_lineage": "lineage context, not a decision",
@@ -2028,3 +2029,51 @@ def test_a_plugin_child_shares_the_halt(name, halted_on, tmp_path):
                     await h.authorize_action(*ALLOWED)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, tmp_path):
+    # The backend recorded its Allow, then the run tree halted before the
+    # handle acted on it: the handle refuses it, and the trail says so with a
+    # value-free Deny (reason_code governance_halted) after the Allow.
+    from watchlight_core import GovernanceUnavailable
+
+    module = _plugin_module(name)
+    audit = tmp_path / "audit.jsonl"
+    plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
+
+    async def run():
+        async with await plugin.start_run("lead-agent") as handle:
+            backend = handle._wl_inner._plugin.apdp
+            answer = backend.authorize
+            answered, release = asyncio.Event(), asyncio.Event()
+
+            async def held(*args, **kwargs):
+                result = await answer(*args, **kwargs)
+                answered.set()
+                await release.wait()
+                return result
+
+            backend.authorize = held
+            call = asyncio.ensure_future(handle.authorize_action(*ALLOWED, context=_context(), intent=_intent()))
+            await answered.wait()
+            assert handle.halt("test") is True
+            release.set()
+            with pytest.raises(GovernanceUnavailable):
+                await call
+
+    asyncio.run(run())
+    raw = audit.read_text(encoding="utf-8")
+    for canary in CANARIES:
+        assert canary not in raw
+    decisions = _decisions(_lines(audit))
+    assert [(r["intent"], r["resource"], r["decision"], r.get("reason_code")) for r in decisions] == [
+        (*ALLOWED, "Allow", None),
+        (*ALLOWED, "Deny", "governance_halted"),
+    ]
+    for record in decisions:
+        assert set(record) <= ALLOWED_FIELDS
+    # The refusal counts as a denied decision of the principal.
+    principal = decisions[0]["principal"]
+    denied = count_audit_records(audit, principal=principal, window="1h", outcome="denied")
+    assert denied["count"] == 1 and denied["skipped"] == 0
