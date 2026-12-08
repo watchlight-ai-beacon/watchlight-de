@@ -46,7 +46,7 @@ console.
 | | Python | Node: `npm install @watchlight/sdk` |
 |---|---|---|
 | **A tool you wrote** | `pip install watchlight` → `@govern.tool(intent=…)` | `govern.tool(fn, { intent })` |
-| **A framework agent** | a framework plugin, for example `pip install watchlight watchlight-langgraph` (see [governing an agent you already have](governed-agents.md)) | `governedHooks()` for the Claude Agent SDK, `governTool()` for LangChain / LangGraph.js |
+| **A framework agent** | a framework plugin, for example `pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"` (see [add Watchlight to an agent you already have](integrations.md)) | `governedHooks()` for the Claude Agent SDK, `governTool()` for LangChain / LangGraph.js |
 | **An MCP server** | `pip install 'watchlight[mcp]'`: a [policy enforcement point](mcp-server.md) in front of any MCP server | point any MCP client at that same PEP |
 | **Your own app** | `govern.authorize(…)` | `await govern.authorize({…})` |
 
@@ -111,7 +111,7 @@ contact [sales@watchlight.ai](mailto:sales@watchlight.ai) about Enterprise.
 - **[Using the governor](using-the-governor.md)**: where the governor goes in a
   request handler, a worker, a test.
 - **[How policy works](policies.md)**: the Cedar model, in five minutes.
-- **[Govern an agent you already have](governed-agents.md)**: LangGraph,
-  Pydantic AI, the Claude Agent SDK.
+- **[Add Watchlight to an agent you already have](integrations.md)**: a
+  runnable program for each framework plugin, and the MCP PEP.
 - **[Developer Edition and Enterprise](editions.md)**: what the control plane
   adds, and when to reach for it.

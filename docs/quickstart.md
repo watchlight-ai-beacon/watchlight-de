@@ -39,7 +39,7 @@ print(web_search("watchlight docs"))      # ALLOW → the body runs
 try:
     transfer_funds("mallory", 1000)       # DENY → refused before the body runs
 except Denied as e:
-    print(e)
+    print(e)                              # report it; never retry the call another way
 ```
 
 ```text
@@ -77,7 +77,7 @@ console.log(await search("watchlight docs"));   // ALLOW → the body runs
 try {
   await transfer("mallory", 1000);              // DENY → refused before the body runs
 } catch (e) {
-  if (e instanceof Denied) console.log(e.message);
+  if (e instanceof Denied) console.log(e.message);   // report it; never retry the call another way
   else throw e;
 }
 ```
@@ -97,7 +97,8 @@ audit-sink note, after the first decision.
 
 The `transfer_funds` body never ran. `@govern.tool` declares the **intent** a
 function serves; the engine authorizes that intent before entering the body,
-and writes the verdict to `.watchlight/audit.jsonl`.
+and writes the verdict to the [audit trail](glossary.md#terms),
+`.watchlight/audit.jsonl`.
 
 The refused caller is told only *not authorized*. The specific reason stays in
 the trail.
@@ -116,7 +117,7 @@ happens. Run your agent in one terminal and this in another.
 `govern.allow(...)` is fine for one rule. Past that, keep your policies in a
 file and [test them](testing-policies.md).
 
-Save this as `watchlight.policy.json`, next to `agent.py`:
+Save this as `watchlight.policy.json`, in the directory you run the agent from:
 
 ```json
 [
@@ -125,22 +126,36 @@ Save this as `watchlight.policy.json`, next to `agent.py`:
 ]
 ```
 
-In `agent.py`, replace the `govern.allow(...)` line with these two lines:
+Then replace the `govern.allow(...)` line with a `govern.load(...)` line and a
+check. Here is the complete `agent.py`:
 
 ```python
+from watchlight import govern, configure_default, Denied
+
+configure_default(agent="research-agent")                # the name on every record
+
+# Load the policies from the file. A missing, invalid or empty file raises here.
 govern.load("watchlight.policy.json")
-assert govern.has_policies, "no policies loaded — every call would be denied"
+if not govern.has_policies:
+    raise RuntimeError("no policies loaded — every call would be denied")
+
+@govern.tool(intent="research")
+def web_search(query: str) -> str:
+    return f"results for: {query}"
+
+@govern.tool(intent="transfer")           # governed, but no policy permits it
+def transfer_funds(to: str, amount: int) -> str:
+    return f"sent ${amount} to {to}"      # never runs — denied first
+
+print(web_search("watchlight docs"))      # ALLOW → the body runs
+try:
+    transfer_funds("mallory", 1000)       # DENY → refused before the body runs
+except Denied as e:
+    print(e)                              # report it; never retry the call another way
 ```
 
-In `agent.mts`, the same two lines are:
-
-```ts
-govern.load("watchlight.policy.json");
-if (!govern.hasPolicies) throw new Error("no policies loaded — every call would be denied");
-```
-
-Run it again. The file holds the same rule, so you get the same `ALLOW` and
-`DENY` as in step 2:
+Run `python agent.py`. The file holds the same rule as step 2, so you get the
+same `ALLOW` and `DENY`:
 
 ```text
 watchlight: governing 'research-agent' (dev mode, in-process engine)
@@ -150,23 +165,76 @@ watchlight: DENY   transfer  tool/transfer_funds     not authorized
 watchlight denied intent 'transfer' on tool/transfer_funds: not authorized
 ```
 
-`agent.mts` prints the same decisions with the TypeScript tool names,
-`tool/webSearch` and `tool/transferFunds`, as in step 2.
+**TypeScript / Node.** The complete `agent.mts`, with the same policy file:
 
-`load` raises if the file is missing, is not valid JSON or holds no
-policies, so a bad file stops the program at start-up. The check after it is a
-guard for the case where loading was skipped: with no policies, every call is
-denied.
+```ts
+import { govern, configureDefault, Denied } from "@watchlight/sdk";
+
+configureDefault({ agent: "research-agent" });
+
+// Load the policies from the file. A missing, invalid or empty file throws here.
+govern.load("watchlight.policy.json");
+if (!govern.hasPolicies) throw new Error("no policies loaded — every call would be denied");
+
+async function webSearch(query: string) { return `results for: ${query}`; }
+async function transferFunds(to: string, amount: number) { return `sent $${amount} to ${to}`; }
+
+const search   = govern.tool(webSearch,     { intent: "research" });
+const transfer = govern.tool(transferFunds, { intent: "transfer" });   // nothing permits it
+
+console.log(await search("watchlight docs"));   // ALLOW → the body runs
+try {
+  await transfer("mallory", 1000);              // DENY → refused before the body runs
+} catch (e) {
+  if (e instanceof Denied) console.log(e.message);   // report it; never retry the call another way
+  else throw e;
+}
+```
+
+Run `node agent.mts`. It prints the same decisions with the TypeScript tool
+names:
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/webSearch
+results for: watchlight docs
+watchlight: DENY   transfer  tool/transferFunds     not authorized
+watchlight denied intent 'transfer' on tool/transferFunds: not authorized
+```
+
+`load` reads the path from the directory you run the program in. It raises if
+the file is missing, is not valid JSON or holds no policies, so a bad file stops
+the program at start-up. Without the file, `python agent.py` stops with:
+
+```text
+FileNotFoundError: load: no such policy file: watchlight.policy.json
+```
+
+and `node agent.mts` with:
+
+```text
+Error: load: no such policy file: watchlight.policy.json
+```
+
+The check after `load` guards the case where loading was skipped: with no
+policies, every call is denied. [Policy files](policy-files.md) lists the
+shapes a file can take.
+
+You now have a governed program whose policies live in a file. Next, add
+Watchlight to a real agent.
 
 ## Where to go next
 
+- **[Add Watchlight to an agent you already have](integrations.md)**: LangChain,
+  LangGraph, DeepAgents, Pydantic AI, the Claude Agent SDK, Google ADK, Strands,
+  AWS Bedrock, the Microsoft Agent Framework, or
+  **[an MCP server](mcp-server.md)**. Each has a complete program with an
+  allowed and a denied call.
 - **[Using the governor](using-the-governor.md)**: where the governor goes in a
   request handler, a worker, a test.
 - **[How policy works](policies.md)**: the Cedar model, and the entity types a
   policy has to name.
 - **[The identity model](identity-model.md)**: what to pass as `principal`, and
   how a policy names the acting runtime.
-- **[Govern an agent you already have](governed-agents.md)**: LangGraph,
-  Pydantic AI, the Claude Agent SDK, or **[an MCP server](mcp-server.md)**.
 - **[Examples](../examples/README.md)**: runnable programs and copy-paste
   policy recipes.

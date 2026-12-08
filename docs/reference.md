@@ -827,6 +827,57 @@ Worth knowing:
   [batching](#keeping-it-off-the-request-path), which turns the cost into a
   queue put.
 
+## Read the editions table from code
+
+Both packages ship the [Developer Edition and Enterprise](editions.md)
+capability table as data, so a tool or a report can read it instead of copying
+it. It is generated from [`docs/editions.yaml`](editions.yaml) and has the
+schema `watchlight.editions/v1`. Each row in `capabilities` has an `id`, a
+`capability` name, a `description`, and a `de` and an `enterprise` entry whose
+`status` is `included`, `in_process` or `not_included`.
+
+**Python.** The `watchlight` package carries the table as the package file
+`_editions.json`. There is no function for it: read the file with
+`importlib.resources`. Save as `editions.py` and run `python editions.py`:
+
+```python
+import json
+from importlib.resources import files
+
+table = json.loads(files("watchlight").joinpath("_editions.json").read_text(encoding="utf-8"))
+print(table["schema"])
+for row in table["capabilities"][:3]:
+    print(f'{row["capability"]}: {row["de"]["status"]} / {row["enterprise"]["status"]}')
+```
+
+**Node.** `@watchlight/sdk` exports the table as `editions` from
+`dist/editions.js`, with its TypeScript types (`EditionsTable`,
+`EditionsCapability`, `EditionStatus`). It is not exported from the package
+root, and `dist/editions.js` is a path inside the package, not a stable API
+path: it can move in any release. Pin the `@watchlight/sdk` version if you
+read it. Save as `editions.mjs` and run `node editions.mjs`:
+
+```js
+import { editions } from "@watchlight/sdk/dist/editions.js";
+
+console.log(editions.schema);
+for (const row of editions.capabilities.slice(0, 3)) {
+  console.log(`${row.capability}: ${row.de.status} / ${row.enterprise.status}`);
+}
+```
+
+Both print:
+
+```text
+watchlight.editions/v1
+Framework integration: included / included
+Local, in-process authorization: in_process / included
+Cedar policies: included / included
+```
+
+The two copies hold the same data; `scripts/gen_editions.py --check` and the
+test suites check that they match the YAML.
+
 ## See also
 
 - [How policy works](policies.md) · [Examples](../examples/README.md) — the Cedar layer

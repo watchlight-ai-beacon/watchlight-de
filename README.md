@@ -56,20 +56,21 @@ print(web_search("watchlight docs"))      # ALLOW → the body runs
 try:
     transfer_funds("mallory", 1000)       # DENY → refused before the body runs
 except Denied as e:
-    print(e)
+    print(e)                              # report it; never retry the call another way
 ```
 
-**TypeScript / Node** — the same program (`"type": "module"` or a `.mjs` file):
+**Node** — the same program in JavaScript. Save it as `agent.mjs` in a project
+where you ran `npm install @watchlight/sdk`, and run `node agent.mjs`:
 
-```ts
+```js
 import { govern, configureDefault, Denied } from "@watchlight/sdk";
 
 configureDefault({ agent: "research-agent" });
 
 govern.allow('permit(principal, action == Action::"research", resource);');
 
-async function webSearch(query: string) { return `results for: ${query}`; }
-async function transferFunds(to: string, amount: number) { return `sent $${amount} to ${to}`; }
+async function webSearch(query) { return `results for: ${query}`; }
+async function transferFunds(to, amount) { return `sent $${amount} to ${to}`; }
 
 const search   = govern.tool(webSearch,     { intent: "research" });
 const transfer = govern.tool(transferFunds, { intent: "transfer" });   // nothing permits it
@@ -78,11 +79,15 @@ console.log(await search("watchlight docs"));   // ALLOW → the body runs
 try {
   await transfer("mallory", 1000);              // DENY → refused before the body runs
 } catch (e) {
-  if (e instanceof Denied) console.log(e.message);
+  if (e instanceof Denied) console.log(e.message);   // report it; never retry the call another way
+  else throw e;
 }
 ```
 
-Both lanes print the same decisions:
+The TypeScript version, with type annotations, is in the
+[quickstart](docs/quickstart.md#2-govern-a-tool).
+
+Both lanes make the same decisions. The Python program prints:
 
 ```text
 watchlight: governing 'research-agent' (dev mode, in-process engine)
@@ -92,14 +97,24 @@ watchlight: DENY   transfer  tool/transfer_funds     not authorized
 watchlight denied intent 'transfer' on tool/transfer_funds: not authorized
 ```
 
-The `transfer_funds` body never ran, and the decision is already in
-`.watchlight/audit.jsonl`. Node names the tools `tool/webSearch` and
-`tool/transferFunds`. Both lanes also print a one-time note that no audit sink
-is configured.
+The Node program names each tool after its function, so its resources are
+`tool/webSearch` and `tool/transferFunds`:
+
+```text
+watchlight: governing 'research-agent' (dev mode, in-process engine)
+watchlight: ALLOW  research  tool/webSearch
+results for: watchlight docs
+watchlight: DENY   transfer  tool/transferFunds     not authorized
+watchlight denied intent 'transfer' on tool/transferFunds: not authorized
+```
+
+The denied body never ran, and the decision is already in
+`.watchlight/audit.jsonl`, the [audit trail](docs/glossary.md#terms). Both
+lanes also print a one-time note on stderr that no audit sink is configured.
 
 ## Govern an MCP server you didn't write
 
-The MCP policy enforcement point (PEP) sits in front of any MCP server and
+The MCP [policy enforcement point](docs/glossary.md#terms) (PEP) sits in front of any MCP server and
 decides every `tools/call` before the server sees it. Neither the server nor
 the client changes, apart from one header on the client.
 
@@ -148,7 +163,9 @@ Enterprise.
 | Microsoft Agent Framework | [`watchlight-msaf`](integrations/plugins/python/watchlight-msaf/) | Lineage only, no enforcement |
 
 Install a plugin with the engine, for example
-`pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"`. Each
+`pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"`.
+[Add Watchlight to an agent you already have](docs/integrations.md) has a
+complete program for each plugin, with an allowed and a denied call. Each
 plugin's README covers its quickstart and its limits. The plugins are
 independent integrations, not affiliated with the framework vendors.
 
