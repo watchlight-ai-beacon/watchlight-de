@@ -147,19 +147,14 @@ path = "docs/identity-model.md"
 description = "The subject principal, the reserved context.actor and context.actor_chain keys, and where each value comes from."
 
 [[section.link]]
-title = "Governing an agent you already have"
+title = "Add Watchlight to an agent you already have"
 path = "docs/integrations.md"
-description = "Framework plugins and the MCP policy enforcement point."
+description = "One page per integration: for LangChain, LangGraph, DeepAgents, Pydantic AI, Claude Agent SDK, Google ADK, Strands, Bedrock and Microsoft Agent Framework, the install line, a runnable program with an allow and a deny, the error to catch, what WATCHLIGHT_APDP_URL does, and the MCP policy enforcement point."
 
 [[section.link]]
 title = "Using the governor"
 path = "docs/using-the-governor.md"
 description = "Where the governor lives in an application: request handlers, workers and tests."
-
-[[section.link]]
-title = "Governed agents (in-process)"
-path = "docs/governed-agents.md"
-description = "Govern an agent lifecycle with InProcessClient from watchlight-agent-sdk (watchlight_core)."
 
 [[section.link]]
 title = "Sub-agent scope attenuation"
@@ -285,7 +280,6 @@ include = [
     "docs/identity-model.md",
     "docs/integrations.md",
     "docs/using-the-governor.md",
-    "docs/governed-agents.md",
     "docs/scope-attenuation.md",
     "docs/mcp-server.md",
     "docs/policy-files.md",
