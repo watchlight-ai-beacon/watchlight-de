@@ -202,16 +202,19 @@ call with its declared intent, as the server does:
   `refusal` value `approval_unavailable`.
 - *Every decision carries the provenance.* `context.execution.intent_provenance`
   is `declared` for a validated intent, else `absent`: the DE produces only
-  `declared` or `absent`. `context.execution.intent_declared` is `true` or
-  `false`. A policy that reads them now decides on the run's declaration. A
+  `declared` or `absent`, and every sub-agent is `absent`.
+  `context.execution.intent_declared` is `true` or `false`. A policy that reads them now decides on the run's declaration. A
   context value named `execution` is replaced.
 
 A Deny of this kind shows up as a refused tool call, not as an exception.
 
 **What to do:** give a justification when the agent declares one of those
 three categories, or declare another category. On the DE, a call that needs
-approval cannot run. If your code treats every `Deny` that is not
-`unreachable` or `invalid_request` as `policy`, add `approval_unavailable`. To
+approval cannot run. `AuthorizeResult.refusal` is now one of `policy`,
+`invalid_request`, `unreachable`, `approval_unavailable` or `None`. If your
+code treats every `Deny` that is not `unreachable` or `invalid_request` as
+`policy`, add `approval_unavailable`. It is an answer, not an outage: do not
+halt the run on it. To
 get the new release, run:
 
 ```bash

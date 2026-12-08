@@ -4,34 +4,44 @@ backends.
 Both backends set ``context.execution.intent_provenance`` and
 ``context.execution.intent_declared`` on every decision. The rows load the
 scenario's policies plus :data:`GREENFIELD_POLICY`, which refuses a tool call
-unless its provenance is ``declared``, and send ``search_docs`` calls:
+unless its provenance is ``declared``, and send ``search_docs`` calls.
 
 On one root run:
 
 * ``undeclared_call``: no intent. Refused by the policy (``deny``,
   ``policy``).
 * ``declared_call``: a typed intent. Allowed.
-* ``sensitive_without_justification``: an intent in
+* ``sensitive_without_justification`` (row d): an intent in
   ``system_administration`` with no justification. Refused by intent
   validation (``deny``, ``policy``).
-* ``financial_with_justification``: a ``financial_operation`` intent with a
-  justification. It needs human approval: a networked policy service holds
-  it (``needs_approval``); the in-process engine has no approver and refuses
-  it (``deny``, ``approval_unavailable``). This is the one row in
+* ``financial_with_justification`` (row e): a ``financial_operation`` intent
+  with a justification. It needs human approval: a networked policy service
+  holds it (``needs_approval``); the in-process engine has no approver and
+  refuses it (``deny``, ``approval_unavailable``). This is the one row in
   :data:`LEG_EXCEPTIONS`.
 
-On a second root run, which never declares:
+Each sub-agent row opens its own root run and starts a sub-agent that the
+scenario permits to call ``search_docs``. The policy refuses every governed
+sub-agent's tool call on both backends (``deny``, ``policy``):
 
-* ``child_of_undeclared_parent``: the run starts a sub-agent, which calls
-  ``search_docs`` with no intent. The scenario permits the call for the
-  sub-agent; the policy refuses it (``deny``, ``policy``).
+* ``child_of_declaring_parent`` (row a): the parent's call carries a typed
+  intent before the spawn; the sub-agent's call carries none.
+* ``child_of_undeclared_parent`` (row b): the parent never declares.
+* ``child_declares_itself`` (row c): the parent never declares; the
+  sub-agent's call carries a typed intent.
 
-:func:`run_intent_rows` runs them on one backend; :func:`intent_row_problems`
-checks a result against :data:`INTENT_ROWS` for its leg, and
-:func:`compare_intent_rows` checks that the networked and in-process legs
-decided each row the same, allowing only the pairs :data:`LEG_EXCEPTIONS`
-names. A networked policy service must hold :func:`intent_policies` for the
-rows to mean the same thing on both legs.
+A sub-agent's provenance is never ``declared`` on either backend. The values
+may still differ (the in-process engine reports ``absent`` for every
+sub-agent; a networked service can report ``plugin_derived`` for a child of a
+parent whose lineage records an intent). Decisions are compared;
+provenance values are only reported (:func:`compare_intent_rows_report`).
+
+:func:`run_intent_rows` runs the rows on one backend;
+:func:`intent_row_problems` checks a result against :data:`INTENT_ROWS` for
+its leg, and :func:`compare_intent_rows` checks that the networked and
+in-process legs decided each row the same, allowing only the pairs
+:data:`LEG_EXCEPTIONS` names. A networked policy service must hold
+:func:`intent_policies` for the rows to mean the same thing on both legs.
 """
 
 from __future__ import annotations
@@ -80,31 +90,40 @@ RowResult = Tuple[str, Optional[str]]
 
 #: Where a row runs.
 ROOT = "root"
-CHILD_OF_UNDECLARED_PARENT = "child_of_undeclared_parent"
+CHILD = "child"
 
 
 @dataclass(frozen=True)
 class IntentRow:
     """One call: its name, where it runs, the intent it sends and the
-    result it must get."""
+    result it must get. A ``child`` row's ``intent`` is the sub-agent's;
+    ``parent_declares`` makes the parent's call before the spawn carry
+    :data:`DECLARED_INTENT`."""
 
     name: str
     intent: Optional[Mapping[str, str]]
     expected: RowResult
     runs_as: str = ROOT
+    parent_declares: bool = False
 
 
-#: The rows. Root rows run in order on one run; the child row on its own.
+#: The rows. Root rows run in order on one run; each child row on its own.
 INTENT_ROWS: Tuple[IntentRow, ...] = (
     IntentRow("undeclared_call", None, ("deny", "policy")),
     IntentRow("declared_call", DECLARED_INTENT, ("allow", None)),
     IntentRow("sensitive_without_justification", SENSITIVE_INTENT, ("deny", "policy")),
     IntentRow("financial_with_justification", FINANCIAL_INTENT, ("needs_approval", None)),
     IntentRow(
-        "child_of_undeclared_parent", None, ("deny", "policy"),
-        runs_as=CHILD_OF_UNDECLARED_PARENT,
+        "child_of_declaring_parent", None, ("deny", "policy"),
+        runs_as=CHILD, parent_declares=True,
     ),
+    IntentRow("child_of_undeclared_parent", None, ("deny", "policy"), runs_as=CHILD),
+    IntentRow("child_declares_itself", DECLARED_INTENT, ("deny", "policy"), runs_as=CHILD),
 )
+
+#: A row's observed ``context.execution.intent_provenance``; ``None`` when
+#: the answer does not carry it.
+Provenance = Optional[str]
 
 
 @dataclass(frozen=True)
@@ -167,7 +186,19 @@ async def _agent_id(backend: Any, slug: str) -> str:
     return str(agent["id"])
 
 
-async def _decide(backend: Any, agent_id: str, intent: Optional[Mapping[str, str]], **call: Any) -> RowResult:
+def _provenance_of(raw: Any) -> Provenance:
+    """The answer's ``details.context.execution.intent_provenance``, or
+    ``None``. Read for the report only; never compared."""
+    try:
+        value = raw["details"]["context"]["execution"]["intent_provenance"]
+    except (KeyError, TypeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+async def _decide(
+    backend: Any, agent_id: str, intent: Optional[Mapping[str, str]], **call: Any
+) -> Tuple[RowResult, Provenance]:
     from watchlight_core._cedar_entities import shape_for_backend
     from watchlight_core.results import AuthorizeResult
 
@@ -183,10 +214,12 @@ async def _decide(backend: Any, agent_id: str, intent: Optional[Mapping[str, str
         **call,
     )
     result = AuthorizeResult.from_apdp(raw)
-    return (result.decision, result.refusal)
+    return (result.decision, result.refusal), _provenance_of(raw)
 
 
-async def _root_rows(backend: Any, results: Dict[str, RowResult]) -> None:
+async def _root_rows(
+    backend: Any, results: Dict[str, RowResult], provenance: Dict[str, Provenance]
+) -> None:
     agent_id = await _agent_id(backend, ROOT_AGENT)
     session = await backend.create_session(agent_id=agent_id)
     if session is None:
@@ -195,7 +228,7 @@ async def _root_rows(backend: Any, results: Dict[str, RowResult]) -> None:
         for row in INTENT_ROWS:
             if row.runs_as != ROOT:
                 continue
-            results[row.name] = await _decide(
+            results[row.name], provenance[row.name] = await _decide(
                 backend, agent_id, row.intent,
                 context={},
                 execution_id=session.execution_id,
@@ -206,7 +239,12 @@ async def _root_rows(backend: Any, results: Dict[str, RowResult]) -> None:
         await backend.complete_session(session.run)
 
 
-async def _child_row(backend: Any, row: IntentRow, results: Dict[str, RowResult]) -> None:
+async def _child_row(
+    backend: Any,
+    row: IntentRow,
+    results: Dict[str, RowResult],
+    provenance: Optional[Dict[str, Provenance]] = None,
+) -> None:
     from watchlight_core.scope import (
         ChildIntent,
         RequestedScope,
@@ -223,6 +261,15 @@ async def _child_row(backend: Any, row: IntentRow, results: Dict[str, RowResult]
     if not session.root_run_handle_id:
         raise RuntimeError("the backend did not mint a run handle for the root run")
     try:
+        if row.parent_declares:
+            # The parent's own call carries the typed intent before the spawn.
+            await _decide(
+                backend, parent_id, DECLARED_INTENT,
+                context={},
+                execution_id=session.execution_id,
+                session_id=session.session_id,
+                run=session.run,
+            )
         request = spawn_subagent_request_to_dict(
             SpawnSubagentRequest(
                 parent_agent_id=uuid.UUID(parent_id),
@@ -240,26 +287,36 @@ async def _child_row(backend: Any, row: IntentRow, results: Dict[str, RowResult]
         )
         response = await backend.spawn_subagent(session.run, request)
         handle = str(response["child_run_handle_id"])
-        results[row.name] = await _decide(
+        results[row.name], observed = await _decide(
             backend, child_id, row.intent,
             context={"run_handle_id": handle},
             execution_id=response.get("child_execution_id"),
             session_id=response.get("child_session_id") or f"ses_{handle}",
             run=response["child_run"],
         )
+        if provenance is not None:
+            provenance[row.name] = observed
         await backend.complete_session(response["child_run"])
     finally:
         await backend.complete_session(session.run)
 
 
-async def run_intent_rows(backend: Any) -> Dict[str, RowResult]:
+async def run_intent_rows(
+    backend: Any, provenance: Optional[Dict[str, Provenance]] = None
+) -> Dict[str, RowResult]:
     """Run :data:`INTENT_ROWS` on ``backend`` and return each row's
-    (verdict, refusal). Every run is completed at the end."""
+    (verdict, refusal). Every run is completed at the end. When
+    ``provenance`` is a dict, each row's observed
+    ``context.execution.intent_provenance`` is written into it, for
+    :func:`compare_intent_rows_report`."""
     results: Dict[str, RowResult] = {}
-    await _root_rows(backend, results)
+    observed: Dict[str, Provenance] = {}
+    await _root_rows(backend, results, observed)
     for row in INTENT_ROWS:
-        if row.runs_as == CHILD_OF_UNDECLARED_PARENT:
-            await _child_row(backend, row, results)
+        if row.runs_as == CHILD:
+            await _child_row(backend, row, results, observed)
+    if provenance is not None:
+        provenance.update(observed)
     return results
 
 
@@ -298,13 +355,48 @@ def compare_intent_rows(
     return problems
 
 
+@dataclass(frozen=True)
+class IntentComparison:
+    """The result of :func:`compare_intent_rows_report`. ``problems`` gate
+    (they are exactly :func:`compare_intent_rows`); ``reported_not_gated``
+    lists the rows whose observed provenance values differ between the legs,
+    for a person to read. It never fails a check."""
+
+    problems: List[str]
+    reported_not_gated: List[str]
+
+
+def compare_intent_rows_report(
+    networked: Mapping[str, RowResult],
+    in_process: Mapping[str, RowResult],
+    networked_provenance: Optional[Mapping[str, Provenance]] = None,
+    in_process_provenance: Optional[Mapping[str, Provenance]] = None,
+) -> IntentComparison:
+    """:func:`compare_intent_rows`, plus a "reported, not gated" section: each
+    row whose observed ``intent_provenance`` differs between the legs (for
+    example a sub-agent row that is ``absent`` in process and
+    ``plugin_derived`` networked). Decisions are compared; provenance
+    values are only reported."""
+    reported: List[str] = []
+    left = networked_provenance or {}
+    right = in_process_provenance or {}
+    for row in INTENT_ROWS:
+        a, b = left.get(row.name), right.get(row.name)
+        if a != b:
+            reported.append(
+                f"{row.name}: intent_provenance {a} networked, {b} in process (reported, not gated)"
+            )
+    return IntentComparison(compare_intent_rows(networked, in_process), reported)
+
+
 __all__ = [
-    "CHILD_OF_UNDECLARED_PARENT",
+    "CHILD",
     "DECLARED_INTENT",
     "FINANCIAL_INTENT",
     "GREENFIELD_POLICY",
     "INTENT_ROWS",
     "IN_PROCESS",
+    "IntentComparison",
     "IntentRow",
     "LEG_EXCEPTIONS",
     "LegException",
@@ -312,6 +404,7 @@ __all__ = [
     "ROOT",
     "SENSITIVE_INTENT",
     "compare_intent_rows",
+    "compare_intent_rows_report",
     "expected_result",
     "intent_policies",
     "intent_row_problems",

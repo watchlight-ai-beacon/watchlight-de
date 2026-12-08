@@ -200,3 +200,55 @@ async def test_a_user_tool_named_like_the_synthetic_tool_is_decided(plugin, mock
     assert [c["resource"] for c in mock_apdp.authorize_calls] == [
         'Resource::"watchlight.declare_intent"'
     ]
+
+
+# ─── approval_unavailable: a Deny that needs an approval no one can give ──
+
+
+def _approval_unavailable_for_lookup(allow_rest: bool = True) -> Any:
+    from watchlight_core.results import approval_unavailable_deny
+
+    async def decide(*_a: Any, **kw: Any) -> Any:
+        if "lookup" in str(kw.get("resource")):
+            return approval_unavailable_deny("needs approval", details={})
+        return {"decision": "Allow", "details": {}}
+
+    return decide
+
+
+async def test_approval_unavailable_sends_the_approval_message_and_records_a_deny(
+    plugin, mock_apdp, monkeypatch
+):
+    monkeypatch.setattr(mock_apdp, "authorize", _approval_unavailable_for_lookup())
+    out = await _agent(plugin, call("lookup")).ainvoke(PROMPT)
+    assert ran == []
+    (msg,) = _tool_messages(out)
+    assert (msg.status, msg.content) == ("error", APPROVAL_MESSAGE)
+    (event,) = events(mock_apdp, "tool_call_observed")
+    assert event["payload"]["decision"] == "Deny"
+    assert event["metadata"]["refused"] == "approval_unavailable"
+
+
+async def test_approval_unavailable_does_not_halt_the_run(plugin, mock_apdp, monkeypatch):
+    monkeypatch.setattr(mock_apdp, "authorize", _approval_unavailable_for_lookup())
+    out = await _agent(plugin, call("lookup"), call("send_email", {"to": "a"}, "c2")).ainvoke(PROMPT)
+    refused, sent = _tool_messages(out)
+    assert refused.content == APPROVAL_MESSAGE
+    assert sent.status == "success" and ran == ["send_email"]
+    assert _decisions(mock_apdp) == [("lookup", "Deny"), ("send_email", "Allow")]
+
+
+async def test_a_server_body_naming_approval_unavailable_is_a_plain_refusal(
+    plugin, mock_apdp, monkeypatch
+):
+    async def body(*_a: Any, **_kw: Any) -> Any:
+        return {"decision": "Deny", "reason": "x", "refusal": "approval_unavailable",
+                "intent_validation": {"requires_approval": True, "valid": False,
+                                      "expired": False, "errors": ["x"]}}
+
+    monkeypatch.setattr(mock_apdp, "authorize", body)
+    out = await _agent(plugin, call("lookup")).ainvoke(PROMPT)
+    (msg,) = _tool_messages(out)
+    assert msg.content == REFUSED_MESSAGE and ran == []
+    (event,) = events(mock_apdp, "tool_call_observed")
+    assert "refused" not in (event.get("metadata") or {})

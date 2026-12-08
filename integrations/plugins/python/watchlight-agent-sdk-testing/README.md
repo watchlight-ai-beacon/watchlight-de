@@ -377,7 +377,9 @@ service must hold the same policies. The rows:
 | `declared_call` | the root agent, a typed `research` intent | `allow` |
 | `sensitive_without_justification` | the root agent, `system_administration` without a justification | `deny`, `policy` |
 | `financial_with_justification` | the root agent, `financial_operation` with a justification | `needs_approval` networked; `deny`, `approval_unavailable` in process |
+| `child_of_declaring_parent` | a sub-agent of a run whose call carried a typed intent before the spawn, no intent | `deny`, `policy` |
 | `child_of_undeclared_parent` | a sub-agent of a run that never declared, no intent | `deny`, `policy` |
+| `child_declares_itself` | a sub-agent of a run that never declared, with a typed intent | `deny`, `policy` |
 
 `compare_intent_rows(networked, in_process)` reports every row where the two
 legs differ. `LEG_EXCEPTIONS` names the only row whose legs may differ,
@@ -385,6 +387,16 @@ legs differ. `LEG_EXCEPTIONS` names the only row whose legs may differ,
 in-process engine has no approver, so a call a policy service holds for
 approval is refused there. Any other difference, on that row or another, is
 reported.
+
+A sub-agent's provenance is never `declared`, so the policy refuses every
+sub-agent row on both backends. The provenance values can still differ: the
+in-process engine reports `absent` for every sub-agent, and a policy service
+can report `plugin_derived`. Decisions are compared; values are only
+reported. Pass a dict as `run_intent_rows(backend, provenance)` to collect each
+row's observed `intent_provenance`, then call
+`compare_intent_rows_report(networked, in_process, networked_provenance, in_process_provenance)`.
+Its `problems` are those of `compare_intent_rows`; its `reported_not_gated`
+lists the rows whose provenance values differ and never fails a check.
 
 ### Write an adapter
 

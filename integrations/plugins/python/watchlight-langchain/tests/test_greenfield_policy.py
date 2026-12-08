@@ -100,3 +100,17 @@ async def test_a_rejected_declaration_leaves_the_call_refused(tmp_path):
 async def test_without_the_policy_an_undeclared_call_runs(tmp_path):
     (msg,) = await _run(_plugin(tmp_path, PERMIT), call("lookup"))
     assert msg.status == "success" and ran == ["lookup"]
+
+
+async def test_a_call_that_needs_approval_gets_the_approval_message(tmp_path):
+    from watchlight_langchain import APPROVAL_MESSAGE
+
+    financial = call(
+        DECLARE_INTENT_TOOL_NAME,
+        {"objective": "pay the invoice", "category": "financial_operation",
+         "justification": "the invoice is due today"},
+        "d1",
+    )
+    declared, looked_up = await _run(_plugin(tmp_path, PERMIT), financial, call("lookup", call_id="c2"))
+    assert declared.status == "success"
+    assert looked_up.content == APPROVAL_MESSAGE and ran == []

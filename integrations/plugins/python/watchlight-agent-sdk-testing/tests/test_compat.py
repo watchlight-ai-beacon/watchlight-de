@@ -999,7 +999,9 @@ IN_PROCESS_ROWS = {
     "declared_call": ("allow", None),
     "sensitive_without_justification": ("deny", "policy"),
     "financial_with_justification": ("deny", "approval_unavailable"),
+    "child_of_declaring_parent": ("deny", "policy"),
     "child_of_undeclared_parent": ("deny", "policy"),
+    "child_declares_itself": ("deny", "policy"),
 }
 
 
@@ -1040,7 +1042,9 @@ def test_without_the_greenfield_policy_only_validation_refuses() -> None:
         "declared_call": ("allow", None),
         "sensitive_without_justification": ("deny", "policy"),
         "financial_with_justification": ("deny", "approval_unavailable"),
+        "child_of_declaring_parent": ("allow", None),
         "child_of_undeclared_parent": ("allow", None),
+        "child_declares_itself": ("allow", None),
     }
 
 
@@ -1067,7 +1071,10 @@ def test_there_is_exactly_one_leg_exception() -> None:
 
 @pytest.mark.parametrize(
     "row",
-    ["undeclared_call", "declared_call", "sensitive_without_justification", "child_of_undeclared_parent"],
+    [
+        "undeclared_call", "declared_call", "sensitive_without_justification",
+        "child_of_declaring_parent", "child_of_undeclared_parent", "child_declares_itself",
+    ],
 )
 def test_the_exception_pair_never_excuses_another_row(row: str) -> None:
     from watchlight_core_testing.compat import LEG_EXCEPTIONS, compare_intent_rows
@@ -1138,3 +1145,58 @@ def _policies_with_greenfield() -> List[Dict[str, str]]:
     from watchlight_core_testing.compat import intent_policies
 
     return intent_policies()
+
+
+def test_every_sub_agent_row_is_absent_in_process() -> None:
+    from watchlight_core_testing.compat import intent_policies, run_intent_rows
+
+    observed: Dict[str, Any] = {}
+    asyncio.run(run_intent_rows(InProcessClient(intent_policies(), audit_path=None), observed))
+    assert observed["declared_call"] == "declared"
+    assert observed["undeclared_call"] == "absent"
+    for row in ("child_of_declaring_parent", "child_of_undeclared_parent", "child_declares_itself"):
+        assert observed[row] == "absent", row
+
+
+def test_a_provenance_difference_is_reported_not_gated() -> None:
+    from watchlight_core_testing.compat import compare_intent_rows_report, intent_policies, run_intent_rows
+
+    observed: Dict[str, Any] = {}
+    in_process = asyncio.run(
+        run_intent_rows(InProcessClient(intent_policies(), audit_path=None), observed)
+    )
+    networked_observed = dict(observed, child_of_declaring_parent="plugin_derived")
+    report = compare_intent_rows_report(
+        _networked_view(in_process), in_process, networked_observed, observed
+    )
+    assert report.problems == []
+    expected = (
+        "child_of_declaring_parent: intent_provenance plugin_derived networked, "
+        "absent in process (reported, not gated)"
+    )
+    assert report.reported_not_gated == [expected]
+
+
+def test_a_decision_difference_still_gates_in_the_report() -> None:
+    from watchlight_core_testing.compat import compare_intent_rows_report
+
+    in_process = _intent_rows()
+    networked = dict(_networked_view(in_process), child_of_declaring_parent=("allow", None))
+    report = compare_intent_rows_report(networked, in_process)
+    assert any(p.startswith("child_of_declaring_parent:") for p in report.problems)
+    assert report.reported_not_gated == []
+
+
+def test_approval_unavailable_is_not_a_halt() -> None:
+    """The fail-closed check treats only ``unreachable`` as governance being
+    unavailable; an ``approval_unavailable`` Deny is an answer."""
+    from watchlight_core_testing.compat.compare import _refused_unreachable
+    from watchlight_core_testing.compat.recorder import Decision, StepRecord
+
+    def step(refusal: str) -> StepRecord:
+        return StepRecord(index=1, kind="allowed_call",
+                          decisions=[Decision("authorize", "deny", refusal, None)])
+
+    assert _refused_unreachable(step("unreachable")) is True
+    assert _refused_unreachable(step("approval_unavailable")) is False
+    assert _refused_unreachable(step("policy")) is False

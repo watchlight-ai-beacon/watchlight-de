@@ -1238,9 +1238,14 @@ read it, so a decision without the key keeps the call refused. The values come
 only from the run's own record of a declaration: the
 `watchlight.declare_intent` tool, `handle.record_declared_intent(...)`, or an
 `intent=` your code passes to `authorize_action`. A tool argument never sets
-them, and a context value named `execution` is replaced. A sub-agent's calls
-are `absent` on the Developer Edition engine. On Enterprise, a sub-agent's
-provenance is derived from its parent's when it is spawned.
+them, and a context value named `execution` is replaced.
+
+**Sub-agents.** A sub-agent's provenance is never `declared`. On the
+Developer Edition every sub-agent is `absent`, never `plugin_derived`, whether
+or not its parent or the sub-agent itself declared. On Enterprise, a
+sub-agent's provenance is derived from its parent's when it is spawned, and is
+at most `plugin_derived`. Admitting governed sub-agents by their provenance is
+an Enterprise capability for now.
 
 To refuse every tool call until the run has declared its intent, load this
 policy next to your permits:
@@ -1265,6 +1270,12 @@ run makes before it can declare, such as starting the run, spawning a
 sub-agent and provider-hosted tools, so the run can stop before its first
 declaration. The plugins never send the declare-intent call for a decision. The policy names it
 anyway, so it stays allowed if a plugin ever does.
+
+This policy refuses every governed sub-agent's tool calls, on both backends,
+because a sub-agent's provenance is never `declared`. The sub-agent is still
+started: the policy covers tool calls, not the spawn. If your agents delegate
+to governed sub-agents, use the next policy, which requires a declaration only
+for the actions you name.
 
 To require a declaration only for the actions that matter, name them:
 

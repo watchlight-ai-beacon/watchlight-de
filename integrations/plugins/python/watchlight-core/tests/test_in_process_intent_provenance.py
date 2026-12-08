@@ -291,3 +291,13 @@ def test_a_server_answer_never_claims_approval_unavailable():
         "intent_validation": {"requires_approval": True, "valid": False, "expired": False, "errors": ["x"]},
     }
     assert AuthorizeResult.from_apdp(body).refusal == REFUSAL_POLICY
+
+
+def test_the_otlp_decision_labels_are_unchanged():
+    """approval_unavailable is a refusal class, never a decision label: the
+    call is labelled ``Deny``."""
+    from watchlight_core import otlp
+
+    assert otlp._DECISION_LABELS == ("Allow", "Deny", "needs_approval")
+    assert otlp._decision_label("Deny") == "Deny"
+    assert otlp._decision_label(REFUSAL_APPROVAL_UNAVAILABLE) == "none"
