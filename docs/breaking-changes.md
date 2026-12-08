@@ -18,7 +18,9 @@ only as a `Deny` that looks exactly like a policy of yours doing its job. Each
 entry says which.
 
 The section after 0.15.1 covers the framework plugins and `watchlight-agent-sdk`
-releases that the 0.15.1 extras install. Read it when you install or upgrade a
+releases published alongside 0.15.1. The 0.15.1 extras install some of them;
+you install `watchlight-langchain`, `watchlight-adk`, `watchlight-strands` and
+`watchlight-agent-sdk-testing` yourself. Read it when you install or upgrade a
 plugin, with or without the extras.
 
 ## 0.16.0
@@ -29,7 +31,10 @@ plugin, with or without the extras.
 from 0.16.0, or use `watchlight-langgraph` 0.7.0 directly, and you build a
 callback handler with `declared_intent_objective=` after the run has made a
 call. The objective is one sentence that says what the run is for (see
-[the glossary](glossary.md#terms)).
+[the glossary](glossary.md#terms)). It also affects you if a consumer finds a
+run's start record by its `metadata.source`, or if your agent calls
+`watchlight.declare_intent` with an objective other than the one your handler
+declared.
 
 The install ranges are these:
 
@@ -93,9 +98,11 @@ In 0.7, these rules hold:
 - *Versions move together.* `watchlight-langgraph` 0.7.0 requires
   `watchlight-agent-sdk` 0.12.6 or later, below 0.13.
 
-**What to do:** move the `callback_handler(...)` line to the first line of the
-`async with` block. You see the error the first time the code runs; nothing
-changes silently. A complete program is in
+**What to do:** upgrade with a version pin, as in
+`pip install "watchlight[langgraph]>=0.16"`, and move the
+`callback_handler(...)` line to the first line of the `async with` block. You
+see the error the first time the code runs; nothing changes silently. Read the
+run's start by `metadata.source` `langgraph.workload`. A complete program is in
 [governing an agent you already have](integrations.md#langgraph-declare-the-runs-objective-first).
 
 ### LangGraph: a declared objective must be a non-empty string
@@ -173,8 +180,8 @@ You see the error the first time the code runs. Nothing changes silently.
 The framework extras of `watchlight` 0.15.1 install `watchlight-agent-sdk`
 0.12 and the current plugins, and the delegated governor of `watchlight` and
 `@watchlight/sdk` 0.15.1 acts only under its scope. The plugin and SDK
-releases these extras install have their own entries in
-[the next section](#plugin-and-sdk-releases-installed-by-0151).
+releases published alongside it have their own entries in
+[the next section](#plugin-and-sdk-releases-published-alongside-0151).
 
 ### The framework extras install watchlight-agent-sdk 0.12 and the current plugins
 
@@ -192,19 +199,19 @@ watchlight-langgraph>=0.5,<0.6   watchlight-pydantic-ai>=0.4,<0.5   watchlight-c
 
 ```text
 watchlight-agent-sdk>=0.12.5,<0.13
-watchlight-langgraph 0.6.0   watchlight-pydantic-ai 0.5.1   watchlight-claude-agent 0.3.2   watchlight-deepagents 0.2.1
+watchlight-langgraph>=0.6.0,<0.7   watchlight-pydantic-ai>=0.5.1,<0.6   watchlight-claude-agent>=0.3.2,<0.4   watchlight-deepagents>=0.2.1,<0.3
 ```
 
 The entries below list the changes that reach
 `watchlight.<framework>.governed_plugin`. Each plugin's own changes are in
-[the next section](#plugin-and-sdk-releases-installed-by-0151).
+[the next section](#plugin-and-sdk-releases-published-alongside-0151).
 
 **What to do:** upgrade with a version pin, as in
 `pip install "watchlight[langgraph]>=0.15.1"`, and read the entries below.
 
 ### The extras need Python 3.10 or later
 
-**Who is affected:** you install an extra on Python 3.9, or `[pydantic-ai]`,
+**Who is affected:** you install a framework extra on Python 3.9, or `[pydantic-ai]`,
 `[deepagents]` or `[all]` on Python 3.10.
 
 **Before** (0.15.0):
@@ -230,17 +237,17 @@ plugins.
 
 **Who is affected:** your code calls `spawn_subagent(...)` on a run handle.
 
-**Before** (SDK 0.10):
+**Before** (0.15.0: SDK 0.10, `watchlight-langgraph` 0.5):
 
 ```python
-child = await handle.spawn_subagent(child_label="summariser", allowed_tools=["web_search"])
+child = await handle.spawn_subagent("summariser", allowed_tools=["web_search"])
 ```
 
-**After** (SDK 0.12):
+**After** (0.15.1: SDK 0.12, `watchlight-langgraph` 0.6):
 
 ```python
 child = await handle.spawn_subagent(
-    child_label="summariser",
+    "summariser",
     child_intent={"category": "research", "objective": "Summarise the Q3 filings"},
     allowed_tools=["web_search"],
 )
@@ -297,8 +304,12 @@ on `Resource::"<tool name>"` raises `ToolDenied`, and its body does not run.
 try:
     await graph.ainvoke(inputs, config={"callbacks": [cb]})
 except ToolDenied:   # from watchlight_langgraph.governance
-    ...
+    ...   # report the denial
+    raise
 ```
+
+The denial stops the run. A policy that permits only `read` denies every
+`ToolNode` tool.
 
 **What to do:** add a `permit` for `Action::"execute"` on each tool the agent
 may run. Allow becomes Deny until you do.
@@ -306,9 +317,11 @@ may run. Allow becomes Deny until you do.
 ### LangGraph: the run's objective is declared, not derived
 
 **Who is affected:** you use `[langgraph]`, and a policy or an
-`intent_enforcement_mode` reads the run's objective, or a consumer reads tool
-records or the callback handler's `otlp_exporter`. `[langgraph]` installs
-`watchlight-langgraph` 0.6.0.
+`intent_enforcement_mode` reads the run's objective. `[langgraph]` installs
+`watchlight-langgraph` 0.6.0. If a consumer reads tool records, or you pass
+the callback handler an `otlp_exporter`, read
+[the `watchlight-langgraph` 0.6.0 entry](#watchlight-langgraph-060-the-objective-is-declared-and-tool-records-carry-a-phase)
+as well.
 
 **Before** (0.15.0): the callback handler took an objective from the graph's
 input.
@@ -373,7 +386,7 @@ pip install "watchlight[deepagents]>=0.15.1"   # watchlight-deepagents and deepa
 ```
 
 **What to do:** nothing until you construct `WatchlightDeepAgentsPlugin`; then
-read [the deepagents entries](#plugin-and-sdk-releases-installed-by-0151).
+read [the deepagents entries](#plugin-and-sdk-releases-published-alongside-0151).
 
 ### `declare_intent` requires a category
 
@@ -480,29 +493,36 @@ NFKC) that is `..` or starts with `..;`.
 
 ### A child scope's resources must be within its parent's
 
-**Who is affected:** you call `attenuate` or `delegate` with `resources=` that
-reach outside the parent's resources.
+**Who is affected:** you call `attenuate` or `delegate` with `resources=`
+narrower than the parent's, or with `*`, under a parent that restricts
+resources.
 
-**Before** (0.15.0):
+**Before** (0.15.0): a child had to name exactly the parent's matchers, so a
+narrower prefix was refused.
 
 ```python
 root = govern.scope(resources=["docs/*"])
-child = root.attenuate(resources=["billing/*"])   # granted
+child = root.attenuate(resources=["docs/a/*"])    # AttenuationDenied (AllowedResources)
 ```
 
-**After** (0.15.1): this raises `AttenuationDenied`, recorded with the
-violation `AllowedResources`.
+**After** (0.15.1): a child resource is checked to be within the parent's, so
+a narrower prefix is admitted.
 
 ```python
-child = root.attenuate(resources=["docs/a/*"])    # within the parent
+root = govern.scope(resources=["docs/*"])
+child = root.attenuate(resources=["docs/a/*"])    # granted
 ```
 
 A narrower prefix (`docs/a/*` under `docs/*`) or an exact resource under a
-parent prefix is admitted. A narrower prefix whose addition ends in a run of
-dots (`docs/.*` under `docs/*`) is refused. A child that names no resources, or
-`*`, under a restricted parent holds the parent's matchers.
+parent prefix (`docs/a`) is admitted. A narrower prefix whose addition ends in
+a run of dots (`docs/.*` under `docs/*`) is refused. A resource outside the
+parent's (`billing/*` under `docs/*`) raises `AttenuationDenied`, recorded with
+the violation `AllowedResources`, in both releases. A child that names no
+resources holds the parent's matchers in both releases; a child that names `*`
+was refused in 0.15.0 and holds the parent's matchers in 0.15.1.
 
-**What to do:** name resources within the parent's.
+**What to do:** nothing, unless your code expects a narrower child to be
+refused. Name resources within the parent's.
 
 ### A matcher refuses a resource that climbs
 
@@ -584,10 +604,14 @@ under it.
 **Before** (0.15.0):
 
 ```python
+from watchlight.attenuation import Scope
+from watchlight_engine import PolicyEngine
+
+engine = PolicyEngine()
 hand_built = Scope(engine=engine, audit_path=None, agent="seat-picker",
                    allowed_tools=["search"], allowed_resources=None, allowed_intents=None,
-                   max_depth=0, time_budget_seconds=60, depth=1)
-picker = govern.delegate(hand_built, "seat-picker")
+                   max_depth=1, time_budget_seconds=60, depth=0)
+picker = govern.delegate(hand_built, "seat-picker")   # ran
 ```
 
 **After** (0.15.1): a hand-built scope raises `TypeError` (recorded), and so
@@ -654,11 +678,12 @@ class TenantWatchlight(Watchlight):   # or subclass it
 **Who is affected:** you use `in_process_backend()` or `governed_plugin()`,
 and a sub-agent calls a tool its spawn did not grant.
 
-**Before** (0.15.0): a sub-agent granted `[web_search]`, or nothing, could call
-any tool your policies allowed its principal.
+**Before** (`watchlight-agent-sdk` 0.10.0, which the 0.15.0 extras allow): a
+sub-agent granted `[web_search]`, or nothing, could call any tool your policies
+allowed its principal.
 
 ```python
-child = await handle.spawn_subagent(child_label="summariser", child_intent=intent, allowed_tools=["web_search"])
+child = await handle.spawn_subagent("summariser", allowed_tools=["web_search"])
 await child.authorize_action("execute", "tool/send_email")   # True, if a policy allowed it
 ```
 
@@ -689,7 +714,8 @@ Pydantic AI nested agent's tools on a run that grants them. This fails closed.
 try:
     await handle.authorize_action("read", "tool/web\tsearch")
 except TypeError:
-    ...   # nothing was recorded
+    ...   # report the bad term; nothing was recorded
+    raise
 ```
 
 **After** (SDK 0.10.1 and later): the call returns `False` (or a `deny` result
@@ -724,8 +750,8 @@ through a plugin.
 for a malformed intent, or for a call cancelled before the engine answered,
 wrote no record.
 
-```json
-{"event": "decision", "decision": "Allow", "...": "..."}
+```text
+(no record)
 ```
 
 **After** (0.15.1): each is a `Deny` record.
@@ -759,9 +785,28 @@ points in Python and UTF-16 code units in TypeScript. A dictionary over any
 limit raises or throws `SanitizeError`, and no text is returned.
 
 ```python
-for batch in chunks(all_customer_names, 50_000):
+from watchlight import KNOWN_MAX_TOTAL_LENGTH, KNOWN_MAX_VALUES, sanitize
+
+
+def batches(names):
+    batch, length = [], 0
+    for name in names:
+        if batch and (len(batch) == KNOWN_MAX_VALUES or length + len(name) > KNOWN_MAX_TOTAL_LENGTH):
+            yield batch
+            batch, length = [], 0
+        batch.append(name)
+        length += len(name)
+    if batch:
+        yield batch
+
+
+for batch in batches(all_customer_names):
     text = sanitize(text, known=batch)["text"]
 ```
+
+Batch by the number of entries and by their total length. Each call numbers
+its tags from `<KNOWN_1>` again, so the same tag in two batches can stand for
+two different values.
 
 Case variants of one value (`Ada`, `ADA`) count as one value when the matcher
 is built, but every entry still counts toward the limits.
@@ -790,7 +835,7 @@ sanitize("JOHN Smith", known=["JOHN", "john smith"])["text"]   # "<KNOWN_1>"
 **What to do:** nothing, unless a test pins the old output. More text is
 redacted, sometimes as one tag where there were two. This fails safe.
 
-### Python `sanitize`: a `known` entry next to non-Latin letters is redacted
+### Python `sanitize`: a `known` entry next to non-ASCII letters is redacted
 
 **Who is affected:** you pass Python `sanitize` `known` entries in scripts other
 than Latin, or entries that start longer words written with non-ASCII letters.
@@ -841,17 +886,21 @@ does, and `J` + U+030C hashes as `ǰ` does.
 
 **What to do:** update anything that stores or compares those hashes.
 
-## Plugin and SDK releases installed by 0.15.1
+## Plugin and SDK releases published alongside 0.15.1
 
 These are the framework plugins and `watchlight-agent-sdk` (which imports as
-`watchlight_core`) releases that the 0.15.1 extras install, newest first. They
+`watchlight_core`) releases published alongside 0.15.1, newest first. The
+0.15.1 extras install `watchlight-agent-sdk`, `watchlight-langgraph`,
+`watchlight-pydantic-ai`, `watchlight-claude-agent` and
+`watchlight-deepagents`; you install `watchlight-langchain`, `watchlight-adk`,
+`watchlight-strands` and `watchlight-agent-sdk-testing` yourself. The entries
 apply whenever you install one of these packages, with or without the extras.
 
 ### watchlight-agent-sdk 0.12.4: what OpenTelemetry export sends
 
 **Who is affected:** you export OpenTelemetry data (`WL_OTLP_PROFILE` set to
-anything but `off`), and a dashboard, alert or query reads it. Nothing changes
-when OTLP export is off.
+`metrics`, `standard` or `governance`), and a dashboard, alert or query reads
+it. Unset, `off` or any other value means export is off, and nothing changes.
 
 **Before** (0.12.3):
 
@@ -915,11 +964,11 @@ cb = handle.callback_handler(
 ```
 
 ```json
-{"event_type": "tool_call_observed", "payload": {"decision": "Allow"}, "metadata": {"phase": "completed", "completion": "returned", "duration_ms": 12}}
+{"event_type": "tool_call_observed", "payload": {"decision": "Allow", "duration_ms": 12}, "metadata": {"phase": "completed", "completion": "returned"}}
 ```
 
 - *Versions move together.* It requires `watchlight-agent-sdk` 0.12.4 or later
-  below 0.13. 0.5.x required 0.12.2 or later.
+  below 0.13. 0.5.5 and 0.5.6 required 0.12.2 or later.
 - *The objective is declared, not derived.* With no declared objective, the
   run's `execution_started` carries neither `intent_objective` nor
   `intent_provenance`. In 0.5.x, the callback handler took one from the graph's
@@ -933,7 +982,7 @@ cb = handle.callback_handler(
 - *Tool records carry the decision and a phase.* A tool call the plugin lets
   run has a `started` and a `completed` record, both with `payload.decision`
   (`Allow`) and `metadata.phase`; the `completed` one has the body's
-  `duration_ms` and `metadata.completion` (`returned` or `raised`). A cancelled
+  `payload.duration_ms` and `metadata.completion` (`returned` or `raised`). A cancelled
   call has only its `started` record. In 0.5.x, the start had no decision and
   the end carried `decision: "completed"`. A call recorded once because it was
   refused (by the `ToolNode` gate, recorded as `Deny`) has no phase.
@@ -957,19 +1006,19 @@ closed.
 ### watchlight-langgraph 0.5.6: lineage events carry no text taken from the call
 
 **Who is affected:** a reader of lineage events uses `plan_observed`
-`rationale`, `api_request_observed` `metadata.prompt_summary`, or the
+`payload.rationale`, `api_request_observed` `metadata.prompt_summary`, or the
 `outcome` of `execution_completed`.
 
 **Before** (0.5.5):
 
 ```json
-{"event_type": "plan_observed", "rationale": "{\"q\": \"Q3 filings ..."}
+{"event_type": "plan_observed", "payload": {"rationale": "{\"q\": \"Q3 filings ...", "...": "..."}}
 ```
 
 **After** (0.5.6):
 
 ```json
-{"event_type": "plan_observed"}
+{"event_type": "plan_observed", "payload": {"...": "..."}}
 {"event_type": "api_request_observed", "metadata": {"prompt_summary": "2 messages"}}
 ```
 
@@ -980,6 +1029,8 @@ closed.
 - The `execution_completed` event recorded at `on_agent_finish` has no
   `outcome`.
 
+A reader that used these fields gets nothing from them.
+
 **What to do:** read `input_summary` instead. The plugin requires
 `watchlight-agent-sdk>=0.12.2,<0.13`; install it with
 `pip install watchlight watchlight-langgraph`.
@@ -989,32 +1040,41 @@ closed.
 **Who is affected:** you install `watchlight-langchain` or run the hosted-tool
 conformance check from `watchlight-agent-sdk-testing`.
 
-**Before:**
+**Before** (`watchlight-langchain` 0.1.0 requires
+`watchlight-agent-sdk>=0.12.2,<0.13`): with `watchlight-agent-sdk-testing`
+0.1.2, the hosted-tool conformance check fails on the plugin.
 
 ```bash
-pip install "watchlight-agent-sdk-testing<0.1.3"
+pip install "watchlight-langchain==0.1.0" "watchlight-agent-sdk-testing==0.1.2"
+watchlight-conformance watchlight_langchain
+# FAIL invariant 19 (hosted_tools_authorized_before_model_call): with every hosted tool allowed,
+# the hook raised AttributeError: 'HostedToolConformanceProbe' object has no attribute 'provider_sdk_client'
 ```
 
-**After:**
+**After** (`watchlight-langchain` 0.2.0 requires
+`watchlight-agent-sdk>=0.12.3,<0.13`):
 
 ```bash
 pip install "watchlight-langchain>=0.2.0" "watchlight-agent-sdk-testing>=0.1.3" anthropic   # or openai, google-genai
+watchlight-conformance watchlight_langchain
+# watchlight_langchain PASSES the conformance suite
 ```
 
-`watchlight-langchain` 0.2.0 requires `watchlight-agent-sdk>=0.12.3,<0.13`, and
 `watchlight-agent-sdk-testing` 0.1.3 requires
 `watchlight-agent-sdk>=0.12.2,<0.13`. The hosted-tool conformance check needs
 `watchlight-agent-sdk-testing` 0.1.3 or later and one supported provider SDK
-(`anthropic`, `openai` or `google-genai`) installed. With none, it fails with a
-message that names them, and it never skips.
+(`anthropic`, `openai` or `google-genai`) installed. With none, it fails with
+`the hosted-tool conformance check needs one provider SDK installed (anthropic,
+openai or google-genai)`, and it never skips.
 
 **What to do:** upgrade the packages together, and install one provider SDK
 where the conformance check runs.
 
 ### watchlight-agent-sdk 0.12.3: a half-set OTLP configuration stops start-up
 
-**Who is affected:** `WL_OTLP_PROFILE` is set to anything but `off` in your
-environment. With it unset or `off`, nothing changes.
+**Who is affected:** `WL_OTLP_PROFILE` is set to `metrics`, `standard` or
+`governance` in your environment. Unset, `off` or any other value means export
+is off, and nothing changes.
 
 **Before** (0.12.2): the SDK read these variables only when you built an
 exporter.
@@ -1062,10 +1122,7 @@ def lookup(q: str) -> str:
 ```
 
 **After:** the request raises `UnmarkedToolBindingRefused` before it is sent.
-
-```python
-# Run the unrelated agent that needs its own tools in a separate process.
-```
+Run an unrelated agent that needs its own tools in a separate process.
 
 - *Versions move together.* Both require `watchlight-agent-sdk>=0.12.2,<0.13`.
 - *A request that binds a tool from outside a governed model call is refused.*
@@ -1128,8 +1185,8 @@ agent = create_deep_agent(model=MyScriptedChatModel(), tools=[...])   # ran
 ```python
 plugin = WatchlightDeepAgentsPlugin(
     governance=backend,
-    allowed_model_classes=["tests.fakes:MyScriptedChatModel"],   # binds no tools
-    registered_mcp_servers={"github": "https://mcp.example/github"},
+    allowed_model_classes=["my_tests.models:ScriptedChatModel"],   # its bind_tools binds nothing
+    registered_mcp_servers={"https://mcp.example/github": "github"},
 )
 ```
 
@@ -1139,9 +1196,11 @@ plugin = WatchlightDeepAgentsPlugin(
   `UnknownModelClassRefused` unless you list it in `allowed_model_classes=`
   (`"module:ClassName"`). A listed class may not bind tools, and a deep agent
   binds its built-in tools to every model call, so a listed class works only
-  when it binds none.
-- A remote MCP server must be listed in `registered_mcp_servers=`, or the call
-  is refused before any decision.
+  when its `bind_tools` binds nothing, as a scripted test model's does. A
+  listed class whose call binds a tool is refused with
+  `UnknownModelClassRefused`.
+- A remote MCP server must be listed in `registered_mcp_servers=`
+  (`{"<server URL>": "<name>"}`), or the call is refused before any decision.
 - A deny, a required approval, an error or a timeout of a hosted-tool decision
   raises `HostedToolRefused`; nothing is sent and the run ends.
 - While a root run is open, a provider request that binds a tool outside a
@@ -1220,11 +1279,8 @@ async with await langgraph_plugin.start_run("outer") as run:
 
 **After:** a `watchlight-deepagents` root run refuses to open with
 `OtherPluginGoverns` (a `GovernanceUnavailable`) while a `watchlight-langgraph`
-run is live or opening, and the reverse.
-
-```python
-# One of the two plugins per process, or run them in separate processes.
-```
+run is live or opening, and the reverse. Use one of the two plugins per
+process, or run them in separate processes.
 
 - *One LangChain-governing plugin per process while a run is live.* This
   includes a run in another asyncio task and `adopt_run`. A run counts until it
@@ -1255,7 +1311,8 @@ run is live or opening, and the reverse.
 
 **What to do:** use one of the two plugins per process; set the missing
 credential value, or remove a stray token from the environment; pin the plugin
-versions you mean to run. Every item moves only in the closed direction.
+versions you mean to run, and install a plugin that is not released on SDK
+0.12 in a separate environment. Every item moves only in the closed direction.
 
 ### watchlight-langgraph 0.5.2: ToolNode tools are decided before they run
 
@@ -1267,7 +1324,7 @@ plugin can see.
 (`authorize_action`, `governed_tool_call`).
 
 ```python
-plugin.start_run("research-agent")          # without async with
+await plugin.start_run("research-agent")    # without async with
 await graph.ainvoke(inputs)
 web_search.invoke({"q": "Q3 filings"})      # a direct call
 ```
@@ -1303,7 +1360,8 @@ With no governed run open, nothing is refused. The package requires
 `watchlight-agent-sdk` 0.11, `langgraph` 1.0.10 or later and `langchain-core`
 1.3.3 or later. `watchlight-langgraph` 0.5.1 does not accept
 `watchlight-agent-sdk` 0.11, and 0.5.2 does not accept 0.10, so `pip` moves the
-two together. An environment that holds the SDK below 0.11 keeps 0.5.1.
+two together. An environment that holds the SDK below 0.11 (the extras of
+`watchlight` 0.15.0 and earlier do) keeps 0.5.1.
 
 **What to do:** add a `permit` for `Action::"execute"` on each tool the agent
 may run; enter the run with `async with`; run tools through a `ToolNode`, or
@@ -1338,7 +1396,8 @@ of one plugin's run is refused with `GovernanceUnavailable` when it is called
 inside an `Agent` run that a different plugin opened.
 
 **What to do:** call `uninstall_instrumentation()` before you construct the
-next plugin, in test teardown and on a reload. Decorate tools with
+next plugin, in test teardown, and on a reload or a configuration change.
+Decorate tools with
 `guarded_tool()`. To run agents under different policies, tenants or
 applications at the same time, use separate processes. This moves only in the
 closed direction.
@@ -1351,7 +1410,7 @@ release built for SDK 0.10 next to SDK 0.11.
 **Before** (0.10):
 
 ```python
-child = await handle.spawn_subagent(child_label="summariser")
+child = await handle.spawn_subagent("summariser")
 ```
 
 **After** (0.11.0):
@@ -1360,7 +1419,7 @@ child = await handle.spawn_subagent(child_label="summariser")
 from watchlight_core import ChildIntent
 
 child = await handle.spawn_subagent(
-    child_label="summariser",
+    "summariser",
     child_intent=ChildIntent(category="research", objective="Summarise the Q3 filings"),
 )
 ```
@@ -1452,21 +1511,24 @@ spellings trips at its real limit. This moves in the closed direction.
 **Before** (0.14.0): the source was called once.
 
 ```python
-def source(principal, intent, resource, window):
-    return count_rows(user_id=strip_type(principal))   # matches both spellings
+def source(query):
+    return count_rows(user_id=strip_type(query["principal"]))   # matches both spellings
 ```
 
 **After** (0.15.0): for a `User` principal it is usually called twice, with
-`principal` set to each spelling (`u1`, then `User::"u1"`, the caller's own
-spelling first), and the answers are added.
+`query["principal"]` set to each spelling (`u1`, then `User::"u1"`, the
+caller's own spelling first), and the answers are added.
 
 ```python
-def source(principal, intent, resource, window):
-    return count_rows(principal_exact=principal)       # match exactly
+def source(query):
+    return count_rows(principal_exact=query["principal"])       # match exactly
 ```
 
-`intent` and `resource` are passed as the caller wrote them; to count both
-spellings of those, compare `principals.entity_key` / `entityKey`.
+The source takes one argument, the query dict: `principal`, `outcome` and
+`window` (`seconds`, `start`, `end`), plus `intent` and `resource` when the
+caller filtered on them. `intent` and `resource` are passed as the caller wrote
+them; to count both spellings of those, compare `principals.entity_key` /
+`entityKey`.
 
 **What to do:** match `principal` as an exact string. A source that treats the
 two spellings as one counts each record twice and trips the quota early.
@@ -1478,7 +1540,8 @@ two spellings as one counts each record twice and trips the quota early.
 
 **Before** (0.14.0): the option recorded the bare agent name as the subject of
 a call that names no principal. The engine reads a bare name as a `User`, so
-the agent was decided as the user with that id.
+the agent was decided as the user with that id: it matched a policy for that
+user and never an `Agent` policy.
 
 ```python
 govern = Watchlight(agent="memory-writer", strict_principal=False)
@@ -1508,7 +1571,7 @@ name uses the typed one.
 `enforcement_effect` (such as `@enforcment_effect` or `@Enforcement_Effect`),
 or your code reads `PolicyError.value`, `.accepted` or `ENFORCEMENT_EFFECTS`.
 
-**Before** (0.13.x): the SDK printed a warning and loaded the policy, which
+**Before** (0.13.x with engine 0.2.2): the SDK printed a warning and loaded the policy, which
 then decided as if no effect were declared: an approval gate became a plain
 allow.
 
@@ -1517,6 +1580,7 @@ try:
     govern.allow(policy)
 except PolicyError as e:
     print(e.value, e.accepted)
+    raise
 ```
 
 **After** (0.14.0, engine 0.2.3): the engine refuses the policy.
@@ -1526,7 +1590,10 @@ try:
     govern.allow(policy)
 except PolicyError as e:
     print(e.code, e.policy, e.source)   # code: UNRECOGNISED_ENFORCEMENT_EFFECT or ENFORCEMENT_EFFECT_NAME_NEAR_MISS
+    raise
 ```
+
+The policy is not loaded. Let the error stop start-up, and correct the policy.
 
 `PolicyError` carries `code`, `policy` and `source`. It has no `value` or
 `accepted`, and `ENFORCEMENT_EFFECTS` is not exported. An unknown effect value
@@ -1549,8 +1616,8 @@ list of effects. This moves only in the closed direction.
 **Before** (SDK 0.9):
 
 ```python
-session = await backend.create_session(...)
-await backend.complete_session(session["session_id"])
+session = await backend.create_session("research-agent")
+await backend.complete_session(session["session"]["id"])
 ```
 
 **After** (SDK 0.10): the extras require `watchlight-agent-sdk>=0.10,<0.11`,
@@ -1558,9 +1625,10 @@ await backend.complete_session(session["session_id"])
 `watchlight-claude-agent>=0.3,<0.4`.
 
 ```python
-info = await backend.create_session(...)
+info = await backend.create_session("research-agent")
 ok = await backend.complete_session(run=info.run)
-assert ok
+if not ok:
+    raise RuntimeError("the run was not completed")
 ```
 
 `create_session` returns a `SessionInfo` (read `info.session_id` and keep
@@ -1587,16 +1655,20 @@ whatever it asked for and never checked its deadline; a spawn without a budget
 asked for zero.
 
 ```python
-child = await handle.spawn_subagent(child_label="c", time_budget_seconds=0)   # granted
+child = await handle.spawn_subagent("c", time_budget_seconds=0)   # granted
 ```
 
 **After** (0.14.0, engine 0.2.3): the in-process backend behaves as the
 networked service does.
 
 ```python
-child = await handle.spawn_subagent(child_label="c")                          # inherits the parent's time
-child = await handle.spawn_subagent(child_label="c", time_budget_seconds=60)  # narrows it
+child = await handle.spawn_subagent("c")                          # inherits the parent's time
+child = await handle.spawn_subagent("c", time_budget_seconds=60)  # narrows it
 ```
+
+These samples are for the SDK the 0.14.0 extras install (0.10), which takes no
+`child_intent`. From SDK 0.11, every spawn also passes `child_intent=` (see
+[the SDK 0.11.0 entry](#watchlight-agent-sdk-0110-spawn_subagent-requires-child_intent)).
 
 A sub-agent spawned from a sub-agent inherits what its parent has left, and
 never more. A sub-agent spawned directly from the run gets the root's ceiling
@@ -1651,7 +1723,11 @@ a child of 300, then a grandchild of 300, all within the same second, refuses
 the grandchild ("at most 299").
 
 A child that names no budget inherits everything its parent has left, which
-`Scope.remaining_seconds()` (TS `remainingSeconds()`) reports. The previews
+`Scope.remaining_seconds()` (TS `remainingSeconds()`) reports. The parent's
+time keeps running between `remaining_seconds()` and `attenuate()`: if a
+second boundary passes between the two calls, the named budget is one second
+more than is left and the child is refused. Omit the budget to take what is
+left. The previews
 apply the same one-second loss per level, so a preview never grants what
 `attenuate()` would refuse. A named child budget that is not a whole number of
 seconds from 1 to 2**32 - 1 (`0`, a negative, a bool, a fraction, NaN, a
@@ -1702,7 +1778,7 @@ from 0.14.0, read every request principal, action and resource with the strict
 Cedar parser they use for policy text. The released 0.13.2 allows engine
 0.2.3, so a fresh install of 0.13.2 decides this way too.
 
-**Before** (engine 0.2.2):
+**Before** (engine 0.2.2 or earlier):
 
 ```python
 govern.authorize(action="read", principal="team-42")            # matched Agent::"team-42"
@@ -1786,13 +1862,10 @@ result = await agent.run("...")   # ran, with no governed run
 
 **After** (0.3.1): the extras require `watchlight-agent-sdk>=0.9,<0.10`, and
 `[pydantic-ai]` and `[all]` require `watchlight-pydantic-ai>=0.3.1`. The run is
-refused with `GovernanceUnavailable`.
+refused with `GovernanceUnavailable`, and the agent does not run.
 
 ```python
-try:
-    result = await agent.run("...")
-except GovernanceUnavailable:
-    ...   # make the backend reachable and the agent resolvable
+result = await agent.run("...")   # raises GovernanceUnavailable; nothing ran
 ```
 
 **What to do:** make the run's governance openable (the backend reachable, the
@@ -1955,15 +2028,18 @@ govern.counters("u1")   # {"count": 4, "unreadable": 1, ...}
   principal, intent, resource and outcome it matches, whatever the window.
 
 Both kinds are reported in the `unreadable` field, and `count` includes them.
-A trail written only by the SDK has no line the counters cannot read, so on
-such a trail `unreadable` is `0`. `count - unreadable` is the number of
+A trail written only by the SDK has no line the counters cannot read. It holds
+an oversized record (see the next entry) only if an entry point let through a
+name it should have refused. So on such a trail `unreadable` is `0`.
+`count - unreadable` is the number of
 well-formed matching decisions. Lines that are well-formed but are not
 decisions, such as a framework run's lifecycle lines, never count.
 
-The counters apply the same rules in both lanes. In Python, a timestamp or
-window with non-ASCII digits, or with a trailing newline, is refused. In
-TypeScript, a line holding an integer of more than 4300 digits is unreadable,
-as in Python.
+The counters apply the same rules in both lanes. In Python, a `window`
+argument with non-ASCII digits, or with a trailing newline, raises
+`ValueError`; a decision whose `ts` has them is a decision whose `ts` cannot
+be read, as above. In TypeScript, a line holding an integer of more than 4300
+digits is unreadable, as in Python.
 
 **What to do:** an unreadable line never ages out of a window, so repair the
 file or rotate it. To find the lines, run `watchlight audit check`, or
@@ -1972,7 +2048,8 @@ number of each unreadable line and the reason, for example
 `line 412: not JSON` or `line 9: longer than 1048576 bytes`, never the line's
 content, and exits 1 when there are any. It lists every line that could count
 toward a quota this way: a line that cannot be read, a decision whose `ts`
-cannot be read, and an oversized record. This fails in the closed direction: a
+cannot be read (which counts only toward quotas it matches), and an oversized
+record. This fails in the closed direction: a
 quota can trip earlier, never later.
 
 ### The audit trail shortens a record that is too large
@@ -1992,8 +2069,12 @@ only the field's length in bytes and a SHA-256 digest, and the record carries
 `"oversized": true`.
 
 ```json
-{"event": "decision", "resource": {"length": 600000, "sha256": "..."}, "oversized": true, "...": "..."}
+{"event": "decision", "<field>": {"omitted": "oversized", "bytes": 600000, "sha256": "..."}, "oversized": true, "...": "..."}
 ```
+
+A field nested too deeply carries `"omitted": "too-deep"` with its `bytes` and
+`sha256`, and a value JSON cannot represent is replaced by
+`{"omitted": "unserializable"}`.
 
 The counters count such a record toward every query, like a line they cannot
 read.
@@ -2011,21 +2092,24 @@ governed call (`tools/call`, `resources/read`, `resources/subscribe` or
 twice or with unusual characters, or sends `Watchlight-Principal-Id`; or you
 start `serve_stdio` with no identity.
 
-**Before** (`watchlight-mcp` 0.4.3): a governed call without a
-`Watchlight-Agent-Id` header was decided as the principal
-`Agent::"unattributed"`, so a policy that permitted any principal let it
-through.
+**Before** (`watchlight-mcp` 0.4.3): a governed call that named no identity
+was decided as the principal `Agent::"unattributed"`, so a policy that
+permitted any principal let it through. Over HTTP that was a call to `serve()`
+without a `Watchlight-Agent-Id` header; over stdio it was any call to a
+`serve_stdio()` started with no identity.
 
 ```python
-watchlight_mcp.serve_stdio(command=["my-mcp-server"], policy_files=["mcp.policy.json"])
+watchlight_mcp.serve_stdio(["my-mcp-server"], "my-server", policy_files=["mcp.policy.json"])   # started
 ```
 
-**After** (0.4.4): the PEP refuses that call and it never reaches the server.
-The PEP answers with HTTP status 400 (bad request) and JSON-RPC error code
-`-32002`, the code it uses for a missing or refused identity.
+**After** (0.4.4): over HTTP, the PEP that `serve()` starts refuses a governed
+call without the header, and the call never reaches the server. The PEP
+answers with HTTP status 400 (bad request) and JSON-RPC error code `-32002`,
+the code it uses for a missing or refused identity. A stdio client sends no
+headers, so you name the identity when you start `serve_stdio()`:
 
 ```python
-watchlight_mcp.serve_stdio(command=["my-mcp-server"], policy_files=["mcp.policy.json"], agent_id="research-agent")
+watchlight_mcp.serve_stdio(["my-mcp-server"], "my-server", policy_files=["mcp.policy.json"], agent_id="research-agent")
 ```
 
 Version 0.4.4 also checks the six `Watchlight-*` headers the PEP reads:
@@ -2054,8 +2138,9 @@ deliberate anonymous use; we do not recommend it.
 
 **What to do:** make every client, or the gateway in front of the PEP, send
 `Watchlight-Agent-Id` on each request, send each `Watchlight-*` header at most
-once, and keep the values to plain visible ASCII. A gateway strips every
-`Watchlight-*` header the caller sent before it sets its own. See
+once, and keep the values to plain visible ASCII. Make the gateway strip every
+`Watchlight-*` header the caller sent before it sets its own. Start
+`serve_stdio()` with `agent_id=` or `principal_id=`. See
 [using Watchlight with an MCP gateway you already run](existing-mcp-gateway.md).
 Every item makes the PEP stricter: requests that were allowed in 0.4.3 may be
 refused, but nothing refused in 0.4.3 is allowed.
@@ -2164,7 +2249,8 @@ await govern.load("watchlight.policy.json").ready();   // throws PolicyCompileEr
 try:
     govern.load("watchlight.policy.json")
 except PolicyCompileError as e:   # a subclass of RuntimeError
-    ...
+    print(e.policy, e.source)
+    raise
 ```
 
 - **TypeScript.** The engine compiles queued policies before the first
@@ -2311,7 +2397,8 @@ on sub-agent trees stopping at depth 5.
 try:
     child = scope.attenuate(tools=["read"])
 except DevEditionCeiling:
-    ...
+    ...   # report the refused hop
+    raise
 ```
 
 **After** (0.12.0): depth is a governance control on the governor,
@@ -2324,6 +2411,7 @@ try:
     child = scope.attenuate(tools=["read"])
 except DelegationDepthExceeded as e:
     print(e.code, e.depth, e.limit)
+    raise
 ```
 
 ```ts
@@ -2450,7 +2538,7 @@ IPv4 `IPV4`, and a date is not a phone number.
 ### `on_result_timeout_ms` works on a synchronous tool body (Python)
 
 **Who is affected:** you set `on_result_timeout_ms` on a synchronous tool body,
-or catch `SYNC_TIMEOUT_MESSAGE`.
+or match on `SYNC_TIMEOUT_MESSAGE`.
 
 **Before** (0.9.x): this raised `TypeError`.
 
@@ -2589,7 +2677,7 @@ late.
 async def read_doc(doc_id): ...
 ```
 
-**After** (0.9.1): all three paths share one 8-second deadline. Past it, the
+**After** (0.9.1): every path shares one 8-second deadline. Past it, the
 call raises `EgressTimeout` and the `egress` record says `withheld: true`.
 
 ```python
@@ -2705,9 +2793,13 @@ const sink = (r: AuditRecord) => console.log(r.decision);
 sink reading a field off the wrong record shape does not compile.
 
 ```ts
-const sink = (r: AuditRecord) => { if ((r.event ?? "decision") === "decision") console.log(r.decision); };
+const sink = (r: AuditRecord) => { if (r.event === undefined) console.log(r.decision); };
 const loose = (r: UnknownAuditRecord) => console.log(r.decision);
 ```
+
+From 0.13.0 a decision record carries `event: "decision"`, so narrow with
+`r.event === undefined || r.event === "decision"` (see
+[decision records carry `"event": "decision"`](#decision-records-carry-event-decision)).
 
 **What to do:** narrow on `event`, or annotate `UnknownAuditRecord` to keep the
 untyped bag.
@@ -2839,5 +2931,5 @@ the upgrade.
   a policy reads.
 - [Using the governor](using-the-governor.md): where the governor lives, and
   how policies load.
-- [Field and behaviour reference](reference.md): every field, and what is
+- [Field & Behavior Reference](reference.md): every field, and what is
   enforced versus advisory.
