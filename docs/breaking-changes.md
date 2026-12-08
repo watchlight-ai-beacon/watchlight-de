@@ -199,7 +199,11 @@ call with its declared intent, as the server does:
 - *Approval is Deny on the DE.* `financial_operation` with a justification
   needs human approval. A policy service answers `needs_approval`; the
   Developer Edition (DE) has no approver, so the call is a `Deny` with the new
-  `refusal` value `approval_unavailable`.
+  `refusal` value `approval_unavailable`. An intent's own `human_approved`
+  or `approved_by` never clears the requirement.
+- *A malformed intent.* An intent the engine cannot read as a typed
+  declaration, such as an unknown `risk_level`, is a `Deny` with `refusal`
+  `invalid_request`.
 - *Every decision carries the provenance.* `context.execution.intent_provenance`
   is `declared` for a validated intent, else `absent`: the DE produces only
   `declared` or `absent`, and every sub-agent is `absent`.

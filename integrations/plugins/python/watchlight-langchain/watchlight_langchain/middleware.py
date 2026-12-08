@@ -58,17 +58,10 @@ from watchlight_core import (
     summarize_arg_keys,
 )
 from watchlight_core import langchain_tool_backstop as backstop
+from watchlight_core import results as _results
 from watchlight_core.hosted_tools import HostedToolRefused, publish_hosted_tool_observed
 from watchlight_core.langchain_backstop import UnknownModelClassRefused
 from watchlight_core.provider_sdk_gate import UnmarkedToolBindingRefused
-from watchlight_core import results as _results
-
-#: The refusal class of a call that needs an approval no one can give
-#: (``watchlight-agent-sdk`` 0.12.7 and later). An older SDK never returns
-#: it, so its value here only has to match.
-REFUSAL_APPROVAL_UNAVAILABLE: str = getattr(
-    _results, "REFUSAL_APPROVAL_UNAVAILABLE", "approval_unavailable"
-)
 
 from . import _lifecycle as lc
 from ._state_schema import WatchlightRunState
@@ -80,6 +73,13 @@ from .traces import (
     redacted_input_summary,
     tool_decision,
     tool_endpoint,
+)
+
+#: The refusal class of a call that needs an approval no one can give
+#: (``watchlight-agent-sdk`` 0.12.7 and later). An older SDK never returns
+#: it, so its value here only has to match.
+REFUSAL_APPROVAL_UNAVAILABLE: str = getattr(
+    _results, "REFUSAL_APPROVAL_UNAVAILABLE", "approval_unavailable"
 )
 
 logger = get_logger("watchlight_langchain.middleware")

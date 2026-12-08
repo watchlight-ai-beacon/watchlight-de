@@ -24,7 +24,9 @@ from watchlight_core.in_process_client import (  # noqa: E402
 )
 from watchlight_core.results import (  # noqa: E402
     REFUSAL_APPROVAL_UNAVAILABLE,
+    REFUSAL_INVALID_REQUEST,
     REFUSAL_POLICY,
+    REFUSAL_UNREACHABLE,
     AuthorizeResult,
 )
 from watchlight_core.scope import (  # noqa: E402
@@ -301,3 +303,107 @@ def test_the_otlp_decision_labels_are_unchanged():
     assert otlp._DECISION_LABELS == ("Allow", "Deny", "needs_approval")
     assert otlp._decision_label("Deny") == "Deny"
     assert otlp._decision_label(REFUSAL_APPROVAL_UNAVAILABLE) == "none"
+
+
+# ─── Caller approval assertions are never trusted ───────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assertion", [
+    {"human_approved": True},
+    {"human_approved": True, "approved_by": "someone"},
+    {"approved_by": "someone"},
+])
+async def test_a_financial_intent_without_a_justification_stays_a_policy_deny(tmp_path, assertion):
+    """As on the server: no justification is a policy Deny, whatever the
+    caller asserts about an approval."""
+    client = _client(tmp_path, PERMIT)
+    intent = {"objective": "Pay the supplier invoice", "category": "financial_operation", **assertion}
+    decision = await _decide(client, await _root(client), "search_docs", intent)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_POLICY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assertion", [
+    {"human_approved": True},
+    {"human_approved": True, "approved_by": "someone"},
+])
+async def test_a_justified_financial_intent_still_needs_approval(tmp_path, assertion):
+    """As on the server, where it is ``needs_approval``: a caller's own
+    approval claim never clears the gate."""
+    client = _client(tmp_path, PERMIT)
+    intent = {"objective": "Pay the supplier invoice", "category": "financial_operation",
+              "justification": "The invoice is due today", **assertion}
+    decision = await _decide(client, await _root(client), "search_docs", intent)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_APPROVAL_UNAVAILABLE)
+
+
+# ─── A malformed intent is an invalid request, not an outage ────────
+
+
+MALFORMED = [
+    {"objective": "x", "category": "research", "risk_level": "Critical"},
+    {"objective": "x", "category": "custom:x"},
+    {"objective": "x", "category": "research", "expires_at": "soon"},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", MALFORMED)
+async def test_a_malformed_intent_is_invalid_request(tmp_path, intent):
+    client = _client(tmp_path, PERMIT)
+    decision = await _decide(client, await _root(client), "search_docs", intent)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+    assert "Critical" not in result.reason and "custom:x" not in result.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", [MALFORMED[0], MALFORMED[2]])
+async def test_a_malformed_intent_through_a_run_handle_is_invalid_request(tmp_path, intent):
+    # (A run handle sends ``custom:<name>`` in its typed form, so that one
+    # reaches the engine only from a direct client call.)
+    handle = _handle(_client(tmp_path, PERMIT))
+    result = await handle.authorize_action_detailed(
+        action="execute", resource="search_docs", intent=intent
+    )
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+
+
+@pytest.mark.asyncio
+async def test_an_engine_failure_stays_unreachable(tmp_path, monkeypatch):
+    client = _client(tmp_path, PERMIT)
+
+    class Broken:
+        def __getattr__(self, name):
+            return getattr(client_engine, name)
+
+        def authorize(self, _request):
+            raise RuntimeError("authorize failed: engine down")
+
+    client_engine = client._engine
+    client._engine = Broken()
+    with pytest.raises(RuntimeError):
+        await _decide(client, await _root(client), "search_docs", INTENT)
+    result = await _handle(client).authorize_action_detailed(
+        action="execute", resource="search_docs", intent=INTENT
+    )
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
+
+
+def _handle(client):
+    from watchlight_core.run_handle import BaseRunHandle
+    from watchlight_core.telemetry import GovernanceTelemetry
+
+    class Plugin(GovernanceTelemetry):
+        def __init__(self) -> None:
+            super().__init__()
+            self.apdp = client
+            self.tenant_id = None
+            self.log_decisions = False
+
+    handle = BaseRunHandle(plugin=Plugin(), agent_uuid=str(uuid4()), session_id="ses_x")
+    handle._aentered = True
+    return handle

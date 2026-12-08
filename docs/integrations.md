@@ -1266,8 +1266,8 @@ unless {
 The `unless` clause allows the call only when the run has declared. The
 policy is scoped to `action == Action::"execute"`, the tool calls. Widen it
 only deliberately: a `forbid` on every action also refuses the decisions a
-run makes before it can declare, such as starting the run, spawning a
-sub-agent and provider-hosted tools, so the run can stop before its first
+run makes before it can declare, such as starting the run and spawning a
+sub-agent, so the run can stop before its first
 declaration. The plugins never send the declare-intent call for a decision. The policy names it
 anyway, so it stays allowed if a plugin ever does.
 

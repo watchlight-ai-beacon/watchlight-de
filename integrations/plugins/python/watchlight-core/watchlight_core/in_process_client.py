@@ -183,6 +183,12 @@ ENGINE_VERSION_BELOW = "0.3.0"
 _ENGINE_VERSION_RE = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:([-+])\S{0,64})?", re.ASCII)
 
 
+#: Intent fields where the caller asserts an approval. The server never
+#: trusts them on the decision path (its approval state comes only from its
+#: approval store), so they are removed before the engine decides.
+_UNTRUSTED_APPROVAL_FIELDS = frozenset({"human_approved", "approved_by"})
+
+
 def _approval_is_the_only_failure(validation: Any) -> bool:
     """Whether the engine's typed intent validation failed ONLY because the
     intent needs human approval: ``requires_approval`` is true, the intent
@@ -659,12 +665,16 @@ class InProcessClient:
 
         A sub-agent's call never takes the ``declared`` path, as on the
         server: its intent is used for its scope check, and the engine
-        decides it with none (``absent``)."""
+        decides it with none (``absent``).
+
+        The caller's approval assertions (:data:`_UNTRUSTED_APPROVAL_FIELDS`)
+        are removed first: the server never trusts them on the decision
+        path, so they never change a decision here either."""
         if handle_id is not None:
             return None
         if not isinstance(intent, dict) or not intent:
             return None
-        return intent
+        return {k: v for k, v in intent.items() if k not in _UNTRUSTED_APPROVAL_FIELDS}
 
     def _run_context(
         self, run: Optional[RunRef], context: Optional[Dict[str, Any]]
@@ -910,7 +920,21 @@ class InProcessClient:
             # The engine validates it as the server does and sets
             # ``context.execution`` from it (see ``_engine_intent``).
             request["intent"] = intent
-        raw = json.loads(self._engine.authorize(json.dumps(request)))
+        try:
+            answer = self._engine.authorize(json.dumps(request))
+        except ValueError:
+            # The engine refuses a request it cannot read as a typed
+            # authorization request with ``ValueError``. With an intent, that
+            # is an intent the server's type rejects (an unknown risk level
+            # or category, an unreadable expiry): a malformed request,
+            # refused before any evaluation. The engine's text is not echoed.
+            # An engine failure is a ``RuntimeError`` and is raised as before.
+            if intent is None:
+                raise
+            return invalid_request_deny(
+                "invalid_intent: the intent is not a valid intent declaration", details={}
+            )
+        raw = json.loads(answer)
         decision = raw.get("decision", "Deny")
         if decision == "Deny" and _approval_is_the_only_failure(raw.get("intent_validation")):
             # A networked policy service holds this call for approval
