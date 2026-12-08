@@ -329,6 +329,16 @@ def test_a_conflicting_objective_is_refused(tmp_path):
     assert "Wire the funds" not in audit.read_text(encoding="utf-8")
 
 
+def _langgraph_release():
+    from importlib.metadata import version
+
+    return tuple(int(part) for part in version("watchlight-langgraph").split(".")[:3])
+
+
+# The refusal ships in watchlight-langgraph 0.7.1. The job that runs this suite
+# against the plugin releases on PyPI installs the newest published one, so the
+# test runs there once 0.7.1 is published; every in-tree run has it.
+@pytest.mark.skipif(_langgraph_release() < (0, 7, 1), reason="needs watchlight-langgraph 0.7.1")
 def test_a_blank_objective_is_refused(tmp_path):
     # A declared objective must be a non-empty string: a blank one raises
     # before anything is recorded, and the handle accepts a valid one after.
