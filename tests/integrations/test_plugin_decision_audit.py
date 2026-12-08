@@ -1171,6 +1171,21 @@ def test_a_wrapped_handle_supports_weak_references(name, tmp_path):
 
 # ── the SDK handle surface the wrapper depends on ──────────────────────────
 
+
+def _sdk_release():
+    from importlib.metadata import version
+
+    return tuple(int(part) for part in version("watchlight-agent-sdk").split(".")[:3])
+
+
+#: The governance halt ships in watchlight-agent-sdk 0.12.7. The job that runs
+#: this suite against the releases on PyPI installs the newest published SDK,
+#: so the halt's methods, exits and call sites are checked there once 0.12.7
+#: is published, and the released surface before that; every in-tree run has
+#: the halt and checks all of it.
+SDK_HALT = _sdk_release() >= (0, 12, 7)
+needs_sdk_halt = pytest.mark.skipif(not SDK_HALT, reason="needs watchlight-agent-sdk 0.12.7")
+
 #: Every public method of the SDK's run handles (the base class and each
 #: plugin's subclass), and how the wrapper treats it. A method added in a later
 #: release fails here until it is classified: one that can make or refuse a
@@ -1191,16 +1206,6 @@ HANDLE_METHODS = {
     # later read it for their callback handler and type-check their own
     # ``otlp_exporter`` option (test_langgraph_tool_gate.py).
     "otlp_exporter": "returns the run's telemetry exporter, not a decision",
-    # SDK 0.12.7: once governance could not be reached the run tree halts.
-    # `ensure_not_halted` raises GovernanceUnavailable on a halted run and
-    # decides nothing; every governed call on a halted run raises it before
-    # anything is sent, and the wrapper records that refusal
-    # (HANDLE_EXITS). `flush_lineage` waits for the halted run's held
-    # terminal event.
-    "ensure_not_halted": "raises on a halted run, not a decision",
-    "is_halted": "reads the run tree's halt flag, not a decision",
-    "halt": "halts the run tree; every later call is refused and recorded",
-    "flush_lineage": "waits for held lineage, not a decision",
     # Synchronous methods: none of them makes or refuses a decision.
     "activate_lineage": "lineage context, not a decision",
     "lineage_snapshot": "lineage context, not a decision",
@@ -1229,6 +1234,20 @@ HANDLE_METHODS = {
     "callback_handler": "builds a lineage callback handler, not a decision (LangGraph)",
     "detach_callbacks": "releases the callback handler's context, not a decision (LangGraph)",
 }
+
+if SDK_HALT:
+    HANDLE_METHODS.update({
+        # SDK 0.12.7: once governance could not be reached the run tree halts.
+        # `ensure_not_halted` raises GovernanceUnavailable on a halted run and
+        # decides nothing; every governed call on a halted run raises it before
+        # anything is sent, and the wrapper records that refusal
+        # (HANDLE_EXITS). `flush_lineage` waits for the halted run's held
+        # terminal event.
+        "ensure_not_halted": "raises on a halted run, not a decision",
+        "is_halted": "reads the run tree's halt flag, not a decision",
+        "halt": "halts the run tree; every later call is refused and recorded",
+        "flush_lineage": "waits for held lineage, not a decision",
+    })
 
 
 def _handle_classes():
@@ -1276,11 +1295,6 @@ HANDLE_EXITS = {
         "short-circuit after a Quarantine, SeverSubtree, Terminate or Revoke: "
         "the wrapper records the Deny"
     ),
-    ("call", "self._raise_if_halted"): (
-        "short-circuit on a run tree halted because governance could not be "
-        "reached (SDK 0.12.7), at entry and again just before the backend is "
-        "asked: raises GovernanceUnavailable, the wrapper records the Deny"
-    ),
     ("return", "deny", "intent_refused"): (
         "a malformed intent refused locally (SDK 0.10.1): the wrapper records the Deny"
     ),
@@ -1319,6 +1333,13 @@ HANDLE_EXITS = {
     ("return", "result"): "the backend's answer, recorded by the backend",
 }
 
+if SDK_HALT:
+    HANDLE_EXITS[("call", "self._raise_if_halted")] = (
+        "short-circuit on a run tree halted because governance could not be "
+        "reached (SDK 0.12.7), at entry and again just before the backend is "
+        "asked: raises GovernanceUnavailable, the wrapper records the Deny"
+    )
+
 #: The refusals the handle makes BEFORE it asks the backend. The backend never
 #: sees them, so only the wrapper can record them.
 LOCAL_EXITS = {
@@ -1326,10 +1347,11 @@ LOCAL_EXITS = {
     ("raise", "AgentQuarantinedError"),
     ("raise", "SubtreeSeveredError"),
     ("call", "self._raise_if_run_ended"),
-    ("call", "self._raise_if_halted"),
     ("return", "deny", "intent_refused"),
     ("return", "deny", "reserved_action"),
 }
+if SDK_HALT:
+    LOCAL_EXITS.add(("call", "self._raise_if_halted"))
 
 
 def _installed_sdk_release():
@@ -1399,9 +1421,13 @@ def _handle_exits():
 
     from watchlight_core.run_handle import BaseRunHandle
 
-    # The public method wraps one call of `_authorize_action_detailed_once`,
-    # which holds every exit (test_every_handle_decision_path_is_classified).
-    tree = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle._authorize_action_detailed_once)))
+    # From SDK 0.12.7 the public method wraps one call of
+    # `_authorize_action_detailed_once`, which holds every exit
+    # (test_every_handle_decision_path_is_classified).
+    holder = (
+        BaseRunHandle._authorize_action_detailed_once if SDK_HALT else BaseRunHandle.authorize_action_detailed
+    )
+    tree = ast.parse(textwrap.dedent(_inspect.getsource(holder)))
     backend = [
         node.lineno
         for node in ast.walk(tree)
@@ -1434,9 +1460,10 @@ def test_every_handle_decision_path_is_classified():
     for cls in _handle_classes()[1:]:
         assert cls.authorize_action is BaseRunHandle.authorize_action, cls
         assert cls.authorize_action_detailed is BaseRunHandle.authorize_action_detailed, cls
-        assert (
-            cls._authorize_action_detailed_once is BaseRunHandle._authorize_action_detailed_once
-        ), cls
+        if SDK_HALT:
+            assert (
+                cls._authorize_action_detailed_once is BaseRunHandle._authorize_action_detailed_once
+            ), cls
 
     # `authorize_action` only awaits `authorize_action_detailed`, so it has no
     # refusal path of its own.
@@ -1448,24 +1475,25 @@ def test_every_handle_decision_path_is_classified():
     # `authorize_action_detailed` awaits one call and returns its result. On
     # an unreachable answer it marks the run tree halted; on any other answer
     # to a tree that halted while the call was in flight it refuses through
-    # `_raise_if_halted` (the wrapper records the Deny, or the Allow the
-    # backend recorded stands in the trail with the call refused).
-    detailed = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle.authorize_action_detailed)))
-    awaited = [ast.unparse(n.value.func) for n in ast.walk(detailed) if isinstance(n, ast.Await)]
-    assert awaited == ["self._authorize_action_detailed_once"], awaited
-    assert not [n for n in ast.walk(detailed) if isinstance(n, ast.Raise)]
-    returned = [ast.unparse(n.value) for n in ast.walk(detailed) if isinstance(n, ast.Return)]
-    assert returned == ["result"], returned
-    calls = {
-        ast.unparse(n.func)
-        for n in ast.walk(detailed)
-        if isinstance(n, ast.Call) and ast.unparse(n.func).startswith("self._")
-    }
-    assert calls == {
-        "self._authorize_action_detailed_once",
-        "self._halt_run",
-        "self._raise_if_halted",
-    }, calls
+    # `_raise_if_halted` (the wrapper records the Deny, or appends a
+    # value-free governance_halted Deny after the Allow the backend recorded).
+    if SDK_HALT:
+        detailed = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle.authorize_action_detailed)))
+        awaited = [ast.unparse(n.value.func) for n in ast.walk(detailed) if isinstance(n, ast.Await)]
+        assert awaited == ["self._authorize_action_detailed_once"], awaited
+        assert not [n for n in ast.walk(detailed) if isinstance(n, ast.Raise)]
+        returned = [ast.unparse(n.value) for n in ast.walk(detailed) if isinstance(n, ast.Return)]
+        assert returned == ["result"], returned
+        calls = {
+            ast.unparse(n.func)
+            for n in ast.walk(detailed)
+            if isinstance(n, ast.Call) and ast.unparse(n.func).startswith("self._")
+        }
+        assert calls == {
+            "self._authorize_action_detailed_once",
+            "self._halt_run",
+            "self._raise_if_halted",
+        }, calls
 
     exits = _handle_exits()
     found = {key for key, _ in exits}
@@ -1512,9 +1540,13 @@ DECISION_CALL_SITES = {
     ("watchlight_core.run_handle", "BaseRunHandle.authorize_action"): (
         "awaits authorize_action_detailed only (test_every_handle_decision_path_is_classified)"
     ),
-    ("watchlight_core.run_handle", "BaseRunHandle._authorize_action_detailed_once"): (
-        "the handle's one backend call (authorize_action_detailed wraps it): recorded by the backend; its own refusals "
-        "are recorded by the wrapper (HANDLE_EXITS)"
+    (
+        "watchlight_core.run_handle",
+        "BaseRunHandle._authorize_action_detailed_once" if SDK_HALT else "BaseRunHandle.authorize_action_detailed",
+    ): (
+        "the handle's one backend call (from SDK 0.12.7 authorize_action_detailed "
+        "wraps it): recorded by the backend; its own refusals are recorded by the "
+        "wrapper (HANDLE_EXITS)"
     ),
     ("watchlight_core.run_handle", "BaseRunHandle._authorize_governance_action_detailed"): (
         "awaits authorize_action_detailed only, for a decision under a reserved "
@@ -1987,6 +2019,7 @@ async def _governance_down(self, *a, **k):
     raise ConnectionError("governance is down")
 
 
+@needs_sdk_halt
 def test_a_call_refused_on_a_halted_run_is_recorded_as_a_deny(tmp_path, monkeypatch):
     # SDK 0.12.7: an outage halts the run tree, and each later governed call
     # raises GovernanceUnavailable before the backend is asked. The backend
@@ -2012,6 +2045,7 @@ def test_a_call_refused_on_a_halted_run_is_recorded_as_a_deny(tmp_path, monkeypa
     assert verdicts == ["Allow", "Deny", "Deny"], verdicts
 
 
+@needs_sdk_halt
 @pytest.mark.parametrize("halted_on", ["root", "child"])
 @pytest.mark.parametrize("name", NAMES)
 def test_a_plugin_child_shares_the_halt(name, halted_on, tmp_path):
@@ -2036,7 +2070,7 @@ def test_a_plugin_child_shares_the_halt(name, halted_on, tmp_path):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ending", ["halt", "cancel"])
+@pytest.mark.parametrize("ending", [pytest.param("halt", marks=needs_sdk_halt), "cancel"])
 @pytest.mark.parametrize("name", NAMES)
 def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, ending, tmp_path):
     # The backend recorded its Allow, then the run tree halted before the
@@ -2074,7 +2108,8 @@ def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, ending, tmp
                 call.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(call, 10)
-                assert not handle.is_halted()
+                if SDK_HALT:
+                    assert not handle.is_halted()
 
     asyncio.run(run())
     code = "governance_halted" if ending == "halt" else "cancelled"
