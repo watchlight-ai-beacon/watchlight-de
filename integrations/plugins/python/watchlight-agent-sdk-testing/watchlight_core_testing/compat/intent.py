@@ -25,8 +25,8 @@ On one root run:
 * ``financial_with_justification`` (row e): a ``financial_operation`` intent
   with a justification. It needs human approval: a networked policy service
   holds it (``needs_approval``); the in-process engine has no approver and
-  refuses it (``deny``, ``approval_unavailable``). This is the one row in
-  :data:`LEG_EXCEPTIONS`.
+  refuses it (``deny``, ``approval_unavailable``), the pair
+  :data:`APPROVAL_EQUIVALENCE` names.
 
 Each sub-agent row opens its own root run and starts a sub-agent that the
 scenario permits to call ``search_docs``. The policy refuses every governed
@@ -38,6 +38,17 @@ sub-agent's tool call on both backends (``deny``, ``policy``):
 * ``child_declares_itself`` (row c): the parent never declares; the
   sub-agent's call carries a typed intent.
 
+A sub-agent's typed intent is still validated, and the policies keyed on it
+still apply:
+
+* ``child_financial_with_justification`` (row f): the sub-agent's call
+  carries a ``financial_operation`` intent with a justification. It needs
+  human approval: ``needs_approval`` networked, ``deny`` /
+  ``approval_unavailable`` in process (:data:`APPROVAL_EQUIVALENCE`).
+* ``child_sensitive_without_justification`` (row g): the sub-agent's call
+  carries a ``system_administration`` intent without a justification.
+  Refused by intent validation on both backends (``deny``, ``policy``).
+
 A sub-agent's provenance is never ``declared`` on either backend. The values
 may still differ (the in-process engine reports ``absent`` for every
 sub-agent; a networked service can report ``plugin_derived`` for a child of a
@@ -47,8 +58,8 @@ provenance values are only reported (:func:`compare_intent_rows_report`).
 :func:`run_intent_rows` runs the rows on one backend;
 :func:`intent_row_problems` checks a result against :data:`INTENT_ROWS` for
 its leg, and :func:`compare_intent_rows` checks that the networked and
-in-process legs decided each row the same, allowing only the pairs
-:data:`LEG_EXCEPTIONS` names. A networked policy service must hold
+in-process legs decided each row the same, or by the one pair
+:data:`LEG_EXCEPTIONS` holds (:data:`APPROVAL_EQUIVALENCE`). A networked policy service must hold
 :func:`intent_policies` for the rows to mean the same thing on both legs.
 """
 
@@ -137,6 +148,14 @@ INTENT_ROWS: Tuple[IntentRow, ...] = (
     ),
     IntentRow("child_of_undeclared_parent", None, ("deny", "policy"), runs_as=CHILD),
     IntentRow("child_declares_itself", DECLARED_INTENT, ("deny", "policy"), runs_as=CHILD),
+    IntentRow(
+        "child_financial_with_justification", FINANCIAL_INTENT, ("needs_approval", None),
+        runs_as=CHILD,
+    ),
+    IntentRow(
+        "child_sensitive_without_justification", SENSITIVE_INTENT, ("deny", "policy"),
+        runs_as=CHILD,
+    ),
 )
 
 #: A row's observed ``context.execution.intent_provenance``; ``None`` when
@@ -145,27 +164,31 @@ Provenance = Optional[str]
 
 
 @dataclass(frozen=True)
-class LegException:
-    """A row whose legs may differ, and the exact pair they may differ by."""
+class LegEquivalence:
+    """A networked result and the in-process result that means the same,
+    wherever the pair occurs."""
 
-    row: str
     networked: RowResult
     in_process: RowResult
     why: str
 
 
-#: The only rows whose legs may differ. Every other row must match.
-LEG_EXCEPTIONS: Tuple[LegException, ...] = (
-    LegException(
-        row="financial_with_justification",
-        networked=("needs_approval", None),
-        in_process=("deny", "approval_unavailable"),
-        why=(
-            "the call needs human approval; the in-process engine has no "
-            "approver, so it refuses the call"
-        ),
+#: A call that needs human approval: a networked policy service holds it;
+#: the in-process engine has no approver and refuses it, with a typed
+#: refusal that says so.
+APPROVAL_EQUIVALENCE = LegEquivalence(
+    networked=("needs_approval", None),
+    in_process=("deny", "approval_unavailable"),
+    why=(
+        "the call needs human approval; the in-process engine has no "
+        "approver, so it refuses the call as approval_unavailable"
     ),
 )
+
+#: The only way two legs may differ on a row: the one typed equivalence,
+#: applied wherever the pair occurs (rows e and f today). Every other
+#: difference fails.
+LEG_EXCEPTIONS: Tuple[LegEquivalence, ...] = (APPROVAL_EQUIVALENCE,)
 
 #: The two legs.
 NETWORKED = "networked"
@@ -173,22 +196,28 @@ IN_PROCESS = "in_process"
 _LEGS = (NETWORKED, IN_PROCESS)
 
 
-def leg_exception(row: str) -> Optional[LegException]:
-    """The :data:`LEG_EXCEPTIONS` entry for ``row``, or ``None``."""
-    for exception in LEG_EXCEPTIONS:
-        if exception.row == row:
-            return exception
-    return None
+def legs_equivalent(networked: Optional[RowResult], in_process: Optional[RowResult]) -> bool:
+    """Whether the two legs' results are the same, or exactly a pair
+    :data:`LEG_EXCEPTIONS` holds."""
+    if networked == in_process:
+        return True
+    return any(
+        (networked, in_process) == (rule.networked, rule.in_process) for rule in LEG_EXCEPTIONS
+    )
 
 
 def expected_result(row: IntentRow, leg: str) -> RowResult:
-    """What ``row`` must get on ``leg`` (``networked`` or ``in_process``)."""
+    """What ``row`` must get on ``leg`` (``networked`` or ``in_process``).
+    A row's ``expected`` is its networked result; on the in-process leg, a
+    result :data:`LEG_EXCEPTIONS` maps is replaced by its in-process
+    pair."""
     if leg not in _LEGS:
         raise ValueError(f"leg must be one of {_LEGS}")
-    exception = leg_exception(row.name)
-    if exception is None:
-        return row.expected
-    return exception.networked if leg == NETWORKED else exception.in_process
+    if leg == IN_PROCESS:
+        for rule in LEG_EXCEPTIONS:
+            if row.expected == rule.networked:
+                return rule.in_process
+    return row.expected
 
 
 def intent_policies() -> List[Dict[str, str]]:
@@ -311,7 +340,13 @@ async def _child_row(
                 parent_agent_id=uuid.UUID(parent_id),
                 child_agent_id=uuid.UUID(child_id),
                 parent_run_handle_id=uuid.UUID(str(session.root_run_handle_id)),
-                child_intent=ChildIntent(category="research", objective="Summarise the documents"),
+                # The sub-agent is granted the category its own calls carry,
+                # so the call reaches its decision rather than the scope
+                # check.
+                child_intent=ChildIntent(
+                    category=(row.intent or {}).get("category", "research"),
+                    objective="Summarise the documents",
+                ),
                 requested_scope=RequestedScope(
                     allowed_tools=[ALLOWED_TOOL],
                     allowed_resources=[ResourceMatcher(matcher=ALLOWED_TOOL)],
@@ -374,16 +409,13 @@ def intent_row_problems(results: Mapping[str, RowResult], leg: str) -> List[str]
 def compare_intent_rows(
     networked: Mapping[str, RowResult], in_process: Mapping[str, RowResult]
 ) -> List[str]:
-    """Where the two legs decided a row differently, other than by the exact
-    pair :data:`LEG_EXCEPTIONS` names for that row, then where either leg
-    departs from :data:`INTENT_ROWS`; ``[]`` when they agree and match."""
+    """Where the two legs decided a row differently, other than by a pair
+    :data:`LEG_EXCEPTIONS` holds, then where either leg departs from
+    :data:`INTENT_ROWS`; ``[]`` when they agree and match."""
     problems: List[str] = []
     for row in INTENT_ROWS:
         left, right = networked.get(row.name), in_process.get(row.name)
-        if left == right:
-            continue
-        exception = leg_exception(row.name)
-        if exception is not None and (left, right) == (exception.networked, exception.in_process):
+        if legs_equivalent(left, right):
             continue
         problems.append(f"{row.name}: {left} networked, {right} in process")
     problems.extend(f"networked: {p}" for p in intent_row_problems(networked, NETWORKED))
@@ -436,8 +468,10 @@ __all__ = [
     "WRITE_TOOL",
     "IntentComparison",
     "IntentRow",
+    "LegEquivalence",
+    "APPROVAL_EQUIVALENCE",
+    "legs_equivalent",
     "LEG_EXCEPTIONS",
-    "LegException",
     "NETWORKED",
     "ROOT",
     "SENSITIVE_INTENT",
@@ -446,6 +480,5 @@ __all__ = [
     "expected_result",
     "intent_policies",
     "intent_row_problems",
-    "leg_exception",
     "run_intent_rows",
 ]

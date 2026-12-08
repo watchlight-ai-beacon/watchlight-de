@@ -207,6 +207,12 @@ call with its declared intent, as the server does:
 - *Every decision carries the provenance.* `context.execution.intent_provenance`
   is `declared` for a validated intent, else `absent`: the DE produces only
   `declared` or `absent`, and every sub-agent is `absent`.
+- *A sub-agent's own intent is still validated.* A sub-agent's call that
+  carries a typed intent is decided twice: once with the intent, so the
+  justification and approval rules and any policy keyed on the intent apply,
+  and once without it, which authorizes the call. It is allowed only when both
+  allow. An intent that needs approval gives `approval_unavailable`, and any
+  other refusal of the first decision `policy`.
   `context.execution.intent_declared` is `true` or `false`. A policy that reads them now decides on the run's declaration. A
   context value named `execution` is replaced.
 

@@ -9,7 +9,10 @@ so one greenfield policy decides the same on both backends:
 - a call with no intent, or one the engine refused, is ``absent``;
 - a sub-agent's call never takes the ``declared`` path (``absent``);
 - a caller value for ``execution`` in the context is replaced;
-- a call that needs approval is refused as ``approval_unavailable``.
+- a call that needs approval is refused as ``approval_unavailable``;
+- a sub-agent's call that carries a typed intent is decided twice: once with
+  the intent (validated, category-keyed policies applied; its Allow never
+  authorizes) and once without (``absent``, the authorizing decision).
 """
 
 from uuid import uuid4
@@ -73,14 +76,14 @@ async def _root(client):
     return (await client.create_session(agent_id=str(uuid4()))).run
 
 
-async def _child_run(client):
+async def _child_run(client, category="research"):
     session = await client.create_session(agent_id=str(uuid4()))
     request = spawn_subagent_request_to_dict(
         SpawnSubagentRequest(
             parent_agent_id=uuid4(),
             child_agent_id=uuid4(),
             parent_run_handle_id=session.root_run_handle_id,
-            child_intent=ChildIntent(category="research", objective="Delegated sub-task"),
+            child_intent=ChildIntent(category=category, objective="Delegated sub-task"),
             requested_scope=RequestedScope(
                 allowed_tools=["search_docs"], allowed_resources=[], allowed_intents=[],
                 max_depth=1, time_budget_seconds=600,
@@ -408,3 +411,202 @@ def _handle(client):
     handle = BaseRunHandle(plugin=Plugin(), agent_uuid=str(uuid4()), session_id="ses_x")
     handle._aentered = True
     return handle
+
+
+# ─── A sub-agent's typed intent: two decisions, one answer ───────────
+
+FINANCIAL = {
+    "objective": "Pay the supplier invoice",
+    "category": "financial_operation",
+    "justification": "The invoice is due today",
+}
+SENSITIVE = {"objective": "Rotate the service credentials", "category": "system_administration"}
+#: Allows only a call whose provenance is ``declared``: the validating
+#: decision (with the intent) allows; the authorizing one (``absent``) does not.
+PERMIT_DECLARED_ONLY = (
+    'permit(principal, action == Action::"execute", resource) '
+    'when { context has execution && context.execution has intent_provenance && '
+    'context.execution.intent_provenance == "declared" };'
+)
+
+
+class _CountingEngine:
+    """Counts the engine decisions a client makes, and the intents sent."""
+
+    def __init__(self, engine):
+        self._engine = engine
+        self.intents = []
+
+    def authorize(self, request):
+        import json
+
+        self.intents.append(json.loads(request).get("intent"))
+        return self._engine.authorize(request)
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+
+def _counting(client):
+    counting = _CountingEngine(client._engine)
+    client._engine = counting
+    return counting
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_intent_that_needs_approval_is_approval_unavailable(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    child = await _child_run(client, "financial_operation")
+    counting = _counting(client)
+    decision = await _decide(client, child, "search_docs", FINANCIAL)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_APPROVAL_UNAVAILABLE)
+    # Two decisions: one with the sub-agent's intent, one without.
+    assert sorted(i is None for i in counting.intents) == [False, True]
+    # The answer is the authorizing decision's: the sub-agent stays absent.
+    assert _execution(decision)["intent_provenance"] == "absent"
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_sensitive_intent_without_justification_is_policy(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    child = await _child_run(client, "system_administration")
+    result = AuthorizeResult.from_apdp(await _decide(client, child, "search_docs", SENSITIVE))
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_POLICY)
+
+
+@pytest.mark.asyncio
+async def test_the_validating_decisions_allow_never_authorizes(tmp_path):
+    client = _client(tmp_path, PERMIT_DECLARED_ONLY)
+    child = await _child_run(client)
+    decision = await _decide(client, child, "search_docs", INTENT)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_POLICY)
+    assert _execution(decision)["intent_provenance"] == "absent"
+
+
+@pytest.mark.asyncio
+async def test_a_category_keyed_forbid_applies_to_a_subagent(tmp_path):
+    keyed = (
+        'forbid(principal, action, resource) when { context has execution && '
+        'context.execution has intent_provenance && '
+        'context.execution.intent_provenance == "declared" && '
+        'context.execution has intent_objective && '
+        'context.execution.intent_objective == "Find the retention policy" };'
+    )
+    client = _client(tmp_path, PERMIT, keyed)
+    child = await _child_run(client)
+    refused = AuthorizeResult.from_apdp(await _decide(client, child, "search_docs", INTENT))
+    assert (refused.decision, refused.refusal) == ("deny", REFUSAL_POLICY)
+    other = dict(INTENT, objective="Summarise the documents")
+    assert (await _decide(client, child, "search_docs", other))["decision"] == "Allow"
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_call_is_allowed_only_when_both_decisions_allow(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    child = await _child_run(client)
+    counting = _counting(client)
+    decision = await _decide(client, child, "search_docs", INTENT)
+    assert decision["decision"] == "Allow"
+    assert len(counting.intents) == 2
+    assert _execution(decision)["intent_provenance"] == "absent"
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_call_without_an_intent_is_one_decision(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    child = await _child_run(client)
+    counting = _counting(client)
+    assert (await _decide(client, child, "search_docs"))["decision"] == "Allow"
+    assert counting.intents == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_subagent_intent_is_refused(tmp_path):
+    """The sub-agent's scope check reads the intent first and refuses one it
+    cannot read, before either decision."""
+    client = _client(tmp_path, PERMIT)
+    child = await _child_run(client)
+    bad = dict(INTENT, risk_level="Critical")
+    result = AuthorizeResult.from_apdp(await _decide(client, child, "search_docs", bad))
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_POLICY)
+
+
+@pytest.mark.parametrize(
+    "validated, authorizing, expected",
+    [
+        ({"decision": "Allow", "reason": "", "details": {}}, {"decision": "Allow", "details": {"k": 1}}, ("allow", None)),
+        ({"decision": "Allow", "reason": "", "details": {}}, {"decision": "Deny", "reason": "r", "details": {}}, ("deny", REFUSAL_POLICY)),
+        ("approval", {"decision": "Allow", "details": {}}, ("deny", REFUSAL_APPROVAL_UNAVAILABLE)),
+        ("approval", {"decision": "Deny", "reason": "r", "details": {}}, ("deny", REFUSAL_APPROVAL_UNAVAILABLE)),
+        ("invalid", {"decision": "Allow", "details": {}}, ("deny", REFUSAL_INVALID_REQUEST)),
+        ({"decision": "Deny", "reason": "justification", "details": {}}, {"decision": "Allow", "details": {}}, ("deny", REFUSAL_POLICY)),
+        # A body naming a refusal class is still a policy refusal: the class
+        # is read from the type, never from the fields.
+        ({"decision": "Deny", "refusal": "approval_unavailable", "reason": "approval_unavailable"}, {"decision": "Allow", "details": {}}, ("deny", REFUSAL_POLICY)),
+        ({"decision": "NeedsApproval", "reason": "", "details": {}}, {"decision": "Allow", "details": {}}, ("deny", REFUSAL_POLICY)),
+        ({"decision": "Unknown"}, {"decision": "Allow", "details": {}}, ("deny", REFUSAL_POLICY)),
+        ({"decision": "NeedsApproval", "reason": "", "details": {}}, {"decision": "Deny", "reason": "r", "details": {}}, ("deny", REFUSAL_POLICY)),
+    ],
+)
+def test_the_two_decisions_combine_from_typed_fields(validated, authorizing, expected):
+    from watchlight_core.in_process_client import _combine_subagent_decisions
+    from watchlight_core.results import approval_unavailable_deny, invalid_request_deny
+
+    if validated == "approval":
+        validated = approval_unavailable_deny("needs approval", details={})
+    elif validated == "invalid":
+        validated = invalid_request_deny("invalid_intent", details={})
+    result = AuthorizeResult.from_apdp(_combine_subagent_decisions(validated, authorizing))
+    assert (result.decision, result.refusal if result.decision == "deny" else None) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_approval_claim_is_never_trusted(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    child = await _child_run(client, "financial_operation")
+    counting = _counting(client)
+    claimed = dict(FINANCIAL, human_approved=True, approved_by="someone")
+    result = AuthorizeResult.from_apdp(await _decide(client, child, "search_docs", claimed))
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_APPROVAL_UNAVAILABLE)
+    sent = [i for i in counting.intents if i is not None]
+    assert sent and all("human_approved" not in i and "approved_by" not in i for i in sent)
+
+
+@pytest.mark.asyncio
+async def test_a_root_call_is_one_decision(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    run = await _root(client)
+    counting = _counting(client)
+    assert (await _decide(client, run, "search_docs", INTENT))["decision"] == "Allow"
+    assert len(counting.intents) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_preflight_is_decided_the_same_way(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    child = await _child_run(client, "financial_operation")
+    answer = await client.preflight_step(child, "execute", "search_docs", intent=FINANCIAL)
+    assert answer["preflight"]["decision"] == "Deny"
+
+
+@pytest.mark.asyncio
+async def test_two_decisions_write_one_record(tmp_path):
+    """The second decision writes nothing of its own: a sub-agent call with a
+    typed intent leaves the same records as one without."""
+    audit = tmp_path / "a.jsonl"
+
+    async def records(intent):
+        client = InProcessClient(
+            [{"name": "p", "code": PERMIT}], audit_path=str(audit)
+        )
+        child = await _child_run(client)
+        before = audit.read_text().count("\n") if audit.exists() else 0
+        handle = _handle(client)
+        handle.run = child
+        await handle.authorize_action_detailed(action="execute", resource="search_docs", intent=intent)
+        return (audit.read_text().count("\n") if audit.exists() else 0) - before
+
+    with_intent, without = await records(INTENT), await records(None)
+    assert with_intent == without == 1

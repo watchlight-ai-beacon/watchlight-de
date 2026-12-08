@@ -1004,6 +1004,8 @@ IN_PROCESS_ROWS = {
     "child_of_declaring_parent": ("deny", "policy"),
     "child_of_undeclared_parent": ("deny", "policy"),
     "child_declares_itself": ("deny", "policy"),
+    "child_financial_with_justification": ("deny", "approval_unavailable"),
+    "child_sensitive_without_justification": ("deny", "policy"),
 }
 
 
@@ -1016,7 +1018,11 @@ def _intent_rows(policy_set=None) -> Dict[str, Any]:
 
 def _networked_view(in_process: Dict[str, Any]) -> Dict[str, Any]:
     """What a networked leg that matches the rows returns."""
-    return dict(in_process, financial_with_justification=("needs_approval", None))
+    return dict(
+        in_process,
+        financial_with_justification=("needs_approval", None),
+        child_financial_with_justification=("needs_approval", None),
+    )
 
 
 def test_the_intent_rows_match_on_the_in_process_leg() -> None:
@@ -1055,6 +1061,8 @@ def test_without_the_greenfield_policy_only_validation_refuses() -> None:
         "child_of_declaring_parent": ("allow", None),
         "child_of_undeclared_parent": ("allow", None),
         "child_declares_itself": ("allow", None),
+        "child_financial_with_justification": ("deny", "approval_unavailable"),
+        "child_sensitive_without_justification": ("deny", "policy"),
     }
 
 
@@ -1068,37 +1076,68 @@ def test_a_differing_intent_row_fails() -> None:
     assert any(p.startswith("networked: undeclared_call") for p in problems)
 
 
-def test_there_is_exactly_one_leg_exception() -> None:
-    from watchlight_core_testing.compat import INTENT_ROWS, LEG_EXCEPTIONS
+def test_the_leg_exceptions_are_one_typed_equivalence() -> None:
+    from watchlight_core_testing.compat import (
+        APPROVAL_EQUIVALENCE,
+        INTENT_ROWS,
+        LEG_EXCEPTIONS,
+        LegEquivalence,
+    )
 
-    assert len(LEG_EXCEPTIONS) == 1
-    (exception,) = LEG_EXCEPTIONS
-    assert exception.row == "financial_with_justification"
-    assert exception.networked == ("needs_approval", None)
-    assert exception.in_process == ("deny", "approval_unavailable")
-    assert [r.name for r in INTENT_ROWS].count(exception.row) == 1
+    assert LEG_EXCEPTIONS == (APPROVAL_EQUIVALENCE,)
+    assert isinstance(APPROVAL_EQUIVALENCE, LegEquivalence)
+    assert APPROVAL_EQUIVALENCE.networked == ("needs_approval", None)
+    assert APPROVAL_EQUIVALENCE.in_process == ("deny", "approval_unavailable")
+    # It applies wherever the pair occurs: rows e and f today.
+    assert sorted(r.name for r in INTENT_ROWS if r.expected == APPROVAL_EQUIVALENCE.networked) == [
+        "child_financial_with_justification",
+        "financial_with_justification",
+    ]
+
+
+def test_the_equivalence_excuses_only_its_exact_pair() -> None:
+    from watchlight_core_testing.compat import legs_equivalent
+
+    assert legs_equivalent(("needs_approval", None), ("deny", "approval_unavailable"))
+    assert legs_equivalent(("deny", "policy"), ("deny", "policy"))
+    for networked_value, in_process_value in [
+        (("deny", "approval_unavailable"), ("needs_approval", None)),
+        (("needs_approval", None), ("deny", "policy")),
+        (("needs_approval", None), ("deny", None)),
+        (("needs_approval", None), ("deny", "unreachable")),
+        (("needs_approval", None), ("allow", None)),
+        (("allow", None), ("deny", "approval_unavailable")),
+        (("deny", "policy"), ("deny", "approval_unavailable")),
+        (None, ("deny", "approval_unavailable")),
+    ]:
+        assert not legs_equivalent(networked_value, in_process_value), (networked_value, in_process_value)
 
 
 @pytest.mark.parametrize(
     "row",
     [
         "undeclared_call", "undeclared_write", "declared_call", "declared_write",
-        "sensitive_without_justification", "child_of_declaring_parent", "child_of_undeclared_parent", "child_declares_itself",
+        "sensitive_without_justification", "child_of_declaring_parent",
+        "child_of_undeclared_parent", "child_declares_itself",
+        "child_sensitive_without_justification",
     ],
 )
-def test_the_exception_pair_never_excuses_another_row(row: str) -> None:
-    from watchlight_core_testing.compat import LEG_EXCEPTIONS, compare_intent_rows
-    from watchlight_core_testing.compat.intent import leg_exception
+def test_the_equivalence_never_excuses_another_row(row: str) -> None:
+    """The pair compares equal between the legs on any row, but a row whose
+    expected result is not ``needs_approval`` still fails its expectation."""
+    from watchlight_core_testing.compat import APPROVAL_EQUIVALENCE, compare_intent_rows
 
-    assert leg_exception(row) is None
-    (exception,) = LEG_EXCEPTIONS
-    in_process = dict(_intent_rows(), **{row: exception.in_process})
-    networked = dict(_networked_view(_intent_rows()), **{row: exception.networked})
+    in_process = dict(_intent_rows(), **{row: APPROVAL_EQUIVALENCE.in_process})
+    networked = dict(_networked_view(_intent_rows()), **{row: APPROVAL_EQUIVALENCE.networked})
     problems = compare_intent_rows(networked, in_process)
-    assert any(p.startswith(f"{row}:") for p in problems)
+    assert any(p.startswith(f"networked: {row}:") for p in problems)
+    assert any(p.startswith(f"in process: {row}:") for p in problems)
 
 
-def test_the_exception_row_must_differ_by_exactly_its_pair() -> None:
+@pytest.mark.parametrize(
+    "row", ["financial_with_justification", "child_financial_with_justification"]
+)
+def test_an_approval_row_must_differ_by_exactly_the_pair(row: str) -> None:
     from watchlight_core_testing.compat import compare_intent_rows
 
     in_process = _intent_rows()
@@ -1108,12 +1147,10 @@ def test_the_exception_row_must_differ_by_exactly_its_pair() -> None:
         (("deny", "approval_unavailable"), ("needs_approval", None)),
     ]:
         problems = compare_intent_rows(
-            dict(_networked_view(in_process), financial_with_justification=networked_value),
-            dict(in_process, financial_with_justification=in_process_value),
+            dict(_networked_view(in_process), **{row: networked_value}),
+            dict(in_process, **{row: in_process_value}),
         )
-        assert any(p.startswith("financial_with_justification:") for p in problems), (
-            networked_value, in_process_value,
-        )
+        assert any(p.startswith(f"{row}:") for p in problems), (networked_value, in_process_value)
 
 
 def test_an_unknown_leg_is_refused() -> None:

@@ -1245,7 +1245,11 @@ Developer Edition every sub-agent is `absent`, never `plugin_derived`, whether
 or not its parent or the sub-agent itself declared. On Enterprise, a
 sub-agent's provenance is derived from its parent's when it is spawned, and is
 at most `plugin_derived`. Admitting governed sub-agents by their provenance is
-an Enterprise capability for now.
+an Enterprise capability for now. A sub-agent's own typed intent is still
+validated on both backends: on the Developer Edition its call is decided once
+with the intent (the justification and approval rules and any policy keyed on
+the intent apply) and once without it (`absent`, the decision that authorizes
+the call), and it is allowed only when both allow.
 
 To refuse every action until the run has declared its intent, load this
 policy next to your permits. It is the one greenfield sample for every

@@ -35,15 +35,17 @@ from .compare import (
     recording_problems,
 )
 from .intent import (
+    APPROVAL_EQUIVALENCE,
     GREENFIELD_POLICY,
     INTENT_ROWS,
     LEG_EXCEPTIONS,
     IntentComparison,
-    LegException,
+    LegEquivalence,
     compare_intent_rows,
     compare_intent_rows_report,
     intent_policies,
     intent_row_problems,
+    legs_equivalent,
     run_intent_rows,
 )
 from .recorder import Recorder, Recording
@@ -65,7 +67,9 @@ __all__ = [
     "INTENT_ROWS",
     "IntentComparison",
     "LEG_EXCEPTIONS",
-    "LegException",
+    "APPROVAL_EQUIVALENCE",
+    "LegEquivalence",
+    "legs_equivalent",
     "PluginAdapter",
     "Recorder",
     "Recording",

@@ -384,16 +384,22 @@ networked policy service must hold the same policies. The rows:
 | `child_of_declaring_parent` | a sub-agent of a run whose call carried a typed intent before the spawn, no intent | `deny`, `policy` |
 | `child_of_undeclared_parent` | a sub-agent of a run that never declared, no intent | `deny`, `policy` |
 | `child_declares_itself` | a sub-agent of a run that never declared, with a typed intent | `deny`, `policy` |
+| `child_financial_with_justification` | a sub-agent, `financial_operation` with a justification | `needs_approval` networked; `deny`, `approval_unavailable` in process |
+| `child_sensitive_without_justification` | a sub-agent, `system_administration` without a justification | `deny`, `policy` |
 
 `compare_intent_rows(networked, in_process)` reports every row where the two
-legs differ. `LEG_EXCEPTIONS` names the only row whose legs may differ,
-`financial_with_justification`, and the exact pair they may differ by: the
-in-process engine has no approver, so a call a policy service holds for
-approval is refused there. Any other difference, on that row or another, is
-reported.
+legs differ. `LEG_EXCEPTIONS` holds the one way they may differ, a typed
+equivalence, `APPROVAL_EQUIVALENCE`: a networked `needs_approval` is the
+in-process `deny` with `refusal` `approval_unavailable`, because the
+in-process engine has no approver. It applies wherever that pair occurs
+(`financial_with_justification` and `child_financial_with_justification`
+today); a row whose expected result is not `needs_approval` still fails its
+expectation. Any other difference is reported.
 
 A sub-agent's provenance is never `declared`, so the policy refuses every
-sub-agent row on both backends. The provenance values can still differ: the
+sub-agent row on both backends. A sub-agent's own typed intent is still
+validated: in process its call is decided once with the intent and once
+without it, and allowed only when both allow. The provenance values can still differ: the
 in-process engine reports `absent` for every sub-agent, and a policy service
 can report `plugin_derived`. Decisions are compared; values are only
 reported. Pass a dict as `run_intent_rows(backend, provenance)` to collect each

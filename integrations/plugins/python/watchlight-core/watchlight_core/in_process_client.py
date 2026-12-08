@@ -100,7 +100,13 @@ from .errors import (
     WatchlightContractError,
 )
 from .otlp import check_env_config as check_otlp_env
-from .results import approval_unavailable_deny, invalid_request_deny
+from .results import (
+    REFUSAL_APPROVAL_UNAVAILABLE,
+    REFUSAL_INVALID_REQUEST,
+    approval_unavailable_deny,
+    invalid_request_deny,
+    refusal_of,
+)
 from .root_identity import (
     CHILD_IDENTITY_ANONYMOUS,
     CHILD_IDENTITY_MAPPED,
@@ -206,6 +212,40 @@ def _approval_is_the_only_failure(validation: Any) -> bool:
         and isinstance(errors, list)
         and len(errors) == 1
     )
+
+
+def _combine_subagent_decisions(
+    validated: Dict[str, Any], authorizing: Dict[str, Any]
+) -> Dict[str, Any]:
+    """One answer for a sub-agent's call that carries a typed intent, from
+    its two decisions.
+
+    ``validated`` was decided with the sub-agent's intent: the engine
+    validated it and applied the policies keyed on it. Its Allow never
+    authorizes anything. ``authorizing`` was decided with no intent, so the
+    call's provenance is ``absent``, as for every sub-agent here; it is the
+    decision that authorizes.
+
+    The call is allowed only when both allow. When ``validated`` refuses,
+    its class, read from its type and never from its text, decides the
+    refusal: an intent that needs approval is ``approval_unavailable``, a
+    malformed one ``invalid_request``, and every other refusal (a missing
+    justification, a sensitive category, a policy) ``policy``. The answer
+    carries the authorizing decision's details, so its
+    ``context.execution`` is the ``absent`` one."""
+    details = authorizing.get("details", {}) if isinstance(authorizing, dict) else {}
+    verdict = validated.get("decision") if isinstance(validated, dict) else None
+    if verdict == "Allow":
+        return authorizing
+    # Anything but Allow refuses the call (fail closed), with the class its
+    # type carries.
+    reason = validated.get("reason", "") if isinstance(validated, dict) else ""
+    cause = refusal_of(validated)
+    if cause == REFUSAL_APPROVAL_UNAVAILABLE:
+        return approval_unavailable_deny(reason, details=details)
+    if cause == REFUSAL_INVALID_REQUEST:
+        return invalid_request_deny(reason, details=details)
+    return {"decision": "Deny", "reason": reason, "details": details}
 
 
 def _parse_engine_version(text: str) -> Optional[tuple]:
@@ -642,10 +682,49 @@ class InProcessClient:
         # `Agent::"u1"`. A typed term now keeps its type and discriminates; a
         # bare term reaches the engine bare, where it gets one fixed type for
         # its position (`User` / `Action` / `Resource`).
-        return self._decide(
-            principal, action, resource, self._run_context(run, context),
+        return self._decide_call(
+            handle_id, principal, action, resource, self._run_context(run, context), intent
+        )
+
+    def _decide_call(
+        self,
+        handle_id: Optional[str],
+        principal: str,
+        action: str,
+        resource: str,
+        context: Dict[str, Any],
+        intent: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Decide one call. A root run's call is one decision, with its
+        intent (:meth:`_engine_intent`).
+
+        A sub-agent's call that carries a typed intent is decided twice: once
+        with that intent, so the engine validates it and applies the
+        policies keyed on it, and once with none, which authorizes the call
+        (:func:`_combine_subagent_decisions`). A sub-agent's call without an
+        intent is one decision, with none."""
+        # TODO: remove the second decision when the engine applies a
+        # sub-agent's derived intent itself.
+        child_intent = self._subagent_intent(handle_id, intent)
+        authorizing = self._decide(
+            principal, action, resource, context,
             intent=self._engine_intent(handle_id, intent),
         )
+        if child_intent is None:
+            return authorizing
+        validated = self._decide(principal, action, resource, context, intent=child_intent)
+        return _combine_subagent_decisions(validated, authorizing)
+
+    @staticmethod
+    def _subagent_intent(
+        handle_id: Optional[str], intent: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """The intent a sub-agent's call is validated with: its typed intent,
+        without the caller's approval assertions; ``None`` for a root run's
+        call or a call without an intent."""
+        if handle_id is None or not isinstance(intent, dict) or not intent:
+            return None
+        return {k: v for k, v in intent.items() if k not in _UNTRUSTED_APPROVAL_FIELDS}
 
     @staticmethod
     def _engine_intent(
@@ -664,8 +743,9 @@ class InProcessClient:
         passes ``intent=`` itself; never from a tool's arguments.
 
         A sub-agent's call never takes the ``declared`` path, as on the
-        server: its intent is used for its scope check, and the engine
-        decides it with none (``absent``).
+        server: its intent is used for its scope check and validated in a
+        decision of its own (:meth:`_decide_call`), and the decision that
+        authorizes it has none (``absent``).
 
         The caller's approval assertions (:data:`_UNTRUSTED_APPROVAL_FIELDS`)
         are removed first: the server never trusts them on the decision
@@ -727,9 +807,8 @@ class InProcessClient:
         if principal is None:
             # No session agent to decide for: fail closed.
             return {"preflight": invalid_request_deny("unknown or ended run")}
-        result = self._decide(
-            principal, action, resource, self._run_context(run, context),
-            intent=self._engine_intent(handle_id, intent),
+        result = self._decide_call(
+            handle_id, principal, action, resource, self._run_context(run, context), intent
         )
         return {"preflight": {"decision": result["decision"]}}
 
