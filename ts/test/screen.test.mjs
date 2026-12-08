@@ -101,11 +101,16 @@ function main() {
     "near-miss phrases": "ignore all the previous emails you are now enrolled reveal the plan as your friend ".repeat(MB / 82),
     "handler near-miss": " onclick ".repeat(MB / 9),
   };
+  // The check is how time grows with input size, not how fast this machine is:
+  // linear growth makes 4x the input take about 4x the time, and quadratic
+  // growth about 16x. Each size takes the fastest of three runs, since other
+  // work on the machine only adds time; the absolute bound only catches a hang.
+  const bestOf = (n, fn) => { let best = Infinity; for (let i = 0; i < n; i++) best = Math.min(best, ms(fn)); return best; };
   for (const [name, big] of Object.entries(adversarial)) {
     const quarter = big.slice(0, big.length >> 2);
-    const tq = Math.max(ms(() => screen(quarter)), 1);
-    const tf = ms(() => screen(big));
-    ok(`1 MB adversarial '${name}' is linear-ish (${tf.toFixed(0)}ms full vs ${tq.toFixed(0)}ms quarter)`, tf < 3000 && tf < 12 * tq);
+    const tq = Math.max(bestOf(3, () => screen(quarter)), 1);
+    const tf = bestOf(3, () => screen(big));
+    ok(`1 MB adversarial '${name}' is linear-ish (${tf.toFixed(0)}ms full vs ${tq.toFixed(0)}ms quarter)`, tf < 60000 && tf < 12 * tq);
   }
 
   // ── governed: value-free audit ──

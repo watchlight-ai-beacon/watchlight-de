@@ -112,13 +112,26 @@ ADVERSARIAL = {
 }
 
 
+def _best_of(n, fn):
+    """The fastest of n timed runs: other work on the machine only adds time."""
+    best = float("inf")
+    for _ in range(n):
+        t0 = time.perf_counter()
+        fn()
+        best = min(best, time.perf_counter() - t0)
+    return best
+
+
 @pytest.mark.parametrize("name", list(ADVERSARIAL))
 def test_adversarial_1mb_is_linear_ish(name):
+    # The check is how time grows with input size, not how fast this machine
+    # is: linear growth makes 4x the input take about 4x the time, and
+    # quadratic growth about 16x. The absolute bound only catches a hang.
     big = ADVERSARIAL[name]
     quarter = big[: len(big) // 4]
-    t0 = time.perf_counter(); screen(quarter); tq = max(time.perf_counter() - t0, 0.001)
-    t0 = time.perf_counter(); screen(big); tf = time.perf_counter() - t0
-    assert tf < 5.0, f"{name}: {tf:.2f}s for 1 MB"
+    tq = max(_best_of(3, lambda: screen(quarter)), 0.001)
+    tf = _best_of(3, lambda: screen(big))
+    assert tf < 60.0, f"{name}: {tf:.2f}s for 1 MB"
     assert tf < 12 * tq, f"{name}: full {tf:.3f}s vs quarter {tq:.3f}s"
 
 
