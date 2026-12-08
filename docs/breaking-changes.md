@@ -90,9 +90,15 @@ This applies to you if you pass `declared_intent_objective` to
 string. For example, an objective read from a config file or a form field that
 can be blank. It also applies to `watchlight-bedrock` 0.4.1:
 `plugin.start_run(intent_objective=..., intent_provenance=...)`.
-`pip install -U "watchlight[langgraph]>=0.16"` installs the new releases: `-U`
-upgrades the plugin and the SDK too, if an older 0.7 or 0.12 release is
-already installed.
+To get the new releases, run:
+
+```bash
+pip install -U "watchlight[langgraph]>=0.16" watchlight-langgraph watchlight-agent-sdk
+```
+
+The two packages are named because `pip install -U` upgrades a dependency
+only when its installed release does not satisfy the extra, and
+`watchlight-langgraph` 0.7.0 and `watchlight-agent-sdk` 0.12.6 still do.
 
 Before (`watchlight-langgraph` 0.7.0), this built the handler, and the run's
 start record carried no objective:
