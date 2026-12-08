@@ -189,9 +189,10 @@ SCENARIOS: List[dict] = [
         "file": "watchlight-langchain/README.md",
         "policy": (
             'forbid(principal, action == Action::"execute", resource) '
-            'when { context.execution.intent_provenance != "declared" && '
-            'resource != Resource::"watchlight.declare_intent" && '
-            'resource != Resource::"watchlight_declare_intent" };'
+            'when { resource != Resource::"watchlight.declare_intent" && '
+            'resource != Resource::"watchlight_declare_intent" } '
+            'unless { context has execution && context.execution has intent_provenance && '
+            'context.execution.intent_provenance == "declared" };'
         ),
         "agent": "research-agent",
         "action": "execute",

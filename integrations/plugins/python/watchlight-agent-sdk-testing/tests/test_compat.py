@@ -959,8 +959,15 @@ def _readme_blocks() -> List[str]:
     return re.findall(r"```python\n(.*?)```", section, re.S)
 
 
-def test_the_readme_has_both_examples() -> None:
-    assert len(_readme_blocks()) == 2
+def test_the_readme_has_its_three_examples() -> None:
+    assert len(_readme_blocks()) == 3
+
+
+def test_the_readme_intent_rows_example_runs(tmp_path: Any) -> None:
+    script = tmp_path / "readme_intent_example.py"
+    script.write_text(_readme_blocks()[1], encoding="utf-8")
+    namespace = runpy.run_path(str(script), run_name="__readme__")
+    assert namespace["results"]["financial_with_justification"] == ("deny", "approval_unavailable")
 
 
 def test_the_readme_langchain_example_runs(tmp_path: Any) -> None:
@@ -972,7 +979,7 @@ def test_the_readme_langchain_example_runs(tmp_path: Any) -> None:
 
 def test_the_readme_adapter_example_runs(tmp_path: Any, capsys: pytest.CaptureFixture) -> None:
     script = tmp_path / "readme_adapter_example.py"
-    script.write_text(_readme_blocks()[1], encoding="utf-8")
+    script.write_text(_readme_blocks()[2], encoding="utf-8")
     runpy.run_path(str(script), run_name="__readme__")
     assert capsys.readouterr().out.splitlines() == [
         "root_start allow {}",
@@ -987,35 +994,147 @@ def test_the_readme_adapter_example_runs(tmp_path: Any, capsys: pytest.CaptureFi
 
 # ─── The greenfield intent rows ──────────────────────────────────────
 
+IN_PROCESS_ROWS = {
+    "undeclared_call": ("deny", "policy"),
+    "declared_call": ("allow", None),
+    "sensitive_without_justification": ("deny", "policy"),
+    "financial_with_justification": ("deny", "approval_unavailable"),
+    "child_of_undeclared_parent": ("deny", "policy"),
+}
 
-def _intent_rows() -> Dict[str, Any]:
+
+def _intent_rows(policy_set=None) -> Dict[str, Any]:
     from watchlight_core_testing.compat import intent_policies, run_intent_rows
 
-    return asyncio.run(run_intent_rows(InProcessClient(intent_policies(), audit_path=None)))
+    chosen = intent_policies() if policy_set is None else policy_set
+    return asyncio.run(run_intent_rows(InProcessClient(chosen, audit_path=None)))
+
+
+def _networked_view(in_process: Dict[str, Any]) -> Dict[str, Any]:
+    """What a networked leg that matches the rows returns."""
+    return dict(in_process, financial_with_justification=("needs_approval", None))
 
 
 def test_the_intent_rows_match_on_the_in_process_leg() -> None:
+    from watchlight_core_testing.compat import intent_row_problems
+
+    results = _intent_rows()
+    assert results == IN_PROCESS_ROWS
+    assert intent_row_problems(results, "in_process") == []
+    assert intent_row_problems(results, "networked") != []
+
+
+def test_the_networked_view_compares_clean_with_the_in_process_leg() -> None:
     from watchlight_core_testing.compat import compare_intent_rows, intent_row_problems
 
-    left, right = _intent_rows(), _intent_rows()
-    assert intent_row_problems(left) == []
-    assert compare_intent_rows(left, right) == []
-    assert left == {"undeclared_call": ("deny", "policy"), "declared_call": ("allow", None)}
+    in_process = _intent_rows()
+    networked = _networked_view(in_process)
+    assert intent_row_problems(networked, "networked") == []
+    assert compare_intent_rows(networked, in_process) == []
 
 
-def test_without_the_greenfield_policy_both_rows_are_allowed() -> None:
-    from watchlight_core_testing.compat import intent_row_problems, run_intent_rows
-
-    results = asyncio.run(run_intent_rows(InProcessClient(policies(), audit_path=None)))
-    assert results == {"undeclared_call": ("allow", None), "declared_call": ("allow", None)}
-    assert intent_row_problems(results) != []
+def test_without_the_greenfield_policy_only_validation_refuses() -> None:
+    results = _intent_rows(policies())
+    assert results == {
+        "undeclared_call": ("allow", None),
+        "declared_call": ("allow", None),
+        "sensitive_without_justification": ("deny", "policy"),
+        "financial_with_justification": ("deny", "approval_unavailable"),
+        "child_of_undeclared_parent": ("allow", None),
+    }
 
 
 def test_a_differing_intent_row_fails() -> None:
     from watchlight_core_testing.compat import compare_intent_rows
 
-    left = _intent_rows()
-    right = dict(left, undeclared_call=("allow", None))
-    problems = compare_intent_rows(left, right)
+    in_process = _intent_rows()
+    networked = dict(_networked_view(in_process), undeclared_call=("allow", None))
+    problems = compare_intent_rows(networked, in_process)
     assert any(p.startswith("undeclared_call:") for p in problems)
-    assert any(p.startswith("right: undeclared_call") for p in problems)
+    assert any(p.startswith("networked: undeclared_call") for p in problems)
+
+
+def test_there_is_exactly_one_leg_exception() -> None:
+    from watchlight_core_testing.compat import INTENT_ROWS, LEG_EXCEPTIONS
+
+    assert len(LEG_EXCEPTIONS) == 1
+    (exception,) = LEG_EXCEPTIONS
+    assert exception.row == "financial_with_justification"
+    assert exception.networked == ("needs_approval", None)
+    assert exception.in_process == ("deny", "approval_unavailable")
+    assert [r.name for r in INTENT_ROWS].count(exception.row) == 1
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["undeclared_call", "declared_call", "sensitive_without_justification", "child_of_undeclared_parent"],
+)
+def test_the_exception_pair_never_excuses_another_row(row: str) -> None:
+    from watchlight_core_testing.compat import LEG_EXCEPTIONS, compare_intent_rows
+    from watchlight_core_testing.compat.intent import leg_exception
+
+    assert leg_exception(row) is None
+    (exception,) = LEG_EXCEPTIONS
+    in_process = dict(_intent_rows(), **{row: exception.in_process})
+    networked = dict(_networked_view(_intent_rows()), **{row: exception.networked})
+    problems = compare_intent_rows(networked, in_process)
+    assert any(p.startswith(f"{row}:") for p in problems)
+
+
+def test_the_exception_row_must_differ_by_exactly_its_pair() -> None:
+    from watchlight_core_testing.compat import compare_intent_rows
+
+    in_process = _intent_rows()
+    for networked_value, in_process_value in [
+        (("needs_approval", None), ("deny", "policy")),
+        (("allow", None), ("deny", "approval_unavailable")),
+        (("deny", "approval_unavailable"), ("needs_approval", None)),
+    ]:
+        problems = compare_intent_rows(
+            dict(_networked_view(in_process), financial_with_justification=networked_value),
+            dict(in_process, financial_with_justification=in_process_value),
+        )
+        assert any(p.startswith("financial_with_justification:") for p in problems), (
+            networked_value, in_process_value,
+        )
+
+
+def test_an_unknown_leg_is_refused() -> None:
+    from watchlight_core_testing.compat import INTENT_ROWS
+    from watchlight_core_testing.compat.intent import expected_result
+
+    with pytest.raises(ValueError):
+        expected_result(INTENT_ROWS[0], "other")
+
+
+def test_the_greenfield_policy_never_refuses_the_spawn() -> None:
+    """The policy covers tool calls only (``Action::"execute"``): under it, a
+    run that never declared still starts its sub-agent, and only the
+    sub-agent's tool call is refused. The in-process spawn is decided by the
+    scope check, not by Cedar, so the action scope is also checked on the
+    policy text itself."""
+    from watchlight_core_testing.compat import GREENFIELD_POLICY
+    from watchlight_core_testing.compat.intent import INTENT_ROWS, _child_row
+
+    assert 'action == Action::"execute"' in GREENFIELD_POLICY
+    row = next(r for r in INTENT_ROWS if r.name == "child_of_undeclared_parent")
+    backend = InProcessClient(_policies_with_greenfield(), audit_path=None)
+    spawned: List[Any] = []
+    original = backend.spawn_subagent
+
+    async def spy(parent: Any, request: Any) -> Any:
+        response = await original(parent, request)
+        spawned.append(response)
+        return response
+
+    backend.spawn_subagent = spy  # type: ignore[method-assign]
+    results: Dict[str, Any] = {}
+    asyncio.run(_child_row(backend, row, results))
+    assert len(spawned) == 1 and spawned[0].get("child_run")
+    assert results == {"child_of_undeclared_parent": ("deny", "policy")}
+
+
+def _policies_with_greenfield() -> List[Dict[str, str]]:
+    from watchlight_core_testing.compat import intent_policies
+
+    return intent_policies()

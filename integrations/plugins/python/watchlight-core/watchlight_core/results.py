@@ -21,7 +21,14 @@ REFUSAL_UNREACHABLE = "unreachable"
 #: ``AuthorizeResult.refusal`` for a request refused before any evaluation
 #: (an unknown, ended or uncredentialed run; a malformed intent).
 REFUSAL_INVALID_REQUEST = "invalid_request"
-_REFUSALS = frozenset({REFUSAL_POLICY, REFUSAL_UNREACHABLE, REFUSAL_INVALID_REQUEST})
+#: ``AuthorizeResult.refusal`` for a Deny of a call that needs human
+#: approval where no one can approve it: the in-process engine has no
+#: approver, so a call a networked policy service would hold for approval
+#: (``needs_approval``) is refused.
+REFUSAL_APPROVAL_UNAVAILABLE = "approval_unavailable"
+_REFUSALS = frozenset(
+    {REFUSAL_POLICY, REFUSAL_UNREACHABLE, REFUSAL_INVALID_REQUEST, REFUSAL_APPROVAL_UNAVAILABLE}
+)
 
 
 # The Denies a backend builds itself are marked by their TYPE, never by
@@ -51,6 +58,12 @@ class _PolicyDeny(_MarkedDeny):
     refusal = REFUSAL_POLICY
 
 
+class _ApprovalUnavailableDeny(_MarkedDeny):
+    """The call needs human approval and no one can approve it."""
+
+    refusal = REFUSAL_APPROVAL_UNAVAILABLE
+
+
 class _UnknownCauseDeny(_MarkedDeny):
     """A refusal whose typed code core does not know: the cause is not
     stated (``refusal`` None)."""
@@ -58,7 +71,13 @@ class _UnknownCauseDeny(_MarkedDeny):
     refusal = None
 
 
-_MARKED_DENIES = (_UnreachableDeny, _InvalidRequestDeny, _PolicyDeny, _UnknownCauseDeny)
+_MARKED_DENIES = (
+    _UnreachableDeny,
+    _InvalidRequestDeny,
+    _PolicyDeny,
+    _ApprovalUnavailableDeny,
+    _UnknownCauseDeny,
+)
 
 
 def unreachable_deny(reason: str) -> Dict[str, Any]:
@@ -77,6 +96,12 @@ def policy_deny(reason: str) -> Dict[str, Any]:
     """A Deny for a governance or trust code core knows, read as
     ``refusal="policy"``."""
     return _PolicyDeny(decision="Deny", reason=reason)
+
+
+def approval_unavailable_deny(reason: str, **extra: Any) -> Dict[str, Any]:
+    """A Deny of a call that needs human approval where no one can approve
+    it, read as ``refusal="approval_unavailable"``."""
+    return _ApprovalUnavailableDeny(decision="Deny", reason=reason, **extra)
 
 
 def unknown_cause_deny(reason: str) -> Dict[str, Any]:
@@ -228,6 +253,9 @@ class AuthorizeResult:
     * ``invalid_request``: refused before any evaluation (an unknown, ended
       or uncredentialed run, a malformed intent, an invalid execution id,
       or a request the connector protocol rejects);
+    * ``approval_unavailable``: the call needs human approval and no one can
+      approve it (the in-process engine, where a networked policy service
+      would answer ``needs_approval``);
     * ``None``: on Allow and ``needs_approval``, and on a Deny whose cause
       core cannot state (a refusal code it does not know).
 

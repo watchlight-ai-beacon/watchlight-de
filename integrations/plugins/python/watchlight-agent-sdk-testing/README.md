@@ -294,7 +294,7 @@ back to the model and the run continues.
 
 | The run continues (the refusal goes back to the model) | The run ends |
 |---|---|
-| `policy`, `invalid_request`, `scope_violation`, `intent_required` | `unreachable` |
+| `policy`, `invalid_request`, `approval_unavailable`, `scope_violation`, `intent_required` | `unreachable` |
 
 A leg where the policy service stops part way does not match an in-process
 leg, so it is not compared with one. Stop the service from `between_steps`,
@@ -349,6 +349,42 @@ service stopped before the spawn.
 
 `fail_closed_problems(recording, stopped_after=...)` returns the same
 findings as a list.
+
+### Check the greenfield intent rows
+
+`watchlight_core_testing.compat.intent` checks that one greenfield policy
+decides the same calls the same way on both backends. It drives the backend
+directly, with no plugin and no model:
+
+```python
+import asyncio
+
+from watchlight_core.in_process_client import InProcessClient
+from watchlight_core_testing.compat import intent_policies, intent_row_problems, run_intent_rows
+
+results = asyncio.run(run_intent_rows(InProcessClient(intent_policies(), audit_path=None)))
+assert intent_row_problems(results, "in_process") == []
+```
+
+`intent_policies()` is the scenario's policies plus `GREENFIELD_POLICY`, a
+`forbid` that applies `unless` the decision's
+`context.execution.intent_provenance` is `declared`. A networked policy
+service must hold the same policies. The rows:
+
+| Row | Call | Expected |
+|---|---|---|
+| `undeclared_call` | the root agent, no intent | `deny`, `policy` |
+| `declared_call` | the root agent, a typed `research` intent | `allow` |
+| `sensitive_without_justification` | the root agent, `system_administration` without a justification | `deny`, `policy` |
+| `financial_with_justification` | the root agent, `financial_operation` with a justification | `needs_approval` networked; `deny`, `approval_unavailable` in process |
+| `child_of_undeclared_parent` | a sub-agent of a run that never declared, no intent | `deny`, `policy` |
+
+`compare_intent_rows(networked, in_process)` reports every row where the two
+legs differ. `LEG_EXCEPTIONS` names the only row whose legs may differ,
+`financial_with_justification`, and the exact pair they may differ by: the
+in-process engine has no approver, so a call a policy service holds for
+approval is refused there. Any other difference, on that row or another, is
+reported.
 
 ### Write an adapter
 

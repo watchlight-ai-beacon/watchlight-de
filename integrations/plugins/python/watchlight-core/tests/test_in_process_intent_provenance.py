@@ -8,7 +8,8 @@ so one greenfield policy decides the same on both backends:
   ``declared`` (``intent_declared`` true);
 - a call with no intent, or one the engine refused, is ``absent``;
 - a sub-agent's call never takes the ``declared`` path (``absent``);
-- a caller value for ``execution`` in the context is replaced.
+- a caller value for ``execution`` in the context is replaced;
+- a call that needs approval is refused as ``approval_unavailable``.
 """
 
 from uuid import uuid4
@@ -17,8 +18,15 @@ import pytest
 
 pytest.importorskip("watchlight_engine")
 
-from watchlight_core.in_process_client import InProcessClient  # noqa: E402
-from watchlight_core.results import REFUSAL_POLICY, AuthorizeResult  # noqa: E402
+from watchlight_core.in_process_client import (  # noqa: E402
+    InProcessClient,
+    _approval_is_the_only_failure,
+)
+from watchlight_core.results import (  # noqa: E402
+    REFUSAL_APPROVAL_UNAVAILABLE,
+    REFUSAL_POLICY,
+    AuthorizeResult,
+)
 from watchlight_core.scope import (  # noqa: E402
     ChildIntent,
     RequestedScope,
@@ -29,14 +37,16 @@ from watchlight_core.scope import (  # noqa: E402
 PERMIT = 'permit(principal, action == Action::"execute", resource);'
 REQUIRE_DECLARED = (
     'forbid(principal, action == Action::"execute", resource) '
-    'when { context.execution.intent_provenance != "declared" && '
-    'resource != Resource::"watchlight.declare_intent" && '
-    'resource != Resource::"watchlight_declare_intent" };'
+    'when { resource != Resource::"watchlight.declare_intent" && '
+    'resource != Resource::"watchlight_declare_intent" } '
+    'unless { context has execution && context.execution has intent_provenance && '
+    'context.execution.intent_provenance == "declared" };'
 )
 SENSITIVE_ONLY = (
     'forbid(principal, action == Action::"execute", resource) '
-    'when { context.execution.intent_provenance != "declared" && '
-    '[Resource::"send_email", Resource::"transfer_funds"].contains(resource) };'
+    'when { [Resource::"send_email", Resource::"transfer_funds"].contains(resource) } '
+    'unless { context has execution && context.execution has intent_provenance && '
+    'context.execution.intent_provenance == "declared" };'
 )
 INTENT = {"objective": "Find the retention policy", "category": "research"}
 KEYS = {"intent_objective", "intent_provenance", "intent_declared"}
@@ -124,14 +134,38 @@ async def test_a_subagent_call_is_never_declared(tmp_path):
     assert execution["intent_declared"] is False
 
 
+SPOOFS = [
+    {"intent_provenance": "declared", "intent_declared": True, "intent_objective": "spoofed"},
+    {"intent_provenance": "plugin_derived", "intent_declared": False, "intent_objective": "spoofed"},
+    {"intent_provenance": "declared"},
+    "declared",
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("intent", [None, INTENT])
-async def test_a_caller_execution_value_is_replaced(tmp_path, intent):
-    client = _client(tmp_path, PERMIT)
-    spoof = {"execution": {"intent_provenance": "declared", "intent_declared": True, "intent_objective": "x"}}
+@pytest.mark.parametrize("spoof", SPOOFS)
+async def test_the_engine_overwrites_a_caller_execution_value_without_an_intent(tmp_path, spoof):
+    client = _client(tmp_path, PERMIT, REQUIRE_DECLARED)
     run = await _root(client)
-    execution = _execution(await _decide(client, run, "search_docs", None, spoof))
-    assert execution["intent_provenance"] == "absent" and execution["intent_declared"] is False
+    decision = await _decide(client, run, "search_docs", None, {"execution": spoof})
+    assert _execution(decision) == {
+        "intent_objective": "", "intent_provenance": "absent", "intent_declared": False,
+    }
+    assert decision["decision"] == "Deny"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spoof", SPOOFS)
+async def test_the_engine_overwrites_a_caller_execution_value_with_an_intent(tmp_path, spoof):
+    client = _client(tmp_path, PERMIT, REQUIRE_DECLARED)
+    run = await _root(client)
+    decision = await _decide(client, run, "search_docs", INTENT, {"execution": spoof})
+    assert _execution(decision) == {
+        "intent_objective": INTENT["objective"],
+        "intent_provenance": "declared",
+        "intent_declared": True,
+    }
+    assert decision["decision"] == "Allow"
 
 
 # ─── The sample greenfield policy ────────────────────────────────────
@@ -185,3 +219,75 @@ async def test_preflight_reads_the_same_provenance(tmp_path):
     declared = await client.preflight_step(run, "execute", "search_docs", intent=INTENT)
     assert undeclared["preflight"]["decision"] == "Deny"
     assert declared["preflight"]["decision"] == "Allow"
+
+
+# ─── Intent validation: the sensitive categories ─────────────────────
+
+SENSITIVE = ["system_administration", "financial_operation", "security_compliance"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", SENSITIVE)
+async def test_a_sensitive_category_without_a_justification_is_a_policy_deny(tmp_path, category):
+    client = _client(tmp_path, PERMIT)
+    intent = {"objective": "Do the sensitive task", "category": category}
+    decision = await _decide(client, await _root(client), "search_docs", intent)
+    assert decision["decision"] == "Deny"
+    assert AuthorizeResult.from_apdp(decision).refusal == REFUSAL_POLICY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", ["system_administration", "security_compliance"])
+async def test_a_sensitive_category_with_a_justification_is_allowed(tmp_path, category):
+    client = _client(tmp_path, PERMIT)
+    intent = {"objective": "Do the sensitive task", "category": category,
+              "justification": "The quarterly review requires it"}
+    decision = await _decide(client, await _root(client), "search_docs", intent)
+    assert decision["decision"] == "Allow"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_needs_approval_is_refused_as_approval_unavailable(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    intent = {"objective": "Pay the supplier invoice", "category": "financial_operation",
+              "justification": "The invoice is due today"}
+    decision = await _decide(client, await _root(client), "search_docs", intent)
+    result = AuthorizeResult.from_apdp(decision)
+    assert result.decision == "deny"
+    assert result.refusal == REFUSAL_APPROVAL_UNAVAILABLE
+    assert result.approval_request_id is None
+
+
+@pytest.mark.parametrize(
+    "validation",
+    [
+        None,
+        "requires_approval",
+        {"requires_approval": True, "valid": False, "expired": False, "errors": ["a", "b"]},
+        {"requires_approval": True, "valid": False, "expired": True, "errors": ["a"]},
+        {"requires_approval": True, "valid": True, "expired": False, "errors": ["a"]},
+        {"requires_approval": False, "valid": False, "expired": False, "errors": ["a"]},
+        {"requires_approval": "true", "valid": False, "expired": False, "errors": ["a"]},
+        {"requires_approval": True, "valid": False, "expired": False, "errors": "a"},
+        {"requires_approval": True, "valid": False, "errors": ["a"]},
+    ],
+)
+def test_only_an_approval_only_failure_is_approval_unavailable(validation):
+    assert _approval_is_the_only_failure(validation) is False
+
+
+def test_an_approval_only_failure_is_recognised():
+    assert _approval_is_the_only_failure(
+        {"requires_approval": True, "valid": False, "expired": False, "errors": ["x"]}
+    ) is True
+
+
+def test_a_server_answer_never_claims_approval_unavailable():
+    """A networked answer is a plain dict: its fields never set the class."""
+    body = {
+        "decision": "Deny",
+        "reason": "x",
+        "refusal": REFUSAL_APPROVAL_UNAVAILABLE,
+        "intent_validation": {"requires_approval": True, "valid": False, "expired": False, "errors": ["x"]},
+    }
+    assert AuthorizeResult.from_apdp(body).refusal == REFUSAL_POLICY

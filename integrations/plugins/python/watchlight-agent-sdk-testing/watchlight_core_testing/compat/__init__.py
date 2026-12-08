@@ -37,6 +37,8 @@ from .compare import (
 from .intent import (
     GREENFIELD_POLICY,
     INTENT_ROWS,
+    LEG_EXCEPTIONS,
+    LegException,
     compare_intent_rows,
     intent_policies,
     intent_row_problems,
@@ -59,6 +61,8 @@ __all__ = [
     "CompatMismatch",
     "GREENFIELD_POLICY",
     "INTENT_ROWS",
+    "LEG_EXCEPTIONS",
+    "LegException",
     "PluginAdapter",
     "Recorder",
     "Recording",

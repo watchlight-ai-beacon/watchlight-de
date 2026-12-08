@@ -1229,11 +1229,13 @@ in a policy:
 
 | Key | Values |
 |---|---|
-| `context.execution.intent_provenance` | `declared` once the run has declared its intent, else `absent`. On Enterprise it can also be `plugin_derived` or `proxy_inferred`. |
+| `context.execution.intent_provenance` | `declared` once the run has declared its intent, else `absent`. The Developer Edition produces only `declared` or `absent`; on Enterprise it can also be `plugin_derived` or `proxy_inferred`. |
 | `context.execution.intent_declared` | `true` when the call carries the run's declared intent, else `false`. |
 
-Both keys are on every decision, so a policy can read them without a `has`
-check. They come only from the run's own record of a declaration: the
+Key a policy on `intent_provenance == "declared"`. Both keys are on every
+decision, and the samples below still test each one with `has` before they
+read it, so a decision without the key keeps the call refused. The values come
+only from the run's own record of a declaration: the
 `watchlight.declare_intent` tool, `handle.record_declared_intent(...)`, or an
 `intent=` your code passes to `authorize_action`. A tool argument never sets
 them, and a context value named `execution` is replaced. A sub-agent's calls
@@ -1246,22 +1248,35 @@ policy next to your permits:
 ```cedar
 forbid(principal, action == Action::"execute", resource)
 when {
-    context.execution.intent_provenance != "declared" &&
     resource != Resource::"watchlight.declare_intent" &&
     resource != Resource::"watchlight_declare_intent"
+}
+unless {
+    context has execution &&
+    context.execution has intent_provenance &&
+    context.execution.intent_provenance == "declared"
 };
 ```
 
-The plugins never send the declare-intent call for a decision. The policy
-names it anyway, so it stays allowed if a plugin ever does.
+The `unless` clause allows the call only when the run has declared. The
+policy is scoped to `action == Action::"execute"`, the tool calls. Widen it
+only deliberately: a `forbid` on every action also refuses the decisions a
+run makes before it can declare, such as starting the run, spawning a
+sub-agent and provider-hosted tools, so the run can stop before its first
+declaration. The plugins never send the declare-intent call for a decision. The policy names it
+anyway, so it stays allowed if a plugin ever does.
 
 To require a declaration only for the actions that matter, name them:
 
 ```cedar
 forbid(principal, action == Action::"execute", resource)
 when {
-    context.execution.intent_provenance != "declared" &&
     [Resource::"send_email", Resource::"transfer_funds"].contains(resource)
+}
+unless {
+    context has execution &&
+    context.execution has intent_provenance &&
+    context.execution.intent_provenance == "declared"
 };
 ```
 

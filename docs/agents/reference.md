@@ -86,7 +86,7 @@ A plugin call carries the intent, the acting subject, the resource and Cedar `co
 - The category is one of `customer_support`, `data_analysis`, `content_generation`, `system_administration`, `financial_operation`, `external_integration`, `research`, `code_generation`, `security_compliance`, or `custom:<name>`.
 - An untyped intent is refused locally as a Deny.
 - The `watchlight.declare_intent` tool requires `category` too.
-- Every decision carries `context.execution.intent_provenance` (`declared` or `absent` on the in-process engine) and `context.execution.intent_declared`. A greenfield policy reads them: `forbid(principal, action == Action::"execute", resource) when { context.execution.intent_provenance != "declared" && resource != Resource::"watchlight.declare_intent" && resource != Resource::"watchlight_declare_intent" };`.
+- Every decision carries `context.execution.intent_provenance` and `context.execution.intent_declared`. The Developer Edition produces only `declared` or `absent`. A greenfield policy keys on `intent_provenance == "declared"` and tests each key with `has`: `forbid(principal, action == Action::"execute", resource) when { resource != Resource::"watchlight.declare_intent" && resource != Resource::"watchlight_declare_intent" } unless { context has execution && context.execution has intent_provenance && context.execution.intent_provenance == "declared" };`.
 - A plugin agent name must be 1-256 bytes, with no control character and no surrounding whitespace. Otherwise `start_run` raises `ValueError`.
 
 ### Entity types in a plugin call

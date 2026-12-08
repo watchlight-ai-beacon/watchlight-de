@@ -100,7 +100,7 @@ from .errors import (
     WatchlightContractError,
 )
 from .otlp import check_env_config as check_otlp_env
-from .results import invalid_request_deny
+from .results import approval_unavailable_deny, invalid_request_deny
 from .root_identity import (
     CHILD_IDENTITY_ANONYMOUS,
     CHILD_IDENTITY_MAPPED,
@@ -181,6 +181,25 @@ ENGINE_VERSION_BELOW = "0.3.0"
 #: ASCII digits only, each part at most 6 digits, and a short tail: any
 #: other string is not a version and is refused.
 _ENGINE_VERSION_RE = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:([-+])\S{0,64})?", re.ASCII)
+
+
+def _approval_is_the_only_failure(validation: Any) -> bool:
+    """Whether the engine's typed intent validation failed ONLY because the
+    intent needs human approval: ``requires_approval`` is true, the intent
+    is not valid, it has not expired, and exactly one error is listed (the
+    approval requirement itself). Any other failure next to it (a missing
+    justification, for one) lists a second error and is a policy Deny. Read
+    from the typed fields, never from the error text."""
+    if not isinstance(validation, dict):
+        return False
+    errors = validation.get("errors")
+    return (
+        validation.get("requires_approval") is True
+        and validation.get("valid") is False
+        and validation.get("expired") is False
+        and isinstance(errors, list)
+        and len(errors) == 1
+    )
 
 
 def _parse_engine_version(text: str) -> Optional[tuple]:
@@ -893,6 +912,12 @@ class InProcessClient:
             request["intent"] = intent
         raw = json.loads(self._engine.authorize(json.dumps(request)))
         decision = raw.get("decision", "Deny")
+        if decision == "Deny" and _approval_is_the_only_failure(raw.get("intent_validation")):
+            # A networked policy service holds this call for approval
+            # (``needs_approval``); here no one can approve it.
+            return approval_unavailable_deny(
+                raw.get("reason", ""), details=raw.get("details", {})
+            )
         return {
             "decision": decision,
             "reason": raw.get("reason", ""),
