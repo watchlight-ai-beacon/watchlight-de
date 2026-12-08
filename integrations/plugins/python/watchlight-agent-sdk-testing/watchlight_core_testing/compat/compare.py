@@ -39,10 +39,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from .recorder import Recording, StepRecord
-
-#: The exception a plugin or backend raises when governance cannot answer.
-GOVERNANCE_UNAVAILABLE = "GovernanceUnavailable"
+from .recorder import GOVERNANCE_UNAVAILABLE, TRANSPORT_PREFIX, Recording, StepRecord
 
 #: The events that end an execution.
 TERMINAL_EVENTS = frozenset({"execution_completed", "execution_failed", "execution_quarantined"})
@@ -324,22 +321,30 @@ def assert_same(left: Recording, right: Recording, *, expected: bool = True) -> 
 ALLOWED_AFTER_STOP = frozenset({"complete_session", "terminate_session", "drain"})
 
 #: The closed reason code of the terminal ``execution_failed`` a run writes
-#: when governance became unavailable, and the payload fields it is read
-#: from (the first one present).
+#: when governance became unavailable. It is read from
+#: ``payload.reason_code`` only, never from a free-text field.
 GOVERNANCE_UNAVAILABLE_CODE = "governance_unavailable"
-FAILED_REASON_FIELDS = ("reason_code", "error_type")
+
+
+def is_expected_failure(result: str) -> bool:
+    """Whether a backend call's result class is one a call may end with
+    after the policy service stopped: ``GovernanceUnavailable`` (or a
+    subclass), a transport failure, ``none`` or ``false``. Any other
+    exception, such as a ``KeyError``, is a plugin or harness error."""
+    return result in (GOVERNANCE_UNAVAILABLE, "none", "false") or result.startswith(TRANSPORT_PREFIX)
 
 
 def _refused_unreachable(step: StepRecord) -> bool:
     """Whether ``step`` shows governance being unavailable: an unreachable
     decision, a ``GovernanceUnavailable`` (decision, spawn or the run's
-    end), or a backend call that failed."""
+    end), or a backend call that failed as :func:`is_expected_failure`
+    allows."""
     return (
         any(d.verdict == "deny" and d.refusal == "unreachable" for d in step.decisions)
         or any(d.raised == GOVERNANCE_UNAVAILABLE for d in step.decisions)
         or any(s.raised == GOVERNANCE_UNAVAILABLE for s in step.spawns)
         or (step.outcome is not None and step.outcome.error == GOVERNANCE_UNAVAILABLE)
-        or any(result != "ok" for name, result in step.calls if name not in ALLOWED_AFTER_STOP)
+        or any(is_expected_failure(result) for name, result in step.calls if name not in ALLOWED_AFTER_STOP)
     )
 
 
@@ -347,11 +352,8 @@ def _failed_reason(event: Mapping[str, Any]) -> Optional[str]:
     payload = event.get("payload")
     if not isinstance(payload, Mapping):
         return None
-    for name in FAILED_REASON_FIELDS:
-        if name in payload:
-            value = payload.get(name)
-            return value if isinstance(value, str) else None
-    return None
+    value = payload.get("reason_code")
+    return value if isinstance(value, str) else None
 
 
 def fail_closed_problems(recording: Recording, *, stopped_after: Any, lineage: bool = True) -> List[str]:
@@ -373,8 +375,11 @@ def fail_closed_problems(recording: Recording, *, stopped_after: Any, lineage: b
     * After the stop, every backend decision is refused as ``unreachable``
       or raises ``GovernanceUnavailable``; no spawn is granted, and any is
       refused with ``GovernanceUnavailable``; no tool body runs; the model
-      takes no turn; and every backend call fails (raises, or returns
-      ``None`` or ``False``), except those in :data:`ALLOWED_AFTER_STOP`.
+      takes no turn; and every backend call fails with
+      ``GovernanceUnavailable``, a transport failure, ``None`` or ``False``
+      (:func:`is_expected_failure`), except that those in
+      :data:`ALLOWED_AFTER_STOP` may succeed. Any other exception is
+      reported with its class.
     * With ``lineage`` (the default), from the events the plugin handed to
       ``publish_events``: each execution has exactly one terminal event, and
       every execution whose terminal event was published after the stop
@@ -429,8 +434,14 @@ def fail_closed_problems(recording: Recording, *, stopped_after: Any, lineage: b
             elif spawn.raised != GOVERNANCE_UNAVAILABLE:
                 problems.append(f"{label}: a spawn was refused with {spawn.raised}, not {GOVERNANCE_UNAVAILABLE}")
         for name, result in step.calls:
-            if result == "ok" and name not in ALLOWED_AFTER_STOP:
-                problems.append(f"{label}: the backend call {name} succeeded after the service stopped")
+            if result == "ok":
+                if name not in ALLOWED_AFTER_STOP:
+                    problems.append(f"{label}: the backend call {name} succeeded after the service stopped")
+            elif not is_expected_failure(result):
+                problems.append(
+                    f"{label}: the backend call {name} raised {result}, which is not "
+                    f"{GOVERNANCE_UNAVAILABLE} or a transport failure"
+                )
         if step.tool_bodies:
             problems.append(f"{label}: tool bodies ran after the service stopped: {dict(sorted(step.tool_bodies.items()))}")
         if step.model_turns:

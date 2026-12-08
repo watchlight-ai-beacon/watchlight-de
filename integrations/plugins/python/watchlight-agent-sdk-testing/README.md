@@ -227,7 +227,10 @@ empty when the recordings agree. `assert_same(left, right)` raises
 - every other backend call the plugin made (`resolve_agent`,
   `create_session`, `complete_session` and so on): its name, and how it
   ended: the exception class it raised, `none` when it returned `None`,
-  `false` when it returned `False`, or else `ok`;
+  `false` when it returned `False`, or else `ok`. Exceptions are matched by
+  type: `GovernanceUnavailable` and its subclasses are recorded as
+  `GovernanceUnavailable`, and a transport failure (an httpx transport
+  error, `ConnectionError` or `TimeoutError`) as `transport:<class>`;
 - which tool bodies ran, and how many times;
 - how many model turns each agent took, and whether the adapter declared
   that it calls a model (`calls_model`);
@@ -309,14 +312,16 @@ then check the recording with
   raises `GovernanceUnavailable`; no spawn is granted, and any spawn is
   refused with `GovernanceUnavailable`; no tool body runs; and the model
   takes no turn;
-- after the stop, every backend call fails: it raises, or returns `None` or
-  `False`. Only the calls that close the run and flush its lineage may
-  succeed: `complete_session`, `terminate_session` and `drain`;
+- after the stop, every backend call fails with `GovernanceUnavailable`, a
+  transport failure, `None` or `False`. Any other exception, such as a
+  `KeyError`, is a plugin or harness error and is reported with its class.
+  Only the calls that close the run and flush its lineage may succeed:
+  `complete_session`, `terminate_session` and `drain`;
 - in the events the plugin published, each execution has exactly one
   terminal event, and the root, and every execution that ended after the
   stop, ended with `execution_failed` and the reason code
-  `governance_unavailable` (in `payload.reason_code`, or
-  `payload.error_type`). Pass `lineage=False` when a networked check reads
+  `governance_unavailable` in `payload.reason_code`. No other field, such
+  as the free-text `error_type`, counts. Pass `lineage=False` when a networked check reads
   the lineage from the event store instead.
 
 `fail_closed_problems(recording, stopped_after=...)` returns the same

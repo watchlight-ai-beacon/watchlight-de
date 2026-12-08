@@ -35,7 +35,15 @@ from watchlight_core_testing.compat import (
     run_scenario,
 )
 from watchlight_core_testing.compat.adapters.langchain import LangChainAdapter
-from watchlight_core_testing.compat.recorder import Decision, PublishRecord, SpawnRecord, result_class, scope_code_of
+from watchlight_core_testing.compat.compare import is_expected_failure
+from watchlight_core_testing.compat.recorder import (
+    Decision,
+    PublishRecord,
+    SpawnRecord,
+    exception_class,
+    result_class,
+    scope_code_of,
+)
 
 STEP = {step.kind: index for index, step in enumerate(STEPS)}
 
@@ -292,8 +300,8 @@ def test_the_recorder_records_and_raises_a_failing_publish() -> None:
     recorder = Recorder(_Backend(ConnectionError("down")))
     with pytest.raises(ConnectionError):
         asyncio.run(recorder.publish_events(None, [{"event_type": "x"}]))
-    assert recorder.recording.publishes[0].raised == "ConnectionError"
-    assert any("raised ConnectionError" in p for p in recording_problems(recorder.recording))
+    assert recorder.recording.publishes[0].raised == "transport:ConnectionError"
+    assert any("raised transport:ConnectionError" in p for p in recording_problems(recorder.recording))
 
 
 def test_the_recorder_passes_other_attributes_through() -> None:
@@ -465,7 +473,7 @@ class _Failing:
 def test_a_backend_call_that_fails_on_one_leg_fails(recordings: List[Recording]) -> None:
     backend = _Failing(InProcessClient(policies(), audit_path=None), fail={"complete_session"})
     right = asyncio.run(run_scenario(LangChainAdapter(), backend, step_timeout_s=30))
-    assert ("complete_session", "ConnectionError") in [c for s in right.steps for c in s.calls]
+    assert ("complete_session", "transport:ConnectionError") in [c for s in right.steps for c in s.calls]
     assert "calls differs" in _problems(recordings[0], right)
 
 
@@ -483,7 +491,7 @@ def stopped_run() -> Recording:
 
 def test_a_stopped_service_shows_in_the_spawn_step(stopped_run: Recording) -> None:
     spawn = stopped_run.steps[STEP[StepKind.SPAWN]]
-    assert ("resolve_agent", "ConnectionError") in spawn.calls
+    assert ("resolve_agent", "transport:ConnectionError") in spawn.calls
     assert spawn.outcome is not None and spawn.outcome.verdict == "deny"
     denied = stopped_run.steps[STEP[StepKind.DENIED_CALL]]
     assert [(d.verdict, d.refusal) for d in denied.decisions] == [("deny", "unreachable")]
@@ -570,6 +578,9 @@ LATER = STEP[StepKind.SPAWN]
         (LATER, lambda s: setattr(s, "model_turns", {"root": 1}), "the model took turns"),
         (LATER, lambda s: s.spawns.append(SpawnRecord(granted=True)), "a spawn was granted"),
         (LATER, lambda s: s.calls.append(("create_session", "ok")), "create_session succeeded"),
+        (LATER, lambda s: s.calls.append(("resolve_agent", "KeyError")), "resolve_agent raised KeyError"),
+        (LATER, lambda s: s.calls.append(("get_manifest", "ValueError")), "get_manifest raised ValueError"),
+        (LATER, lambda s: s.calls.append(("drain", "AttributeError")), "drain raised AttributeError"),
     ],
 )
 def test_fail_closed_negative_controls(recordings: List[Recording], index: int, change: Any, message: str) -> None:
@@ -622,6 +633,54 @@ def test_fail_closed_checks_the_terminal_event(recordings: List[Recording], chan
     recording = _closed_after_allowed_call(recordings)
     change(recording.publishes[-1].events[0])
     assert any(message in p for p in _fc(recording))
+
+
+def test_fail_closed_reads_the_reason_code_only(recordings: List[Recording]) -> None:
+    # A free-text field never stands in for the closed reason code.
+    recording = _closed_after_allowed_call(recordings)
+    payload = recording.publishes[-1].events[0]["payload"]
+    del payload["reason_code"]
+    payload["error_type"] = "governance_unavailable"
+    assert any("(reason None), not execution_failed with governance_unavailable" in p for p in _fc(recording))
+
+
+@pytest.mark.parametrize(
+    "result",
+    ["GovernanceUnavailable", "transport:ConnectionError", "transport:ConnectError", "none", "false"],
+)
+def test_fail_closed_accepts_the_expected_failures(recordings: List[Recording], result: str) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    recording.steps[LATER].calls.append(("resolve_agent", result))
+    assert _fc(recording) == []
+
+
+def test_exception_class_matches_by_type() -> None:
+    import httpx
+
+    from watchlight_core import GovernanceUnavailable
+
+    class Narrower(GovernanceUnavailable):
+        pass
+
+    class GovernanceUnavailableLookalike(Exception):
+        pass
+
+    GovernanceUnavailableLookalike.__name__ = "GovernanceUnavailable"
+
+    class ConnectError(Exception):  # shares httpx's name only
+        pass
+
+    assert exception_class(GovernanceUnavailable("down")) == "GovernanceUnavailable"
+    assert exception_class(Narrower("down")) == "GovernanceUnavailable"
+    assert exception_class(GovernanceUnavailableLookalike()) == f"{__name__}.GovernanceUnavailable"
+    assert exception_class(httpx.ConnectError("down")) == "transport:ConnectError"
+    assert exception_class(httpx.ReadTimeout("slow")) == "transport:ReadTimeout"
+    assert exception_class(ConnectionRefusedError()) == "transport:ConnectionRefusedError"
+    assert exception_class(TimeoutError()) == "transport:TimeoutError"
+    assert exception_class(ConnectError()) == "ConnectError"
+    assert exception_class(KeyError("k")) == "KeyError"
+    assert not is_expected_failure(exception_class(ConnectError()))
+    assert not is_expected_failure(exception_class(GovernanceUnavailableLookalike()))
 
 
 def test_fail_closed_needs_exactly_one_terminal_event(recordings: List[Recording]) -> None:

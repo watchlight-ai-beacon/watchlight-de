@@ -12,8 +12,9 @@ records, under the current step:
 * each ``publish_events`` call: the events and the result;
 * every other coroutine method called on the backend (``resolve_agent``,
   ``create_session``, ``complete_session`` and so on): its name, and its
-  result class: the class of the exception it raised, ``none`` when it
-  returned ``None``, ``false`` when it returned ``False``, else ``ok``.
+  result class: the class of the exception it raised
+  (:func:`exception_class`), ``none`` when it returned ``None``, ``false``
+  when it returned ``False``, else ``ok``.
 
 An exception from the backend is recorded and raised again, unchanged.
 A ``publish_events`` call that raises or returns anything but ``True`` is
@@ -218,8 +219,46 @@ def refused_spawn_record_of(exc: BaseException) -> SpawnRecord:
         granted=False,
         refusal_code=code,
         violations=frozenset(violations),
-        raised=type(exc).__name__,
+        raised=exception_class(exc),
     )
+
+
+#: How :func:`exception_class` names ``GovernanceUnavailable``.
+GOVERNANCE_UNAVAILABLE = "GovernanceUnavailable"
+#: The prefix :func:`exception_class` gives a transport failure.
+TRANSPORT_PREFIX = "transport:"
+
+
+def _transport_classes() -> Tuple[type, ...]:
+    """The exceptions a backend raises when it cannot reach its service:
+    httpx's transport errors (connect, timeout, read, write, protocol), and
+    the built-in ``ConnectionError`` and ``TimeoutError``."""
+    classes: Tuple[type, ...] = (ConnectionError, TimeoutError)
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - watchlight-core requires httpx
+        return classes
+    return classes + (httpx.TransportError,)
+
+
+def exception_class(exc: BaseException) -> str:
+    """The class of ``exc``, matched by type, never by name:
+
+    * ``GovernanceUnavailable`` for that error or any subclass of it;
+    * ``transport:<Name>`` for a transport failure (:func:`_transport_classes`);
+    * otherwise the class name. A class that only shares the name
+      ``GovernanceUnavailable`` gets its module-qualified name, so it can
+      never pass as that error."""
+    from watchlight_core import GovernanceUnavailable
+
+    if isinstance(exc, GovernanceUnavailable):
+        return GOVERNANCE_UNAVAILABLE
+    name = type(exc).__name__
+    if isinstance(exc, _transport_classes()):
+        return f"{TRANSPORT_PREFIX}{name}"
+    if name == GOVERNANCE_UNAVAILABLE:
+        return f"{type(exc).__module__}.{name}"
+    return name
 
 
 def result_class(result: Any) -> str:
@@ -295,7 +334,7 @@ class Recorder:
         try:
             answer = await self._backend.authorize(*args, **kwargs)
         except BaseException as exc:
-            step.decisions.append(Decision("authorize", None, None, None, raised=type(exc).__name__))
+            step.decisions.append(Decision("authorize", None, None, None, raised=exception_class(exc)))
             raise
         step.decisions.append(_decision_of("authorize", answer))
         return answer
@@ -305,7 +344,7 @@ class Recorder:
         try:
             answer = await self._backend.preflight_step(*args, **kwargs)
         except BaseException as exc:
-            step.decisions.append(Decision("preflight", None, None, None, raised=type(exc).__name__))
+            step.decisions.append(Decision("preflight", None, None, None, raised=exception_class(exc)))
             raise
         if answer is None:
             # A backend answers None when it got no decision (a transport
@@ -334,7 +373,7 @@ class Recorder:
         try:
             result = await self._backend.publish_events(run, events)
         except BaseException as exc:
-            record.raised = type(exc).__name__
+            record.raised = exception_class(exc)
             raise
         record.result = result
         return result
@@ -354,7 +393,7 @@ class Recorder:
             try:
                 result = await attribute(*args, **kwargs)
             except BaseException as exc:
-                step.calls.append((name, type(exc).__name__))
+                step.calls.append((name, exception_class(exc)))
                 raise
             step.calls.append((name, result_class(result)))
             return result
