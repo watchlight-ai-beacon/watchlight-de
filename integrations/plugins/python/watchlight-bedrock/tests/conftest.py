@@ -74,3 +74,11 @@ def wait_for_closes(timeout: float = 5.0) -> None:
     from watchlight_bedrock import plugin as plugin_module
 
     assert plugin_module._wait_for_pending(timeout), "a background close did not finish"
+
+
+# Every action a decision is sent for must be a known governance or tool
+# action (see watchlight_core.greenfield); an unknown one fails the session.
+from watchlight_core_testing.action_census import (  # noqa: E402,F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+)

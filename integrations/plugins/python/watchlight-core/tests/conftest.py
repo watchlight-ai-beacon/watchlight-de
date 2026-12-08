@@ -89,3 +89,16 @@ def _forget_live_runs() -> None:
         root_admission._runs.clear()
         root_admission._refused_spawns.clear()
         root_admission._pending_roots = 0
+
+
+# Every action a decision is sent for must be a known governance or tool
+# action (see watchlight_core.greenfield); an unknown one fails the session.
+from watchlight_core_testing.action_census import (  # noqa: E402,F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+    register_tool_actions,
+)
+
+# Action names these tests pass to ``authorize_action`` themselves, as an
+# application's own code would: tool actions, not plugin-chosen ones.
+register_tool_actions("document_read", "x", "a")

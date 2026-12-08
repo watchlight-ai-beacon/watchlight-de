@@ -181,3 +181,11 @@ def spawned_agents(mock: MockApdpClient) -> List[str]:
 def spawn_labels(mock: MockApdpClient) -> List[Any]:
     """The label each spawn was sent with (``None`` for a spawn by agent id)."""
     return [c.get("child_label") for c in mock.spawn_subagent_calls]
+
+
+# Every action a decision is sent for must be a known governance or tool
+# action (see watchlight_core.greenfield); an unknown one fails the session.
+from watchlight_core_testing.action_census import (  # noqa: E402,F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+)

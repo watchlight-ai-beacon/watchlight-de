@@ -163,14 +163,16 @@ The gate holds the innermost tool and model wraps, so it decides on the call you
 
 With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`) the agent is given a `watchlight.declare_intent` tool. A declaration sets the run's objective and intent category for every later decision. It can only narrow: the goal is set in code with `goal_id=` when the run opens, no tool argument changes it, and the server refuses an action whose declared category the goal does not allow.
 
-Greenfield gives the agent the tool; your policies decide whether a tool call needs a declaration first. Every decision carries `context.execution.intent_provenance` (`declared` once the run has declared, else `absent`; the Developer Edition produces only these two) and `context.execution.intent_declared`. Key a policy on `intent_provenance == "declared"` and test each key with `has`, so a decision without the key stays refused. To refuse every tool call until the run has declared its intent, add this policy next to your permits:
+Greenfield gives the agent the tool; your policies decide whether a call needs a declaration first. Every decision carries `context.execution.intent_provenance` (`declared` once the run has declared, else `absent`; the Developer Edition produces only these two) and `context.execution.intent_declared`. To refuse every action until the run has declared its intent, add the greenfield sample policy next to your permits. `greenfield_require_declared_policy()` returns its text:
 
 ```python
-GREENFIELD = {"name": "greenfield-require-declared-intent", "code": 'forbid(principal, action == Action::"execute", resource) when { resource != Resource::"watchlight.declare_intent" && resource != Resource::"watchlight_declare_intent" } unless { context has execution && context.execution has intent_provenance && context.execution.intent_provenance == "declared" };'}
+from watchlight_core import greenfield_require_declared_policy
+
+GREENFIELD = {"name": "greenfield-require-declared-intent", "code": greenfield_require_declared_policy()}
 plugin = WatchlightLangChainPlugin(governance=InProcessClient([*POLICIES, GREENFIELD]), intent_enforcement_mode="greenfield")
 ```
 
-The policy covers tool calls only (`action == Action::"execute"`); widen it only deliberately, because a `forbid` on every action also refuses the decisions a run makes before it can declare, such as starting the run and spawning a sub-agent. It also refuses every governed sub-agent's tool calls, on both backends: a sub-agent's provenance is never `declared`, and on the Developer Edition it is always `absent`. A call made before the declaration gets `Watchlight refused this action. The tool did not run.`; after the agent calls `watchlight.declare_intent`, the same call runs. A variant that refuses only named actions, and what each backend sets, are in [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). The recipe [`greenfield_declared_intent.py`](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/recipes/langchain/greenfield_declared_intent.py) runs it end to end.
+The sample, what it leaves alone and what each backend sets are in [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). It refuses every governed sub-agent's tool calls, on both backends, because a sub-agent's provenance is never `declared`. A call made before the declaration gets `Watchlight refused this action. The tool did not run.`; after the agent calls `watchlight.declare_intent`, the same call runs. The recipe [`greenfield_declared_intent.py`](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/recipes/langchain/greenfield_declared_intent.py) runs it end to end.
 
 ## Provider-hosted tools
 

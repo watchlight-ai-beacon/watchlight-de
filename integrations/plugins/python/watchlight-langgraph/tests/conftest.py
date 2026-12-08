@@ -44,3 +44,16 @@ def _no_leaked_open_runs():
 
     with tool_gate._lock:
         tool_gate._live.clear()
+
+
+# Every action a decision is sent for must be a known governance or tool
+# action (see watchlight_core.greenfield); an unknown one fails the session.
+from watchlight_core_testing.action_census import (  # noqa: E402,F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+    register_tool_actions,
+)
+
+# Action names these tests pass to ``authorize_action`` themselves, as an
+# application's own code would: tool actions, not plugin-chosen ones.
+register_tool_actions("document_read")

@@ -1247,14 +1247,16 @@ sub-agent's provenance is derived from its parent's when it is spawned, and is
 at most `plugin_derived`. Admitting governed sub-agents by their provenance is
 an Enterprise capability for now.
 
-To refuse every tool call until the run has declared its intent, load this
-policy next to your permits:
+To refuse every action until the run has declared its intent, load this
+policy next to your permits. It is the one greenfield sample for every
+plugin; `watchlight_core.greenfield_require_declared_policy()` returns the
+same text.
 
 ```cedar
-forbid(principal, action == Action::"execute", resource)
+@id("greenfield-require-declared-intent")
+forbid(principal, action, resource)
 when {
-    resource != Resource::"watchlight.declare_intent" &&
-    resource != Resource::"watchlight_declare_intent"
+    !(action in [Action::"chat", Action::"invoke_agent_version", Action::"open_declared_root", Action::"spawn_subagent"])
 }
 unless {
     context has execution &&
@@ -1263,24 +1265,35 @@ unless {
 };
 ```
 
-The `unless` clause allows the call only when the run has declared. The
-policy is scoped to `action == Action::"execute"`, the tool calls. Widen it
-only deliberately: a `forbid` on every action also refuses the decisions a
-run makes before it can declare, such as starting the run and spawning a
-sub-agent, so the run can stop before its first
-declaration. The plugins never send the declare-intent call for a decision. The policy names it
-anyway, so it stays allowed if a plugin ever does.
+The `unless` clause allows an action only when the run has declared. The
+policy covers every action a plugin sends for a tool call, whatever its name:
+`execute`, the verbs a plugin derives from a tool name (`read`, `write`,
+`create`, `update`, `delete`, `search` and the others), an AWS Bedrock
+action-group call (`<action group>/<API path>`) and a custom `action=`. It
+leaves alone only the governance actions in
+`watchlight_core.GOVERNANCE_ACTIONS`, the decisions a run needs before it can
+declare:
+
+| Action | Decision |
+|---|---|
+| `spawn_subagent` | Starting a sub-agent. |
+| `open_declared_root` | Opening a declared root run (decided by a networked policy service when the run opens). |
+| `chat` | A model turn, where a plugin authorizes one (Google ADK, before each model call). |
+| `invoke_agent_version` | The run-setup decision before a numbered AWS Bedrock agent version is invoked. |
+
+The plugins never send the declare-intent call for a decision, so the policy
+never refuses it.
 
 This policy refuses every governed sub-agent's tool calls, on both backends,
 because a sub-agent's provenance is never `declared`. The sub-agent is still
-started: the policy covers tool calls, not the spawn. If your agents delegate
-to governed sub-agents, use the next policy, which requires a declaration only
-for the actions you name.
+started: `spawn_subagent` is a governance action. If your agents delegate to
+governed sub-agents, use the next policy, which requires a declaration only
+for the resources you name.
 
-To require a declaration only for the actions that matter, name them:
+To require a declaration only for the resources that matter, name them:
 
 ```cedar
-forbid(principal, action == Action::"execute", resource)
+forbid(principal, action, resource)
 when {
     [Resource::"send_email", Resource::"transfer_funds"].contains(resource)
 }

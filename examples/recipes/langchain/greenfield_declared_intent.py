@@ -11,8 +11,8 @@ server, no network, no API key):
    engine sets it on every decision: ``declared`` once the run has declared
    its intent through the tool, else ``absent``. So a tool call made before a
    declaration is refused, and the same call after one is allowed.
-3. The declare-intent call itself is never decided by policy, and the policy
-   names it anyway, so it stays allowed whatever else the policy says.
+3. The declare-intent call itself is never sent for a decision, so the
+   policy never refuses it.
 
 The model is a scripted subclass of LangChain's deterministic
 ``GenericFakeChatModel``: it replays scripted tool calls and binds no tools.
@@ -29,7 +29,11 @@ from typing import Any, Dict, List
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
-from watchlight_core import DECLARE_INTENT_TOOL_NAME, InProcessClient
+from watchlight_core import (
+    DECLARE_INTENT_TOOL_NAME,
+    InProcessClient,
+    greenfield_require_declared_policy,
+)
 from watchlight_langchain import WatchlightLangChainPlugin, create_governed_agent
 
 # The plugin asks for Action::"execute" on Resource::"<tool name>".
@@ -43,17 +47,11 @@ POLICIES = [
         ),
     },
     {
-        # Greenfield: refuse every tool call until the run has declared its
-        # intent. The declare-intent tool is named so that it always stays
-        # allowed.
+        # Greenfield: the one sample policy. It refuses every action but the
+        # governance actions (watchlight_core.GOVERNANCE_ACTIONS) until the
+        # run has declared its intent.
         "name": "greenfield-require-declared-intent",
-        "code": (
-            'forbid(principal, action == Action::"execute", resource) '
-            'when { resource != Resource::"watchlight.declare_intent" && '
-            'resource != Resource::"watchlight_declare_intent" } '
-            'unless { context has execution && context.execution has intent_provenance && '
-            'context.execution.intent_provenance == "declared" };'
-        ),
+        "code": greenfield_require_declared_policy(),
     },
 ]
 

@@ -139,3 +139,11 @@ def stand_in_spawn(response: Dict[str, Any]) -> Dict[str, Any]:
     if token:
         response["child_run"] = run_for(token)
     return response
+
+
+# Every action a decision is sent for must be a known governance or tool
+# action (see watchlight_core.greenfield); an unknown one fails the session.
+from watchlight_core_testing.action_census import (  # noqa: E402,F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+)

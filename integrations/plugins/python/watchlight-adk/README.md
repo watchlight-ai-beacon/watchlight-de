@@ -175,6 +175,10 @@ The plugin never turns uncertainty into permission.
 
 Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightPlugin(...)` (ADK opens the run from its callbacks, so there is no per-run argument) or set `WATCHLIGHT_APPLICATION_ID` in the environment — the constructor argument wins. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; the server refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or agent names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
 
+### Require a declared intent (greenfield)
+
+With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`) the plugin adds the `watchlight.declare_intent` tool to the agent. Every decision carries `context.execution.intent_provenance`: `declared` once the run has declared its intent, else `absent`. To refuse every action until the run declares, load the greenfield sample policy, `watchlight_core.greenfield_require_declared_policy()`, next to your permits; see [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). It leaves alone only the decisions a run needs before it can declare (`watchlight_core.GOVERNANCE_ACTIONS`). A model turn (`chat`) is one of them; every tool call, whatever verb it is decided as, is refused until the declaration.
+
 ## Moving to Watchlight Beacon (Enterprise)
 
 The Developer Edition decides with the engine inside your process. Watchlight Beacon is the Enterprise server. Your agent and the plugin registration stay the same. You leave out the `InProcessClient` line and pass the server's URL when you construct the plugin:

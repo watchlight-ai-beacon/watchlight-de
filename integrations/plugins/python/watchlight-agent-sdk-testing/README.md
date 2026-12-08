@@ -366,15 +366,19 @@ results = asyncio.run(run_intent_rows(InProcessClient(intent_policies(), audit_p
 assert intent_row_problems(results, "in_process") == []
 ```
 
-`intent_policies()` is the scenario's policies plus `GREENFIELD_POLICY`, a
-`forbid` that applies `unless` the decision's
-`context.execution.intent_provenance` is `declared`. A networked policy
-service must hold the same policies. The rows:
+`intent_policies()` is the scenario's policies, a permit for the root agent's
+`Action::"write"` on `write_file`, and `GREENFIELD_POLICY`, the greenfield
+sample exactly as `watchlight_core.greenfield_require_declared_policy()`
+renders it: every action but `watchlight_core.GOVERNANCE_ACTIONS` is refused
+unless the decision's `context.execution.intent_provenance` is `declared`. A
+networked policy service must hold the same policies. The rows:
 
 | Row | Call | Expected |
 |---|---|---|
 | `undeclared_call` | the root agent, no intent | `deny`, `policy` |
+| `undeclared_write` | the root agent, `Action::"write"` on `write_file` (the shape DeepAgents sends for a file write), no intent | `deny`, `policy` |
 | `declared_call` | the root agent, a typed `research` intent | `allow` |
+| `declared_write` | the root agent, `Action::"write"` on `write_file`, a typed `research` intent | `allow` |
 | `sensitive_without_justification` | the root agent, `system_administration` without a justification | `deny`, `policy` |
 | `financial_with_justification` | the root agent, `financial_operation` with a justification | `needs_approval` networked; `deny`, `approval_unavailable` in process |
 | `child_of_declaring_parent` | a sub-agent of a run whose call carried a typed intent before the spawn, no intent | `deny`, `policy` |
@@ -507,6 +511,26 @@ end allow {}
 In both adapters the backend's scope check refuses the sub-agent's
 `send_report`: its decision has refusal `policy` and scope code
 `scope_attenuation_violation`.
+
+## Check every action a suite sends
+
+`watchlight_core_testing.action_census` is a pytest plugin that records the
+action of every decision a test session sends (through `InProcessClient`,
+`MockApdpClient` or `ApdpClient`) and fails the session when one is neither a
+governance action (`watchlight_core.GOVERNANCE_ACTIONS`) nor a tool action
+(`watchlight_core.greenfield.classify_action`). It keeps the greenfield sample
+right: an action a plugin starts sending is classified before it ships. Load
+it from a suite's `conftest.py`:
+
+```python
+from watchlight_core_testing.action_census import (  # noqa: F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+)
+```
+
+A suite that gives a tool a custom action name names it with
+`register_tool_actions("archive")`; a governance action name is refused there.
 
 ## Moving from `watchlight_core.testing`
 

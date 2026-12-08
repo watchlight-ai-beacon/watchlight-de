@@ -111,7 +111,7 @@ the plugin reads. Where both exist, the argument wins.
 | `auto_instrument` | | `True` (the default) instruments the `Agent` entry points when the plugin is constructed. Only one plugin per process can do so; see [One instrumenting plugin per process](#one-instrumenting-plugin-per-process). |
 | `tenant_id` | | A tenant id stamped on the events the plugin reports. |
 | `log_decisions` | | `True` (the default) logs the governance mode of each run that opens. |
-| | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` (the default) or `greenfield`. In `greenfield`, the plugin adds the `watchlight.declare_intent` tool to each agent it governs. To refuse tool calls until the run declares, see [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). |
+| | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` (the default) or `greenfield`. In `greenfield`, the plugin adds the `watchlight.declare_intent` tool to each agent it governs. To refuse every action until the run declares, load the greenfield sample policy, `watchlight_core.greenfield_require_declared_policy()`; see [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). |
 | | `WATCHLIGHT_PLAN_GOVERNANCE_MODE` | `degrade` lets a run start without a pre-flight manifest. For development only. |
 
 `guarded_tool(action="execute")` takes the action the call is authorized as;

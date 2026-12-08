@@ -996,7 +996,9 @@ def test_the_readme_adapter_example_runs(tmp_path: Any, capsys: pytest.CaptureFi
 
 IN_PROCESS_ROWS = {
     "undeclared_call": ("deny", "policy"),
+    "undeclared_write": ("deny", "policy"),
     "declared_call": ("allow", None),
+    "declared_write": ("allow", None),
     "sensitive_without_justification": ("deny", "policy"),
     "financial_with_justification": ("deny", "approval_unavailable"),
     "child_of_declaring_parent": ("deny", "policy"),
@@ -1036,10 +1038,18 @@ def test_the_networked_view_compares_clean_with_the_in_process_leg() -> None:
 
 
 def test_without_the_greenfield_policy_only_validation_refuses() -> None:
-    results = _intent_rows(policies())
+    """Row h (``undeclared_write``) is refused by the greenfield policy and
+    nothing else: without it, the same call is allowed."""
+    from watchlight_core_testing.compat import intent_policies
+
+    without = [p for p in intent_policies() if p["name"] != "compat-greenfield"]
+    assert len(without) == len(intent_policies()) - 1
+    results = _intent_rows(without)
     assert results == {
         "undeclared_call": ("allow", None),
+        "undeclared_write": ("allow", None),
         "declared_call": ("allow", None),
+        "declared_write": ("allow", None),
         "sensitive_without_justification": ("deny", "policy"),
         "financial_with_justification": ("deny", "approval_unavailable"),
         "child_of_declaring_parent": ("allow", None),
@@ -1072,8 +1082,8 @@ def test_there_is_exactly_one_leg_exception() -> None:
 @pytest.mark.parametrize(
     "row",
     [
-        "undeclared_call", "declared_call", "sensitive_without_justification",
-        "child_of_declaring_parent", "child_of_undeclared_parent", "child_declares_itself",
+        "undeclared_call", "undeclared_write", "declared_call", "declared_write",
+        "sensitive_without_justification", "child_of_declaring_parent", "child_of_undeclared_parent", "child_declares_itself",
     ],
 )
 def test_the_exception_pair_never_excuses_another_row(row: str) -> None:
@@ -1114,16 +1124,26 @@ def test_an_unknown_leg_is_refused() -> None:
         expected_result(INTENT_ROWS[0], "other")
 
 
+def test_the_greenfield_policy_is_the_rendered_sample() -> None:
+    from watchlight_core import GOVERNANCE_ACTIONS, greenfield_require_declared_policy
+    from watchlight_core_testing.compat import GREENFIELD_POLICY
+
+    assert GREENFIELD_POLICY == greenfield_require_declared_policy()
+    assert '@id("greenfield-require-declared-intent")' in GREENFIELD_POLICY
+    for action in GOVERNANCE_ACTIONS:
+        assert f'Action::"{action}"' in GREENFIELD_POLICY
+
+
 def test_the_greenfield_policy_never_refuses_the_spawn() -> None:
-    """The policy covers tool calls only (``Action::"execute"``): under it, a
-    run that never declared still starts its sub-agent, and only the
-    sub-agent's tool call is refused. The in-process spawn is decided by the
-    scope check, not by Cedar, so the action scope is also checked on the
+    """``spawn_subagent`` is a governance action the policy leaves alone:
+    under it, a run that never declared still starts its sub-agent, and only
+    the sub-agent's tool call is refused. The in-process spawn is decided by
+    the scope check, not by Cedar, so the exemption is also checked on the
     policy text itself."""
     from watchlight_core_testing.compat import GREENFIELD_POLICY
     from watchlight_core_testing.compat.intent import INTENT_ROWS, _child_row
 
-    assert 'action == Action::"execute"' in GREENFIELD_POLICY
+    assert 'Action::"spawn_subagent"' in GREENFIELD_POLICY
     row = next(r for r in INTENT_ROWS if r.name == "child_of_undeclared_parent")
     backend = InProcessClient(_policies_with_greenfield(), audit_path=None)
     spawned: List[Any] = []

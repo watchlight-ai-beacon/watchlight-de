@@ -3,14 +3,22 @@ backends.
 
 Both backends set ``context.execution.intent_provenance`` and
 ``context.execution.intent_declared`` on every decision. The rows load the
-scenario's policies plus :data:`GREENFIELD_POLICY`, which refuses a tool call
-unless its provenance is ``declared``, and send ``search_docs`` calls.
+scenario's policies plus :data:`GREENFIELD_POLICY` (the sample policy,
+:func:`watchlight_core.greenfield_require_declared_policy`), which refuses
+every action but the governance actions unless the decision's provenance is
+``declared``, and send ``search_docs`` calls (``Action::"execute"``) and
+``write_file`` calls (``Action::"write"``, the shape DeepAgents sends for a
+file write).
 
 On one root run:
 
 * ``undeclared_call``: no intent. Refused by the policy (``deny``,
   ``policy``).
+* ``undeclared_write`` (row h): no intent, ``Action::"write"`` on
+  ``write_file``. Refused by the policy (``deny``, ``policy``).
 * ``declared_call``: a typed intent. Allowed.
+* ``declared_write``: a typed intent, ``Action::"write"`` on
+  ``write_file``. Allowed, so row h is refused by the policy and nothing else.
 * ``sensitive_without_justification`` (row d): an intent in
   ``system_administration`` with no justification. Refused by intent
   validation (``deny``, ``policy``).
@@ -50,21 +58,21 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from watchlight_core.greenfield import greenfield_require_declared_policy
+
 from .scenario import ALLOWED_TOOL, CHILD_AGENT, ROOT_AGENT, policies
 
-#: Refuse every tool call unless the run has declared its intent. Scoped to
-#: ``Action::"execute"`` (tool calls), so a run's setup decisions and a
-#: sub-agent spawn are never refused by it. Each key is
-#: tested with ``has`` before it is read, so a decision without it stays
-#: refused. The declare-intent tool is named so that the policy never refuses
-#: it.
-GREENFIELD_POLICY = (
-    'forbid(principal, action == Action::"execute", resource) '
-    'when { resource != Resource::"watchlight.declare_intent" && '
-    'resource != Resource::"watchlight_declare_intent" } '
-    'unless { context has execution && context.execution has intent_provenance && '
-    'context.execution.intent_provenance == "declared" };'
-)
+#: The greenfield sample policy, exactly as
+#: :func:`watchlight_core.greenfield_require_declared_policy` renders it: every
+#: action but :data:`watchlight_core.GOVERNANCE_ACTIONS` is refused unless the
+#: decision's ``context.execution.intent_provenance`` is ``declared``.
+GREENFIELD_POLICY = greenfield_require_declared_policy()
+
+#: The file-write tool of rows ``undeclared_write`` and ``declared_write``,
+#: decided as ``Action::"write"`` (the action DeepAgents sends for it).
+WRITE_TOOL = "write_file"
+#: The action those rows send.
+WRITE_ACTION = "write"
 
 #: The typed intent the ``declared_call`` row sends.
 DECLARED_INTENT: Mapping[str, str] = {
@@ -105,12 +113,22 @@ class IntentRow:
     expected: RowResult
     runs_as: str = ROOT
     parent_declares: bool = False
+    action: str = "execute"
+    resource: str = ALLOWED_TOOL
 
 
 #: The rows. Root rows run in order on one run; each child row on its own.
 INTENT_ROWS: Tuple[IntentRow, ...] = (
     IntentRow("undeclared_call", None, ("deny", "policy")),
+    IntentRow(
+        "undeclared_write", None, ("deny", "policy"),
+        action=WRITE_ACTION, resource=WRITE_TOOL,
+    ),
     IntentRow("declared_call", DECLARED_INTENT, ("allow", None)),
+    IntentRow(
+        "declared_write", DECLARED_INTENT, ("allow", None),
+        action=WRITE_ACTION, resource=WRITE_TOOL,
+    ),
     IntentRow("sensitive_without_justification", SENSITIVE_INTENT, ("deny", "policy")),
     IntentRow("financial_with_justification", FINANCIAL_INTENT, ("needs_approval", None)),
     IntentRow(
@@ -174,9 +192,19 @@ def expected_result(row: IntentRow, leg: str) -> RowResult:
 
 
 def intent_policies() -> List[Dict[str, str]]:
-    """The scenario's policies plus :data:`GREENFIELD_POLICY`, as
-    ``[{"name", "code"}]``. A fresh list on every call."""
-    return [*policies(), {"name": "compat-greenfield", "code": GREENFIELD_POLICY}]
+    """The scenario's policies, a permit for the root agent's
+    ``Action::"write"`` on :data:`WRITE_TOOL`, and :data:`GREENFIELD_POLICY`,
+    as ``[{"name", "code"}]``. A fresh list on every call."""
+    write = (
+        f'permit(principal is Agent, action == Action::"{WRITE_ACTION}", '
+        f'resource == Resource::"{WRITE_TOOL}") '
+        f'when {{ principal.name == "{ROOT_AGENT}" }};'
+    )
+    return [
+        *policies(),
+        {"name": "compat-write", "code": write},
+        {"name": "compat-greenfield", "code": GREENFIELD_POLICY},
+    ]
 
 
 async def _agent_id(backend: Any, slug: str) -> str:
@@ -197,14 +225,20 @@ def _provenance_of(raw: Any) -> Provenance:
 
 
 async def _decide(
-    backend: Any, agent_id: str, intent: Optional[Mapping[str, str]], **call: Any
+    backend: Any,
+    agent_id: str,
+    intent: Optional[Mapping[str, str]],
+    *,
+    action: str = "execute",
+    resource: str = ALLOWED_TOOL,
+    **call: Any,
 ) -> Tuple[RowResult, Provenance]:
     from watchlight_core._cedar_entities import shape_for_backend
     from watchlight_core.results import AuthorizeResult
 
     # The terms a run handle sends: shaped for the backend as a plugin's are.
     principal, action, resource = shape_for_backend(
-        backend, f'Agent::"{agent_id}"', "execute", ALLOWED_TOOL
+        backend, f'Agent::"{agent_id}"', action, resource
     )
     raw = await backend.authorize(
         principal=principal,
@@ -230,6 +264,8 @@ async def _root_rows(
                 continue
             results[row.name], provenance[row.name] = await _decide(
                 backend, agent_id, row.intent,
+                action=row.action,
+                resource=row.resource,
                 context={},
                 execution_id=session.execution_id,
                 session_id=session.session_id,
@@ -396,6 +432,8 @@ __all__ = [
     "GREENFIELD_POLICY",
     "INTENT_ROWS",
     "IN_PROCESS",
+    "WRITE_ACTION",
+    "WRITE_TOOL",
     "IntentComparison",
     "IntentRow",
     "LEG_EXCEPTIONS",

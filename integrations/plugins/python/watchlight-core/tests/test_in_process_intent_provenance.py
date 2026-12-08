@@ -18,6 +18,7 @@ import pytest
 
 pytest.importorskip("watchlight_engine")
 
+from watchlight_core.greenfield import greenfield_require_declared_policy  # noqa: E402
 from watchlight_core.in_process_client import (  # noqa: E402
     InProcessClient,
     _approval_is_the_only_failure,
@@ -37,15 +38,9 @@ from watchlight_core.scope import (  # noqa: E402
 )
 
 PERMIT = 'permit(principal, action == Action::"execute", resource);'
-REQUIRE_DECLARED = (
-    'forbid(principal, action == Action::"execute", resource) '
-    'when { resource != Resource::"watchlight.declare_intent" && '
-    'resource != Resource::"watchlight_declare_intent" } '
-    'unless { context has execution && context.execution has intent_provenance && '
-    'context.execution.intent_provenance == "declared" };'
-)
+REQUIRE_DECLARED = greenfield_require_declared_policy()
 SENSITIVE_ONLY = (
-    'forbid(principal, action == Action::"execute", resource) '
+    'forbid(principal, action, resource) '
     'when { [Resource::"send_email", Resource::"transfer_funds"].contains(resource) } '
     'unless { context has execution && context.execution has intent_provenance && '
     'context.execution.intent_provenance == "declared" };'
@@ -190,9 +185,15 @@ async def test_with_the_policy_a_declared_call_is_allowed(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["watchlight.declare_intent", "watchlight_declare_intent"])
-async def test_with_the_policy_the_declare_call_is_allowed(tmp_path, name):
+async def test_a_decision_named_like_the_declare_tool_is_refused_until_declared(tmp_path, name):
+    """The plugins never send the declare-intent call for a decision, so the
+    sample policy has no exception for it: a decision that names it (a
+    user's tool of the same name) is refused like any other until the run
+    declares."""
     client = _client(tmp_path, PERMIT, REQUIRE_DECLARED)
-    assert (await _decide(client, await _root(client), name))["decision"] == "Allow"
+    run = await _root(client)
+    assert (await _decide(client, run, name))["decision"] == "Deny"
+    assert (await _decide(client, run, name, INTENT))["decision"] == "Allow"
 
 
 @pytest.mark.asyncio

@@ -107,6 +107,14 @@ _ACTIVE_HANDLE: contextvars.ContextVar[Optional[RunHandle]] = contextvars.Contex
     "watchlight_deepagents._active_handle", default=None
 )
 
+#: The run a ``declare_intent`` call acts for, set by the gate only around
+#: that call. The tool body runs in the tools node's own context, where
+#: ``_ACTIVE_HANDLE`` is not set; this value is set around the handler, so
+#: the body sees it.
+_DECLARING: contextvars.ContextVar[Optional[RunHandle]] = contextvars.ContextVar(
+    "watchlight_deepagents._declaring", default=None
+)
+
 
 @dataclass(eq=False)
 class _Invocation:
@@ -307,6 +315,12 @@ class root_run(root_admission.RootRun):
         handle, grant = self._context_tokens
         _SPAWN_GRANT.reset(grant)
         _ACTIVE_HANDLE.reset(handle)
+
+
+def _declaring_handle() -> Optional[RunHandle]:
+    """The run a ``declare_intent`` call acts for: the one the gate set
+    around the call, else the active handle of this context."""
+    return _DECLARING.get() or _ACTIVE_HANDLE.get()
 
 
 def current_active_handle() -> Optional[RunHandle]:
@@ -652,11 +666,12 @@ def _make_middleware_class(base_cls: type) -> type:
                 # Declare the run-token key so LangGraph keeps it.
                 self.state_schema = state_schema
             # Greenfield: contribute the synthetic declare_intent tool.
-            # The tool closes over the active-handle contextvar, resolved
-            # at call time (the handle does not exist at construction).
+            # The tool reads the run the gate set around its call, else the
+            # active handle of this context, resolved at call time (the
+            # handle does not exist at construction).
             self.tools = build_declare_intent_tool(
                 mode=plugin.intent_enforcement_mode,
-                handle_getter=current_active_handle,
+                handle_getter=_declaring_handle,
             )
             # Security: the declare_intent authorize short-circuit keys on
             # this EXACT synthetic-tool INSTANCE, never on a tool-name
@@ -975,8 +990,12 @@ def _make_middleware_class(base_cls: type) -> type:
                 self._declare_intent_tool is not None
                 and invoked_tool is self._declare_intent_tool
             ):
-                with backstop.grant_tool_start(tool_call_id, tool_name, handle, body=True):
-                    return await handler(request)
+                declaring = _DECLARING.set(handle)
+                try:
+                    with backstop.grant_tool_start(tool_call_id, tool_name, handle, body=True):
+                        return await handler(request)
+                finally:
+                    _DECLARING.reset(declaring)
 
             # The ``task`` tool = sub-agent spawn. Intercept it and let
             # the server decide the strict-subset attenuation.

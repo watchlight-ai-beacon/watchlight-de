@@ -1,6 +1,7 @@
-"""Greenfield end to end on the in-process engine: a policy that reads
-``context.execution.intent_provenance`` refuses a tool call until the run has
-declared its intent through ``watchlight.declare_intent``.
+"""Greenfield end to end on the in-process engine: the greenfield sample
+policy (``greenfield_require_declared_policy()``) refuses a tool call until the
+run has declared its intent through ``watchlight.declare_intent``. The plugin
+sends every tool call as ``Action::"execute"``.
 
 The provenance comes only from the run's own declaration: no tool argument
 sets it."""
@@ -13,7 +14,11 @@ import pytest
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
-from watchlight_core import DECLARE_INTENT_TOOL_NAME, InProcessClient
+from watchlight_core import (
+    DECLARE_INTENT_TOOL_NAME,
+    InProcessClient,
+    greenfield_require_declared_policy,
+)
 from watchlight_langchain import WatchlightLangChainPlugin, create_governed_agent
 
 from _scripted import PROMPT, SCRIPTED_CHAT_MODEL, call, scripted
@@ -25,13 +30,7 @@ PERMIT = (
     'permit(principal is Agent, action == Action::"execute", resource == Resource::"lookup") '
     'when { principal.name == "research-agent" };'
 )
-REQUIRE_DECLARED = (
-    'forbid(principal, action == Action::"execute", resource) '
-    'when { resource != Resource::"watchlight.declare_intent" && '
-    'resource != Resource::"watchlight_declare_intent" } '
-    'unless { context has execution && context.execution has intent_provenance && '
-    'context.execution.intent_provenance == "declared" };'
-)
+REQUIRE_DECLARED = greenfield_require_declared_policy()
 REFUSED = "Watchlight refused this action. The tool did not run."
 
 ran: List[str] = []

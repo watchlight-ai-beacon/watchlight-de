@@ -234,6 +234,8 @@ Each tool call is authorized as action `execute` on `Resource::"<tool name>"`. A
 | `application_id` | The AI application the runs belong to (env `WATCHLIGHT_APPLICATION_ID`). An Enterprise feature: the in-process engine refuses it. |
 | `governance` | A governance backend to use as is, such as `InProcessClient`. |
 
+A run declares its intent with `intent_objective` and `intent_category`. Every decision carries `context.execution.intent_provenance`: `declared` once the run has declared its intent, else `absent`. To refuse every action until the run declares, load the greenfield sample policy, `watchlight_core.greenfield_require_declared_policy()`, next to your permits; see [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). It leaves alone only the decisions a run needs before it can declare (`watchlight_core.GOVERNANCE_ACTIONS`).
+
 In a Swarm, agents hand over with Strands' built-in `handoff_to_agent` tool; like any tool, your policy must allow it.
 
 ## Two backends, same code
