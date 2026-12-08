@@ -7126,13 +7126,16 @@ an older `watchlight` whose extras install older plugins; always pin
 
 #### LangGraph: declare the run's objective first
 
-With `watchlight-langgraph` 0.7, declare the run's
+This section describes `watchlight` 0.16.0, which installs
+`watchlight-langgraph` 0.7. The install line above, `>=0.15.1`, installs
+`watchlight-langgraph` 0.6 until 0.16.0 is published. What changes from 0.6
+to 0.7 is in [breaking changes, 0.16.0](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md#0160). With 0.7, declare the run's
 [objective](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/glossary.md#terms) before the run's first call. The objective is
 one sentence that says what the run is for, such as "Collect the Q3 filings".
 You, the operator, set it. The agent does not.
 
-Do it on the first line of the `async with` block. This program runs as it
-is. It has one tool the policy allows and one it does not:
+Do it on the first line of the `async with` block. With `watchlight` 0.16.0,
+this program runs as it is. It has one tool the policy allows and one it does not:
 
 ```python
 import asyncio
@@ -7211,9 +7214,9 @@ DENY  wipe_disk: refused before it ran
 
 **What to catch.** `ToolDenied`, from `watchlight_langgraph.governance`.
 
-The run's first call writes the run's start record, `execution_started`: the
-record that says the run began. That record carries the objective. Each run
-writes one.
+With `watchlight-langgraph` 0.7, the run's first call writes the run's start
+record, `execution_started`: the record that says the run began. That record
+carries the objective. Each run writes one.
 
 If you declare the objective after the first call, `callback_handler` raises
 this error, and nothing is recorded:
@@ -8142,8 +8145,9 @@ An intent that is not typed is never dropped, because sending no intent would
 skip the intent checks. The handle refuses the call instead, before anything is
 sent, and the refusal is recorded as a `Deny`. Neither the objective nor the
 category of a call's `intent` is ever written to the audit trail. (A LangGraph
-run's declared objective is different: the run's `execution_started` record
-carries it.)
+run's declared objective is different: from `watchlight` 0.16.0, the run's
+`execution_started` record carries it. See
+[breaking changes, 0.16.0](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md#0160).)
 
 ### Framework-created subagents inherit framework tools
 
