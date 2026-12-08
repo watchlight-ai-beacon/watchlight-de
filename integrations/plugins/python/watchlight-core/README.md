@@ -228,6 +228,111 @@ When the backend cannot be reached, the same call prints
 `outage: delete on dataset: no decision was made`. In both cases `guarded`
 raises, so the action never runs. Do not retry a policy deny.
 
+## Sub-agents: install once at the root
+
+<a id="install-once-at-the-root"></a>
+
+A plugin is installed once, at the root of your agent system, and governs
+everything beneath it. Identity is not declared in code: the root run is the
+agent your verified credential is bound to, and sub-agents need no
+registration.
+
+Open the root run without naming an agent. With `ApdpClient`, Watchlight opens
+it as the agent the credential is bound to (an agent API key, or an identity
+provider client mapped to an agent) and tells the SDK which agent that is. A
+credential that is not bound to one agent, such as a tenant's shared plugin
+credential, is refused with `CredentialBindsNoAgent`; nothing guesses an agent.
+In the Developer Edition there is no credential, so the process's configured
+identity plays that role: `InProcessClient(agent="orchestrator")` or the
+`WATCHLIGHT_AGENT` environment variable.
+
+```python
+import asyncio
+
+from watchlight_core import InProcessClient, open_root_session
+
+# The orchestrator may run search.
+POLICIES = [{"name": "search", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"search") when { principal.name == "orchestrator" };'}]
+
+
+async def main():
+    gov = InProcessClient(POLICIES, agent="orchestrator")
+    session = await open_root_session(gov)  # the run is the credential's agent
+    print(session.agent_id)
+
+asyncio.run(main())
+```
+
+It prints the agent's id, a UUID that the in-process engine derives from the
+name `orchestrator`, the same on every run.
+
+Spawn a sub-agent by its label, the name your framework already gives it (a
+deepagents or Claude `subagent_type`, an ADK `agent.name`, a Strands node id).
+This program uses the Claude Agent SDK plugin (`pip install
+watchlight-claude-agent "watchlight-engine>=0.2.5,<0.3"`) and runs offline:
+
+```python
+import asyncio
+
+from watchlight_claude_agent import WatchlightClaudeAgentSDKPlugin
+from watchlight_core import ChildIntent, InProcessClient
+
+# The orchestrator may run search. The child runs as its parent's agent.
+POLICIES = [{"name": "search", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"search") when { principal.name == "orchestrator" };'}]
+
+
+async def main():
+    plugin = WatchlightClaudeAgentSDKPlugin(governance=InProcessClient(POLICIES, agent="orchestrator"))
+
+    async with await plugin.start_run("orchestrator") as handle:
+        child = await handle.spawn_subagent(
+            child_label="research-agent",  # the Claude subagent_type
+            child_intent=ChildIntent("research", "collect the filings"),
+            allowed_tools=["search"],
+        )
+        print("search:", await child.authorize_action("execute", "search"))
+        print("send_email:", await child.authorize_action("execute", "send_email"))
+
+asyncio.run(main())
+```
+
+```text
+search: True
+send_email: False
+```
+
+The child holds only `search`, so `send_email` is refused by its scope
+(`out_of_scope_tool_call` in `.watchlight/audit.jsonl`) before any policy runs.
+
+`spawn_subagent(child_label=...)` is the shared run handle's method. The run
+handles of `watchlight-langgraph`, `watchlight-langchain`,
+`watchlight-deepagents` and `watchlight-pydantic-ai` take the child agent's slug
+as the first argument instead, with no `child_label`:
+`await handle.spawn_subagent("research-agent", child_intent=..., allowed_tools=[...])`.
+That child runs as the agent the slug names, so its policies match
+`principal.name == "research-agent"`.
+
+`child_intent` is required: the child's own intent category, within the
+parent's intent bounds, and the objective the parent gives it. A call without
+it raises `TypeError`.
+
+The child is always attenuated to a strict subset of its parent's scope, under
+the usual rules: a time budget above what the parent has left is refused, and
+delegation depth is limited. Its label is recorded in lineage and reaches
+policy as `context.subagent_label`, as evidence only; it never grants anything.
+Without further configuration the child runs as its parent's agent. An
+operator can map a label to a registered agent for a tenant, and the child then
+runs as that agent, still spawned and attenuated under its parent. In the
+Developer Edition the equivalent is `InProcessClient(subagent_agents={"critic":
+"critic-agent"})`.
+
+Naming the agent is still supported as an optional override:
+`open_root_session(backend, agent_slug="research-agent")`,
+`create_session(agent_id=...)`, and `spawn_subagent(child_agent_id=...,
+child_intent=...)` still take a name. When the credential is bound to an agent, Watchlight refuses a name
+that does not match it. The connector backend (`SidecarBackend`) still needs the
+agent to be named.
+
 ## Configuration
 
 The Developer Edition needs no configuration: `InProcessClient(POLICIES)` is
@@ -384,7 +489,7 @@ What changes when you move:
   choose. See [Settings](#settings) and
   [Choosing a backend](#choosing-a-backend).
 - **Identity.** The root run is the agent your credential is bound to. See
-  [Install once at the root](#install-once-at-the-root).
+  [Sub-agents: install once at the root](#sub-agents-install-once-at-the-root).
 - **Agent ids and names.** They come from the registry record, not from the
   slug. See [Agent-scoped policies](#agent-scoped-policies).
 - **Lineage.** Events go to the server instead of the local file.
@@ -393,97 +498,6 @@ What changes when you move:
 
 On either backend the SDK returns a decision and your code, or a plugin, acts
 on it. See [What is and is not enforced](#what-is-and-is-not-enforced).
-
-### Install once at the root
-
-A plugin is installed once, at the root of your agent system, and governs
-everything beneath it. Identity is not declared in code: the root run is the
-agent your verified credential is bound to, and sub-agents need no
-registration.
-
-Open the root run without naming an agent. With `ApdpClient`, Watchlight opens
-it as the agent the credential is bound to (an agent API key, or an identity
-provider client mapped to an agent) and tells the SDK which agent that is. A
-credential that is not bound to one agent, such as a tenant's shared plugin
-credential, is refused with `CredentialBindsNoAgent`; nothing guesses an agent.
-In the Developer Edition there is no credential, so the process's configured
-identity plays that role: `InProcessClient(agent="orchestrator")` or the
-`WATCHLIGHT_AGENT` environment variable.
-
-```python
-from watchlight_core import InProcessClient, open_root_session
-
-gov = InProcessClient(POLICIES, agent="orchestrator")
-session = await open_root_session(gov)        # the run is the credential's agent
-print(session.agent_id)
-```
-
-Spawn a sub-agent by its label, the name your framework already gives it (a
-deepagents or Claude `subagent_type`, an ADK `agent.name`, a Strands node id).
-This program uses the Claude Agent SDK plugin (`pip install
-watchlight-claude-agent "watchlight-engine>=0.2.5,<0.3"`) and runs offline:
-
-```python
-import asyncio
-
-from watchlight_claude_agent import WatchlightClaudeAgentSDKPlugin
-from watchlight_core import ChildIntent, InProcessClient
-
-# The orchestrator may run search. The child runs as its parent's agent.
-POLICIES = [{"name": "search", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"search") when { principal.name == "orchestrator" };'}]
-
-
-async def main():
-    plugin = WatchlightClaudeAgentSDKPlugin(governance=InProcessClient(POLICIES, agent="orchestrator"))
-
-    async with await plugin.start_run("orchestrator") as handle:
-        child = await handle.spawn_subagent(
-            child_label="research-agent",  # the Claude subagent_type
-            child_intent=ChildIntent("research", "collect the filings"),
-            allowed_tools=["search"],
-        )
-        print("search:", await child.authorize_action("execute", "search"))
-        print("send_email:", await child.authorize_action("execute", "send_email"))
-
-asyncio.run(main())
-```
-
-```text
-search: True
-send_email: False
-```
-
-The child holds only `search`, so `send_email` is refused by its scope
-(`out_of_scope_tool_call` in `.watchlight/audit.jsonl`) before any policy runs.
-
-`spawn_subagent(child_label=...)` is the shared run handle's method. The run
-handles of `watchlight-langgraph`, `watchlight-langchain`,
-`watchlight-deepagents` and `watchlight-pydantic-ai` take the child agent's slug
-as the first argument instead, with no `child_label`:
-`await handle.spawn_subagent("research-agent", child_intent=..., allowed_tools=[...])`.
-That child runs as the agent the slug names, so its policies match
-`principal.name == "research-agent"`.
-
-`child_intent` is required: the child's own intent category, within the
-parent's intent bounds, and the objective the parent gives it. A call without
-it raises `TypeError`.
-
-The child is always attenuated to a strict subset of its parent's scope, under
-the usual rules: a time budget above what the parent has left is refused, and
-delegation depth is limited. Its label is recorded in lineage and reaches
-policy as `context.subagent_label`, as evidence only; it never grants anything.
-Without further configuration the child runs as its parent's agent. An
-operator can map a label to a registered agent for a tenant, and the child then
-runs as that agent, still spawned and attenuated under its parent. In the
-Developer Edition the equivalent is `InProcessClient(subagent_agents={"critic":
-"critic-agent"})`.
-
-Naming the agent is still supported as an optional override:
-`open_root_session(backend, agent_slug="research-agent")`,
-`create_session(agent_id=...)`, and `spawn_subagent(child_agent_id=...,
-child_intent=...)` still take a name. When the credential is bound to an agent, Watchlight refuses a name
-that does not match it. The connector backend (`SidecarBackend`) still needs the
-agent to be named.
 
 ## Errors
 
@@ -867,6 +881,8 @@ Plan, intent, quarantine and anomaly logs carry only these attributes, plus the 
   The rule for plugins: a call the plugin lets run is recorded `started`, then
   `completed` when it returns or raises; a cancelled call keeps only its
   `started` record; a call recorded once because it was refused is unphased.
+  `watchlight-adk` 0.4.5 and later and `watchlight-msaf` 0.1.2 and later
+  record every tool call, an allowed one included, as one unphased record.
   `watchlight-langgraph` marks its halves from 0.6.0; before that, each of its
   tool calls shows as two spans and counts twice in `wl.tool.calls`.
 - **Sub-agents.** A sub-agent's run is its own trace. Its root and its
@@ -894,7 +910,7 @@ Plan, intent, quarantine and anomaly logs carry only these attributes, plus the 
   A `policy_decision_made` event is a `policy.decision` span, not a count.
 - Runs of `watchlight-langchain`, `watchlight-langgraph` 0.6.0 and later,
   `watchlight-strands`, `watchlight-claude-agent`, `watchlight-pydantic-ai`,
-  `watchlight-deepagents` and `watchlight-bedrock` feed it.
+  `watchlight-deepagents` and `watchlight-bedrock` feed `wl.authz.requests`.
   `watchlight-adk` 0.4.5 and later feeds it when you pass `otlp_exporter=`
   (including its hosted-tool and provider-API refusals), and
   `watchlight-msaf` 0.1.2 and later when your code exports its events. Each
