@@ -130,6 +130,30 @@ SCENARIOS: List[dict] = [
         "denied": ["execute"],
     },
     {
+        "file": "watchlight-bedrock/README.md",
+        "policy": (
+            'permit(principal is Agent, action == Action::"execute", '
+            'resource == Resource::"lookup_balance") '
+            'when { principal.name == "payments-agent" };'
+        ),
+        "agent": "payments-agent",
+        "action": "execute",
+        "resource": "lookup_balance",
+        "denied": ["read"],
+    },
+    {
+        "file": "watchlight-core/README.md",
+        "policy": (
+            'permit(principal is Agent, action == Action::"execute", '
+            'resource == Resource::"search") '
+            'when { principal.name == "orchestrator" };'
+        ),
+        "agent": "orchestrator",
+        "action": "execute",
+        "resource": "search",
+        "denied": ["read"],
+    },
+    {
         "file": "watchlight-claude-agent/README.md",
         "policy": (
             'permit(principal is Agent, action == Action::"execute", resource) '

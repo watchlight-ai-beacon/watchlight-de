@@ -44,18 +44,6 @@ Developer Edition runs it inside your own process, with no server.
 
 <!-- editions:end -->
 
-## What Enterprise adds
-
-The Developer Edition decides each call inside the process that makes it, so
-its controls end where that process ends. Enterprise runs a set of services
-beside your agents: a policy service, an egress proxy, an audit service, a
-lineage service, a registry and a dashboard. Through these, policy is managed
-centrally, requests are enforced outside the agent process, agents across a
-fleet can be revoked or quarantined, and audit records and run-lifecycle
-events (start, completion, failure) are signed. Your policies and the governed code stay the same: the SDK and the
-framework plugins ask the policy service for each decision instead of the
-in-process engine.
-
 ## How the table is checked
 
 `scripts/gen_editions.py --check` runs in the preflight. It fails when a copy of
@@ -64,3 +52,72 @@ the table differs from `editions.yaml`, when the file does not match
 Edition row points at code that does not exist. Each Developer Edition row lists
 its basis as `path::symbol` pointers into this repository, so you can read the
 code behind it.
+
+## Moving to Enterprise
+
+The Developer Edition decides each call inside the process that makes it, so
+its controls end where that process ends. Enterprise runs services beside your
+agents: a policy service, an egress proxy, an audit service, a lineage service,
+a registry and a dashboard.
+
+### What Enterprise adds
+
+Each item below is a row of the table above, or is stated on the page it links
+to:
+
+- **Central policy.** Policies for every agent are managed from one API and
+  dashboard, and pending approvals collect in one queue that reviewers act on.
+- **Enforcement outside the agent process.** An egress proxy enforces policy on
+  the agent's outbound requests, and a broker hands out credentials for an
+  allowed call, so the agent does not hold them.
+- **Containment that acts.** The Developer Edition loads and evaluates the
+  `quarantine`, `revoke`, `sever_subtree` and `terminate` effects, and the call
+  is denied. Enterprise also carries out the action: it quarantines the
+  running agent, revokes it across the fleet, or severs a delegating agent
+  together with its sub-agents. See
+  [enforcement effects](enforcement-effects.md#what-containment-does-and-does-not-do-here).
+- **Signed records.** Audit records are hash-chained and signed, and the chain
+  can be verified. Run start, completion and failure events are signed and
+  recorded as the run's lineage. In the Developer Edition,
+  `.watchlight/audit.jsonl` is a local file and is not signed.
+- **Signed tokens.** Enterprise signs approval tokens with a KMS key, and
+  signs scopes with a key the agent process does not hold. In the Developer
+  Edition both are a local HMAC. See
+  [approval tokens](reference.md#approval-tokens) and
+  [scope attenuation](scope-attenuation.md#crossing-a-process-boundary).
+- **Workload identity.** Agents authenticate with SPIFFE, AWS STS web identity,
+  mTLS or OIDC, and the root run is the agent the credential is bound to.
+- **Discovery and operations.** Agents and MCP servers are discovered and
+  recorded in a registry, behavior drift is detected, operators sign in with
+  single sign-on and role-based access per tenant, and support comes with
+  agreed response times.
+
+### What changes in your code
+
+Your policies stay the same. For framework plugins and the TypeScript SDK,
+your governed code stays the same too; what changes is where each decision is
+made:
+
+- **`@watchlight/sdk`**: set `WATCHLIGHT_APDP_URL` to your policy service.
+  `govern.mode` then reports `"networked"` instead of `"in-process"`, and a
+  decision that cannot be made is a deny. See
+  [the TypeScript lane](typescript.md#attenuate-and-graduate).
+- **`watchlight.<framework>.governed_plugin`**: set `WATCHLIGHT_APDP_URL`, and
+  the plugin is built against the policy service instead of the in-process
+  engine.
+- **The Python `watchlight.Watchlight` governor**: it decides in your process
+  only, and it does not read `WATCHLIGHT_APDP_URL`. To use the Enterprise
+  policy service from Python, govern through
+  `watchlight.<framework>.governed_plugin` (above) or through the SDK's
+  `ApdpClient` (below).
+- **A framework plugin you build yourself**: replace `InProcessClient` with
+  `ApdpClient`, or set the Enterprise variables and let the SDK choose. You
+  also need a plugin credential. The
+  [SDK README](../integrations/plugins/python/watchlight-core/README.md#moving-to-watchlight-beacon-enterprise)
+  lists what else changes: identity, agent ids, lineage, and the features the
+  Developer Edition refuses.
+
+### Getting Enterprise
+
+[Email sales@watchlight.ai](mailto:sales@watchlight.ai?subject=Watchlight%20Enterprise)
+to talk about Enterprise.

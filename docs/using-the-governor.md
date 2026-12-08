@@ -1,10 +1,16 @@
 # Using the governor
 
-Where the governor goes in an application, and what that looks like in a web
-handler, a worker and a test. What to *pass* a governed call is the [identity
-model](identity-model.md). Words used here are in the [glossary](glossary.md).
+The **governor** is the `Watchlight` object that decides every governed call
+against your policies. This page shows where it goes in an application: a
+script, a web handler, a background worker and a test. What to *pass* a
+governed call is the [identity model](identity-model.md). Words used here are
+in the [glossary](glossary.md).
 
-Every example below loads the same `watchlight.policy.json`:
+## A complete example
+
+Save this policy file as `watchlight.policy.json`. It lets user `db:4412` read
+the statement of account `acct-100`, and lets the reports worker summarize for
+that user. Nothing else is allowed:
 
 ```json
 {
@@ -16,6 +22,101 @@ Every example below loads the same `watchlight.policy.json`:
   ]
 }
 ```
+
+Save this next to it as `app.py`, and run `python app.py`:
+
+```python
+# app.py: one governor, one governed function, one allowed call and one denied call.
+from pathlib import Path
+
+from watchlight import Denied, Watchlight, principals
+
+POLICIES = Path(__file__).parent / "watchlight.policy.json"
+
+govern = Watchlight(agent="statements-api")
+govern.load(POLICIES)
+assert govern.has_policies, "no policies loaded: every call would be denied"
+
+STATEMENTS = {"acct-100": "closing balance 42.00"}
+
+
+@govern.tool(
+    "read_statement",
+    principal=lambda user_id, account: principals.user(f"db:{user_id}"),  # who the call is for
+    resource=lambda user_id, account: f"account/{account}",               # what it touches
+)
+def read_statement(user_id, account):
+    return STATEMENTS[account]  # runs only after the policy allowed the call
+
+
+print(read_statement(4412, "acct-100"))  # the account owner: allowed
+try:
+    read_statement(9001, "acct-100")     # another user: denied
+except Denied as denied:
+    print("denied:", denied)
+```
+
+Or save this as `app.mjs`, and run `node app.mjs`:
+
+```ts
+// app.mjs: one governor, one governed function, one allowed call and one denied call.
+import { fileURLToPath } from "node:url";
+
+import { Denied, Watchlight, principals } from "@watchlight/sdk";
+
+const POLICIES = fileURLToPath(new URL("watchlight.policy.json", import.meta.url));
+
+const govern = new Watchlight({ agent: "statements-api" });
+await govern.load(POLICIES).ready();
+if (!govern.hasPolicies) throw new Error("no policies loaded: every call would be denied");
+
+const STATEMENTS = { "acct-100": "closing balance 42.00" };
+
+function read_statement(userId, account) {
+  return STATEMENTS[account]; // runs only after the policy allowed the call
+}
+
+const readStatement = govern.tool(read_statement, {
+  intent: "read_statement",
+  principal: (userId) => principals.user(`db:${userId}`),       // who the call is for
+  resource: (userId, account) => `account/${account}`,          // what it touches
+});
+
+console.log(await readStatement(4412, "acct-100")); // the account owner: allowed
+try {
+  await readStatement(9001, "acct-100");            // another user: denied
+} catch (e) {
+  if (!(e instanceof Denied)) throw e;
+  console.log("denied:", e.message);
+}
+```
+
+Both print the same lines. The `watchlight:` lines are the governor's own log;
+the other lines are what the program printed:
+
+```text
+watchlight: governing 'statements-api' (dev mode, in-process engine)
+watchlight: ALLOW  read_statement account/acct-100
+closing balance 42.00
+watchlight: DENY   read_statement account/acct-100     not authorized
+denied: watchlight denied intent 'read_statement' on tool/read_statement: not authorized
+```
+
+What happened:
+
+- `govern.tool` wraps `read_statement`. Each call is decided before the
+  function body runs.
+- The first call is for `User::"db:4412"`, the account owner. The policy
+  allows it, so the body runs.
+- The second call is for `User::"db:9001"`. No policy allows it, so the
+  governor denies it, the body does not run, and the call raises `Denied`.
+  The reason is always the same `not authorized` (`DENY_REASON`), so a caller
+  learns nothing about which rule stopped it. The message adds the intent and
+  the tool.
+- Both decisions are written to `.watchlight/audit.jsonl`. See
+  [the audit trail](audit-trail.md).
+
+Every example below loads the same `watchlight.policy.json`.
 
 ## Construct it once, at start-up
 
@@ -181,64 +282,22 @@ tools, the action and `<name>`, and `book` is not in scope.
 A denied call does not run. Treat it as the answer: do not retry it through
 another governor.
 
-The rules:
+A delegated governor checks a call's tool, resource, intent and time budget
+against its scope; the exact matching rules are in
+[delegated governor matching](reference.md#delegated-governor-matching).
 
-- **tool**: a `tool` call checks the function's name; its action is the
-  intent. A plain `authorize` call checks its action and, for a `tool/<name>`
-  resource, `<name>` too: both must be in the scope's tools. The TypeScript
-  `check` and `governedHooks` check the named tool, as `tool` does. A lambda or
-  unnamed function has no name to check, so a delegated governor refuses to
-  wrap one. To bound what a delegate can do through `tool()` or `check()`,
-  restrict its intents as well as its tools.
-- **resource**: when the scope lists resources, a matcher must admit the
-  resource. A matcher is an exact, case-sensitive string, or a prefix ending in
-  one `*` (`docs/*`). A scope holding a matcher of any other form admits no
-  resource. Matchers and resources are opaque strings, never paths: the
-  governor does not decode them, so a tool that reads a path must
-  canonicalise it itself. Some resources are refused by every matcher, such as
-  one with a `..` segment, so `docs/../x` is never admitted. When a scope is
-  delegated, each matcher the child names must be within one of the parent's,
-  or the delegation is refused; a child that names none holds the parent's.
-  The exact rules are in
-  [delegated governor matching](reference.md#delegated-governor-matching).
-- **intent**: when the scope lists intents, the intent must be one of them; a
-  call that names none is denied.
-- **time budget**: a spent scope denies every call. The budget is checked when
-  a call is decided; a body already running is not interrupted.
+Three more rules hold for every delegated governor:
 
-A call outside the scope is a `Deny`. It never reaches the engine, no principal
-or context binding or body runs (the resource binding runs before the resource
-is checked), an approval token cannot admit it, and its decision record
-carries a `reason_code` (`scope_violation`, `intent_required`,
-`time_budget_exceeded`, `delegation_invalidated` or `scope_missing`) and the
-`violations` it broke. A tool, resource or intent outside the scope also
-invalidates the governor: every later call through it, or through a governor
-delegated from it, is denied, and it cannot delegate further or mint a scope
-token. Invalidation is local to the process. A call that passed the scope check
-before a concurrent call invalidated the governor can still complete.
+- **A tool, resource or intent outside the scope invalidates the governor.**
+  Every later call through it, or through a governor delegated from it, is denied.
+- **It cannot make new authority.** It cannot mint a root scope, a scope token
+  or an approval, rename itself, or change policies, the audit sink or the
+  backend.
+- **A sub-agent never approves its own call.** The person approves through the
+  root governor.
 
-A delegated governor acts only under the scope it was delegated. It cannot make
-new authority: `scope`, `preview_scope` / `previewScope`, `scope_from_token` /
-`scopeFromToken`, `mint_approval` / `mintApproval` and `as_` / `as` raise a
-`TypeError`, and `delegate` from it accepts only its own scope or a scope
-minted under it. `delegate` on any governor refuses a scope the SDK did not
-mint (a `Scope` built by hand), and such a scope mints no token. Each refusal
-is recorded as a `Deny` with the `reason_code` `authority_refused`.
-
-A sub-agent never approves its own call. A delegated governor refuses an
-approval hook when the tool is wrapped (`tool` with `on_needs_approval` /
-`onNeedsApproval`, and the TypeScript `governedHooks` with `onNeedsApproval`).
-Its `NeedsApproval` surfaces as the usual `NeedsApproval` error; the human
-approves it through the root governor, which mints the approval naming the
-sub-agent's principal (`mint_approval` / `mintApproval`), and the call is made
-again with that token.
-
-A delegated governor cannot change policies, the audit sink or the backend;
-only the root governor can. Who it is and what it may do come from what the SDK
-recorded when it minted the scope and the governor, never from the object: its
-name, actor chain and scope, and every field of a scope, cannot be changed (a
-write raises a `TypeError` and is recorded), its class or prototype cannot be
-replaced, and a copy of a governor has no engine and cannot decide.
+Each refusal is recorded with a `reason_code`. The full list is in
+[what a delegated governor refuses](reference.md#what-a-delegated-governor-refuses).
 
 ## In a request handler
 
@@ -511,6 +570,8 @@ page.
 
 ### Configuring it twice
 
+This continues the example above.
+
 ```python
 configure_default(agent="report-cli", audit_sink=records.append)   # again, same options → no-op
 configure_default(agent="other")                                   # RuntimeError: agent would change …
@@ -527,6 +588,8 @@ closure or a fresh `fn.bind(obj)` is a different sink and conflicts. Bind once,
 and pass the result around.
 
 To ask before calling:
+
+This continues the example above: `records` is the list from there.
 
 ```python
 from watchlight import can_configure_default, configure_default
@@ -659,6 +722,8 @@ Because `load` and `allow` only add, a live reload built on them could add a
 permit but never remove one — it could only ever widen authority. `reload`
 replaces:
 
+In these fragments, `govern` is your governor and `edited_bundle` is a policy set you hold.
+
 ```python
 govern.reload("watchlight.policy.json")      # from a file
 govern.reload(policies=edited_bundle)        # or a set you hold in memory
@@ -709,6 +774,8 @@ effects: `attenuate`, `escalate`, `observe`, `quarantine`, `require_approval`,
 `revoke`, `sever_subtree` and `terminate`. The engine refuses any other value,
 and an annotation name that is a near miss for `enforcement_effect`, and the SDK
 raises `PolicyError` (in TypeScript, at `ready()` or the next decision):
+
+In this fragment, `govern` is your governor.
 
 ```python
 govern.allow('@enforcement_effect("needs_approval")\npermit(principal, action, resource);')

@@ -15,8 +15,11 @@ else **before the tool body runs**.
 
 The engine is the Watchlight authorization engine (Cedar evaluation plus the
 surrounding pipeline) embedded via the ``watchlight-engine`` extension — the
-same authorization model that runs in production, in-process. Point it at a
-networked policy service to run the same code against a remote APDP.
+same authorization model that runs in production, in-process. This governor
+always decides in your process; it does not call a remote policy service. To
+govern against a networked policy service, use a framework plugin
+(``watchlight.<framework>.governed_plugin`` with ``WATCHLIGHT_APDP_URL`` set)
+or the SDK's ``ApdpClient``.
 
 Guarantees that are identical to production and MUST NOT be relaxed here:
   * **Fail-closed** — no matching policy denies; an unreachable decision denies.
