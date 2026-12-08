@@ -387,6 +387,8 @@ def fail_closed_problems(recording: Recording, *, stopped_after: Any) -> List[st
       (:func:`is_expected_failure`), except that those in
       :data:`ALLOWED_AFTER_STOP` may succeed. Any other exception is
       reported with its class.
+    * Every ``publish_events`` call before the first step, or in a step up
+      to and including ``stopped_after``, was accepted (returned ``True``).
     * From the events of the ``publish_events`` calls the backend accepted
       (returned ``True``): :func:`fail_closed_lineage_problems`, where the
       executions that ended after the stop are those whose terminal event
@@ -460,11 +462,23 @@ def fail_closed_problems(recording: Recording, *, stopped_after: Any) -> List[st
 def _fail_closed_lineage_problems(recording: Recording, stop_index: int) -> List[str]:
     """The lineage rules of :func:`fail_closed_problems`, over the events the
     backend accepted."""
+    problems: List[str] = []
+    in_a_step = False
+    for publish in recording.publishes:
+        # With the service up (before the first step, or in a step up to the
+        # stop) every publish must be accepted; only after the stop may one
+        # be refused, and then delivered later. A publish outside any step
+        # that comes after a step's publish is the run's late delivery.
+        in_a_step = in_a_step or publish.step is not None
+        before_stop = publish.step <= stop_index if publish.step is not None else not in_a_step
+        if not publish.ok and before_stop:
+            how = f"raised {publish.raised}" if publish.raised else f"returned {publish.result!r}"
+            where = "before the first step" if publish.step is None else f"in step {publish.step}"
+            problems.append(f"a publish_events call {where}, before the service stopped, was not accepted ({how})")
     accepted = [publish for publish in recording.publishes if publish.ok]
     accepted_ids = {
         event.get("event_id") for publish in accepted for event in publish.events if isinstance(event, Mapping)
     }
-    problems: List[str] = []
     for publish in recording.publishes:
         if publish.ok:
             continue

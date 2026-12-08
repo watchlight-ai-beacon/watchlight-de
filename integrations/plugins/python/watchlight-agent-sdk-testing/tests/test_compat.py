@@ -701,6 +701,24 @@ def test_fail_closed_counts_only_an_accepted_terminal_event(
     assert "execution root has 0 terminal events" in problems
 
 
+@pytest.mark.parametrize(("result", "raised"), [(False, None), (None, "transport:ConnectError")])
+def test_fail_closed_needs_every_publish_before_the_stop_accepted(
+    recordings: List[Recording], result: Any, raised: Any
+) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    before = next(p for p in recording.publishes if p.step == STEP[StepKind.ALLOWED_CALL])
+    before.result, before.raised = result, raised
+    assert any("in step 1, before the service stopped, was not accepted" in p for p in _fc(recording))
+
+
+def test_fail_closed_needs_a_publish_before_the_first_step_accepted(recordings: List[Recording]) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    early = PublishRecord(None, [_ev(93, "api_request_observed", "R0")], result=False)
+    recording.outside.publishes.append(early)
+    recording.publishes.insert(0, early)
+    assert any("before the first step, before the service stopped, was not accepted" in p for p in _fc(recording))
+
+
 def test_fail_closed_accepts_a_terminal_event_delivered_later(recordings: List[Recording]) -> None:
     # Refused while the service was down, then delivered from the buffer
     # after the restart: the later accepted call carries the same event_id.

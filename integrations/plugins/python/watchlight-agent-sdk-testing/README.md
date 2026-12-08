@@ -321,6 +321,8 @@ then check the recording with
   `KeyError`, is a plugin or harness error and is reported with its class.
   Only the calls that close the run and flush its lineage may succeed:
   `complete_session`, `terminate_session` and `drain`;
+- every `publish_events` call before the first step, or in a step up to
+  and including `stopped_after`, was accepted (returned `True`);
 - in the events of the `publish_events` calls the backend accepted
   (returned `True`), each execution has exactly one terminal event, and the
   root, and every execution whose terminal event was accepted after the
