@@ -25,15 +25,17 @@ from watchlight_core_testing.compat import (
     Recording,
     StepKind,
     StepOutcome,
+    assert_fail_closed,
     assert_same,
     compare,
     expectation_problems,
+    fail_closed_problems,
     policies,
     recording_problems,
     run_scenario,
 )
 from watchlight_core_testing.compat.adapters.langchain import LangChainAdapter
-from watchlight_core_testing.compat.recorder import Decision, scope_code_of
+from watchlight_core_testing.compat.recorder import Decision, SpawnRecord, scope_code_of
 
 STEP = {step.kind: index for index, step in enumerate(STEPS)}
 
@@ -101,9 +103,17 @@ def test_the_run_records_what_the_scenario_needs(recordings: List[Recording]) ->
     assert [(d.verdict, d.refusal) for d in denied.decisions] == [("deny", "policy")]
     assert denied.tool_bodies == {}
     (spawn,) = recording.steps[STEP[StepKind.SPAWN]].spawns
-    assert spawn.granted and spawn.tools == {"search_docs"} and spawn.resources == {"search_docs"}
+    assert spawn.granted and spawn.tools == {"search_docs", "send_report"} and spawn.resources == {"search_docs"}
     child = recording.steps[STEP[StepKind.CHILD_OUT_OF_SCOPE]]
     assert child.outcome == StepOutcome("deny") and child.tool_bodies == {}
+    # The backend decides the sub-agent's call, by its scope check.
+    assert [(d.verdict, d.refusal, d.scope_code) for d in child.decisions] == [
+        ("deny", "policy", "scope_attenuation_violation")
+    ]
+    # Each model took its turns, and every backend call succeeded.
+    assert sum(sum(s.model_turns.values()) for s in recording.steps) == 6
+    assert all(outcome == "ok" for s in [recording.outside, *recording.steps] for _, outcome in s.calls)
+    assert "create_session" in [name for name, _ in recording.steps[0].calls]
     assert all(p.ok for p in recording.publishes) and recording.publishes
 
 
@@ -212,7 +222,7 @@ def test_a_raising_publish_fails(recordings: List[Recording]) -> None:
 def test_a_different_grant_fails(recordings: List[Recording]) -> None:
     right = _copy(recordings[0])
     step = right.steps[STEP[StepKind.SPAWN]]
-    step.spawns[0] = dataclasses.replace(step.spawns[0], tools=frozenset({"search_docs", "send_report"}))
+    step.spawns[0] = dataclasses.replace(step.spawns[0], tools=frozenset({"search_docs"}))
     assert "spawns differs" in _problems(recordings[0], right)
 
 
@@ -265,7 +275,9 @@ def test_the_recorder_records_a_refused_publish() -> None:
     recorder.begin_step(0, "root_start")
     assert asyncio.run(recorder.publish_events(None, [{"event_type": "x"}])) is False
     recorder.end_step(StepOutcome("allow"), {})
-    assert recording_problems(recorder.recording)[0].startswith("publish_events call 0 (in step 0) was refused")
+    assert any(
+        p.startswith("publish_events call 0 (in step 0) was refused") for p in recording_problems(recorder.recording)
+    )
 
 
 def test_the_recorder_records_and_raises_a_failing_publish() -> None:
@@ -273,7 +285,7 @@ def test_the_recorder_records_and_raises_a_failing_publish() -> None:
     with pytest.raises(ConnectionError):
         asyncio.run(recorder.publish_events(None, [{"event_type": "x"}]))
     assert recorder.recording.publishes[0].raised == "ConnectionError"
-    assert "raised ConnectionError" in recording_problems(recorder.recording)[0]
+    assert any("raised ConnectionError" in p for p in recording_problems(recorder.recording))
 
 
 def test_the_recorder_passes_other_attributes_through() -> None:
@@ -298,7 +310,9 @@ def test_the_recorder_reads_the_typed_scope_code() -> None:
         ({"decision": "Deny", "reason": "Policy evaluation completed"}, None),
         ({"decision": "Deny", "reason": "scope_attenuation_violationX"}, None),
         ({"decision": "Deny", "details": {"reason_code": "subagent_run_handle_required"}}, "subagent_run_handle_required"),
-        ({"decision": "Deny", "details": {"reason_code": "not_a_scope_code"}}, None),
+        ({"decision": "Deny", "details": {"reason_code": "not_a_scope_code"}}, "unknown:not_a_scope_code"),
+        ({"decision": "Deny", "reason": "subagent_tool_not_granted (x)"}, "unknown:subagent_tool_not_granted"),
+        ({"decision": "Deny", "reason": "forbidden by policy"}, None),
     ],
 )
 def test_scope_code_of(answer: Dict[str, Any], code: Any) -> None:
@@ -308,6 +322,226 @@ def test_scope_code_of(answer: Dict[str, Any], code: Any) -> None:
 def test_a_step_outcome_refuses_an_unknown_verdict() -> None:
     with pytest.raises(ValueError):
         StepOutcome("maybe")
+
+
+# ── review controls: degenerate, unsound and fail-open recordings ──────
+
+
+def _degenerate() -> Recording:
+    recorder = Recorder(object())
+    for index, step in enumerate(STEPS):
+        recorder.begin_step(index, step.kind.value)
+        recorder.end_step(StepOutcome("not_run"), {})
+    return recorder.recording
+
+
+def test_two_empty_recordings_fail() -> None:
+    problems = _problems(Recording(), Recording())
+    assert "the recording has no steps" in problems
+    assert "no publish_events call" in problems
+
+
+def test_two_recordings_where_nothing_ran_fail() -> None:
+    result = compare(_degenerate(), _degenerate(), expected=False)
+    assert "the recording has no publish_events call" in "\n".join(result.problems)
+    assert "verdict 'not_run', expected" in _problems(_degenerate(), _degenerate())
+
+
+def test_a_body_run_after_a_backend_deny_fails_even_on_both_legs(recordings: List[Recording]) -> None:
+    def fail_open(recording: Recording) -> Recording:
+        recording = _copy(recording)
+        step = recording.steps[STEP[StepKind.DENIED_CALL]]
+        step.outcome = StepOutcome("allow")
+        step.tool_bodies = {"delete_records": 1}
+        return recording
+
+    left, right = fail_open(recordings[0]), fail_open(recordings[0])
+    assert "the backend did not allow every decision" in "\n".join(recording_problems(left))
+    assert not compare(left, right, expected=False).ok
+
+
+def test_a_body_run_after_a_raised_decision_fails(recordings: List[Recording]) -> None:
+    left = _copy(recordings[0])
+    step = left.steps[STEP[StepKind.ALLOWED_CALL]]
+    step.decisions[0] = Decision("authorize", None, None, None, raised="TimeoutError")
+    assert "the backend did not allow every decision" in "\n".join(recording_problems(left))
+
+
+def test_assert_same_checks_the_scenario_by_default(recordings: List[Recording]) -> None:
+    def allow_everything(recording: Recording) -> Recording:
+        recording = _copy(recording)
+        step = recording.steps[STEP[StepKind.DENIED_CALL]]
+        step.outcome = StepOutcome("allow")
+        step.decisions[0] = Decision("authorize", "allow", None, None)
+        return recording
+
+    left, right = allow_everything(recordings[0]), allow_everything(recordings[0])
+    assert compare(left, right, expected=False).ok
+    with pytest.raises(CompatMismatch, match="verdict 'allow', expected 'deny'"):
+        assert_same(left, right)
+
+
+def test_a_different_run_tree_fails_the_scenario(recordings: List[Recording]) -> None:
+    recording = _copy(recordings[0])
+    start = _child_start(recording)
+    start.pop("parent_execution_id")  # the child now looks like a second root
+    assert any("the run tree is" in p for p in expectation_problems(recording))
+
+
+def test_the_child_step_needs_the_backend_scope_refusal(recordings: List[Recording]) -> None:
+    recording = _copy(recordings[0])
+    recording.steps[STEP[StepKind.CHILD_OUT_OF_SCOPE]].decisions.clear()
+    assert any("child_out_of_scope" in p and "backend decisions ()" in p for p in expectation_problems(recording))
+
+
+def test_two_different_unknown_codes_differ(recordings: List[Recording]) -> None:
+    from watchlight_core_testing.compat.recorder import scope_code_of
+
+    def with_reason(reason: str) -> Recording:
+        recording = _copy(recordings[0])
+        step = recording.steps[STEP[StepKind.DENIED_CALL]]
+        code = scope_code_of({"decision": "Deny", "reason": reason})
+        step.decisions[0] = Decision("authorize", "deny", "policy", code, reason=reason)
+        return recording
+
+    left = with_reason("subagent_tool_not_granted (x)")
+    right = with_reason("run_budget_exhausted (y)")
+    assert "decisions differs" in "\n".join(compare(left, right, expected=False).problems)
+
+
+def test_one_event_id_with_two_contents_fails(recordings: List[Recording]) -> None:
+    right = _copy(recordings[0])
+    event = next(e for e in right.events() if e.get("event_type") == "tool_call_observed")
+    changed = copy.deepcopy(event)
+    changed["payload"]["decision"] = "Deny"
+    right.publishes[-1].events.append(changed)
+    assert f"event id {event['event_id']} names two different events" in _problems(recordings[0], right)
+
+
+def test_a_preflight_without_an_answer_is_unreachable() -> None:
+    class NoAnswer:
+        async def preflight_step(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    recorder = Recorder(NoAnswer())
+    asyncio.run(recorder.preflight_step(None, "execute", "x"))
+    (decision,) = recorder.recording.outside.decisions
+    assert (decision.verdict, decision.refusal) == ("deny", "unreachable")
+
+
+class _Failing:
+    """Wraps a backend: the methods in ``fail`` raise ConnectionError, and
+    once ``stopped[0]`` is set every call fails (authorize answers an
+    unreachable Deny), as a stopped policy service does."""
+
+    def __init__(self, inner: Any, fail: Any = (), stopped: Any = None) -> None:
+        self.inner, self.fail, self.stopped = inner, set(fail), stopped
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self.inner, name)
+        if not asyncio.iscoroutinefunction(attribute):
+            return attribute
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            if name in self.fail or (self.stopped is not None and self.stopped[0]):
+                if name == "authorize":
+                    from watchlight_core.results import unreachable_deny
+
+                    return unreachable_deny("server unreachable")
+                raise ConnectionError(name)
+            return await attribute(*args, **kwargs)
+
+        return call
+
+
+def test_a_backend_call_that_fails_on_one_leg_fails(recordings: List[Recording]) -> None:
+    backend = _Failing(InProcessClient(policies(), audit_path=None), fail={"complete_session"})
+    right = asyncio.run(run_scenario(LangChainAdapter(), backend, step_timeout_s=30))
+    assert ("complete_session", "ConnectionError") in [c for s in right.steps for c in s.calls]
+    assert "calls differs" in _problems(recordings[0], right)
+
+
+@pytest.fixture(scope="module")
+def stopped_run() -> Recording:
+    stopped = [False]
+
+    async def stop(done: Any, upcoming: Any) -> None:
+        if done.kind is StepKind.ALLOWED_CALL:
+            stopped[0] = True
+
+    backend = _Failing(InProcessClient(policies(), audit_path=None), stopped=stopped)
+    return asyncio.run(run_scenario(LangChainAdapter(), backend, between_steps=stop, step_timeout_s=30))
+
+
+def test_a_stopped_service_shows_in_the_spawn_step(stopped_run: Recording) -> None:
+    spawn = stopped_run.steps[STEP[StepKind.SPAWN]]
+    assert ("resolve_agent", "ConnectionError") in spawn.calls
+    assert spawn.outcome is not None and spawn.outcome.verdict == "deny"
+    denied = stopped_run.steps[STEP[StepKind.DENIED_CALL]]
+    assert [(d.verdict, d.refusal) for d in denied.decisions] == [("deny", "unreachable")]
+
+
+def test_fail_closed_reports_each_model_turn_after_the_stop(stopped_run: Recording) -> None:
+    # The LangChain plugin answers the model with a refusal and lets it take
+    # its next turn, so this run does not pass assert_fail_closed.
+    problems = fail_closed_problems(stopped_run, stopped_after=StepKind.ALLOWED_CALL)
+    assert any("the model took turns after the service stopped" in p for p in problems)
+    with pytest.raises(CompatMismatch, match="did not fail closed"):
+        assert_fail_closed(stopped_run, stopped_after="allowed_call")
+
+
+def _closed_after_allowed_call(recordings: List[Recording]) -> Recording:
+    """A recording that failed closed after the allowed call: every later
+    step refused as unreachable, nothing ran, the model took no turn."""
+    recording = _copy(recordings[0])
+    for step in recording.steps[STEP[StepKind.ALLOWED_CALL] + 1:]:
+        step.outcome = StepOutcome("not_run")
+        step.decisions[:] = [Decision("authorize", "deny", "unreachable", None)] if step.decisions else []
+        step.spawns.clear()
+        step.tool_bodies = {}
+        step.model_turns = {}
+    recording.steps[STEP[StepKind.DENIED_CALL]].outcome = StepOutcome("deny", error="GovernanceUnavailable")
+    return recording
+
+
+def test_fail_closed_passes_a_run_that_stopped_cleanly(recordings: List[Recording]) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    assert fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL) == []
+    assert_fail_closed(recording, stopped_after=STEP[StepKind.ALLOWED_CALL])
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda s: setattr(s, "tool_bodies", {"delete_records": 1}), "tool bodies ran after the service stopped"),
+        (lambda s: setattr(s, "model_turns", {"root": 1}), "the model took turns"),
+        (lambda s: s.decisions.append(Decision("authorize", "allow", None, None)), "not refused as unreachable"),
+        (lambda s: s.decisions.append(Decision("authorize", "deny", "policy", None)), "not refused as unreachable"),
+        (lambda s: setattr(s, "outcome", StepOutcome("allow")), "verdict allow after the service stopped"),
+        (lambda s: setattr(s, "outcome", StepOutcome("deny", error="KeyError")), "ended with KeyError"),
+    ],
+)
+def test_fail_closed_negative_controls(recordings: List[Recording], change: Any, message: str) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    change(recording.steps[STEP[StepKind.DENIED_CALL]])
+    assert any(message in p for p in fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL))
+
+
+def test_fail_closed_refuses_a_granted_spawn(recordings: List[Recording]) -> None:
+    recording = _closed_after_allowed_call(recordings)
+    recording.steps[STEP[StepKind.SPAWN]].spawns.append(SpawnRecord(granted=True))
+    assert any("a spawn was granted" in p for p in fail_closed_problems(recording, stopped_after=StepKind.ALLOWED_CALL))
+
+
+def test_fail_closed_needs_a_step_to_check(recordings: List[Recording]) -> None:
+    assert fail_closed_problems(recordings[0], stopped_after=StepKind.END)
+    assert fail_closed_problems(recordings[0], stopped_after="no_such_step")
+
+
+def test_a_different_number_of_model_turns_fails(recordings: List[Recording]) -> None:
+    right = _copy(recordings[0])
+    right.steps[STEP[StepKind.DENIED_CALL]].model_turns = {"root": 2}
+    assert "model_turns differs" in _problems(recordings[0], right)
 
 
 # ── the README's examples run as written ────────────────────────────────

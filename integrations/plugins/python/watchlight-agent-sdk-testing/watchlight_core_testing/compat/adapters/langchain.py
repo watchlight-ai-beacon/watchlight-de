@@ -43,8 +43,11 @@ class _Conductor:
         self._arrivals: "asyncio.Queue[Arrival]" = asyncio.Queue()
         #: Once set, turns run without waiting (the end of the run).
         self.free = False
+        #: Model calls so far, by agent.
+        self.turns: Counter = Counter()
 
     async def arrive(self, name: str, messages: List[Any]) -> None:
+        self.turns[name] += 1
         if self.free:
             return
         latch: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
@@ -189,6 +192,9 @@ class LangChainAdapter:
 
     def tool_body_counter(self) -> Dict[str, int]:
         return dict(self._bodies)
+
+    def model_turn_counter(self) -> Dict[str, int]:
+        return {} if self._conductor is None else dict(self._conductor.turns)
 
     async def aclose(self) -> None:
         """Stop a run left part way, so nothing outlives the scenario."""

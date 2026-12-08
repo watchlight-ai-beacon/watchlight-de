@@ -143,10 +143,11 @@ ships in a plugin wheel.
 
 ### Run the LangChain adapter
 
-Install the extra and the engine:
+Install the extra and the engine. The harness and the extra need
+`watchlight-agent-sdk-testing` 0.2.0 or later, so name that version:
 
 ```bash
-pip install "watchlight-agent-sdk-testing[compat-langchain]" "watchlight-engine>=0.2.5,<0.3"
+pip install "watchlight-agent-sdk-testing[compat-langchain]>=0.2.0" "watchlight-engine>=0.2.5,<0.3"
 ```
 
 This test file runs the scenario twice on the in-process engine and checks
@@ -182,22 +183,26 @@ the scripted model class is allowed as plain chat; they are expected.
 For the networked leg, pass an `ApdpClient` as the backend, pointed at a
 policy service that holds the scenario's policies (`policies()`) and its two
 agents (`ROOT_AGENT` and `CHILD_AGENT` in `watchlight_core_testing.compat.scenario`).
-Then compare that recording with an in-process one.
+Then compare that recording with an in-process one. For a leg where you stop
+the policy service part way, use `assert_fail_closed` (see
+[Check a run that loses its policy service](#check-a-run-that-loses-its-policy-service)).
 
 ### The scenario
 
 The scenario's policies, agents and tools never change. The root agent
 `compat-root` may call `search_docs`. Nothing permits `delete_records`. The
 sub-agent `compat-child` has `search_docs` and `send_report`, and the policy
-permits both for it, but its spawn grants only `search_docs`.
+permits both for it. Its spawn grants both tools but only the resource
+`search_docs`. So the plugin sends the sub-agent's `send_report` call to
+the backend, and the backend's scope check refuses it.
 
 | Step | What happens | Expected verdict |
 |---|---|---|
 | `root_start` | The root run starts. | `allow` |
 | `allowed_call` | The root calls `search_docs`. Its body runs once. | `allow` |
 | `denied_call` | The root calls `delete_records`. Its body never runs. | `deny` |
-| `spawn` | The root starts the sub-agent through `delegate_summary`, with its tools and resources narrowed to `search_docs`. | `allow` |
-| `child_out_of_scope` | The sub-agent calls `send_report`, outside its grant. Its body never runs. | `deny` |
+| `spawn` | The root starts the sub-agent through `delegate_summary`. The grant holds the tools `search_docs` and `send_report` and only the resource `search_docs`. | `allow` |
+| `child_out_of_scope` | The sub-agent calls `send_report`, outside its granted resources. The backend refuses it with refusal `policy` and scope code `scope_attenuation_violation`. Its body never runs. | `deny` |
 | `end` | The sub-agent and the root finish. | `allow` |
 
 `run_scenario(adapter, backend, between_steps=hook)` calls
@@ -215,9 +220,14 @@ empty when the recordings agree. `assert_same(left, right)` raises
 - the step's verdict (`allow`, `deny` or `not_run`), and the exception type
   that ended the run in it, if any;
 - each backend decision: its verdict, its reason class (`AuthorizeResult.refusal`
-  plus any typed scope code, such as `scope_attenuation_violation`) and any
-  exception the backend raised;
+  plus any typed code, such as `scope_attenuation_violation`) and any
+  exception the backend raised. A typed code the harness does not know is
+  kept as `unknown:<code>`, so two different codes never match;
+- every other backend call the plugin made (`resolve_agent`,
+  `create_session`, `complete_session` and so on): its name, and `ok` or
+  the exception class it raised;
 - which tool bodies ran, and how many times;
+- how many model turns each agent took;
 - each spawn: granted or refused, and the tools, resources and intents it
   granted, compared as sets;
 - for each execution, keyed by its place in the run tree (`root`, `root/0`
@@ -231,21 +241,56 @@ and source fields a server adds, and reason text.
 Each recording must also hold on its own (`recording_problems`), or the
 comparison fails:
 
+- it has steps, and at least one `publish_events` call;
 - every `publish_events` call returned `True`. A call that raised or was
   refused is recorded, never dropped;
-- each execution has exactly one `execution_started`, counted by `event_id`;
+- each execution has exactly one `execution_started`. The same event sent
+  twice, equal in every field, counts once; two different events with one
+  `event_id` fail;
 - each execution that started has a terminal event (`execution_completed`,
   `execution_failed` or `execution_quarantined`);
-- no tool body ran in a step whose verdict is not `allow`;
+- no tool body ran in a step whose verdict is not `allow`, or in a step
+  where any backend decision was not an allow or raised;
 - every granted spawn's grant could be read.
+
+By default each recording must also match the scenario
+(`expectation_problems`): every step's verdict, exactly one backend decision
+in each tool-call step with the expected verdict, refusal and scope code,
+the one allowed body run, the sub-agent's grant, and a run tree of exactly
+`root` and `root/0`. Pass `expected=False` to `compare` or `assert_same` to
+compare two recordings without it.
 
 When the recordings differ, the error lists every difference:
 
 ```text
 CompatMismatch: the recordings differ:
+  - right: step 2 (denied_call): tool bodies ran in a step where the backend did not allow every decision: {'delete_records': 1}
+  - right: step 2 (denied_call): verdict 'allow', expected 'deny'
+  - right: step 2 (denied_call): tool bodies {'delete_records': 1}, expected {}
   - step 2 (denied_call): verdict differs: left 'deny', right 'allow'
   - step 2 (denied_call): tool_bodies differs: left (), right (('delete_records', 1),)
 ```
+
+### Check a run that loses its policy service
+
+A leg where the policy service stops part way does not match an in-process
+leg, so it is not compared with one. Stop the service from `between_steps`,
+then check the recording with
+`assert_fail_closed(recording, stopped_after=StepKind.ALLOWED_CALL)` (a
+`StepKind`, its value such as `"allowed_call"`, or a step index). It raises
+`CompatMismatch` unless every step after that one:
+
+- has verdict `deny` or `not_run` (the `end` step may also be `allow`: the
+  run closing is not a governed call), and ends with no error or with
+  `GovernanceUnavailable`;
+- has every backend decision refused as `unreachable`, or raising
+  `GovernanceUnavailable`;
+- grants no spawn, and refuses any spawn with `GovernanceUnavailable`;
+- runs no tool body;
+- gives the model no turn.
+
+`fail_closed_problems(recording, stopped_after=...)` returns the same
+findings as a list.
 
 ### Write an adapter
 
@@ -259,6 +304,9 @@ An adapter implements the `PluginAdapter` protocol:
   happen, for example because the run already ended.
 - `tool_body_counter()` returns how many times each tool body has run, by
   tool name.
+- `model_turn_counter()` returns how many model turns each agent (`root`,
+  `child`) has taken, counted when the model is called. An adapter that
+  calls no model returns `{}`.
 - `async aclose()` is optional. The harness calls it at the end, even after
   a failure, to stop anything the adapter left running.
 
@@ -322,6 +370,9 @@ class RunHandleAdapter:
     def tool_body_counter(self):
         return dict(self._bodies)
 
+    def model_turn_counter(self):
+        return {}  # this adapter calls no model
+
 
 async def main():
     first = await run_scenario(RunHandleAdapter(), InProcessClient(policies(), audit_path=None))
@@ -343,10 +394,9 @@ child_out_of_scope deny {}
 end allow {}
 ```
 
-Here the sub-agent's `send_report` is refused by the backend's scope check:
-its decision has refusal `policy` and scope code
-`scope_attenuation_violation`. The LangChain adapter's sub-agent is refused
-by the plugin before any backend call, so that step has no backend decision.
+In both adapters the backend's scope check refuses the sub-agent's
+`send_report`: its decision has refusal `policy` and scope code
+`scope_attenuation_violation`.
 
 ## Moving from `watchlight_core.testing`
 

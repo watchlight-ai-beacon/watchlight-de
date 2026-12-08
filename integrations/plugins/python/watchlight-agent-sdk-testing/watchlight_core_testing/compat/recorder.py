@@ -9,7 +9,10 @@ records, under the current step:
   ``AuthorizeResult`` verdict and ``refusal`` the SDK reads from it, plus
   any typed scope code;
 * each ``spawn_subagent``: granted or refused, and what it granted;
-* each ``publish_events`` call: the events and the result.
+* each ``publish_events`` call: the events and the result;
+* every other coroutine method called on the backend (``resolve_agent``,
+  ``create_session``, ``complete_session`` and so on): its name, and
+  ``ok`` or the class of the exception it raised.
 
 An exception from the backend is recorded and raised again, unchanged.
 A ``publish_events`` call that raises or returns anything but ``True`` is
@@ -20,9 +23,10 @@ reports it, so a comparison that includes it fails.
 from __future__ import annotations
 
 import copy
+import inspect
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple, cast
 
 from watchlight_core.results import AuthorizeResult
 
@@ -52,19 +56,29 @@ def _typed_code(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and _CODE.fullmatch(value) else None
 
 
-def scope_code_of(answer: Any) -> Optional[str]:
-    """The typed scope code of a Deny, or ``None``.
+def _known_or_marked(code: str) -> str:
+    """A known scope code as it is; any other typed code as
+    ``unknown:<code>``, so two different unknown codes never compare
+    equal."""
+    return code if code in SCOPE_CODES else f"unknown:{code}"
 
-    Read from ``details.reason_code`` when it is a known scope code, else
-    from the code a scope refusal's ``reason`` starts with (the code, then
-    the end of the text, a space, ``(`` or ``:``)."""
+
+def scope_code_of(answer: Any) -> Optional[str]:
+    """The typed code of a Deny, or ``None`` when it carries none.
+
+    Read from ``details.reason_code`` when it is a typed code, else from a
+    ``reason`` that is a typed code, alone or followed by ``(`` or ``:``
+    and its detail (``scope_attenuation_violation (resource ...)``). A
+    known scope code (:data:`SCOPE_CODES`) is returned as it is; any other
+    typed code as ``unknown:<code>``. A reason in prose (``Policy
+    evaluation completed``) carries no code."""
     if not isinstance(answer, Mapping):
         return None
     details = answer.get("details")
     if isinstance(details, Mapping):
         code = _typed_code(details.get("reason_code"))
-        if code in SCOPE_CODES:
-            return code
+        if code is not None:
+            return _known_or_marked(code)
     reason = answer.get("reason")
     if not isinstance(reason, str):
         return None
@@ -72,9 +86,9 @@ def scope_code_of(answer: Any) -> Optional[str]:
     if match is None:
         return None
     rest = reason[match.end():]
-    if rest and rest[0] not in " (:":
+    if rest and not (rest[0] in "(:" or rest.startswith(" (")):
         return None
-    return match.group(0) if match.group(0) in SCOPE_CODES else None
+    return _known_or_marked(match.group(0))
 
 
 @dataclass(frozen=True)
@@ -131,8 +145,10 @@ class StepRecord:
     decisions: List[Decision] = field(default_factory=list)
     spawns: List[SpawnRecord] = field(default_factory=list)
     publishes: List[PublishRecord] = field(default_factory=list)
+    calls: List[Tuple[str, str]] = field(default_factory=list)
     outcome: Optional[StepOutcome] = None
     tool_bodies: Dict[str, int] = field(default_factory=dict)
+    model_turns: Dict[str, int] = field(default_factory=dict)
 
 
 def _outside_record() -> StepRecord:
@@ -208,12 +224,14 @@ def _decision_of(kind: str, answer: Any) -> Decision:
         return Decision(kind, "deny", None, None, reason=f"unreadable answer ({type(answer).__name__})")
     # The answer itself, not a copy: a backend marks its own Denies by
     # their type, and a copy would lose the mark.
-    result = AuthorizeResult.from_apdp(answer)
+    result = AuthorizeResult.from_apdp(cast(Dict[str, Any], answer))
     return Decision(
         kind,
         result.decision,
         result.refusal,
-        scope_code_of(answer) if result.decision == "deny" else None,
+        # Only a decision carries a typed code; an unreachable or invalid
+        # request Deny was built without one.
+        scope_code_of(answer) if result.decision == "deny" and result.refusal == "policy" else None,
         reason=result.reason if isinstance(result.reason, str) else "",
     )
 
@@ -244,9 +262,15 @@ class Recorder:
         self._current = record
         return record
 
-    def end_step(self, outcome: StepOutcome, tool_bodies: Mapping[str, int]) -> None:
+    def end_step(
+        self,
+        outcome: StepOutcome,
+        tool_bodies: Mapping[str, int],
+        model_turns: Optional[Mapping[str, int]] = None,
+    ) -> None:
         self._current.outcome = outcome
         self._current.tool_bodies = {k: int(v) for k, v in tool_bodies.items() if v}
+        self._current.model_turns = {k: int(v) for k, v in (model_turns or {}).items() if v}
         self._current = self.recording.outside
 
     # ── recorded calls ─────────────────────────────────────────────────
@@ -268,6 +292,11 @@ class Recorder:
         except BaseException as exc:
             step.decisions.append(Decision("preflight", None, None, None, raised=type(exc).__name__))
             raise
+        if answer is None:
+            # A backend answers None when it got no decision (a transport
+            # failure); the SDK refuses the step as unreachable.
+            step.decisions.append(Decision("preflight", "deny", "unreachable", None, reason="no answer"))
+            return answer
         inner = answer.get("preflight") if isinstance(answer, Mapping) else None
         step.decisions.append(_decision_of("preflight", inner))
         return answer
@@ -301,4 +330,18 @@ class Recorder:
         # Only called for attributes not found on the recorder itself.
         if name.startswith("__") or name in ("_backend", "_current", "recording"):
             raise AttributeError(name)
-        return getattr(self._backend, name)
+        attribute = getattr(self._backend, name)
+        if name.startswith("_") or not inspect.iscoroutinefunction(attribute):
+            return attribute
+
+        async def recorded(*args: Any, **kwargs: Any) -> Any:
+            step = self._current
+            try:
+                result = await attribute(*args, **kwargs)
+            except BaseException as exc:
+                step.calls.append((name, type(exc).__name__))
+                raise
+            step.calls.append((name, "ok"))
+            return result
+
+        return recorded

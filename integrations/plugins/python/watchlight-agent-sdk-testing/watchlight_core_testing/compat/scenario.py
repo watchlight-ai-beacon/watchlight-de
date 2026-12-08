@@ -6,8 +6,10 @@ Its agents, tools and policies, which never change:
   ``delete_records``, so it is denied;
 * the sub-agent ``compat-child`` is started through the tool
   ``delegate_summary``. It has ``search_docs`` and ``send_report``, and the
-  policy permits both for it, but its spawn grants only ``search_docs``
-  (tools and resources), so its ``send_report`` call is out of scope.
+  policy permits both for it. Its spawn grants both tools but only the
+  resource ``search_docs``, so its ``send_report`` call reaches the
+  backend, whose scope check refuses it (``scope_attenuation_violation``):
+  the plugin cannot refuse it by tool name alone.
 
 The steps, in order (:data:`STEPS`):
 
@@ -17,7 +19,7 @@ The steps, in order (:data:`STEPS`):
    never runs.
 4. ``spawn``: the root starts the sub-agent with a narrowed scope.
 5. ``child_out_of_scope``: the sub-agent calls ``send_report``, outside
-   its grant. Refused; the body never runs.
+   its granted resources. The backend refuses it; the body never runs.
 6. ``end``: the sub-agent and the root finish, and the run ends.
 
 :func:`run_scenario` drives an adapter through the steps and returns the
@@ -55,13 +57,18 @@ SPAWN_TOOL = "delegate_summary"
 ROOT_TOOLS: Tuple[str, ...] = (ALLOWED_TOOL, DENIED_TOOL)
 CHILD_TOOLS: Tuple[str, ...] = (ALLOWED_TOOL, OUT_OF_SCOPE_TOOL)
 
-#: The scope the root asks for when it starts the sub-agent: a subset of
-#: the sub-agent's tools, and the matching resource.
+#: The scope the root asks for when it starts the sub-agent: both of the
+#: sub-agent's tools, but only the resource ``search_docs``. A call to
+#: ``send_report`` is inside the granted tools, so the plugin sends it, and
+#: outside the granted resources, so the backend's scope check refuses it.
 CHILD_SCOPE: Mapping[str, Any] = {
-    "allowed_tools": [ALLOWED_TOOL],
+    "allowed_tools": [ALLOWED_TOOL, OUT_OF_SCOPE_TOOL],
     "allowed_resources": [ALLOWED_TOOL],
     "max_depth": 0,
 }
+
+#: The typed code the backend refuses the sub-agent's out-of-scope call with.
+CHILD_REFUSAL_CODE = "scope_attenuation_violation"
 
 #: The argument every scenario tool takes.
 TOOL_ARG = "text"
@@ -174,11 +181,19 @@ async def run_scenario(
     that does not finish within ``step_timeout_s`` raises
     :class:`ScenarioError`. The adapter's ``aclose()``, when it has one,
     always runs at the end."""
+    missing = [
+        name
+        for name in ("build", "run", "tool_body_counter", "model_turn_counter")
+        if not callable(getattr(adapter, name, None))
+    ]
+    if missing:
+        raise TypeError(f"the adapter has no {', '.join(missing)}: it is not a PluginAdapter")
     recorder = Recorder(backend)
     adapter.build(recorder, SCRIPT)
     try:
         for index, step in enumerate(STEPS):
             before = dict(adapter.tool_body_counter())
+            turns_before = dict(adapter.model_turn_counter())
             recorder.begin_step(index, step.kind.value)
             try:
                 outcome = await asyncio.wait_for(adapter.run(step), step_timeout_s)
@@ -193,7 +208,9 @@ async def run_scenario(
                 )
             after = dict(adapter.tool_body_counter())
             ran = {tool: after.get(tool, 0) - before.get(tool, 0) for tool in after}
-            recorder.end_step(outcome, ran)
+            turns_after = dict(adapter.model_turn_counter())
+            turns = {name: turns_after.get(name, 0) - turns_before.get(name, 0) for name in turns_after}
+            recorder.end_step(outcome, ran, turns)
             if between_steps is not None and index + 1 < len(STEPS):
                 result = between_steps(step, STEPS[index + 1])
                 if inspect.isawaitable(result):
@@ -205,11 +222,28 @@ async def run_scenario(
     return recorder.recording
 
 
+#: The backend decisions each tool-call step must hold, exactly:
+#: (verdict, refusal, typed code).
+EXPECTED_DECISIONS: Mapping[StepKind, Tuple[Tuple[str, Optional[str], Optional[str]], ...]] = {
+    StepKind.ALLOWED_CALL: (("allow", None, None),),
+    StepKind.DENIED_CALL: (("deny", "policy", None),),
+    StepKind.CHILD_OUT_OF_SCOPE: (("deny", "policy", CHILD_REFUSAL_CODE),),
+}
+
+#: The run tree the scenario writes: the root and its one sub-agent.
+EXPECTED_TREE = frozenset({"root", "root/0"})
+
+
 def expectation_problems(recording: Recording) -> List[str]:
     """Where ``recording`` departs from what the scenario expects when the
-    backend answers every call: each step's verdict, the allowed body ran
-    once, no other body ran, and the spawn granted exactly the narrowed
-    tools and resources. ``[]`` when it matches."""
+    backend answers every call: each step's verdict; exactly one backend
+    decision in each tool-call step, with the expected verdict, refusal and
+    typed code (:data:`EXPECTED_DECISIONS`); the allowed body ran once and no
+    other body ran; the spawn granted exactly :data:`CHILD_SCOPE`'s tools
+    and resources; and the run tree is exactly ``root`` and ``root/0``.
+    ``[]`` when it matches."""
+    from .compare import execution_tree  # compare imports this module lazily too
+
     problems: List[str] = []
     if len(recording.steps) != len(STEPS):
         return [f"the recording has {len(recording.steps)} steps, the scenario {len(STEPS)}"]
@@ -231,4 +265,11 @@ def expectation_problems(recording: Recording) -> List[str]:
                 problems.append(f"{label}: the spawn granted {granted[0]}, expected the narrowed scope")
         elif record.spawns:
             problems.append(f"{label}: unexpected spawn {record.spawns}")
+        if step.kind in EXPECTED_DECISIONS:
+            got = tuple((d.verdict, d.refusal, d.scope_code) for d in record.decisions)
+            if got != EXPECTED_DECISIONS[step.kind] or any(d.raised for d in record.decisions):
+                problems.append(f"{label}: backend decisions {got}, expected {EXPECTED_DECISIONS[step.kind]}")
+    tree, _ = execution_tree(recording.events())
+    if set(tree) != EXPECTED_TREE:
+        problems.append(f"the run tree is {sorted(tree)}, expected {sorted(EXPECTED_TREE)}")
     return problems

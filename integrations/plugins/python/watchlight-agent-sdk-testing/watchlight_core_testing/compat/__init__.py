@@ -12,7 +12,8 @@ step by step.
   plugin implements.
 * :mod:`.recorder`: :class:`Recorder`, which wraps a backend and records
   every decision, spawn and ``publish_events`` call.
-* :mod:`.compare`: the equality rules.
+* :mod:`.compare`: the equality rules, and :func:`assert_fail_closed` for
+  a leg run with the policy service stopped part way.
 * :mod:`.adapters`: one adapter per plugin. Each needs its own extra, for
   example ``watchlight-agent-sdk-testing[compat-langchain]``.
 """
@@ -20,7 +21,15 @@ step by step.
 from __future__ import annotations
 
 from .adapter import PluginAdapter, StepOutcome
-from .compare import CompareResult, CompatMismatch, assert_same, compare, recording_problems
+from .compare import (
+    CompareResult,
+    CompatMismatch,
+    assert_fail_closed,
+    assert_same,
+    compare,
+    fail_closed_problems,
+    recording_problems,
+)
 from .recorder import Recorder, Recording
 from .scenario import (
     STEPS,
@@ -45,9 +54,11 @@ __all__ = [
     "Step",
     "StepKind",
     "StepOutcome",
+    "assert_fail_closed",
     "assert_same",
     "compare",
     "expectation_problems",
+    "fail_closed_problems",
     "policies",
     "recording_problems",
     "run_scenario",

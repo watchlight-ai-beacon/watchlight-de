@@ -8,8 +8,9 @@ An adapter drives one plugin through the scenario in
    around ``InProcessClient`` or ``ApdpClient``) and the model script.
 2. ``run(step)`` once per step, in order. It does exactly that step and
    returns a :class:`StepOutcome`.
-3. ``tool_body_counter()`` before and after each step, to see which tool
-   bodies ran.
+3. ``tool_body_counter()`` and ``model_turn_counter()`` before and after
+   each step, to see which tool bodies ran and how many model turns each
+   agent took.
 4. ``aclose()``, when the adapter has it, after the last step or a failure.
 
 The model must be scripted: an adapter makes no real model calls.
@@ -68,4 +69,11 @@ class PluginAdapter(Protocol):
 
     def tool_body_counter(self) -> Mapping[str, int]:
         """How many times each tool body has run so far, by tool name."""
+        ...
+
+    def model_turn_counter(self) -> Mapping[str, int]:
+        """How many model turns each agent has taken so far, by agent
+        (``"root"`` or ``"child"``). A turn counts when the model is called,
+        whether or not it answers. An adapter whose plugin calls no model
+        returns ``{}``."""
         ...

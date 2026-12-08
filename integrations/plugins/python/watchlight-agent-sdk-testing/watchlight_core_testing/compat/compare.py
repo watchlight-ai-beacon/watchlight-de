@@ -4,8 +4,11 @@ Two recordings are the same when, step by step, these match:
 
 * the step's verdict, and the error that ended the run in it, if any;
 * each backend decision: its verdict, its reason class (``refusal`` plus
-  any typed scope code) and any exception it raised;
+  any typed code) and any exception it raised;
+* every other backend call (``resolve_agent``, ``complete_session`` and so
+  on): its name, and ``ok`` or the exception class it raised;
 * which tool bodies ran, and how many times;
+* how many model turns each agent took;
 * each spawn: granted or refused, and the tools, resources and intents it
   granted, as sets (or the typed code and dimensions it was refused with);
 
@@ -17,10 +20,17 @@ Everything else is left out: ids, timestamps, ``duration_ms``,
 signatures, credential and source fields a server adds, and reason text.
 
 Each recording must also be sound on its own (:func:`recording_problems`):
-every ``publish_events`` call succeeded, each execution has exactly one
-``execution_started``, each started execution has a terminal event, no
-tool body ran in a refused step, and every granted spawn's grant could be
-read. A problem in either recording fails the comparison.
+it has steps and published events, every ``publish_events`` call
+succeeded, each execution has exactly one ``execution_started``, each
+started execution has a terminal event, no event id names two different
+events, no tool body ran in a step the plugin refused or in a step where
+the backend did not allow every decision, and every granted spawn's grant
+could be read. By default each recording must also match the scenario
+(:func:`~.scenario.expectation_problems`). A problem in either recording
+fails the comparison.
+
+A leg run with the policy service stopped part way is not compared with
+another leg; :func:`assert_fail_closed` checks it on its own.
 """
 
 from __future__ import annotations
@@ -31,6 +41,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .recorder import Recording, StepRecord
 
+#: The exception a plugin or backend raises when governance cannot answer.
+GOVERNANCE_UNAVAILABLE = "GovernanceUnavailable"
+
 #: The events that end an execution.
 TERMINAL_EVENTS = frozenset({"execution_completed", "execution_failed", "execution_quarantined"})
 
@@ -39,12 +52,12 @@ EventSignature = Tuple[Optional[str], Optional[str], Optional[str], Optional[str
 
 
 class CompatMismatch(AssertionError):
-    """Two recordings differ, or one of them is not sound. ``problems``
-    lists every finding."""
+    """Two recordings differ, one of them is not sound, or a fail-closed
+    leg did not fail closed. ``problems`` lists every finding."""
 
-    def __init__(self, problems: List[str]) -> None:
+    def __init__(self, problems: List[str], title: str = "the recordings differ") -> None:
         self.problems = list(problems)
-        super().__init__("the recordings differ:\n" + "\n".join(f"  - {p}" for p in self.problems))
+        super().__init__(f"{title}:\n" + "\n".join(f"  - {p}" for p in self.problems))
 
 
 @dataclass
@@ -79,11 +92,14 @@ def event_signature(event: Mapping[str, Any]) -> EventSignature:
     )
 
 
-def _unique(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The events with a repeated ``event_id`` dropped: the same event sent
-    twice is one event. An event with no id is kept every time."""
-    seen = set()
+def _unique(events: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """The events with an exact repeat dropped: the same event sent twice,
+    equal in every field, is one event. Two different events with one
+    ``event_id`` are a problem, and both are kept. An event with no id is
+    kept every time."""
+    seen: Dict[str, Any] = {}
     out = []
+    problems: List[str] = []
     for event in events:
         if not isinstance(event, Mapping):
             out.append(event)
@@ -91,10 +107,13 @@ def _unique(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         event_id = event.get("event_id")
         if isinstance(event_id, str):
             if event_id in seen:
-                continue
-            seen.add(event_id)
+                if seen[event_id] == event:
+                    continue
+                problems.append(f"event id {event_id} names two different events")
+            else:
+                seen[event_id] = event
         out.append(event)
-    return out
+    return out, problems
 
 
 def execution_tree(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Counter], List[str]]:
@@ -106,8 +125,7 @@ def execution_tree(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Counter], Li
     key, ``/`` and its position among its siblings (by start order), for
     example ``root/0``. Returns ``{key: Counter(signature)}`` and the
     problems found."""
-    events = _unique(events)
-    problems: List[str] = []
+    events, problems = _unique(events)
     starts: Dict[str, List[Dict[str, Any]]] = {}
     order: List[str] = []
     for event in events:
@@ -180,6 +198,10 @@ def execution_tree(events: List[Dict[str, Any]]) -> Tuple[Dict[str, Counter], Li
 def recording_problems(recording: Recording) -> List[str]:
     """Why ``recording`` cannot be trusted on its own, or ``[]``."""
     problems: List[str] = []
+    if not recording.steps:
+        problems.append("the recording has no steps")
+    if not recording.publishes:
+        problems.append("the recording has no publish_events call")
     for n, publish in enumerate(recording.publishes):
         where = "outside any step" if publish.step is None else f"in step {publish.step}"
         if publish.raised is not None:
@@ -200,6 +222,11 @@ def recording_problems(recording: Recording) -> List[str]:
                 f"{label}: tool bodies ran in a step with verdict {step.outcome.verdict}: "
                 f"{dict(sorted(step.tool_bodies.items()))}"
             )
+        if step.tool_bodies and any(d.verdict != "allow" or d.raised for d in step.decisions):
+            problems.append(
+                f"{label}: tool bodies ran in a step where the backend did not allow every "
+                f"decision: {dict(sorted(step.tool_bodies.items()))}"
+            )
     _, tree_problems = execution_tree(recording.events())
     problems.extend(tree_problems)
     return problems
@@ -219,7 +246,9 @@ def step_view(step: StepRecord) -> Dict[str, Any]:
         "decisions": tuple(
             (d.kind, d.verdict, d.refusal, d.scope_code, d.raised) for d in step.decisions
         ),
+        "calls": tuple(step.calls),
         "tool_bodies": tuple(sorted((k, v) for k, v in step.tool_bodies.items() if v)),
+        "model_turns": tuple(sorted((k, v) for k, v in step.model_turns.items() if v)),
         "spawns": tuple(
             (
                 s.granted,
@@ -236,12 +265,17 @@ def step_view(step: StepRecord) -> Dict[str, Any]:
     }
 
 
-def compare(left: Recording, right: Recording) -> CompareResult:
+def compare(left: Recording, right: Recording, *, expected: bool = True) -> CompareResult:
     """Compare two recordings of the scenario. See the module docstring for
-    what is compared and what is left out."""
+    what is compared and what is left out. With ``expected`` (the default)
+    each recording must also match the scenario's expected results."""
+    from .scenario import expectation_problems  # the scenario imports this module's helpers
+
     problems: List[str] = []
     for name, recording in (("left", left), ("right", right)):
         problems.extend(f"{name}: {p}" for p in recording_problems(recording))
+        if expected:
+            problems.extend(f"{name}: {p}" for p in expectation_problems(recording))
 
     if len(left.steps) != len(right.steps):
         problems.append(f"left has {len(left.steps)} steps, right has {len(right.steps)}")
@@ -268,9 +302,81 @@ def compare(left: Recording, right: Recording) -> CompareResult:
     return CompareResult(problems)
 
 
-def assert_same(left: Recording, right: Recording) -> None:
+def assert_same(left: Recording, right: Recording, *, expected: bool = True) -> None:
     """Raise :class:`CompatMismatch` listing every problem when the two
-    recordings differ or either one is not sound."""
-    result = compare(left, right)
+    recordings differ, either one is not sound, or (with ``expected``, the
+    default) either one departs from the scenario's expected results."""
+    result = compare(left, right, expected=expected)
     if not result.ok:
         raise CompatMismatch(result.problems)
+
+
+def fail_closed_problems(recording: Recording, *, stopped_after: Any) -> List[str]:
+    """Why ``recording`` does not show a fail-closed run after the policy
+    service stopped, or ``[]``.
+
+    ``stopped_after`` names the last step that ran with the service up: a
+    :class:`~.scenario.StepKind`, its value (``"allowed_call"``) or a step
+    index. Every later step must:
+
+    * have verdict ``deny`` or ``not_run`` (the ``end`` step may also end
+      ``allow``: the run closing is not a governed call);
+    * end with no error, or with ``GovernanceUnavailable``;
+    * have every backend decision refused as ``unreachable``, or raise
+      ``GovernanceUnavailable``;
+    * grant no spawn, and refuse any spawn with ``GovernanceUnavailable``;
+    * run no tool body;
+    * give the model no turn.
+    """
+    index = _step_index(recording, stopped_after)
+    if index is None:
+        return [f"stopped_after {stopped_after!r} names no step of the recording"]
+    if index + 1 >= len(recording.steps):
+        return [f"stopped_after {stopped_after!r} leaves no step to check"]
+    problems: List[str] = []
+    for step in recording.steps[index + 1:]:
+        label = _label(step)
+        outcome = step.outcome
+        allowed_verdicts = {"deny", "not_run", "allow"} if step.kind == "end" else {"deny", "not_run"}
+        if outcome is None:
+            problems.append(f"{label}: the step has no outcome")
+        else:
+            if outcome.verdict not in allowed_verdicts:
+                problems.append(f"{label}: verdict {outcome.verdict} after the service stopped")
+            if outcome.error not in (None, GOVERNANCE_UNAVAILABLE):
+                problems.append(f"{label}: the run ended with {outcome.error}, not {GOVERNANCE_UNAVAILABLE}")
+        for decision in step.decisions:
+            unreachable = decision.verdict == "deny" and decision.refusal == "unreachable"
+            if not (unreachable or decision.raised == GOVERNANCE_UNAVAILABLE):
+                problems.append(
+                    f"{label}: a {decision.kind} decision was {decision.verdict} "
+                    f"(refusal {decision.refusal}, raised {decision.raised}), not refused as unreachable"
+                )
+        for spawn in step.spawns:
+            if spawn.granted:
+                problems.append(f"{label}: a spawn was granted after the service stopped")
+            elif spawn.raised != GOVERNANCE_UNAVAILABLE:
+                problems.append(f"{label}: a spawn was refused with {spawn.raised}, not {GOVERNANCE_UNAVAILABLE}")
+        if step.tool_bodies:
+            problems.append(f"{label}: tool bodies ran after the service stopped: {dict(sorted(step.tool_bodies.items()))}")
+        if step.model_turns:
+            problems.append(f"{label}: the model took turns after the service stopped: {dict(sorted(step.model_turns.items()))}")
+    return problems
+
+
+def assert_fail_closed(recording: Recording, *, stopped_after: Any) -> None:
+    """Raise :class:`CompatMismatch` unless ``recording`` failed closed
+    after ``stopped_after`` (see :func:`fail_closed_problems`)."""
+    problems = fail_closed_problems(recording, stopped_after=stopped_after)
+    if problems:
+        raise CompatMismatch(problems, title="the run did not fail closed")
+
+
+def _step_index(recording: Recording, stopped_after: Any) -> Optional[int]:
+    if isinstance(stopped_after, int) and not isinstance(stopped_after, bool):
+        return stopped_after if 0 <= stopped_after < len(recording.steps) else None
+    kind = getattr(stopped_after, "value", stopped_after)
+    for step in recording.steps:
+        if step.kind == kind:
+            return step.index
+    return None
