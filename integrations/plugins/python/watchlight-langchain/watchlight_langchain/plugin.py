@@ -63,6 +63,18 @@ DEFAULT_TTL_SECONDS = 3600
 #: The default local timer of a sub-agent whose grant names no time limit.
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
 
+#: Raised as :class:`GovernanceUnavailable` when the plugin is built with no
+#: backend: no ``governance=``, no ``apdp_url=`` and no
+#: ``WATCHLIGHT_APDP_URL``.
+NO_BACKEND_MESSAGE = (
+    "WatchlightLangChainPlugin needs a governance backend, and none is "
+    "configured. For the Developer Edition, pass one built in this process: "
+    "WatchlightLangChainPlugin(governance=InProcessClient(policies)), with "
+    "InProcessClient from watchlight_core. For Enterprise, pass apdp_url=, or "
+    "set WATCHLIGHT_APDP_URL with the plugin credential (WATCHLIGHT_PLUGIN_TOKEN "
+    "and WATCHLIGHT_TENANT_ID). Nothing was contacted."
+)
+
 
 def _check_ttl(ttl_seconds: Any) -> int:
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 1:
@@ -282,6 +294,15 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
 
     Build agents with :func:`watchlight_langchain.create_governed_agent`.
 
+    The plugin needs a backend, named at construction: ``governance=`` (a
+    backend such as :class:`watchlight_core.InProcessClient`, the Developer
+    Edition engine in this process), or the Enterprise server's URL in
+    ``apdp_url=`` or ``WATCHLIGHT_APDP_URL``. With none of the three,
+    construction raises :class:`GovernanceUnavailable` and nothing is
+    contacted. ``intent_enforcement_mode`` (or
+    ``WATCHLIGHT_INTENT_ENFORCEMENT_MODE``) must be ``brownfield`` or
+    ``greenfield``; any other value raises ``ValueError``.
+
     ``registered_mcp_servers`` maps a remote MCP server URL to the name
     policy sees (``Resource::"mcp://<name>/"``); a server not listed is
     refused before any decision. ``allowed_model_classes``
@@ -314,7 +335,7 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
 
     def __init__(
         self,
-        apdp_url: str = "http://localhost:8081",
+        apdp_url: Optional[str] = None,
         tenant_id: Optional[str] = None,
         apdp_api_key: Optional[str] = None,
         log_decisions: bool = True,
@@ -361,6 +382,15 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
         self.allowed_model_classes = sorted(
             langchain_backstop.model_class_names(allowed_model_classes)
         )
+        # Backend: never a default server. With no ``governance=``, the
+        # server URL is ``apdp_url=``, else ``WATCHLIGHT_APDP_URL``; with
+        # neither, construction refuses before anything is contacted.
+        if governance is None:
+            if apdp_url is None:
+                apdp_url = os.getenv("WATCHLIGHT_APDP_URL")
+            if not isinstance(apdp_url, str) or not apdp_url.strip():
+                raise GovernanceUnavailable(NO_BACKEND_MESSAGE)
+            apdp_url = apdp_url.strip()
         # Credential: an explicit key wins; else the default credential
         # (WATCHLIGHT_PLUGIN_TOKEN and friends). One that is present but
         # incomplete raises CredentialNotFound; with none, the client sends

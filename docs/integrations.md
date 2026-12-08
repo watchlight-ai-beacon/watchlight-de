@@ -156,7 +156,11 @@ status `error`, in place of the result.
 **What to catch.** Nothing, for a denied tool: a refusal is a tool message, not
 an exception. The plugin raises `GovernanceUnavailable` when a run cannot be
 opened, for example on a synchronous `agent.invoke(...)`; use
-`await agent.ainvoke(...)`. The
+`await agent.ainvoke(...)`. It also raises `GovernanceUnavailable` when it is
+built with no backend: pass `governance=InProcessClient(...)` for the Developer
+Edition, or `apdp_url=` or `WATCHLIGHT_APDP_URL` for Enterprise. An
+`intent_enforcement_mode` other than `brownfield` or `greenfield` raises
+`ValueError` when it is built. The
 [plugin README](../integrations/plugins/python/watchlight-langchain/README.md#errors)
 lists every error, sub-agents and the settings.
 
@@ -1200,6 +1204,18 @@ category is one of `customer_support`, `data_analysis`, `content_generation`,
 `research`, `code_generation` and `security_compliance`, or `custom:<name>` for
 anything else. A declaration without a valid category is rejected, and once a
 run has declared a category, declaring a different one is rejected too.
+
+The plugins give the agent this tool in greenfield mode
+(`intent_enforcement_mode="greenfield"` or
+`WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`). Any value other than
+`brownfield` or `greenfield` raises `ValueError` when the plugin is built.
+`watchlight-langchain` names the tool `watchlight_declare_intent` in the
+model's tool list, because the Anthropic and OpenAI tool lists accept only
+letters, digits, `_` and `-` in a tool name. With the Developer Edition engine,
+your policies, and for a sub-agent the scope its spawn granted, decide each
+tool call; the declaration adds the objective and category to the later calls.
+A policy that reads the declaration can require it: see
+[Require a declared intent (greenfield)](#require-a-declared-intent-greenfield).
 
 An intent you pass to `authorize_action` yourself must be typed in the same
 way, with both an objective and a category:

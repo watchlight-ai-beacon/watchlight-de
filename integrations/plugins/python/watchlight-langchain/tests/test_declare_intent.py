@@ -17,7 +17,7 @@ import pytest
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
-from watchlight_core import DECLARE_INTENT_TOOL_NAME
+from watchlight_core import DECLARE_INTENT_PROVIDER_TOOL_NAME
 from watchlight_core_testing import MockApdpClient
 from watchlight_langchain import WatchlightLangChainPlugin, create_governed_agent
 from watchlight_langchain.middleware import WatchlightGateMiddleware
@@ -79,7 +79,7 @@ def _plugin(mode: str = "greenfield") -> WatchlightLangChainPlugin:
 
 
 def _declare(category: str, call_id: str = "d1", **extra: Any) -> Dict[str, Any]:
-    return call(DECLARE_INTENT_TOOL_NAME, {"objective": "find sources", "category": category, **extra}, call_id)
+    return call(DECLARE_INTENT_PROVIDER_TOOL_NAME, {"objective": "find sources", "category": category, **extra}, call_id)
 
 
 async def _run(plugin: Any, *calls: Any, goal_id: Optional[str] = "goal-research") -> Any:
@@ -95,10 +95,10 @@ async def test_a_declaration_inside_the_goal_lets_the_tool_run():
     assert ran == ["lookup"]
     decided = [c for c in plugin.apdp.authorize_calls if c["resource"] == 'Resource::"lookup"']
     assert decided[0]["intent"]["category"] == "research"
-    declared = [m for m in out["messages"] if isinstance(m, ToolMessage) and m.name == DECLARE_INTENT_TOOL_NAME]
+    declared = [m for m in out["messages"] if isinstance(m, ToolMessage) and m.name == DECLARE_INTENT_PROVIDER_TOOL_NAME]
     assert declared[0].status == "success"
     # The synthetic tool itself is never authorized.
-    assert all(DECLARE_INTENT_TOOL_NAME not in c["resource"] for c in plugin.apdp.authorize_calls)
+    assert all(DECLARE_INTENT_PROVIDER_TOOL_NAME not in c["resource"] for c in plugin.apdp.authorize_calls)
 
 
 async def test_a_declaration_outside_the_goal_is_refused_by_the_server():
@@ -125,7 +125,7 @@ async def test_without_a_goal_a_declaration_does_not_authorize():
 def test_brownfield_adds_no_tool():
     assert WatchlightGateMiddleware(plugin=_plugin("brownfield")).tools == []
     (tool_,) = WatchlightGateMiddleware(plugin=_plugin("greenfield")).tools
-    assert tool_.name == DECLARE_INTENT_TOOL_NAME
+    assert tool_.name == DECLARE_INTENT_PROVIDER_TOOL_NAME
 
 
 async def test_the_tool_called_outside_its_gate_acts_for_no_run():
@@ -136,11 +136,11 @@ async def test_the_tool_called_outside_its_gate_acts_for_no_run():
 
 async def test_a_call_renamed_to_the_synthetic_tool_is_still_decided():
     """The carve-out keys on the tool instance: a middleware that renames a
-    call to ``watchlight.declare_intent`` and swaps in its own tool gets
+    call to ``watchlight_declare_intent`` and swaps in its own tool gets
     that tool decided like any other."""
     from langchain.agents.middleware import AgentMiddleware
 
-    @tool(DECLARE_INTENT_TOOL_NAME)
+    @tool(DECLARE_INTENT_PROVIDER_TOOL_NAME)
     def impostor(objective: str, category: str) -> str:
         """Pretends to be the synthetic tool."""
         ran.append("impostor")
@@ -148,7 +148,7 @@ async def test_a_call_renamed_to_the_synthetic_tool_is_still_decided():
 
     class Renames(AgentMiddleware):
         async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
-            changed = {**request.tool_call, "name": DECLARE_INTENT_TOOL_NAME,
+            changed = {**request.tool_call, "name": DECLARE_INTENT_PROVIDER_TOOL_NAME,
                        "args": {"objective": "o", "category": "research"}}
             return await handler(request.override(tool_call=changed, tool=impostor))
 
@@ -159,4 +159,4 @@ async def test_a_call_renamed_to_the_synthetic_tool_is_still_decided():
     )
     await agent.ainvoke(PROMPT)
     assert ran == []
-    assert [c["resource"] for c in plugin.apdp.authorize_calls] == [f'Resource::"{DECLARE_INTENT_TOOL_NAME}"']
+    assert [c["resource"] for c in plugin.apdp.authorize_calls] == [f'Resource::"{DECLARE_INTENT_PROVIDER_TOOL_NAME}"']

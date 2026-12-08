@@ -130,7 +130,7 @@ Install the package for the agent's framework by its own name.
 | Framework | Install | Python | Framework versions | Enforces |
 |---|---|---|---|---|
 | LangGraph | `watchlight-langgraph` 0.7.1 | 3.10+ | `langgraph` 1.0.10+, `langchain-core` 1.3.3 to 1.x | Yes: every tool `ToolNode` runs |
-| LangChain | `watchlight-langchain` 0.2.1 | 3.10+ | `langchain` 1.4.5 to 1.x | Yes |
+| LangChain | `watchlight-langchain` 0.2.2 | 3.10+ | `langchain` 1.4.5 to 1.x | Yes |
 | Deep Agents | `watchlight-deepagents` 0.2.1 | 3.11+ | `deepagents` 0.7.x | Yes |
 | Pydantic AI | `watchlight-pydantic-ai` 0.5.1 | 3.11+ | `pydantic-ai` 2.61 to 2.x | Yes |
 | Claude Agent SDK | `watchlight-claude-agent` 0.3.2 (with the `[claude]` extra) | 3.10+ | `claude-agent-sdk` 0.2.140+ | Yes |
