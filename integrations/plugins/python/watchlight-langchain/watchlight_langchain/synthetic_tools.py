@@ -1,5 +1,11 @@
 """The synthetic ``watchlight.declare_intent`` tool (greenfield mode).
 
+The model sees it as ``watchlight_declare_intent``
+(``DECLARE_INTENT_PROVIDER_TOOL_NAME``): Anthropic and OpenAI accept a
+tool name only when it matches ``^[a-zA-Z0-9_-]{1,64}$``, and the dotted
+canonical name does not. The gate recognises the tool by its instance,
+never by its name.
+
 Bridges the framework-agnostic contract in ``watchlight_core`` into a
 LangChain ``StructuredTool`` that the gate middleware contributes through
 its ``tools`` attribute. Brownfield mode (the default) adds nothing.
@@ -19,8 +25,8 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Optional
 
 from watchlight_core import (
+    DECLARE_INTENT_PROVIDER_TOOL_NAME,
     DECLARE_INTENT_TOOL_DESCRIPTION,
-    DECLARE_INTENT_TOOL_NAME,
     handle_declare_intent_call,
     should_inject_synthetic_tool,
 )
@@ -55,7 +61,7 @@ def build_declare_intent_tool(
         StructuredTool.from_function(
             func=declare_intent,
             coroutine=adeclare_intent,
-            name=DECLARE_INTENT_TOOL_NAME,
+            name=DECLARE_INTENT_PROVIDER_TOOL_NAME,
             description=DECLARE_INTENT_TOOL_DESCRIPTION,
             infer_schema=True,
         )

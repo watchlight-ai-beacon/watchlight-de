@@ -242,6 +242,102 @@ get the new release, run:
 pip install -U watchlight-agent-sdk
 ```
 
+### An intent-enforcement mode must be `brownfield` or `greenfield`
+
+**Who is affected:** you pass `intent_enforcement_mode=` to a framework plugin,
+or set `WATCHLIGHT_INTENT_ENFORCEMENT_MODE`, with a value other than
+`brownfield` or `greenfield`, such as a misspelling. The plugins that read
+the mode when they are built are affected: LangChain, LangGraph, DeepAgents,
+the Claude Agent SDK, Google ADK and Bedrock. The change comes with
+`watchlight-agent-sdk` 0.12.7.
+
+**Before** (`watchlight-agent-sdk` 0.12.6), this built the plugin in
+`brownfield` mode and logged a warning:
+
+```python
+plugin = WatchlightLangChainPlugin(governance=backend, intent_enforcement_mode="greenfeild")
+```
+
+**After** (`watchlight-agent-sdk` 0.12.7), the same code raises this error
+when the plugin is built, and no agent is built:
+
+```text
+ValueError: intent_enforcement_mode must be 'brownfield' or 'greenfield'; refusing to choose a mode for an unknown value
+```
+
+The same rules hold for both settings:
+
+- *What is accepted.* `brownfield` and `greenfield`, in any case and with
+  surrounding spaces.
+- *What is refused.* Any other value. For the argument, that includes `""`
+  and a value that is not a string. `None` means no argument, as before.
+- *The variable.* An unset or empty `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` means
+  `brownfield`, as before. Any other value raises a `ValueError` that names
+  the variable. The message never repeats the value.
+
+**What to do:** set the mode to `brownfield` or `greenfield`, or leave it
+unset for `brownfield`. To get the new release, run:
+
+```bash
+pip install -U watchlight-agent-sdk
+```
+
+You see the error the first time the code runs. Nothing changes silently.
+
+### LangChain: the plugin needs a backend when it is built
+
+**Who is affected:** you use `watchlight-langchain` and build
+`WatchlightLangChainPlugin(...)` without `governance=` or `apdp_url=`. The
+change comes with `watchlight-langchain` 0.2.2.
+
+**Before** (`watchlight-langchain` 0.2.1), this built a plugin for the server
+at `http://localhost:8081`, and the first run failed when it could not reach
+that server:
+
+```python
+plugin = WatchlightLangChainPlugin()
+```
+
+**After** (`watchlight-langchain` 0.2.2), the plugin takes its backend from
+`governance=`, then `apdp_url=`, then `WATCHLIGHT_APDP_URL`. With none of
+them set, the same code raises this error, and nothing is contacted:
+
+```text
+watchlight_core.errors.GovernanceUnavailable: WatchlightLangChainPlugin needs a governance backend, and none is configured. For the Developer Edition, pass one built in this process: WatchlightLangChainPlugin(governance=InProcessClient(policies)), with InProcessClient from watchlight_core. For Enterprise, pass apdp_url=, or set WATCHLIGHT_APDP_URL with the plugin credential (WATCHLIGHT_PLUGIN_TOKEN and WATCHLIGHT_TENANT_ID). Nothing was contacted.
+```
+
+In 0.2.2, these rules hold:
+
+- *`WATCHLIGHT_APDP_URL` is read by the constructor.* With it set, and no
+  `governance=` or `apdp_url=`, the plugin sends its decisions to that server.
+- *A credential is not a backend.* `WATCHLIGHT_PLUGIN_TOKEN` without a server
+  URL raises the same error.
+- *A blank URL is refused.* `apdp_url=""` raises the same error.
+- *The model sees `watchlight_declare_intent`.* In greenfield mode, the
+  `watchlight.declare_intent` tool is named `watchlight_declare_intent` in the
+  tool list the model gets, because the Anthropic and OpenAI tool lists accept
+  only letters, digits, `_` and `-` in a tool name. A tool of your own with
+  that name is refused when the agent is built.
+
+**What to do:** for the Developer Edition, pass the engine inside your process:
+
+```python
+from watchlight_core import InProcessClient
+from watchlight_langchain import WatchlightLangChainPlugin
+
+POLICIES = [{"name": "search-only", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"search_web") when { principal.name == "research-agent" };'}]
+plugin = WatchlightLangChainPlugin(governance=InProcessClient(POLICIES))
+```
+
+For Enterprise, set `WATCHLIGHT_APDP_URL` with the plugin credential, or pass
+`apdp_url=`. To get the new release, run:
+
+```bash
+pip install -U watchlight-langchain watchlight-agent-sdk
+```
+
+You see the error the first time the code runs. Nothing changes silently.
+
 ## 0.15.1
 
 The framework extras of `watchlight` 0.15.1 install `watchlight-agent-sdk`

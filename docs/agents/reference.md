@@ -74,6 +74,7 @@ With the `watchlight` package installed next to a plugin, `governed_plugin` retu
 - It also refuses `governance=` and `apdp_url=`.
 - The backend is `WATCHLIGHT_APDP_URL` (networked) or, when that is unset, the in-process engine.
 - To use a backend object of your own, construct the framework plugin directly, for example `WatchlightLangGraphPlugin(governance=InProcessClient(...))`.
+- `WatchlightLangChainPlugin(...)` needs a backend: `governance=`, `apdp_url=` or `WATCHLIGHT_APDP_URL`. With none, it raises `GovernanceUnavailable` when it is built.
 
 ### What a plugin call can express
 
@@ -88,6 +89,9 @@ A plugin call carries the intent, the acting subject, the resource and Cedar `co
 - The `watchlight.declare_intent` tool requires `category` too.
 - Every decision carries `context.execution.intent_provenance` and `context.execution.intent_declared`. The Developer Edition produces only `declared` or `absent`. The greenfield sample, `watchlight_core.greenfield_require_declared_policy()`, refuses every action but `watchlight_core.GOVERNANCE_ACTIONS` until the run declares; it keys on `intent_provenance == "declared"` and tests each key with `has`: `@id("greenfield-require-declared-intent") forbid(principal, action, resource) when { !(action in [Action::"chat", Action::"invoke_agent_version", Action::"open_declared_root", Action::"spawn_subagent"]) } unless { context has execution && context.execution has intent_provenance && context.execution.intent_provenance == "declared" };`.
 - `watchlight_core.GOVERNANCE_ACTIONS` names are reserved: a tool is never decided under one. `watchlight_core.ensure_tool_action(action)` raises `watchlight_core.ReservedActionError` for one; a Google ADK `action_map` value and a Pydantic AI `guarded_tool(action=...)` raise it when set, and a run handle's `authorize_action` / `authorize_action_detailed` and a LangChain tool resolver result naming one are a `Deny` with `refusal` `invalid_request`.
+- `intent_enforcement_mode=` and `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` take `brownfield` or `greenfield`. Any other value raises `ValueError` when the plugin is built.
+- `watchlight-langchain` names the declare-intent tool `watchlight_declare_intent` in the model's tool list, because Anthropic and OpenAI accept only `^[a-zA-Z0-9_-]{1,64}$` as a tool name.
+- On the in-process engine, a tool call is decided by the policies, and for a sub-agent by its granted scope too. A declaration changes the decision only through the intent validation rules and a policy that reads `context.execution.intent_provenance`, such as the greenfield sample.
 - A plugin agent name must be 1-256 bytes, with no control character and no surrounding whitespace. Otherwise `start_run` raises `ValueError`.
 
 ### Entity types in a plugin call

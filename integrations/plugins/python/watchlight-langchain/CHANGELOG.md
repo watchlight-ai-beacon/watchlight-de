@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 (unreleased)
+
+Requires `watchlight-agent-sdk>=0.12.7,<0.13`.
+
+- Breaking: `WatchlightLangChainPlugin(...)` takes its backend from `governance=`, then `apdp_url=`, then `WATCHLIGHT_APDP_URL`. With none of them, it raises `GovernanceUnavailable` when it is built, naming `InProcessClient` for the Developer Edition and `WATCHLIGHT_APDP_URL` with the plugin credential for Enterprise; nothing is contacted. A blank `apdp_url` raises the same error, and so does a plugin credential with no server URL. `apdp_url` defaults to `None`.
+- Breaking: an `intent_enforcement_mode` or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` other than `brownfield` or `greenfield` (in any case) raises `ValueError` when the plugin is built, naming the accepted values. An unset or empty variable means `brownfield`.
+- In greenfield mode, the model sees the `watchlight.declare_intent` tool as `watchlight_declare_intent`, a name the Anthropic and OpenAI tool lists accept (`^[a-zA-Z0-9_-]{1,64}$`). The gate recognises the tool by its instance, as before; a tool of your own with that name is refused when the agent is built.
+- The README's "Intent (greenfield)" section states what greenfield changes: the agent gets the tool, and each tool call is decided by the backend. With `InProcessClient`, your Cedar policies, and for a sub-agent its granted scope, decide each call; to require a declaration, add the greenfield sample policy.
+
 ## 0.2.1 (unreleased)
 
 Requires `watchlight-agent-sdk>=0.12.3,<0.13`.

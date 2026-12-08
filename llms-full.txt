@@ -139,7 +139,7 @@ Install the package for the agent's framework by its own name.
 | Framework | Install | Python | Framework versions | Enforces |
 |---|---|---|---|---|
 | LangGraph | `watchlight-langgraph` 0.7.1 | 3.10+ | `langgraph` 1.0.10+, `langchain-core` 1.3.3 to 1.x | Yes: every tool `ToolNode` runs |
-| LangChain | `watchlight-langchain` 0.2.1 | 3.10+ | `langchain` 1.4.5 to 1.x | Yes |
+| LangChain | `watchlight-langchain` 0.2.2 | 3.10+ | `langchain` 1.4.5 to 1.x | Yes |
 | Deep Agents | `watchlight-deepagents` 0.2.1 | 3.11+ | `deepagents` 0.7.x | Yes |
 | Pydantic AI | `watchlight-pydantic-ai` 0.5.1 | 3.11+ | `pydantic-ai` 2.61 to 2.x | Yes |
 | Claude Agent SDK | `watchlight-claude-agent` 0.3.2 (with the `[claude]` extra) | 3.10+ | `claude-agent-sdk` 0.2.140+ | Yes |
@@ -1424,6 +1424,7 @@ With the `watchlight` package installed next to a plugin, `governed_plugin` retu
 - It also refuses `governance=` and `apdp_url=`.
 - The backend is `WATCHLIGHT_APDP_URL` (networked) or, when that is unset, the in-process engine.
 - To use a backend object of your own, construct the framework plugin directly, for example `WatchlightLangGraphPlugin(governance=InProcessClient(...))`.
+- `WatchlightLangChainPlugin(...)` needs a backend: `governance=`, `apdp_url=` or `WATCHLIGHT_APDP_URL`. With none, it raises `GovernanceUnavailable` when it is built.
 
 ### What a plugin call can express
 
@@ -1438,6 +1439,9 @@ A plugin call carries the intent, the acting subject, the resource and Cedar `co
 - The `watchlight.declare_intent` tool requires `category` too.
 - Every decision carries `context.execution.intent_provenance` and `context.execution.intent_declared`. The Developer Edition produces only `declared` or `absent`. The greenfield sample, `watchlight_core.greenfield_require_declared_policy()`, refuses every action but `watchlight_core.GOVERNANCE_ACTIONS` until the run declares; it keys on `intent_provenance == "declared"` and tests each key with `has`: `@id("greenfield-require-declared-intent") forbid(principal, action, resource) when { !(action in [Action::"chat", Action::"invoke_agent_version", Action::"open_declared_root", Action::"spawn_subagent"]) } unless { context has execution && context.execution has intent_provenance && context.execution.intent_provenance == "declared" };`.
 - `watchlight_core.GOVERNANCE_ACTIONS` names are reserved: a tool is never decided under one. `watchlight_core.ensure_tool_action(action)` raises `watchlight_core.ReservedActionError` for one; a Google ADK `action_map` value and a Pydantic AI `guarded_tool(action=...)` raise it when set, and a run handle's `authorize_action` / `authorize_action_detailed` and a LangChain tool resolver result naming one are a `Deny` with `refusal` `invalid_request`.
+- `intent_enforcement_mode=` and `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` take `brownfield` or `greenfield`. Any other value raises `ValueError` when the plugin is built.
+- `watchlight-langchain` names the declare-intent tool `watchlight_declare_intent` in the model's tool list, because Anthropic and OpenAI accept only `^[a-zA-Z0-9_-]{1,64}$` as a tool name.
+- On the in-process engine, a tool call is decided by the policies, and for a sub-agent by its granted scope too. A declaration changes the decision only through the intent validation rules and a policy that reads `context.execution.intent_provenance`, such as the greenfield sample.
 - A plugin agent name must be 1-256 bytes, with no control character and no surrounding whitespace. Otherwise `start_run` raises `ValueError`.
 
 ### Entity types in a plugin call
@@ -7228,7 +7232,11 @@ status `error`, in place of the result.
 **What to catch.** Nothing, for a denied tool: a refusal is a tool message, not
 an exception. The plugin raises `GovernanceUnavailable` when a run cannot be
 opened, for example on a synchronous `agent.invoke(...)`; use
-`await agent.ainvoke(...)`. The
+`await agent.ainvoke(...)`. It also raises `GovernanceUnavailable` when it is
+built with no backend: pass `governance=InProcessClient(...)` for the Developer
+Edition, or `apdp_url=` or `WATCHLIGHT_APDP_URL` for Enterprise. An
+`intent_enforcement_mode` other than `brownfield` or `greenfield` raises
+`ValueError` when it is built. The
 [plugin README](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-langchain/README.md#errors)
 lists every error, sub-agents and the settings.
 
@@ -8272,6 +8280,18 @@ category is one of `customer_support`, `data_analysis`, `content_generation`,
 `research`, `code_generation` and `security_compliance`, or `custom:<name>` for
 anything else. A declaration without a valid category is rejected, and once a
 run has declared a category, declaring a different one is rejected too.
+
+The plugins give the agent this tool in greenfield mode
+(`intent_enforcement_mode="greenfield"` or
+`WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`). Any value other than
+`brownfield` or `greenfield` raises `ValueError` when the plugin is built.
+`watchlight-langchain` names the tool `watchlight_declare_intent` in the
+model's tool list, because the Anthropic and OpenAI tool lists accept only
+letters, digits, `_` and `-` in a tool name. With the Developer Edition engine,
+your policies, and for a sub-agent the scope its spawn granted, decide each
+tool call; the declaration adds the objective and category to the later calls.
+A policy that reads the declaration can require it: see
+[Require a declared intent (greenfield)](#require-a-declared-intent-greenfield).
 
 An intent you pass to `authorize_action` yourself must be typed in the same
 way, with both an objective and a category:
@@ -15155,6 +15175,102 @@ get the new release, run:
 ```bash
 pip install -U watchlight-agent-sdk
 ```
+
+### An intent-enforcement mode must be `brownfield` or `greenfield`
+
+**Who is affected:** you pass `intent_enforcement_mode=` to a framework plugin,
+or set `WATCHLIGHT_INTENT_ENFORCEMENT_MODE`, with a value other than
+`brownfield` or `greenfield`, such as a misspelling. The plugins that read
+the mode when they are built are affected: LangChain, LangGraph, DeepAgents,
+the Claude Agent SDK, Google ADK and Bedrock. The change comes with
+`watchlight-agent-sdk` 0.12.7.
+
+**Before** (`watchlight-agent-sdk` 0.12.6), this built the plugin in
+`brownfield` mode and logged a warning:
+
+```python
+plugin = WatchlightLangChainPlugin(governance=backend, intent_enforcement_mode="greenfeild")
+```
+
+**After** (`watchlight-agent-sdk` 0.12.7), the same code raises this error
+when the plugin is built, and no agent is built:
+
+```text
+ValueError: intent_enforcement_mode must be 'brownfield' or 'greenfield'; refusing to choose a mode for an unknown value
+```
+
+The same rules hold for both settings:
+
+- *What is accepted.* `brownfield` and `greenfield`, in any case and with
+  surrounding spaces.
+- *What is refused.* Any other value. For the argument, that includes `""`
+  and a value that is not a string. `None` means no argument, as before.
+- *The variable.* An unset or empty `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` means
+  `brownfield`, as before. Any other value raises a `ValueError` that names
+  the variable. The message never repeats the value.
+
+**What to do:** set the mode to `brownfield` or `greenfield`, or leave it
+unset for `brownfield`. To get the new release, run:
+
+```bash
+pip install -U watchlight-agent-sdk
+```
+
+You see the error the first time the code runs. Nothing changes silently.
+
+### LangChain: the plugin needs a backend when it is built
+
+**Who is affected:** you use `watchlight-langchain` and build
+`WatchlightLangChainPlugin(...)` without `governance=` or `apdp_url=`. The
+change comes with `watchlight-langchain` 0.2.2.
+
+**Before** (`watchlight-langchain` 0.2.1), this built a plugin for the server
+at `http://localhost:8081`, and the first run failed when it could not reach
+that server:
+
+```python
+plugin = WatchlightLangChainPlugin()
+```
+
+**After** (`watchlight-langchain` 0.2.2), the plugin takes its backend from
+`governance=`, then `apdp_url=`, then `WATCHLIGHT_APDP_URL`. With none of
+them set, the same code raises this error, and nothing is contacted:
+
+```text
+watchlight_core.errors.GovernanceUnavailable: WatchlightLangChainPlugin needs a governance backend, and none is configured. For the Developer Edition, pass one built in this process: WatchlightLangChainPlugin(governance=InProcessClient(policies)), with InProcessClient from watchlight_core. For Enterprise, pass apdp_url=, or set WATCHLIGHT_APDP_URL with the plugin credential (WATCHLIGHT_PLUGIN_TOKEN and WATCHLIGHT_TENANT_ID). Nothing was contacted.
+```
+
+In 0.2.2, these rules hold:
+
+- *`WATCHLIGHT_APDP_URL` is read by the constructor.* With it set, and no
+  `governance=` or `apdp_url=`, the plugin sends its decisions to that server.
+- *A credential is not a backend.* `WATCHLIGHT_PLUGIN_TOKEN` without a server
+  URL raises the same error.
+- *A blank URL is refused.* `apdp_url=""` raises the same error.
+- *The model sees `watchlight_declare_intent`.* In greenfield mode, the
+  `watchlight.declare_intent` tool is named `watchlight_declare_intent` in the
+  tool list the model gets, because the Anthropic and OpenAI tool lists accept
+  only letters, digits, `_` and `-` in a tool name. A tool of your own with
+  that name is refused when the agent is built.
+
+**What to do:** for the Developer Edition, pass the engine inside your process:
+
+```python
+from watchlight_core import InProcessClient
+from watchlight_langchain import WatchlightLangChainPlugin
+
+POLICIES = [{"name": "search-only", "code": 'permit(principal is Agent, action == Action::"execute", resource == Resource::"search_web") when { principal.name == "research-agent" };'}]
+plugin = WatchlightLangChainPlugin(governance=InProcessClient(POLICIES))
+```
+
+For Enterprise, set `WATCHLIGHT_APDP_URL` with the plugin credential, or pass
+`apdp_url=`. To get the new release, run:
+
+```bash
+pip install -U watchlight-langchain watchlight-agent-sdk
+```
+
+You see the error the first time the code runs. Nothing changes silently.
 
 ## 0.15.1
 
