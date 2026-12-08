@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 # Test-only companion to watchlight-agent-sdk: the MockApdpClient test
-# double, the pytest helpers and the conformance runner. It depends on
+# double, the pytest helpers, the conformance runner and the cross-backend
+# conformance harness (watchlight_core_testing.compat). It depends on
 # the SDK; the SDK never depends on it, so none of it ships in the SDK
 # wheel. Published from watchlight-de only, like the SDK.
 name = "watchlight-agent-sdk-testing"
-version = "0.1.4"
-description = "Test doubles and the conformance runner for Watchlight Agent SDK plugins (tests only)"
+version = "0.2.0"
+description = "Test doubles, the conformance runner and the cross-backend conformance harness for Watchlight Agent SDK plugins (tests only)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -39,13 +40,19 @@ dev = [
     "pytest>=7",
     "pytest-asyncio>=0.21",
 ]
+# The cross-backend conformance harness's LangChain adapter
+# (watchlight_core_testing.compat.adapters.langchain). Each adapter has its
+# own extra; no adapter ships in a plugin wheel.
+compat-langchain = [
+    "watchlight-langchain>=0.2.1,<0.3",
+]
 
 [project.urls]
 Homepage = "https://www.watchlight.ai"
 Documentation = "https://docs.watchlight.ai/de"
 Repository = "https://github.com/watchlight-ai-beacon/watchlight-de"
 Issues = "https://github.com/watchlight-ai-beacon/watchlight-de/issues"
-Changelog = "https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHANGELOG.md"
+Changelog = "https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/integrations/plugins/python/watchlight-agent-sdk-testing/CHANGELOG.md"
 
 [project.scripts]
 # ``watchlight-conformance my_plugin`` is an alias for

@@ -52,6 +52,7 @@ repository: every link between them is a relative link to a file beside it.
 | [Field and behaviour reference](reference.md) | You need every option, every record field and every error, and what is enforced versus advisory. |
 | [Read the editions table from code](reference.md#read-the-editions-table-from-code) | You want the Developer Edition and Enterprise capability table as data, from Python or Node. |
 | [Extending Watchlight](extending.md) | You are plugging your own code in — a detector, a screening rule, an audit sink, a counter source. |
+| [Cross-backend conformance](../integrations/plugins/python/watchlight-agent-sdk-testing/README.md#cross-backend-conformance) | You maintain a plugin and want to check that it decides the same with the in-process engine and with a networked policy service. |
 | [Glossary](glossary.md) | A word is doing more work than you expected and you want it pinned down. |
 | [Watchlight and the Cedar ecosystem](ecosystem.md) | You already know Cedar and want to see where Watchlight sits beside the other Cedar tools. |
 | [Developer Edition and Enterprise](editions.md) | You want to know which capabilities the Developer Edition includes and what Enterprise adds. |

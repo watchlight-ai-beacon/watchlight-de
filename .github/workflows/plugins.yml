@@ -233,6 +233,23 @@ jobs:
               case "$d" in watchlight-core | watchlight-agent-sdk-testing) ;; *) dirs+=("$d") ;; esac
             done
           fi
+          # The test package's suite runs the cross-backend conformance
+          # harness's in-process leg through each plugin that has an adapter
+          # (watchlight_core_testing.compat.adapters), so its job installs
+          # those plugins too. Their third-party dependencies are in the lock.
+          # Each one must exist and is imported from this commit (below).
+          modules=(watchlight_core watchlight_core_testing)
+          if [ "$PACKAGE" = "watchlight-agent-sdk-testing" ]; then
+            for adapter in watchlight-langchain:watchlight_langchain; do
+              dir=${adapter%%:*}
+              if [ ! -f "$base/$dir/pyproject.toml" ]; then
+                echo "::error::$dir has a conformance adapter but no package in $base"
+                exit 1
+              fi
+              dirs+=("$dir")
+              modules+=("${adapter#*:}")
+            done
+          fi
           for dir in "${dirs[@]}"; do
             if [ -f "$base/$dir/pyproject.toml" ]; then
               "${pip[@]}" --no-deps --no-build-isolation -e "$base/$dir"
@@ -240,13 +257,13 @@ jobs:
           done
           "$py" -m pip check --disable-pip-version-check
           # Every package of this directory is imported from this commit.
-          "$py" - "$base" <<'PY'
+          "$py" - "$base" "${modules[@]}" <<'PY'
           import importlib
           import pathlib
           import sys
 
           base = pathlib.Path(sys.argv[1]).resolve()
-          for module in ("watchlight_core", "watchlight_core_testing"):
+          for module in sys.argv[2:]:
               actual = pathlib.Path(importlib.import_module(module).__file__).resolve()
               if base not in actual.parents:
                   print(f"::error::{module} was imported from {actual}, not from {base}.")
