@@ -44,6 +44,15 @@ Developer Edition runs it inside your own process, with no server.
 
 <!-- editions:end -->
 
+## How the table is checked
+
+`scripts/gen_editions.py --check` runs in the preflight. It fails when a copy of
+the table differs from `editions.yaml`, when the file does not match
+[`schemas/editions-v1.json`](../schemas/editions-v1.json), or when a Developer
+Edition row points at code that does not exist. Each Developer Edition row lists
+its basis as `path::symbol` pointers into this repository, so you can read the
+code behind it.
+
 ## Moving to Enterprise
 
 The Developer Edition decides each call inside the process that makes it, so
@@ -85,8 +94,9 @@ to:
 
 ### What changes in your code
 
-Your policies and your governed code stay the same. What changes is where each
-decision is made:
+Your policies stay the same. For framework plugins and the TypeScript SDK,
+your governed code stays the same too; what changes is where each decision is
+made:
 
 - **`@watchlight/sdk`**: set `WATCHLIGHT_APDP_URL` to your policy service.
   `govern.mode` then reports `"networked"` instead of `"in-process"`, and a
@@ -95,6 +105,11 @@ decision is made:
 - **`watchlight.<framework>.governed_plugin`**: set `WATCHLIGHT_APDP_URL`, and
   the plugin is built against the policy service instead of the in-process
   engine.
+- **The Python `watchlight.Watchlight` governor**: it decides in your process
+  only, and it does not read `WATCHLIGHT_APDP_URL`. To use the Enterprise
+  policy service from Python, govern through
+  `watchlight.<framework>.governed_plugin` (above) or through the SDK's
+  `ApdpClient` (below).
 - **A framework plugin you build yourself**: replace `InProcessClient` with
   `ApdpClient`, or set the Enterprise variables and let the SDK choose. You
   also need a plugin credential. The
