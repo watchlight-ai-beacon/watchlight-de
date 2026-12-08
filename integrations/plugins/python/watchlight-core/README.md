@@ -106,8 +106,76 @@ The full list of variables that select Enterprise is
 ## Errors
 
 `authorize` does not raise for a deny or for an unreachable server: it
-returns a `Deny`. The errors below are raised by the other calls. Branch on
-the error class and its attributes, not on the message text.
+returns a `Deny`. The errors in the table below are raised by the other calls.
+Branch on the error class and its attributes, not on the message text.
+
+### Telling an outage from a policy deny
+
+A run handle's `authorize_action` returns `True` or `False`. To learn why an
+action was refused, call `authorize_action_detailed` instead. It returns an
+`AuthorizeResult`. Its `refusal` field says why a Deny happened:
+
+| `refusal` | Meaning |
+|---|---|
+| `"policy"` | A policy or a governance check denied the action. |
+| `"unreachable"` | No decision was made: the backend could not be reached, timed out, or sent an answer the SDK could not read. |
+| `"invalid_request"` | The request was refused before any policy ran, for example an unknown or ended run, or a malformed intent. |
+| `None` | The result is an Allow or `needs_approval`, or the cause of the Deny is not known. |
+
+Branch on `refusal`, never on the `reason` text. The text is for people and
+can change.
+
+Both kinds of Deny stop the action. The difference is what you do next: a
+policy deny is an answer, and an outage is something to alert on. This
+example uses the LangGraph plugin and the in-process engine:
+
+```python
+import asyncio
+from watchlight_core import InProcessClient
+from watchlight_langgraph import WatchlightLangGraphPlugin
+
+POLICIES = [{"name": "reader", "code": 'permit(principal is Agent, action == Action::"read", resource) when { principal.name == "research-agent" };'}]
+
+
+class GovernanceDown(Exception):
+    """No decision was made. Alert on it; the action did not run."""
+
+
+async def guarded(handle, action, resource):
+    result = await handle.authorize_action_detailed(action, resource)
+    if result.is_allow():
+        return
+    if result.refusal == "unreachable":
+        raise GovernanceDown(f"{action} on {resource}: no decision was made")
+    # "policy", "invalid_request", None, or needs_approval: not allowed.
+    raise PermissionError(f"{action} on {resource}: {result.decision} ({result.refusal})")
+
+
+async def main():
+    plugin = WatchlightLangGraphPlugin(governance=InProcessClient(POLICIES))
+    async with await plugin.start_run("research-agent") as handle:
+        await guarded(handle, "read", "dataset")
+        print("read: allowed")
+        try:
+            await guarded(handle, "delete", "dataset")
+        except GovernanceDown as e:
+            print("outage:", e)
+        except PermissionError as e:
+            print("denied:", e)
+
+asyncio.run(main())
+```
+
+```text
+read: allowed
+denied: delete on dataset: deny (policy)
+```
+
+When the backend cannot be reached, the same call prints
+`outage: delete on dataset: no decision was made`. In both cases `guarded`
+raises, so the action never runs. Do not retry a policy deny.
+
+### Errors the SDK raises
 
 | Error | Meaning |
 |---|---|
@@ -807,13 +875,26 @@ built from these variables, and exports what the handle publishes: the run's
 `execution_started`, `execution_completed` or `execution_failed`, the
 observations you publish with `publish_observation`, and quarantine events.
 
-With these variables alone, core exports only the events the run handle
-publishes. Events that a plugin publishes through its own callback handler or
-emitter, such as plans and the plugin's tool spans (LangGraph's
-`callback_handler`, ADK's `LineageEmitter`), are exported only when you pass
-that plugin `otlp_exporter=`. A later release of each plugin takes its exporter
-from the environment when none is passed; until then, pass it explicitly (see
-below and the plugin's README).
+Some plugins also publish events of their own, outside the run handle, such
+as plans, tool spans and a sub-agent's start and end. Whether those events
+are exported depends on the plugin. This table covers every plugin in this
+repository:
+
+| Plugin | Its own events |
+|---|---|
+| `watchlight-langgraph` 0.6.0 or later | Exported from the environment. With no `otlp_exporter=`, the callback handler uses the run's exporter, which is built from `WL_OTLP_*`. |
+| `watchlight-langchain` 0.2.0 or later | Exported from the environment. With no `otlp_exporter=`, its events use the exporter built from `WL_OTLP_*`. |
+| `watchlight-adk` | Exported only when you pass `otlp_exporter=`. Its `LineageEmitter` does not read the environment. |
+| `watchlight-bedrock` | The trace events it publishes are exported only when you pass `otlp_exporter=`. The `execution_started` it publishes with the run's declared intent is never exported. |
+| `watchlight-deepagents` | A sub-agent's start and end are never exported. They go straight to the backend, and the plugin takes no `otlp_exporter=`. Its tool and model events go through the run handle, so they are exported. |
+| `watchlight-pydantic-ai` | A sub-agent's start, completion and failure are never exported, for the same reason. |
+| `watchlight-claude-agent` | A sub-agent's own events (its start and its tool calls) are never exported, for the same reason. The root run's tool events go through the run handle, so they are exported. |
+| `watchlight-strands` | None of its own: everything it records goes through the run handle. |
+| `watchlight-msaf` | None of its own: it translates events, and your code publishes them (see its README). |
+
+For ADK and Bedrock, pass the exporter explicitly (see below). In every plugin,
+the events the run handle publishes, such as the run's start and end, are
+exported from the environment.
 
 When the variables cannot be used and the backend did not check them when it
 was built (a custom backend), the first run logs an error and the process
@@ -859,8 +940,9 @@ password in it.
   in flight and no cool-down; it flushes its own copy of the buffers.
 
 - **Self-reported.** These signals are telemetry the agent's own process
-  reports. The signed Watchlight lineage, delivered through the Watchlight
-  server, is the authoritative record of a run. Use OTLP for dashboards and
+  reports. With Watchlight Enterprise, the server's lineage is the
+  authoritative record. In the Developer Edition the record is
+  `.watchlight/audit.jsonl`, which is not signed. Use OTLP for dashboards and
   alerts, and the lineage for audit.
 - **Only what was accepted.** An event is exported only after the backend
   accepted it. An event the backend refuses when it is published is never

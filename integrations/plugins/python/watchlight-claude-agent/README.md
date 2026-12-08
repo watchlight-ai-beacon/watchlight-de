@@ -10,7 +10,7 @@ The plugin is open source (Apache-2.0). It is an independent integration; see [T
 pip install "watchlight-claude-agent[claude]" "watchlight-engine>=0.2.5,<0.3"
 ```
 
-`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The `claude` extra installs `claude-agent-sdk` 0.2.140 or later; the plugin itself needs Python 3.10 or later. CI tests it on Python 3.12 and 3.13, with the `claude-agent-sdk` version in the lock.
+`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The `claude` extra installs `claude-agent-sdk` 0.2.140 or later; the plugin itself needs Python 3.10 or later and `watchlight-agent-sdk` 0.12.1 or later, below 0.13, which `pip` installs with it. CI tests it on Python 3.12 and 3.13, with the `claude-agent-sdk` version in the lock.
 
 ## Quickstart
 

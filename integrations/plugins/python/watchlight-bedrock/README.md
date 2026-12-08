@@ -6,6 +6,8 @@ Watchlight authorization for AWS Bedrock, fail-closed: action-group Lambdas of B
 pip install watchlight-bedrock
 ```
 
+The plugin requires `watchlight-agent-sdk` 0.12.1 or later, below 0.13, which `pip` installs with it. For the in-process Developer Edition engine, add `"watchlight-engine>=0.2.5,<0.3"` (see the [Quickstart](#quickstart)).
+
 > **Independent third-party plugin.** This is an independent integration built by Watchlight AI. It is **not affiliated with, endorsed by, or sponsored by** Amazon Web Services (AWS). `Amazon Bedrock` and related names are trademarks of Amazon Web Services (AWS), used here nominatively only to describe compatibility.
 
 > **Amazon Bedrock Agents Classic is in maintenance mode** ([AWS documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/agents-classic-maintenance-mode.html)). It closed to new customers on 30 July 2026: only accounts with Agents activity in the past 12 months can call `CreateAgent`, and only accounts that called `InvokeInlineAgent` in the past 12 months can keep calling `InvokeInlineAgent`. Existing agents keep working, and AWS has announced no end-of-life date. This plugin covers Bedrock Agents for accounts that already use it. For new Bedrock agent workloads, AWS recommends Amazon Bedrock AgentCore. AgentCore is not covered by this plugin: code you deploy to AgentCore Runtime with a framework Watchlight supports can use that framework's plugin, and the AgentCore harness, Gateway and Memory are not covered (see [Which Bedrock workloads are covered](#which-bedrock-workloads-are-covered)).

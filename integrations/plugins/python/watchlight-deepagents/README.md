@@ -12,7 +12,7 @@ Watchlight authorization for DeepAgents tool calls and sub-agent spawns, fail-cl
 pip install watchlight-deepagents "watchlight-engine>=0.2.5,<0.3"
 ```
 
-`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.11 or later, `deepagents` 0.7 and `watchlight-agent-sdk` 0.12; `pip` installs both with it. CI tests it on Python 3.12 and 3.13.
+`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.11 or later, `deepagents` 0.7 and `watchlight-agent-sdk` 0.12.2 or later, below 0.13; `pip` installs both with it. CI tests it on Python 3.12 and 3.13.
 
 ## Quickstart
 

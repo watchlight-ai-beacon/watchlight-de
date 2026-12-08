@@ -12,6 +12,10 @@ Releases before 0.6.0 are in the repository's
 - The run's one `execution_started` is the run handle's (`metadata.source` `langgraph.workload`). The handle writes it at the first of: the run's first authorize, preflight, plan or spawn (before that request is sent), its first published event, the graph's top-level chain start, or the run's close (a run that did nothing writes its start, then its end). `callback_handler(declared_intent_objective=...)` records the objective on the run handle when the handler is built, and the start carries it with provenance `declared`. The callback handler writes no `execution_started` for its run's own execution, nor for an execution the run's tree already started (a spawned sub-agent's); a handler for an execution not yet started writes its start. The run's `duration_ms` counts from `async with` entry.
 - Requires `watchlight-agent-sdk` 0.12.6 or later, below 0.13, for the base dependency and the `[otlp]` extra.
 
+### Clarification
+
+- 0.6.0 said `otlp_exporter=` has "the same meaning as in `watchlight-langchain` and `watchlight-adk`". It matches `watchlight-langchain` only: with no exporter passed, both export their own events through the exporter built from `WL_OTLP_*`, while `watchlight-adk` exports its own events only through an exporter passed to it.
+
 ## 0.6.0
 
 ### Added

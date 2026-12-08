@@ -3,8 +3,10 @@
 Watchlight authorization for Strands Agents: every tool call, every sub-agent, every Swarm and Graph node, fail-closed. Install it once, on the root.
 
 ```bash
-pip install watchlight-strands
+pip install watchlight-strands "watchlight-engine>=0.2.5,<0.3"
 ```
+
+`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses; `watchlight-strands` does not install it, so name it as shown. With Watchlight Enterprise you can leave it out. The plugin requires `watchlight-agent-sdk` 0.12.2 or later, below 0.13, which `pip` installs with it.
 
 > **Independent third-party plugin.** This is an independent integration built by Watchlight AI. It is **not affiliated with, endorsed by, or sponsored by** Amazon Web Services. `Strands Agents` and related names are used here only to describe compatibility.
 
