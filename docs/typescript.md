@@ -492,7 +492,6 @@ Every change that can flip a verdict or raise where it used to return is in
   throws `TypeError` for `allow`, `load`, `reload`, renaming and minting a
   scope, token or approval. See
   [using the governor](using-the-governor.md#a-delegated-governor-checks-its-scope).
-
 - **0.9.1**: before this release, only the Claude Agent path had a deadline on
   the `onResult` hook. Now an `onResult` hook slower than 8 seconds also
   withholds the result on `govern.tool()` and the LangChain adapters, where it
