@@ -44,7 +44,8 @@ first call. The objective is one sentence that says what the run is for (see
 on the first line of the `async with` block. The run's first call writes
 `execution_started`, the record that says the run began, and that record
 carries the objective. Declared later, `callback_handler` raises
-`WatchlightContractError`. See
+`WatchlightContractError`. So does an objective that is not a non-empty
+string, such as `""` or a dict. See
 [LangGraph: declare the run's objective first](integrations.md#langgraph-declare-the-runs-objective-first)
 for a complete program and the exact error.
 

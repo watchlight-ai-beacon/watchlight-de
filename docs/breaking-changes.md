@@ -81,6 +81,74 @@ complete program is in
 - *Versions move together.* `watchlight-langgraph` 0.7.0 requires
   `watchlight-agent-sdk` 0.12.6 or later, below 0.13.
 
+**`watchlight-langgraph` 0.7.1 and `watchlight-agent-sdk` 0.12.7: a declared
+objective must be a non-empty string.**
+
+This applies to you if you pass `declared_intent_objective` to
+`handle.callback_handler(...)`, or to `WatchlightCallbackHandler` or
+`WatchlightAsyncCallbackHandler`, with a value that can be empty or is not a
+string. For example, an objective read from a config file or a form field that
+can be blank. It also applies to `watchlight-bedrock` 0.4.1:
+`plugin.start_run(intent_objective=..., intent_provenance=...)`.
+To get the new releases, run:
+
+```bash
+pip install -U "watchlight[langgraph]>=0.16" watchlight-langgraph watchlight-agent-sdk
+```
+
+The two packages are named because `pip install -U` upgrades a dependency
+only when its installed release does not satisfy the extra, and
+`watchlight-langgraph` 0.7.0 and `watchlight-agent-sdk` 0.12.6 still do.
+
+Before (`watchlight-langgraph` 0.7.0), this built the handler, and the run's
+start record carried no objective:
+
+```python
+objective = settings.get("objective", "")  # "" when the setting is missing
+async with await plugin.start_run("research-agent") as handle:
+    cb = handle.callback_handler(declared_intent_objective=objective)
+    await graph.ainvoke(inputs, config={"callbacks": [cb]})
+```
+
+After (`watchlight-langgraph` 0.7.1), the same code raises this error when
+`objective` is `""`, and nothing is recorded or sent:
+
+```text
+watchlight_core.errors.WatchlightContractError: declared_intent_objective must be a non-empty string (got a blank string); pass None to declare no objective
+```
+
+Pass a non-empty objective, or `None` to declare none:
+
+```python
+objective = settings.get("objective") or None
+async with await plugin.start_run("research-agent") as handle:
+    cb = handle.callback_handler(declared_intent_objective=objective)
+    await graph.ainvoke(inputs, config={"callbacks": [cb]})
+```
+
+- *What is refused.* `""`, a string that is empty once whitespace is
+  collapsed, and any value that is not a string, such as a dict or a number.
+  `None` means no objective, as before.
+- *Nothing is recorded.* No handler is built and nothing is sent. The handle
+  still accepts a valid objective afterwards.
+- *Bedrock.* With `IntentProvenance.DECLARED`, `start_run` raises
+  `ValueError` for an `intent_objective` that is missing, `None` or blank.
+  With `IntentProvenance.ABSENT`, it raises `ValueError` for a non-empty
+  objective. It raises `TypeError` for an `intent_objective` that is not a
+  string, and for an `intent_provenance` that is not an `IntentProvenance`.
+  All are raised before the agent is resolved or a session is opened. With no
+  provenance, `PLUGIN_DERIVED` or `PROXY_INFERRED`, a missing or blank
+  objective records no objective and no provenance.
+- *Bedrock: the recorded objective.* It is normalised as in every other
+  package. Each run of whitespace becomes one space, so
+  `"audit\n\tQ3   invoices"` is recorded as `"audit Q3 invoices"`. When the
+  256-byte cut ends in whitespace, that whitespace is stripped.
+- *`watchlight.declare_intent` is unchanged.* The agent's tool call with a
+  blank or non-string objective returns `rejected`, and
+  `handle.record_declared_intent(...)` raises `ValueError`.
+
+You see the error the first time the code runs. Nothing changes silently.
+
 ## 0.15.1
 
 **The framework extras install `watchlight-agent-sdk` 0.12 and the current

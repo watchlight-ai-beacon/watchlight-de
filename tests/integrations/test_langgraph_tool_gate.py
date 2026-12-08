@@ -329,6 +329,37 @@ def test_a_conflicting_objective_is_refused(tmp_path):
     assert "Wire the funds" not in audit.read_text(encoding="utf-8")
 
 
+def _langgraph_release():
+    from importlib.metadata import version
+
+    return tuple(int(part) for part in version("watchlight-langgraph").split(".")[:3])
+
+
+# The refusal ships in watchlight-langgraph 0.7.1. The job that runs this suite
+# against the plugin releases on PyPI installs the newest published one, so the
+# test runs there once 0.7.1 is published; every in-tree run has it.
+@pytest.mark.skipif(_langgraph_release() < (0, 7, 1), reason="needs watchlight-langgraph 0.7.1")
+def test_a_blank_objective_is_refused(tmp_path):
+    # A declared objective must be a non-empty string: a blank one raises
+    # before anything is recorded, and the handle accepts a valid one after.
+    from watchlight_core import WatchlightContractError
+
+    audit = tmp_path / "audit.jsonl"
+    plugin = governed_plugin(POLICIES, audit_path=str(audit))
+
+    async def run():
+        async with await plugin.start_run("tool-agent") as handle:
+            with pytest.raises(WatchlightContractError, match="declared_intent_objective"):
+                handle.callback_handler(declared_intent_objective="   ")
+            handle.callback_handler(declared_intent_objective=OBJECTIVE)
+            assert await handle.authorize_action("execute", "web_search")
+
+    asyncio.run(run())
+    start = _started(audit)
+    assert start["payload"]["intent_objective"] == OBJECTIVE
+    assert start["payload"]["intent_provenance"] == "declared"
+
+
 def test_an_objective_for_another_execution_is_refused(tmp_path):
     # A sub-agent's intent comes from its spawn: an objective on a handler
     # for another execution raises, and the run's start carries none.

@@ -29,7 +29,11 @@ from watchlight_core_testing.conformance import (
     check_execution_started_precedes_non_lifecycle_events,
 )
 
-from watchlight_langgraph import WatchlightLangGraphPlugin
+from watchlight_langgraph import (
+    WatchlightAsyncCallbackHandler,
+    WatchlightCallbackHandler,
+    WatchlightLangGraphPlugin,
+)
 
 from .scripted_anthropic import ScriptedChat
 
@@ -250,6 +254,166 @@ async def test_two_handlers_with_different_objectives_raise() -> None:
         own = handle.execution_id
     (start,) = _starts(backend, own)
     assert start["payload"]["intent_objective"] == "Objective X"
+
+
+# 5b ────────────────────────────────────────────────────────────────────
+# A declared objective that is not a non-empty string is refused.
+
+_UNRECORDABLE = [
+    pytest.param("", id="empty"),
+    pytest.param("  \n\t ", id="whitespace"),
+    pytest.param({"objective": "Collect"}, id="dict"),
+    pytest.param(42, id="int"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_handler", [True, False])
+@pytest.mark.parametrize("objective", _UNRECORDABLE)
+async def test_unrecordable_objective_is_refused_and_writes_no_start(
+    objective: Any, async_handler: bool
+) -> None:
+    plugin, backend = _plugin()
+    async with await plugin.start_run(agent_slug="research-analyst") as handle:
+        with pytest.raises(WatchlightContractError, match="declared_intent_objective must be a non-empty string"):
+            handle.callback_handler(async_handler=async_handler, declared_intent_objective=objective)
+        # Nothing is recorded or written for the refused declaration.
+        assert handle._start_objective is None
+        assert backend.published_events == []
+        # No handler was built or tracked.
+        assert not handle._callback_handlers
+        own = handle.execution_id
+    # The run's one start (written at its close) carries no objective.
+    (start,) = _starts(backend, own)
+    assert "intent_objective" not in start["payload"]
+    assert "intent_provenance" not in start["payload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("objective", _UNRECORDABLE)
+async def test_refused_objective_leaves_the_handle_usable(objective: Any) -> None:
+    plugin, backend = _plugin()
+    async with await plugin.start_run(agent_slug="research-analyst") as handle:
+        with pytest.raises(WatchlightContractError):
+            handle.callback_handler(async_handler=True, declared_intent_objective=objective)
+        handle.callback_handler(async_handler=True, declared_intent_objective=OBJECTIVE)
+        await _graph().ainvoke(_inputs())
+        own = handle.execution_id
+    (start,) = _starts(backend, own)
+    assert start["payload"]["intent_objective"] == OBJECTIVE
+    assert start["payload"]["intent_provenance"] == "declared"
+    assert_one_start_per_execution(backend.published_events)
+
+
+@pytest.mark.asyncio
+async def test_none_objective_declares_none() -> None:
+    plugin, backend = _plugin()
+    async with await plugin.start_run(agent_slug="research-analyst") as handle:
+        handle.callback_handler(async_handler=True, declared_intent_objective=None)
+        await _graph().ainvoke(_inputs())
+        own = handle.execution_id
+    (start,) = _starts(backend, own)
+    assert "intent_objective" not in start["payload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("objective", _UNRECORDABLE)
+async def test_unrecordable_objective_for_another_execution_is_refused(objective: Any) -> None:
+    plugin, backend = _plugin()
+    async with await plugin.start_run(agent_slug="research-analyst") as handle:
+        with pytest.raises(
+            WatchlightContractError, match="declared_intent_objective must be a non-empty string"
+        ):
+            handle.callback_handler(
+                async_handler=True, execution_id="exec_other", declared_intent_objective=objective
+            )
+        assert backend.published_events == []
+
+
+@pytest.mark.parametrize(
+    "handler_cls", [WatchlightCallbackHandler, WatchlightAsyncCallbackHandler]
+)
+@pytest.mark.parametrize("objective", _UNRECORDABLE)
+def test_handler_built_by_hand_refuses_an_unrecordable_objective(
+    handler_cls: Any, objective: Any
+) -> None:
+    backend = MockApdpClient(default_decision="Allow")
+    with pytest.raises(WatchlightContractError, match="declared_intent_objective"):
+        handler_cls(
+            apdp_client=backend,
+            execution_id="exec_by_hand",
+            agent_id=AGENT_UUID,
+            declared_intent_objective=objective,
+        )
+    assert backend.published_events == []
+
+
+# 5c ────────────────────────────────────────────────────────────────────
+# A handler built by hand with ``run_handle=`` declares on the handle.
+
+
+def _by_hand(handler_cls: Any, handle: Any, **kwargs: Any) -> Any:
+    return handler_cls(
+        apdp_client=handle._plugin.apdp,
+        execution_id=kwargs.pop("execution_id", handle.execution_id),
+        agent_id=handle.agent_uuid,
+        session_id=handle.session_id,
+        run_handle=handle,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "handler_cls", [WatchlightCallbackHandler, WatchlightAsyncCallbackHandler]
+)
+async def test_hand_built_handler_objective_rides_on_the_run_start(handler_cls: Any) -> None:
+    plugin, backend = _plugin()
+    async with await plugin.start_run(agent_slug="research-analyst") as handle:
+        cb = _by_hand(handler_cls, handle, declared_intent_objective=OBJECTIVE)
+        await _graph().ainvoke(_inputs(), config={"callbacks": [cb]})
+        own = handle.execution_id
+    (start,) = _starts(backend, own)
+    assert start["payload"]["intent_objective"] == OBJECTIVE
+    assert start["payload"]["intent_provenance"] == "declared"
+    assert_one_start_per_execution(backend.published_events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "handler_cls", [WatchlightCallbackHandler, WatchlightAsyncCallbackHandler]
+)
+async def test_hand_built_handler_objective_for_another_execution_is_refused(
+    handler_cls: Any,
+) -> None:
+    plugin, backend = _plugin()
+    async with await plugin.start_run(agent_slug="research-analyst") as handle:
+        with pytest.raises(WatchlightContractError, match="spawn"):
+            _by_hand(
+                handler_cls, handle, execution_id="exec_other", declared_intent_objective=OBJECTIVE
+            )
+        assert handle._start_objective is None
+        assert not handle._callback_handlers
+        own = handle.execution_id
+    assert _starts(backend, "exec_other") == []
+    (start,) = _starts(backend, own)
+    assert "intent_objective" not in start["payload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "handler_cls", [WatchlightCallbackHandler, WatchlightAsyncCallbackHandler]
+)
+async def test_hand_built_handler_objective_after_the_start_is_refused(handler_cls: Any) -> None:
+    plugin, backend = _plugin()
+    async with await plugin.start_run(agent_slug="research-analyst") as handle:
+        await handle.authorize_action("read", "doc")
+        with pytest.raises(WatchlightContractError, match="before the run's first call"):
+            _by_hand(handler_cls, handle, declared_intent_objective=OBJECTIVE)
+        assert not handle._callback_handlers
+        own = handle.execution_id
+    (start,) = _starts(backend, own)
+    assert "intent_objective" not in start["payload"]
 
 
 # 6 ─────────────────────────────────────────────────────────────────────

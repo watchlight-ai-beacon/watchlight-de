@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watchlight-langgraph"
-version = "0.7.0"
+version = "0.7.1"
 description = "Watchlight governance for LangGraph agents: while a governed run is open, every tool a ToolNode runs is decided by policy before it runs, fail-closed. Also explicit calls to authorize actions, validate plans and spawn attenuated sub-agents. Independent plugin, not affiliated with or endorsed by LangChain."
 readme = "README.md"
 # SPDX licence expression (PEP 639; setuptools 77 or later).

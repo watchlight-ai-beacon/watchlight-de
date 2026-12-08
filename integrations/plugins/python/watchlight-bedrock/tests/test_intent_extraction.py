@@ -105,6 +105,38 @@ class TestNormalizeIntentObjective:
         propagating an empty objective."""
         assert _normalize_intent_objective("   \n\t  ") is None
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            "",
+            "  ",
+            "audit Q3 invoices",
+            "  audit\n\tQ3   invoices  ",
+            "a" * 300,
+            "é" * 200,
+            ("a" * 255) + " " + ("b" * 10),
+            {"objective": "x"},
+            42,
+        ],
+    )
+    def test_matches_the_sdk_normaliser(self, text: object) -> None:
+        """Bedrock records exactly what every other Watchlight path records."""
+        from watchlight_core import truncate_intent_objective
+
+        assert _normalize_intent_objective(text) == truncate_intent_objective(text)  # type: ignore[arg-type]
+
+    def test_internal_whitespace_runs_collapse(self) -> None:
+        """A multi-line prompt is recorded as one line: each run of
+        whitespace becomes one space."""
+        assert _normalize_intent_objective("audit\n\tQ3   invoices") == "audit Q3 invoices"
+
+    def test_a_cut_ending_in_whitespace_is_stripped(self) -> None:
+        """When the 256-byte cut lands right after a space, the trailing
+        space is not kept."""
+        out = _normalize_intent_objective(("a" * 255) + " " + ("b" * 10))
+        assert out == "a" * 255
+
     def test_short_string_passes_through_stripped(self) -> None:
         assert _normalize_intent_objective("  audit Q3 invoices  ") == "audit Q3 invoices"
 
@@ -180,6 +212,14 @@ class TestResolveIntentProvenance:
             _resolve_intent_provenance("audit Q3", IntentProvenance.DECLARED)
             == IntentProvenance.DECLARED
         )
+
+    @pytest.mark.parametrize(
+        "provenance", [IntentProvenance.PLUGIN_DERIVED, IntentProvenance.PROXY_INFERRED]
+    )
+    def test_a_provenance_without_an_objective_is_absent(self, provenance) -> None:
+        """A provenance above absent is never recorded without an objective."""
+        assert _resolve_intent_provenance(None, provenance) == IntentProvenance.ABSENT
+        assert _resolve_intent_provenance("", provenance) == IntentProvenance.ABSENT
 
     def test_explicit_absent_is_respected(self) -> None:
         """If the caller explicitly stamps ABSENT, we don't override."""
@@ -264,6 +304,178 @@ class TestManualHandlePath:
         audit log stays free of empty-intent emissions when the
         customer opted out."""
         await plugin.start_run(agent_slug="research-analyst")
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("objective", ["", "   \n\t "])
+    async def test_blank_declared_objective_is_refused_before_anything_is_sent(
+        self, plugin: WatchlightBedrockPlugin, objective: str
+    ) -> None:
+        """A declared objective that is blank is refused: no agent is
+        resolved, no session is opened and no event is published."""
+        with pytest.raises(ValueError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=objective,
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provenance", [None, IntentProvenance.DECLARED])
+    @pytest.mark.parametrize("objective", [{"objective": "audit"}, 42])
+    async def test_non_string_objective_is_refused_before_anything_is_sent(
+        self, plugin: WatchlightBedrockPlugin, objective: object, provenance: object
+    ) -> None:
+        with pytest.raises(TypeError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=objective,  # type: ignore[arg-type]
+                intent_provenance=provenance,  # type: ignore[arg-type]
+            )
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_declared_provenance_without_an_objective_is_refused(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        """A declared provenance is never recorded without its objective."""
+        with pytest.raises(ValueError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        with pytest.raises(ValueError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=None,
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_objective_with_absent_provenance_is_refused(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        """An objective is never recorded as having no source."""
+        with pytest.raises(ValueError, match="intent_objective"):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective="audit Q3 invoices",
+                intent_provenance=IntentProvenance.ABSENT,
+            )
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_blank_objective_with_absent_provenance_records_none(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        await plugin.start_run(
+            agent_slug="research-analyst",
+            intent_objective="  ",
+            intent_provenance=IntentProvenance.ABSENT,
+        )
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "provenance", [IntentProvenance.PLUGIN_DERIVED, IntentProvenance.PROXY_INFERRED]
+    )
+    @pytest.mark.parametrize("objective", [None, "", "  \n "])
+    async def test_a_derived_provenance_without_an_objective_records_none(
+        self, plugin: WatchlightBedrockPlugin, provenance, objective
+    ) -> None:
+        """No start claims a source for an objective it does not carry."""
+        handle = await plugin.start_run(
+            agent_slug="research-analyst",
+            intent_objective=objective,
+            intent_provenance=provenance,
+        )
+        assert handle.session_id == "ses_m46"
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provenance", ["bogus-secret-value", 7, object()])
+    async def test_an_unknown_provenance_is_refused_before_anything_is_sent(
+        self, plugin: WatchlightBedrockPlugin, provenance
+    ) -> None:
+        with pytest.raises(TypeError, match="intent_provenance") as exc:
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective="audit Q3 invoices",
+                intent_provenance=provenance,
+            )
+        assert "bogus" not in str(exc.value)
+        plugin.apdp.resolve_agent.assert_not_awaited()
+        plugin.apdp.create_session.assert_not_awaited()
+        plugin.apdp.publish_events.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_wire_value_provenance_is_accepted(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        await plugin.start_run(
+            agent_slug="research-analyst",
+            intent_objective="audit Q3 invoices",
+            intent_provenance="declared",  # type: ignore[arg-type]
+        )
+        (event,) = plugin.apdp.publish_events.await_args.args[1]
+        assert event["payload"]["intent_provenance"] == "declared"
+
+    @pytest.mark.asyncio
+    async def test_a_multi_line_objective_is_recorded_on_one_line(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        await plugin.start_run(
+            agent_slug="research-analyst",
+            intent_objective="audit\n\tQ3   invoices",
+            intent_provenance=IntentProvenance.DECLARED,
+        )
+        (event,) = plugin.apdp.publish_events.await_args.args[1]
+        assert event["payload"]["intent_objective"] == "audit Q3 invoices"
+
+    @pytest.mark.asyncio
+    async def test_refused_declaration_leaves_the_plugin_usable(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        with pytest.raises(ValueError):
+            await plugin.start_run(
+                agent_slug="research-analyst",
+                intent_objective=" ",
+                intent_provenance=IntentProvenance.DECLARED,
+            )
+        await plugin.start_run(
+            agent_slug="research-analyst",
+            intent_objective="audit Q3 invoices",
+            intent_provenance=IntentProvenance.DECLARED,
+        )
+        (event,) = plugin.apdp.publish_events.await_args.args[1]
+        assert event["payload"]["intent_objective"] == "audit Q3 invoices"
+        assert event["payload"]["intent_provenance"] == "declared"
+
+    @pytest.mark.asyncio
+    async def test_none_declared_objective_declares_none(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        """``None`` means no objective was passed: the run opens."""
+        handle = await plugin.start_run(agent_slug="research-analyst", intent_objective=None)
+        assert handle.session_id == "ses_m46"
+
+    @pytest.mark.asyncio
+    async def test_blank_extracted_objective_records_none(
+        self, plugin: WatchlightBedrockPlugin
+    ) -> None:
+        """A blank objective that is not declared (extracted from an empty
+        prompt) is accepted and records no objective."""
+        await plugin.start_run(agent_slug="research-analyst", intent_objective="  ")
         plugin.apdp.publish_events.assert_not_awaited()
 
 

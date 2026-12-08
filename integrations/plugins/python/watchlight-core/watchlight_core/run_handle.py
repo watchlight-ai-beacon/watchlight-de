@@ -1578,20 +1578,29 @@ class BaseRunHandle:
         run's objective as an argument (LangGraph's ``callback_handler``).
 
         The objective is normalised as on every other declared path
-        (:func:`watchlight_core.declare_intent.truncate_intent_objective`);
-        one that is not a non-empty string records nothing and returns
-        ``None``. The same objective the run already holds is a no-op.
-        Raises :class:`WatchlightContractError`, recording nothing, when
-        the run's start was already minted (declare the objective before
-        the run's first call) or when the run already holds a different
-        declared objective. Never sends anything.
+        (:func:`watchlight_core.declare_intent.truncate_intent_objective`).
+        ``None`` means no objective was passed: it records nothing and
+        returns ``None``. The same objective the run already holds is a
+        no-op. Raises :class:`WatchlightContractError`, recording
+        nothing, when the objective is anything else that is not a
+        non-empty string once normalised (an empty or whitespace-only
+        string, a dict, a number), when the run's start was already
+        minted (declare the objective before the run's first call), or
+        when the run already holds a different declared objective. The
+        handle stays usable after a refusal. Never sends anything.
         """
         from .declare_intent import truncate_intent_objective
         from .errors import WatchlightContractError
 
+        if objective is None:
+            return None
         normalised = truncate_intent_objective(objective)
         if normalised is None:
-            return None
+            raise WatchlightContractError(
+                "objective must be a non-empty string (got "
+                f"{'a blank string' if isinstance(objective, str) else type(objective).__name__}); "
+                "pass None to declare no objective"
+            )
         held = self._intent_objective if self._intent_objective is not None else self._start_objective
         if held == normalised:
             return normalised

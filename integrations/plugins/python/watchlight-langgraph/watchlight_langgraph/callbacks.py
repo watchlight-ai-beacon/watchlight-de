@@ -87,10 +87,12 @@ except ImportError as exc:  # pragma: no cover — defensive only
 
 from watchlight_core import (
     BaseRunHandle,
+    WatchlightContractError,
     get_logger,
     publish_and_export,
     redacted_input_summary,
     summarize_arg_keys,
+    truncate_intent_objective,
 )
 from watchlight_core.otlp import WatchlightOtlpExporter, run_exporter_for
 
@@ -678,6 +680,50 @@ def _check_otlp_exporter(otlp_exporter: Any) -> None:
         raise TypeError("otlp_exporter must be a watchlight_core.WatchlightOtlpExporter or None")
 
 
+def _check_declared_objective(declared_intent_objective: Any) -> None:
+    """Refuse a ``declared_intent_objective`` that was passed but is not a
+    non-empty string once normalised (an empty or whitespace-only string,
+    a dict, a number), when it is passed. ``None`` declares no objective.
+    Raises :class:`watchlight_core.WatchlightContractError`: a declared
+    objective is never dropped without a word."""
+    if declared_intent_objective is None:
+        return
+    if truncate_intent_objective(declared_intent_objective) is None:
+        got = (
+            "a blank string"
+            if isinstance(declared_intent_objective, str)
+            else type(declared_intent_objective).__name__
+        )
+        raise WatchlightContractError(
+            f"declared_intent_objective must be a non-empty string (got {got}); "
+            "pass None to declare no objective"
+        )
+
+
+def _declare_on_run_handle(
+    run_handle: Any, execution_id: Any, declared_intent_objective: Any
+) -> None:
+    """Record a hand-built handler's objective on its run handle, as
+    :meth:`RunHandle.callback_handler` does. The run handle writes the
+    run's one ``execution_started`` and the handler's own start for that
+    execution is filtered out, so the objective must ride on the handle.
+
+    For the handle's own execution this calls
+    ``run_handle._declare_start_objective``, which raises
+    :class:`watchlight_core.WatchlightContractError` when the run's start
+    was already written or the objective conflicts with the run's. For
+    another execution it raises the same error: a sub-agent's intent
+    comes from its spawn. Nothing is recorded when it raises."""
+    if declared_intent_objective is None or not isinstance(run_handle, BaseRunHandle):
+        return
+    if execution_id != run_handle.execution_id:
+        raise WatchlightContractError(
+            "declared_intent_objective applies to this run's own "
+            "execution only; a sub-agent's intent comes from its spawn"
+        )
+    run_handle._declare_start_objective(declared_intent_objective)  # noqa: SLF001
+
+
 def _flush_exporter(handler: Any) -> Optional[WatchlightOtlpExporter]:
     """The exporter a handler's flush exports to: the one passed to the
     handler; else its run's (the plugin's ``otlp_exporter``, else the one
@@ -1067,6 +1113,8 @@ class WatchlightCallbackHandler(WatchlightHandlerBase, BaseCallbackHandler):
     ):
         super().__init__()
         _check_otlp_exporter(otlp_exporter)
+        _check_declared_objective(declared_intent_objective)
+        _declare_on_run_handle(run_handle, execution_id, declared_intent_objective)
         self._apdp = apdp_client
         self._execution_id = execution_id
         self._agent_id = agent_id
@@ -1283,6 +1331,8 @@ class WatchlightAsyncCallbackHandler(WatchlightHandlerBase, AsyncCallbackHandler
     ):
         super().__init__()
         _check_otlp_exporter(otlp_exporter)
+        _check_declared_objective(declared_intent_objective)
+        _declare_on_run_handle(run_handle, execution_id, declared_intent_objective)
         self._apdp = apdp_client
         self._execution_id = execution_id
         self._agent_id = agent_id

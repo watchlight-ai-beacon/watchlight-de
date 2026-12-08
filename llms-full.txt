@@ -138,14 +138,14 @@ Install the package for the agent's framework by its own name.
 
 | Framework | Install | Python | Framework versions | Enforces |
 |---|---|---|---|---|
-| LangGraph | `watchlight-langgraph` 0.7.0 | 3.10+ | `langgraph` 1.0.10+, `langchain-core` 1.3.3 to 1.x | Yes: every tool `ToolNode` runs |
+| LangGraph | `watchlight-langgraph` 0.7.1 | 3.10+ | `langgraph` 1.0.10+, `langchain-core` 1.3.3 to 1.x | Yes: every tool `ToolNode` runs |
 | LangChain | `watchlight-langchain` 0.2.1 | 3.10+ | `langchain` 1.4.5 to 1.x | Yes |
 | Deep Agents | `watchlight-deepagents` 0.2.1 | 3.11+ | `deepagents` 0.7.x | Yes |
 | Pydantic AI | `watchlight-pydantic-ai` 0.5.1 | 3.11+ | `pydantic-ai` 2.61 to 2.x | Yes |
 | Claude Agent SDK | `watchlight-claude-agent` 0.3.2 (with the `[claude]` extra) | 3.10+ | `claude-agent-sdk` 0.2.140+ | Yes |
 | Google ADK | `watchlight-adk` 0.4.5 | 3.11+ | `google-adk` 2.5 to 2.x | Yes |
 | Strands Agents | `watchlight-strands` 0.1.3 | 3.10+ | `strands-agents` 1.55 to 1.62 | Yes |
-| Amazon Bedrock Agents | `watchlight-bedrock` 0.4.0 | 3.10+ | `boto3` and `botocore` 1.35.74+ | Yes |
+| Amazon Bedrock Agents | `watchlight-bedrock` 0.4.1 | 3.10+ | `boto3` and `botocore` 1.35.74+ | Yes |
 | Microsoft Agent Framework | `watchlight-msaf` 0.1.2 | 3.10+ | `agent-framework-core` 1.19 | **No: lineage only** |
 | CrewAI, AutoGen, OpenAI Agents SDK, plain Python | `watchlight` 0.15.1 | 3.9+ | any | Yes: each decorated tool |
 | An MCP server | `watchlight-mcp` 0.4.4 | 3.9+ | any MCP server | Yes: every `tools/call` |
@@ -341,7 +341,9 @@ Build the callback handler first, at the top of the `async with` block, and
 declare the operator's [objective](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/glossary.md#terms) there.
 `watchlight-langgraph` 0.7 raises `WatchlightContractError` for an objective
 declared after the run's first call, or one that conflicts with the run's
-declared objective ([breaking changes](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md)).
+declared objective ([breaking changes](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md)). From 0.7.1 it
+also raises `WatchlightContractError` for an objective that is not a non-empty
+string (`""`, whitespace only, a dict, a number). Pass `None` to declare none.
 
 <!-- snippet: examples/recipes/langgraph/authz_delegation_audit.py#run -->
 ```python
@@ -1467,6 +1469,7 @@ With `watchlight-langgraph` 0.6 or later, every tool a LangGraph `ToolNode` runs
 - Declare it at the top of the `async with` block, before the run's first call.
 - A declaration after the run has started raises `WatchlightContractError`.
 - So does one that conflicts with the run's declared objective. See `docs/breaking-changes.md`.
+- From 0.7.1, so does an objective that is not a non-empty string (`""`, whitespace only, a dict, a number). `None` declares none.
 
 ### `watchlight-mcp`
 
@@ -7016,8 +7019,19 @@ If you declare a second, different objective in the same run, it raises:
 watchlight_core.errors.WatchlightContractError: the run already holds a different declared objective; a run declares one objective
 ```
 
-The same objective twice is accepted. If you declare no objective, the run
-has none. Watchlight never guesses one from the graph's input. To move code
+The objective must be a non-empty string. Whitespace is collapsed first, so a
+string of spaces counts as empty. An empty string, a whitespace-only string,
+or a value that is not a string (a dict, a number) raises this error, and
+nothing is recorded:
+
+```text
+watchlight_core.errors.WatchlightContractError: declared_intent_objective must be a non-empty string (got a blank string); pass None to declare no objective
+```
+
+The handle still accepts a valid objective after that error.
+
+The same objective twice is accepted. If you declare no objective (leave the
+argument out, or pass `None`), the run has none. Watchlight never guesses one from the graph's input. To move code
 written for `watchlight-langgraph` 0.6, see
 [breaking changes, 0.16.0](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/breaking-changes.md#0160).
 
@@ -8289,7 +8303,8 @@ first call. The objective is one sentence that says what the run is for (see
 on the first line of the `async with` block. The run's first call writes
 `execution_started`, the record that says the run began, and that record
 carries the objective. Declared later, `callback_handler` raises
-`WatchlightContractError`. See
+`WatchlightContractError`. So does an objective that is not a non-empty
+string, such as `""` or a dict. See
 [LangGraph: declare the run's objective first](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#langgraph-declare-the-runs-objective-first)
 for a complete program and the exact error.
 
@@ -12875,7 +12890,7 @@ verifier — it authorizes the identity your application asserts.
 | **Framework scanner** | A framework scanner is the part of the `watchlight test --ci` code scan that reads one framework's wiring (Watchlight decorators, LangChain, LangGraph, MCP). A file that imports a framework without one gets a `no_detector` item. | [scan rules](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/ci-scan-rules.md) |
 | **Governed tool** | A governed tool is a function wrapped so the engine authorizes before the body runs. On a Deny the body is never entered. | [denied before execute](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/showcase/denied-before-execute/README.md) |
 | **Intent** | The intent is the purpose you declare for a governed tool, and the action a policy matches. You declare it; it is never inferred. | |
-| **Objective** | The objective is one sentence that says what a run is for, such as "Collect the Q3 filings". An operator can declare it: with `watchlight.langgraph`, use `handle.callback_handler(declared_intent_objective=...)` before the run's first call, because a later or conflicting declaration raises `WatchlightContractError`. An agent can declare it through `watchlight.declare_intent`. Some plugins, such as ADK and Bedrock, derive it from the user's message instead; a LangGraph run with none declared carries no objective. The run's start record carries it with its source: `declared`, `plugin_derived` or `proxy_inferred`. | [declare the run's objective first](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#langgraph-declare-the-runs-objective-first) |
+| **Objective** | The objective is one sentence that says what a run is for, such as "Collect the Q3 filings". An operator can declare it: with `watchlight.langgraph`, use `handle.callback_handler(declared_intent_objective=...)` before the run's first call, because a later or conflicting declaration raises `WatchlightContractError`. A declared objective must be a non-empty string: a blank one, or one that is not a string, raises `WatchlightContractError` too, and `None` declares none. An agent can declare it through `watchlight.declare_intent`. Some plugins, such as ADK and Bedrock, derive it from the user's message instead; a LangGraph run with none declared carries no objective. The run's start record carries it with its source: `declared`, `plugin_derived` or `proxy_inferred`. | [declare the run's objective first](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#langgraph-declare-the-runs-objective-first) |
 | **Obligation** | An obligation is a constraint attached to an Allow that the caller must honour, such as redacting named fields. | [allow but redact](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/patterns/allow-but-redact.md) |
 | **PEP** | A policy enforcement point sits in front of an MCP server and authorizes each call in its own process before passing it on, so a denied call never reaches the server. | [governing an agent](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md) |
 | **Policy** | A policy is one Cedar rule, `permit` or `forbid`, optionally guarded by a `when` clause over context. A **policy set** is what one governor holds; a **policy suite** is a JSON file of policies *and* their golden tests. | [testing your policies](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/testing-policies.md) |
@@ -13875,6 +13890,74 @@ complete program is in
     (a spawned sub-agent's), so each execution has one.
 - *Versions move together.* `watchlight-langgraph` 0.7.0 requires
   `watchlight-agent-sdk` 0.12.6 or later, below 0.13.
+
+**`watchlight-langgraph` 0.7.1 and `watchlight-agent-sdk` 0.12.7: a declared
+objective must be a non-empty string.**
+
+This applies to you if you pass `declared_intent_objective` to
+`handle.callback_handler(...)`, or to `WatchlightCallbackHandler` or
+`WatchlightAsyncCallbackHandler`, with a value that can be empty or is not a
+string. For example, an objective read from a config file or a form field that
+can be blank. It also applies to `watchlight-bedrock` 0.4.1:
+`plugin.start_run(intent_objective=..., intent_provenance=...)`.
+To get the new releases, run:
+
+```bash
+pip install -U "watchlight[langgraph]>=0.16" watchlight-langgraph watchlight-agent-sdk
+```
+
+The two packages are named because `pip install -U` upgrades a dependency
+only when its installed release does not satisfy the extra, and
+`watchlight-langgraph` 0.7.0 and `watchlight-agent-sdk` 0.12.6 still do.
+
+Before (`watchlight-langgraph` 0.7.0), this built the handler, and the run's
+start record carried no objective:
+
+```python
+objective = settings.get("objective", "")  # "" when the setting is missing
+async with await plugin.start_run("research-agent") as handle:
+    cb = handle.callback_handler(declared_intent_objective=objective)
+    await graph.ainvoke(inputs, config={"callbacks": [cb]})
+```
+
+After (`watchlight-langgraph` 0.7.1), the same code raises this error when
+`objective` is `""`, and nothing is recorded or sent:
+
+```text
+watchlight_core.errors.WatchlightContractError: declared_intent_objective must be a non-empty string (got a blank string); pass None to declare no objective
+```
+
+Pass a non-empty objective, or `None` to declare none:
+
+```python
+objective = settings.get("objective") or None
+async with await plugin.start_run("research-agent") as handle:
+    cb = handle.callback_handler(declared_intent_objective=objective)
+    await graph.ainvoke(inputs, config={"callbacks": [cb]})
+```
+
+- *What is refused.* `""`, a string that is empty once whitespace is
+  collapsed, and any value that is not a string, such as a dict or a number.
+  `None` means no objective, as before.
+- *Nothing is recorded.* No handler is built and nothing is sent. The handle
+  still accepts a valid objective afterwards.
+- *Bedrock.* With `IntentProvenance.DECLARED`, `start_run` raises
+  `ValueError` for an `intent_objective` that is missing, `None` or blank.
+  With `IntentProvenance.ABSENT`, it raises `ValueError` for a non-empty
+  objective. It raises `TypeError` for an `intent_objective` that is not a
+  string, and for an `intent_provenance` that is not an `IntentProvenance`.
+  All are raised before the agent is resolved or a session is opened. With no
+  provenance, `PLUGIN_DERIVED` or `PROXY_INFERRED`, a missing or blank
+  objective records no objective and no provenance.
+- *Bedrock: the recorded objective.* It is normalised as in every other
+  package. Each run of whitespace becomes one space, so
+  `"audit\n\tQ3   invoices"` is recorded as `"audit Q3 invoices"`. When the
+  256-byte cut ends in whitespace, that whitespace is stripped.
+- *`watchlight.declare_intent` is unchanged.* The agent's tool call with a
+  blank or non-string objective returns `rejected`, and
+  `handle.record_declared_intent(...)` raises `ValueError`.
+
+You see the error the first time the code runs. Nothing changes silently.
 
 ## 0.15.1
 

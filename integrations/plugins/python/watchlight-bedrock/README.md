@@ -362,6 +362,32 @@ The `bedrock-agent` client needs these read-only IAM actions on the agents you i
 }
 ```
 
+### Declaring the run's objective
+
+The objective is one sentence that says what the run is for. To declare it from your own orchestrator, pass it to `start_run` with the declared provenance. The run's `execution_started` event carries it with provenance `declared`:
+
+```python
+from watchlight_core import IntentProvenance
+
+async with await plugin.start_run(
+    "research-agent",
+    intent_objective="Collect the Q3 filings",
+    intent_provenance=IntentProvenance.DECLARED,
+) as handle:
+    ...
+```
+
+A provenance is recorded only with its objective. `start_run` refuses a pair it cannot record as given, before the agent is resolved or a session is opened, so nothing is sent:
+
+- With `IntentProvenance.DECLARED`, an `intent_objective` that is missing, `None`, or empty once whitespace is collapsed raises `ValueError`.
+- With `IntentProvenance.ABSENT`, a non-empty `intent_objective` raises `ValueError`.
+- An `intent_objective` that is not a string raises `TypeError`, whatever the provenance.
+- An `intent_provenance` that is not an `IntentProvenance` (or its wire value, such as `"declared"`) raises `TypeError`.
+
+To declare no objective, leave out both `intent_objective` and `intent_provenance`. With no provenance, `PLUGIN_DERIVED` or `PROXY_INFERRED`, an objective that is `None` or blank (for example, extracted from an empty prompt) records no objective and no provenance, and no `execution_started` event is sent for it.
+
+The objective is recorded as every Watchlight package records it (`watchlight_core.truncate_intent_objective`): each run of whitespace, newlines included, becomes one space, the ends are stripped, and the text is cut to its first 256 UTF-8 bytes on a character boundary, with no trailing space. `"audit\n\tQ3   invoices"` is recorded as `"audit Q3 invoices"`. The same applies to the `inputText` the Lambda decorator sends.
+
 ### Two backends, same code
 
 |  | Backend | Runs |
@@ -450,7 +476,7 @@ declared intent is never exported. The SDK README describes the
 - **Agent memory is refused.** Bedrock agent memory keeps content across sessions, which the plugin cannot scope to a run. So `invoke_agent` is refused (`BedrockRequestRefused`, `reason="memory_unsupported"`) when the agent version it resolves to has memory enabled (`memoryConfiguration.enabledMemoryTypes` not empty, read from `GetAgent` for `DRAFT` and `GetAgentVersion` for a numbered version) or a memory configuration that cannot be read, and when the call passes `memoryId`, whatever its value. A call with `memoryId` is refused before anything is read or sent. A missing `memoryConfiguration` means memory is not enabled (it is optional in the service model). Reading or deleting stored memory (`get_agent_memory`, `delete_agent_memory`) is refused as an ungoverned call (see [Bedrock Agents: hosted capabilities](#bedrock-agents-hosted-capabilities)).
 - **The decorator's event loop.** Each step of a decorated invocation runs on one event loop per process, owned by a background thread, so the cached HTTP client keeps its connections across warm invocations. The handler works from any thread, from several threads at once, from code that already runs an event loop, and in a forked child. Each step is bounded by the Lambda's remaining time (see [Credentials and handlers](#credentials-and-handlers)); a step that does not finish in time is refused and the body does not run.
 - **Bedrock Agents' own planning and model turns are not gated.** Bedrock plans server-side. For Bedrock Agents, the plugin governs the hosted capabilities the agent may use and the tool calls that reach your Lambdas, not the model's reasoning. Workloads that call the Bedrock runtime themselves are covered in [Bedrock runtime tool use](#bedrock-runtime-tool-use-outside-bedrock-agents).
-- **What leaves the process.** Argument values never do: an authorization request carries argument names, count and declared types only. From a decorated Lambda, each authorization request carries the action (`{actionGroup}/{apiPath}`), the resource URI (`bedrock://agent/<agentId>/action/<actionGroup><apiPath>`), the tenant id, and the event's agent id, agent alias (when present), action group, `apiPath` and `httpMethod`. A declared intent is not added: the `watchlight_intent/declare_intent` tool records it under the session's `watchlight_session_id` attribute, but the decorator looks it up under the id of the run it opens for each invocation, and the two never match, so the declared objective, category and justification are not sent with these requests in 0.4.0. **Prompt text also leaves the process:** the decorator sends the event's `inputText`, trimmed of surrounding whitespace and cut to its first 256 UTF-8 bytes, as the run's `intent_objective` when it opens the run (on the `execution_started` event, marked as plugin-derived). It is not redacted, so do not put secrets or personal data in the prompt if that text must stay in your account. A later release makes this opt-in.
+- **What leaves the process.** Argument values never do: an authorization request carries argument names, count and declared types only. From a decorated Lambda, each authorization request carries the action (`{actionGroup}/{apiPath}`), the resource URI (`bedrock://agent/<agentId>/action/<actionGroup><apiPath>`), the tenant id, and the event's agent id, agent alias (when present), action group, `apiPath` and `httpMethod`. A declared intent is not added: the `watchlight_intent/declare_intent` tool records it under the session's `watchlight_session_id` attribute, but the decorator looks it up under the id of the run it opens for each invocation, and the two never match, so the declared objective, category and justification are not sent with these requests in 0.4.0. **Prompt text also leaves the process:** the decorator sends the event's `inputText`, with each run of whitespace collapsed to one space, trimmed, and cut to its first 256 UTF-8 bytes, as the run's `intent_objective` when it opens the run (on the `execution_started` event, marked as plugin-derived). It is not redacted, so do not put secrets or personal data in the prompt if that text must stay in your account. A later release makes this opt-in.
 - **Egress.** When a Watchlight proxy URL is configured (`connect_proxy_url` or `WATCHLIGHT_PROXY_URL`), `start_run` refuses the run with `GovernanceUnavailable` if Watchlight issued no proxy token or the local CONNECT sidecar fails to start. It never falls back to direct egress. **One governed run per process.** While a run owns the egress proxy, starting another run in the same process raises `SidecarRunActive` (a `GovernanceUnavailable`) and leaves the running one as it is. The owning run releases it when it ends, or when its session expires (`ttl_seconds`, 3600 by default) if it is never completed. Once the owner has ended, its proxy answers every new CONNECT with 403, so traffic fails rather than going direct. Run concurrent governed runs in separate processes.
 
 ### Limits of the Bedrock API

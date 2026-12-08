@@ -336,6 +336,51 @@ async def test_declared_start_objective_is_carried_declared() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "objective, got",
+    [("", "a blank string"), ("  \n\t ", "a blank string"), ({"o": "x"}, "dict"), (42, "int")],
+)
+async def test_unrecordable_declared_start_objective_is_refused(objective: Any, got: str) -> None:
+    """A declared objective that is not a non-empty string once normalised
+    raises, records nothing, and leaves the handle usable."""
+    backend = _OrderedBackend()
+    async with _handle(_DeferredHandle, backend) as handle:
+        with pytest.raises(WatchlightContractError, match=f"objective must be a non-empty string \\(got {got}\\)"):
+            handle._declare_start_objective(objective)
+        assert handle._start_objective is None
+        assert backend.published_events == []
+        # The refusal records nothing: a valid declaration is accepted after it.
+        assert handle._declare_start_objective("Collect filings") == "Collect filings"
+        await handle.authorize_action("read", "doc")
+    (start,) = _starts(backend)
+    assert start["payload"]["intent_objective"] == "Collect filings"
+    assert start["payload"]["intent_provenance"] == "declared"
+
+
+@pytest.mark.asyncio
+async def test_unrecordable_declared_start_objective_alone_writes_a_start_without_intent() -> None:
+    backend = _OrderedBackend()
+    async with _handle(_DeferredHandle, backend) as handle:
+        with pytest.raises(WatchlightContractError):
+            handle._declare_start_objective("   ")
+        await handle.authorize_action("read", "doc")
+    (start,) = _starts(backend)
+    assert "intent_objective" not in start["payload"]
+    assert "intent_provenance" not in start["payload"]
+
+
+@pytest.mark.asyncio
+async def test_none_declared_start_objective_declares_none() -> None:
+    backend = _OrderedBackend()
+    async with _handle(_DeferredHandle, backend) as handle:
+        assert handle._declare_start_objective(None) is None
+        assert handle._start_objective is None
+        await handle.authorize_action("read", "doc")
+    (start,) = _starts(backend)
+    assert "intent_objective" not in start["payload"]
+
+
+@pytest.mark.asyncio
 async def test_declared_start_objective_after_the_start_raises() -> None:
     backend = _OrderedBackend()
     async with _handle(_DeferredHandle, backend) as handle:
@@ -357,17 +402,6 @@ async def test_conflicting_declared_objective_raises_and_same_is_a_no_op() -> No
         assert backend.published_events == []
     (start,) = _starts(backend)
     assert start["payload"]["intent_objective"] == "Objective Y"
-
-
-@pytest.mark.asyncio
-async def test_non_string_objective_records_nothing() -> None:
-    backend = _OrderedBackend()
-    async with _handle(_DeferredHandle, backend) as handle:
-        assert handle._declare_start_objective(None) is None
-        assert handle._declare_start_objective("   ") is None
-    (start,) = _starts(backend)
-    assert "intent_objective" not in start["payload"]
-    assert "intent_provenance" not in start["payload"]
 
 
 # ─── The agent's declaration against the operator's ───────────────────

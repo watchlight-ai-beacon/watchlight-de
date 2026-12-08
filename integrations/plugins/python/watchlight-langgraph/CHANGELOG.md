@@ -3,7 +3,15 @@
 Releases before 0.6.0 are in the repository's
 [CHANGELOG](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/CHANGELOG.md).
 
-## 0.7.0 (unreleased)
+## 0.7.1
+
+### Changed (breaking)
+
+- A declared objective must be a non-empty string. `handle.callback_handler(declared_intent_objective=...)` raises `WatchlightContractError` naming `declared_intent_objective` for `""`, a string that is empty once whitespace is collapsed, or a value that is not a string (a dict, a number), when the handler is built and before any call runs. Nothing is recorded or sent, no handler is built, and the handle accepts a valid objective afterwards. `WatchlightCallbackHandler` and `WatchlightAsyncCallbackHandler` built by hand raise the same error. `None` declares no objective.
+- A `WatchlightCallbackHandler` or `WatchlightAsyncCallbackHandler` built by hand with `run_handle=` and `declared_intent_objective=` records the objective on the run handle, as `callback_handler` does, so the run's `execution_started` carries it with provenance `declared`. It raises `WatchlightContractError`, building nothing, when the run's start was already written, when the objective conflicts with the run's, or when `execution_id` is not the run's own (a sub-agent's intent comes from its spawn).
+- Works with `watchlight-agent-sdk` 0.12.6 or later, below 0.13 (the floor is unchanged); `watchlight-agent-sdk` 0.12.7 refuses the same objectives in the run handle too.
+
+## 0.7.0 (2026-12-07)
 
 ### Changed (breaking)
 
