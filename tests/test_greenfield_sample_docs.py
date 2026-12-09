@@ -8,13 +8,32 @@ docs section instead of carrying a copy.
 
 from __future__ import annotations
 
+import importlib
 import pathlib
 import re
-
-from watchlight_core import GOVERNANCE_ACTIONS, greenfield_require_declared_policy
+import sys
+import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLUGINS = ROOT / "integrations" / "plugins" / "python"
+
+
+def _source_greenfield():
+    """``watchlight_core.greenfield`` loaded from this checkout's source, not
+    from an installed ``watchlight_core``: the repository suite also runs
+    where the SDK is not installed, or where a released one is. The module
+    needs only ``watchlight_core.actions`` (standard library only)."""
+    name = "_greenfield_sample_docs_src"
+    if name not in sys.modules:
+        package = types.ModuleType(name)
+        package.__path__ = [str(PLUGINS / "watchlight-core" / "watchlight_core")]
+        sys.modules[name] = package
+    return importlib.import_module(f"{name}.greenfield")
+
+
+_GREENFIELD = _source_greenfield()
+GOVERNANCE_ACTIONS = _GREENFIELD.GOVERNANCE_ACTIONS
+greenfield_require_declared_policy = _GREENFIELD.greenfield_require_declared_policy
 SECTION_LINK = "docs/integrations.md#require-a-declared-intent-greenfield"
 SAMPLE_ID = '@id("greenfield-require-declared-intent")'
 

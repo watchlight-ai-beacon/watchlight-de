@@ -5,18 +5,28 @@ The Lambda decorator decides an action-group call as
 ``Action::"<action group>/<API path>"``. Under
 ``greenfield_require_declared_policy()`` that shape is refused until the
 session has declared its intent through the synthetic
-``watchlight_intent/declare_intent`` tool, and allowed once it has. The engine
-is required: without it these tests fail; they never skip.
+``watchlight_intent/declare_intent`` tool, and allowed once it has. Without
+the engine the tests skip (the boto3-variant jobs install none); with
+``WATCHLIGHT_REQUIRE_ENGINE`` set (the plugin matrix) a missing engine fails
+here.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import uuid
 from typing import Any, Dict, List
 
 import pytest
+
+try:
+    import watchlight_engine  # noqa: F401
+except ImportError:
+    if os.environ.get("WATCHLIGHT_REQUIRE_ENGINE", "").strip() not in ("", "0"):
+        raise
+    pytest.skip("the Developer Edition engine is not installed", allow_module_level=True)
 
 from watchlight_core import (
     INTENT_ENFORCEMENT_MODE_ENV_VAR,
