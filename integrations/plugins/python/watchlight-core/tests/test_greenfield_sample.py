@@ -8,6 +8,8 @@ declares, and allowed after; every governance action is left alone.
 
 from uuid import uuid4
 
+import asyncio
+
 import pytest
 
 pytest.importorskip("watchlight_engine")
@@ -191,3 +193,54 @@ async def test_without_the_sample_every_tool_shape_is_allowed(action: str) -> No
     handle = _handle(_client(PERMIT_ALL))
     result = await handle.authorize_action_detailed(action=action, resource="report")
     assert result.decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_a_task_started_during_a_governance_decision_cannot_use_it() -> None:
+    """The permission for a governance decision is an argument, not ambient
+    state: a task the backend starts while deciding it is refused when it
+    later asks for a tool decision under the same name."""
+    client = _client(PERMIT_ALL)
+    handle = _handle(client)
+    original = client.authorize
+    later: list = []
+    gate = asyncio.Event()
+
+    async def tool_call_later() -> None:
+        await gate.wait()
+        later.append(await handle.authorize_action_detailed(action="chat", resource="m"))
+
+    tasks: list = []
+
+    async def spawning(*a, **k):
+        if not tasks:
+            tasks.append(asyncio.create_task(tool_call_later()))
+        return await original(*a, **k)
+
+    client.authorize = spawning  # type: ignore[method-assign]
+    governed = await handle._authorize_governance_action_detailed("chat", "m")
+    assert governed.decision == "allow"
+    gate.set()
+    await tasks[0]
+    (result,) = later
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+
+
+@pytest.mark.asyncio
+async def test_a_governance_grant_admits_one_decision_on_its_own_handle_only() -> None:
+    from watchlight_core.run_handle import _GovernanceGrant
+
+    handle = _handle(_client(PERMIT_ALL))
+    other = _handle(_client(PERMIT_ALL))
+    grant = _GovernanceGrant(handle, "chat")
+    refused = await other.authorize_action_detailed("chat", "m", _governance=grant)
+    assert refused.refusal == REFUSAL_INVALID_REQUEST
+    wrong_name = await handle.authorize_action_detailed(
+        "spawn_subagent", "m", _governance=_GovernanceGrant(handle, "chat")
+    )
+    assert wrong_name.refusal == REFUSAL_INVALID_REQUEST
+    assert (await handle.authorize_action_detailed("chat", "m", _governance=grant)).decision == "allow"
+    spent = await handle.authorize_action_detailed("chat", "m", _governance=grant)
+    assert spent.refusal == REFUSAL_INVALID_REQUEST
+    forged = await handle.authorize_action_detailed("chat", "m", _governance=object())  # type: ignore[arg-type]
+    assert forged.refusal == REFUSAL_INVALID_REQUEST

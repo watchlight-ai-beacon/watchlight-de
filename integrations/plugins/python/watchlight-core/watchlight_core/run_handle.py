@@ -96,13 +96,26 @@ _OTLP_UNRESOLVED: Any = object()
 
 logger = get_logger("watchlight_core.run_handle")
 
-#: Set only by :meth:`BaseRunHandle._authorize_governance_action_detailed`,
-#: around the one governance decision it makes. A call made through the
-#: public authorize methods never sets it, so a reserved governance action
-#: name on the tool path is refused.
-_GOVERNANCE_DECISION: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
-    "watchlight_core.run_handle._governance_decision", default=None
-)
+class _GovernanceGrant:
+    """Permission for ONE governance decision under a reserved action name,
+    made by :meth:`BaseRunHandle._authorize_governance_action_detailed` and
+    passed down to the guard as an argument (never ambient state, so a task
+    started during the decision does not inherit it). It is bound to one
+    handle and one action, and is spent by the first decision that uses it."""
+
+    __slots__ = ("handle", "action", "spent")
+
+    def __init__(self, handle: Any, action: str) -> None:
+        self.handle = handle
+        self.action = action
+        self.spent = False
+
+    def admits(self, handle: Any, action: Any) -> bool:
+        """Spend the grant when it is for ``handle`` and ``action``."""
+        if self.spent or self.handle is not handle or self.action != action:
+            return False
+        self.spent = True
+        return True
 
 #: Bound on sending a run's held events when a decision ends the run, for
 #: a backend without lanes (a backend with lanes never waits on the
@@ -1812,11 +1825,9 @@ class BaseRunHandle:
 
         if action not in GOVERNANCE_ACTIONS:
             raise ValueError(f"{action!r} is not a governance action")
-        token = _GOVERNANCE_DECISION.set(action)
-        try:
-            return await self.authorize_action_detailed(action, resource, **kwargs)
-        finally:
-            _GOVERNANCE_DECISION.reset(token)
+        return await self.authorize_action_detailed(
+            action, resource, **kwargs, _governance=_GovernanceGrant(self, action)
+        )
 
     async def authorize_action_detailed(
         self,
@@ -1828,6 +1839,7 @@ class BaseRunHandle:
         *,
         principal: Optional[str] = None,
         allow_no_run_handle: bool = False,
+        _governance: Optional[_GovernanceGrant] = None,
     ) -> AuthorizeResult:
         """Rich-result variant of :meth:`authorize_action`.
 
@@ -2009,7 +2021,9 @@ class BaseRunHandle:
         # (``_authorize_governance_action_detailed``) may name one.
         from .greenfield import is_reserved_action
 
-        if is_reserved_action(action) and _GOVERNANCE_DECISION.get() != action:
+        if is_reserved_action(action) and not (
+            isinstance(_governance, _GovernanceGrant) and _governance.admits(self, action)
+        ):
             self._plugin.last_actions_denied += 1
             logger.error(
                 "refused a tool-path decision named with a reserved governance "

@@ -1337,6 +1337,7 @@ the list in your plugin's form:
 | LangChain, LangGraph, Pydantic AI, Strands, Claude Agent SDK | `Resource::"<tool name>"` | `[Resource::"send_email", Resource::"transfer_funds"]` |
 | Google ADK | `Tool::"<tool name>"` | `[Tool::"send_email", Tool::"transfer_funds"]` |
 | DeepAgents | `Resource::"deepagents://tool/<tool name>"` (a filesystem tool: `deepagents://fs/<path>`) | `[Resource::"deepagents://tool/send_email", Resource::"deepagents://tool/transfer_funds"]` |
+| AWS Bedrock runtime (Converse) | `Resource::"<tool name>"` | `[Resource::"send_email", Resource::"transfer_funds"]` |
 | AWS Bedrock Agents | `Resource::"bedrock://agent/<agent id>/action/<action group><API path>"` | One entry per action-group call, for example `Resource::"bedrock://agent/AGENT12345/action/payments/transfer"` |
 
 A list in another plugin's form matches nothing, and the tool is then allowed
