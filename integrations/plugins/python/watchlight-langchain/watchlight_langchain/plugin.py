@@ -31,6 +31,7 @@ from watchlight_core import (
     GovernanceBackend,
     GovernanceTelemetry,
     GovernanceUnavailable,
+    WatchlightContractError,
     application_id_from_env,
     get_logger,
     load_default_credential,
@@ -63,7 +64,18 @@ DEFAULT_TTL_SECONDS = 3600
 #: The default local timer of a sub-agent whose grant names no time limit.
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
 
-#: Raised as :class:`GovernanceUnavailable` when the plugin is built with no
+
+class BackendNotConfigured(WatchlightContractError, ValueError):
+    """The plugin was built with no governance backend.
+
+    A configuration error, raised by the constructor before anything is
+    built or contacted: no ``governance=``, no ``apdp_url=`` and no
+    ``WATCHLIGHT_APDP_URL``. It is a :class:`watchlight_core.WatchlightContractError`
+    and a ``ValueError``, never a :class:`GovernanceUnavailable`: no run
+    exists, so nothing halts."""
+
+
+#: Raised as :class:`BackendNotConfigured` when the plugin is built with no
 #: backend: no ``governance=``, no ``apdp_url=`` and no
 #: ``WATCHLIGHT_APDP_URL``.
 NO_BACKEND_MESSAGE = (
@@ -298,8 +310,8 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
     backend such as :class:`watchlight_core.InProcessClient`, the Developer
     Edition engine in this process), or the Enterprise server's URL in
     ``apdp_url=`` or ``WATCHLIGHT_APDP_URL``. With none of the three,
-    construction raises :class:`GovernanceUnavailable` and nothing is
-    contacted. ``intent_enforcement_mode`` (or
+    construction raises :class:`BackendNotConfigured` (a ``ValueError``)
+    and nothing is contacted. ``intent_enforcement_mode`` (or
     ``WATCHLIGHT_INTENT_ENFORCEMENT_MODE``) must be ``brownfield`` or
     ``greenfield``; any other value raises ``ValueError``.
 
@@ -389,7 +401,7 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
             if apdp_url is None:
                 apdp_url = os.getenv("WATCHLIGHT_APDP_URL")
             if not isinstance(apdp_url, str) or not apdp_url.strip():
-                raise GovernanceUnavailable(NO_BACKEND_MESSAGE)
+                raise BackendNotConfigured(NO_BACKEND_MESSAGE)
             apdp_url = apdp_url.strip()
         # Credential: an explicit key wins; else the default credential
         # (WATCHLIGHT_PLUGIN_TOKEN and friends). One that is present but

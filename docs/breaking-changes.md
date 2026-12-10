@@ -300,14 +300,19 @@ plugin = WatchlightLangChainPlugin()
 
 **After** (`watchlight-langchain` 0.2.2), the plugin takes its backend from
 `governance=`, then `apdp_url=`, then `WATCHLIGHT_APDP_URL`. With none of
-them set, the same code raises this error, and nothing is contacted:
+them set, the same code raises this configuration error, and nothing is
+contacted:
 
 ```text
-watchlight_core.errors.GovernanceUnavailable: WatchlightLangChainPlugin needs a governance backend, and none is configured. For the Developer Edition, pass one built in this process: WatchlightLangChainPlugin(governance=InProcessClient(policies)), with InProcessClient from watchlight_core. For Enterprise, pass apdp_url=, or set WATCHLIGHT_APDP_URL with the plugin credential (WATCHLIGHT_PLUGIN_TOKEN and WATCHLIGHT_TENANT_ID). Nothing was contacted.
+watchlight_langchain.plugin.BackendNotConfigured: WatchlightLangChainPlugin needs a governance backend, and none is configured. For the Developer Edition, pass one built in this process: WatchlightLangChainPlugin(governance=InProcessClient(policies)), with InProcessClient from watchlight_core. For Enterprise, pass apdp_url=, or set WATCHLIGHT_APDP_URL with the plugin credential (WATCHLIGHT_PLUGIN_TOKEN and WATCHLIGHT_TENANT_ID). Nothing was contacted.
 ```
 
 In 0.2.2, these rules hold:
 
+- *The error is a configuration error.* `watchlight_langchain.BackendNotConfigured`
+  is a `watchlight_core.WatchlightContractError` and a `ValueError`, not a
+  `GovernanceUnavailable`: no run exists yet, so nothing halts. Catch it by
+  its class, or as `ValueError`.
 - *`WATCHLIGHT_APDP_URL` is read by the constructor.* With it set, and no
   `governance=` or `apdp_url=`, the plugin sends its decisions to that server.
 - *A credential is not a backend.* `WATCHLIGHT_PLUGIN_TOKEN` without a server

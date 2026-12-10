@@ -40,7 +40,7 @@ from .middleware import (
     SUBAGENT_NOT_STARTED,
     root_run,
 )
-from .plugin import RunHandle, WatchlightLangChainPlugin
+from .plugin import BackendNotConfigured, RunHandle, WatchlightLangChainPlugin
 from .state_adapter import state_from_langchain_plugin
 from .subagents import SUBAGENT_NO_TEXT, SUBAGENT_REQUEST_MAX_BYTES, create_governed_subagent
 from .traces import (
@@ -59,6 +59,7 @@ __all__ = [
     "root_run",
     "direct_model_use",
     "AgentNotRegistered",
+    "BackendNotConfigured",
     "GovernanceUnavailable",
     "NestedRunEscapedError",
     "OtherPluginGoverns",

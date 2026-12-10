@@ -19,9 +19,11 @@ from watchlight_core import (
     ApdpClient,
     GovernanceUnavailable,
     InProcessClient,
+    WatchlightContractError,
 )
-from watchlight_langchain import WatchlightLangChainPlugin, create_governed_agent
+from watchlight_langchain import BackendNotConfigured, WatchlightLangChainPlugin, create_governed_agent
 from watchlight_langchain.middleware import WatchlightGateMiddleware
+from watchlight_langchain.plugin import NO_BACKEND_MESSAGE
 
 from _scripted import PROMPT, SCRIPTED_CHAT_MODEL, call, scripted
 from conftest import ROOT_SLUG
@@ -55,8 +57,13 @@ def _in_process(tmp_path: Any, *policies: str) -> InProcessClient:
 
 
 def _refuses_with_no_backend(**kwargs: Any) -> str:
-    with pytest.raises(GovernanceUnavailable) as err:
+    with pytest.raises(BackendNotConfigured) as err:
         WatchlightLangChainPlugin(**kwargs)
+    # A configuration error, never a governance outage: no run exists, so
+    # nothing reads it as a halt.
+    assert isinstance(err.value, ValueError) and isinstance(err.value, WatchlightContractError)
+    assert not isinstance(err.value, GovernanceUnavailable)
+    assert str(err.value) == NO_BACKEND_MESSAGE
     return str(err.value)
 
 

@@ -208,13 +208,13 @@ A provider can run a tool on its own servers inside a model call (web search, co
 2. `apdp_url=`: the Enterprise server URL.
 3. `WATCHLIGHT_APDP_URL`: the Enterprise server URL, from the environment.
 
-With none of them, building the plugin raises `GovernanceUnavailable`, and nothing is contacted:
+With none of them, building the plugin raises `BackendNotConfigured`, a configuration error (a `WatchlightContractError` and a `ValueError`), and nothing is contacted:
 
 ```python
 from watchlight_langchain import WatchlightLangChainPlugin
 
 WatchlightLangChainPlugin()
-# watchlight_core.errors.GovernanceUnavailable: WatchlightLangChainPlugin needs a governance backend, and none is configured. ...
+# watchlight_langchain.plugin.BackendNotConfigured: WatchlightLangChainPlugin needs a governance backend, and none is configured. ...
 ```
 
 The message names `InProcessClient` for the Developer Edition and the variables for Enterprise. A credential such as `WATCHLIGHT_PLUGIN_TOKEN` without a server URL is not a backend. It also takes:
@@ -383,7 +383,8 @@ A refused tool call is not an exception: the model gets an error tool message an
 
 | Error | Meaning |
 |---|---|
-| `GovernanceUnavailable` | A governed run could not be opened or kept: the plugin built with no backend (no `governance=`, `apdp_url=` or `WATCHLIGHT_APDP_URL`), `from_env()` without `WATCHLIGHT_APDP_URL`, a backend that did not open the run, a synchronous `invoke`, `stream` or `batch`, Watchlight middleware used outside `create_governed_agent`, or a sub-agent that is refused when it is built or called without its spawn. |
+| `BackendNotConfigured` | When the plugin is built with no backend: no `governance=`, `apdp_url=` or `WATCHLIGHT_APDP_URL` (a blank URL, or a credential without a URL, counts as none). A configuration error: a `WatchlightContractError` and a `ValueError`. |
+| `GovernanceUnavailable` | A governed run could not be opened or kept: `from_env()` without `WATCHLIGHT_APDP_URL`, a backend that did not open the run, a synchronous `invoke`, `stream` or `batch`, Watchlight middleware used outside `create_governed_agent`, or a sub-agent that is refused when it is built or called without its spawn. |
 | `ValueError` | When the plugin is built: an `intent_enforcement_mode` or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` other than `brownfield` or `greenfield`, a malformed `allowed_model_classes` entry, or a `subagent_timeout_seconds` below 1. |
 | `RunNotOpen` | A hook found no open run: the run was closed, its pause expired, or it was opened on another thread or in another process. A kind of `GovernanceUnavailable`. |
 | `AgentNotRegistered` | The agent's slug is not registered. |

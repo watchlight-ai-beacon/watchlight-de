@@ -74,7 +74,7 @@ With the `watchlight` package installed next to a plugin, `governed_plugin` retu
 - It also refuses `governance=` and `apdp_url=`.
 - The backend is `WATCHLIGHT_APDP_URL` (networked) or, when that is unset, the in-process engine.
 - To use a backend object of your own, construct the framework plugin directly, for example `WatchlightLangGraphPlugin(governance=InProcessClient(...))`.
-- `WatchlightLangChainPlugin(...)` needs a backend: `governance=`, `apdp_url=` or `WATCHLIGHT_APDP_URL`. With none, it raises `GovernanceUnavailable` when it is built.
+- `WatchlightLangChainPlugin(...)` needs a backend: `governance=`, `apdp_url=` or `WATCHLIGHT_APDP_URL`. With none, it raises `watchlight_langchain.BackendNotConfigured` when it is built: a configuration error, a `WatchlightContractError` and a `ValueError`, never `GovernanceUnavailable`.
 
 ### What a plugin call can express
 
