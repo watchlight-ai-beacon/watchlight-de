@@ -313,6 +313,10 @@ In 0.2.2, these rules hold:
   is a `watchlight_core.WatchlightContractError` and a `ValueError`, not a
   `GovernanceUnavailable`: no run exists yet, so nothing halts. Catch it by
   its class, or as `ValueError`.
+- *`from_env()` raises it too.* `WatchlightLangChainPlugin.from_env()`, and
+  `create_governed_agent` without `plugin=`, raise `BackendNotConfigured`
+  when `WATCHLIGHT_APDP_URL` is not set or blank (in 0.2.1,
+  `GovernanceUnavailable`).
 - *`WATCHLIGHT_APDP_URL` is read by the constructor.* With it set, and no
   `governance=` or `apdp_url=`, the plugin sends its decisions to that server.
 - *A credential is not a backend.* `WATCHLIGHT_PLUGIN_TOKEN` without a server

@@ -4,21 +4,37 @@ from __future__ import annotations
 
 import pytest
 
-from watchlight_core import GovernanceUnavailable
-from watchlight_langchain import WatchlightLangChainPlugin, create_governed_agent
+from watchlight_core import GovernanceUnavailable, WatchlightContractError
+from watchlight_langchain import BackendNotConfigured, WatchlightLangChainPlugin, create_governed_agent
+from watchlight_langchain.plugin import FROM_ENV_NO_URL_MESSAGE
 
 from _scripted import scripted
 from conftest import ROOT_SLUG
 
 
-def test_from_env_requires_the_server_url():
-    with pytest.raises(GovernanceUnavailable):
+def _is_a_configuration_error(error: BaseException) -> None:
+    # No run exists yet, so it is never read as governance being unavailable.
+    assert isinstance(error, ValueError) and isinstance(error, WatchlightContractError)
+    assert not isinstance(error, GovernanceUnavailable)
+    assert str(error) == FROM_ENV_NO_URL_MESSAGE
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_from_env_requires_the_server_url(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("WATCHLIGHT_APDP_URL", raising=False)
+    else:
+        monkeypatch.setenv("WATCHLIGHT_APDP_URL", value)
+    with pytest.raises(BackendNotConfigured) as err:
         WatchlightLangChainPlugin.from_env()
+    _is_a_configuration_error(err.value)
 
 
-def test_the_factory_without_a_plugin_reads_the_environment():
-    with pytest.raises(GovernanceUnavailable):
+def test_the_factory_without_a_plugin_reads_the_environment(monkeypatch):
+    monkeypatch.delenv("WATCHLIGHT_APDP_URL", raising=False)
+    with pytest.raises(BackendNotConfigured) as err:
         create_governed_agent(scripted(), [], agent_slug=ROOT_SLUG)
+    _is_a_configuration_error(err.value)
 
 
 @pytest.mark.parametrize("slug", ["", "   ", None, 3])
