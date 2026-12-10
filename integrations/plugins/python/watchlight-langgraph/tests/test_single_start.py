@@ -664,16 +664,19 @@ async def test_start_refused_all_run_drops_events_at_close(
         for r in caplog.records
     )
     assert handler.buffered_count() == 0
-    terminal_at = max(
-        i
-        for i, item in enumerate(backend.log)
-        if item[1] in ("execution_completed", "execution_failed")
-    )
-    # An explicit flush after the close writes no start after the terminal event.
+    # A start the server does not accept halts the run (watchlight-agent-sdk
+    # 0.12.7): the run ends failed, and its terminal event is held until its
+    # start is accepted, which this server never does. Nothing is completed.
+    assert handle.is_halted()
+    assert all(item[1] != "execution_completed" for item in backend.log)
+    assert await handle.flush_lineage(timeout_s=0.05) is False
+    written = len(backend.log)
+    # An explicit flush after the close writes nothing more for the run.
     await chain.ainvoke({"q": 2}, config={"callbacks": [handler]})
     assert await handler.flush() == 0
     assert handler.buffered_count() == 0
-    assert all(item[1] != "execution_started" for item in backend.log[terminal_at + 1 :])
+    assert all(item[0] == "refused" for item in backend.log[written:])
+    handle._halt_delivery.cancel()
 
 
 # A refused child start is not marked as written ─────────────────────────

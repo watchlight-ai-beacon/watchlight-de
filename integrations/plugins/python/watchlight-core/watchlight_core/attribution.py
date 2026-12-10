@@ -119,6 +119,8 @@ class EgressRefused(GovernanceUnavailable):
     """No live run or sub-agent can be named for egress in this context.
     ``reason`` is a short code, never a credential."""
 
+    code = "egress_refused"
+
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"egress refused: {reason}")

@@ -94,9 +94,13 @@ logger = logging.getLogger(__name__)
 class UngovernedToolCall(GovernanceUnavailable):
     """A tool started that no governed agent authorized."""
 
+    code = "ungoverned_tool_call"
+
 
 class UngovernedModelCall(GovernanceUnavailable):
     """A model was called inside a governed tool body."""
+
+    code = "ungoverned_model_call"
 
 
 class OtherPluginGoverns(GovernanceUnavailable):
@@ -107,6 +111,8 @@ class OtherPluginGoverns(GovernanceUnavailable):
     decide the same tool call twice, under two resource names, in two
     root runs.
     """
+
+    code = "other_plugin_governs"
 
     def __init__(self, owner: str, governing: str, *, unknown: bool = False) -> None:
         self.owner = owner

@@ -28,7 +28,7 @@ Both are deliberately typed (not strings) so plugin call sites can
 from __future__ import annotations
 
 from enum import Enum
-from typing import List, Optional
+from typing import ClassVar, List, Optional
 
 
 class WatchlightError(Exception):
@@ -111,14 +111,57 @@ class AgentNotRegistered(WatchlightError):
     """
 
 
-class GovernanceUnavailable(WatchlightError):
-    """The server didn't accept the session create.
+#: :attr:`GovernanceHalt.code` of :class:`GovernanceHalt` itself.
+GOVERNANCE_HALT = "governance_halt"
+#: :attr:`GovernanceHalt.code` of :class:`GovernanceUnavailable`, and the
+#: closed reason code (``error_type``) on the ``execution_failed`` event of
+#: a run that halted because governance could not be reached.
+GOVERNANCE_UNAVAILABLE = "governance_unavailable"
 
-    Caller MUST refuse to proceed. This is potentially transient
-    (network hiccup, a server restart) but the right behaviour at the
-    plugin layer is still fail-closed; let an outer retry layer
-    decide whether to re-attempt the run.
+
+class GovernanceHalt(Exception):
+    """The run must stop: governance cannot decide for it.
+
+    The base of every error that ends a run because governance did not
+    give a decision. Tell the kinds apart by type, or by :attr:`code`,
+    never by the message text. :class:`GovernanceUnavailable` is the one
+    the SDK raises.
+
+    A run handle halts its run tree before any of its governed calls
+    raises a ``GovernanceHalt``. A framework plugin can also raise a
+    subclass of its own (with its own :attr:`code`) outside a run
+    handle, for example when it refuses to open a run, so test whether
+    a run halted with :meth:`~watchlight_core.BaseRunHandle.is_halted`.
+
+    A policy deny is not a ``GovernanceHalt``, and neither is a refusal
+    the server decided (:class:`GovernanceRefused`) or a run refused for
+    its missing credential (:class:`RunUncredentialed`): those are
+    reported and the run goes on.
     """
+
+    #: A stable, snake_case code for the kind of halt.
+    code: ClassVar[Optional[str]] = GOVERNANCE_HALT
+
+
+class GovernanceUnavailable(GovernanceHalt, WatchlightError):
+    """Governance could not be reached, or did not accept the run.
+
+    Raised when the server does not accept the session create, when a
+    sub-agent spawn gets no answer from governance, and by
+    :meth:`~watchlight_core.BaseRunHandle.ensure_not_halted` and every
+    governed call on a run that halted because governance could not be
+    reached. :attr:`code` is ``"governance_unavailable"``.
+
+    Caller MUST refuse to proceed: the model takes no further turn and no
+    tool runs. This is potentially transient (network hiccup, a server
+    restart) but the right behaviour at the plugin layer is still
+    fail-closed; let an outer retry layer decide whether to start a new
+    run. A halted run stays halted.
+
+    A subclass of :class:`GovernanceHalt` and of :class:`WatchlightError`.
+    """
+
+    code: ClassVar[Optional[str]] = GOVERNANCE_UNAVAILABLE
 
 
 class OtlpConfigurationError(WatchlightError, ValueError):
@@ -146,7 +189,7 @@ class IntentRefused(WatchlightError, ValueError):
     """
 
 
-class GovernanceRefused(GovernanceUnavailable):
+class GovernanceRefused(WatchlightError):
     """The server answered with a definitive refusal (``401`` / ``403``).
 
     Not an outage: the server decided. Carries the server's typed refusal
@@ -161,9 +204,12 @@ class GovernanceRefused(GovernanceUnavailable):
 
     Raised for a refused spawn request and a refused
     constraint-manifest fetch. A refusal is never degraded: it refuses the
-    run even when ``WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade``. A subclass of
-    :class:`GovernanceUnavailable`, so code that already refuses on that
-    error keeps refusing.
+    run even when ``WATCHLIGHT_PLAN_GOVERNANCE_MODE=degrade``.
+
+    A subclass of :class:`WatchlightError`, not of
+    :class:`GovernanceUnavailable` or :class:`GovernanceHalt`: the server
+    answered, so the run tree does not halt. Catch it by its own class
+    (or ``WatchlightError``) to refuse on it.
     """
 
     def __init__(
@@ -207,9 +253,7 @@ class CredentialBindsNoAgent(GovernanceRefused):
     identity (the ``agent=`` argument or ``WATCHLIGHT_AGENT``), and this
     error is raised when neither is set.
 
-    A subclass of :class:`GovernanceRefused` (and so of
-    :class:`GovernanceUnavailable`): code that already refuses on those
-    keeps refusing. Not transient; do not retry.
+    A subclass of :class:`GovernanceRefused`. Not transient; do not retry.
     """
 
     def __init__(self, message: str, *, status_code: int = 403) -> None:
@@ -273,15 +317,20 @@ class SpawnRefusedRootRunError(NestedRunEscapedError):
         super().__init__(message, reason="spawn_refused_in_live_tree")
 
 
-class RunUncredentialed(GovernanceUnavailable):
+class RunUncredentialed(WatchlightError):
     """A run without a run credential was refused locally.
 
     Every call a backend makes for a run carries that run's own
     credential; a run never acts on the shared plugin bearer alone. A
     session the server opened without a run credential is refused when it
     is registered, and no call is sent for a run whose credential is gone.
-    A subclass of :class:`GovernanceUnavailable`.
+    A subclass of :class:`WatchlightError`, not of
+    :class:`GovernanceUnavailable` or :class:`GovernanceHalt`: the run is
+    refused locally and the run tree does not halt. :attr:`code` is
+    ``"run_uncredentialed"``.
     """
+
+    code: ClassVar[Optional[str]] = "run_uncredentialed"
 
 
 class ParentRunUncredentialed(RunUncredentialed):
@@ -291,9 +340,11 @@ class ParentRunUncredentialed(RunUncredentialed):
 
     The spawn is authenticated with the parent run's own credential, never
     with the shared tenant bearer, so no request is sent and the child
-    never runs. A subclass of :class:`GovernanceUnavailable`: code that
-    already refuses on that error keeps refusing.
+    never runs. A subclass of :class:`RunUncredentialed`. :attr:`code` is
+    ``"parent_run_uncredentialed"``.
     """
+
+    code: ClassVar[Optional[str]] = "parent_run_uncredentialed"
 
 
 class SidecarRunActive(GovernanceUnavailable):
@@ -306,8 +357,11 @@ class SidecarRunActive(GovernanceUnavailable):
     traffic onto the new run's credential, so the new run is refused
     before its sidecar is started, and the running one is left as it is.
     Run concurrent governed runs in separate processes. A subclass of
-    :class:`GovernanceUnavailable`.
+    :class:`GovernanceUnavailable`, with :attr:`code`
+    ``"sidecar_run_active"``.
     """
+
+    code: ClassVar[Optional[str]] = "sidecar_run_active"
 
 
 class EngineVersionUnsupported(WatchlightError):

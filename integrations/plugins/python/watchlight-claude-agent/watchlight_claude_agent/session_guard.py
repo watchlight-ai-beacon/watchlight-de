@@ -79,11 +79,15 @@ class UngovernableSession(GovernanceUnavailable):
     """The session's options would run Claude Code without the Watchlight
     gate; the session is refused before it starts."""
 
+    code = "ungovernable_session"
+
 
 class GovernanceBypassDetected(GovernanceUnavailable):
     """A governed session showed a tool call Watchlight did not decide, or
     started without Watchlight's hooks; the session was ended and the run
     terminated."""
+
+    code = "ungoverned_session_detected"
 
 
 def _flag_name(key: Any) -> str:

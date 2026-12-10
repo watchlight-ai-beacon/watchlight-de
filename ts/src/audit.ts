@@ -100,14 +100,19 @@ export type DecisionRecord = AuditRecordBase &
      *  refused against its delegated scope, before the policy was consulted, or
      *  (`authority_refused`) for new authority it was refused: a root scope, a
      *  scope from a token, an approval token, or a foreign parent scope.
-     *  The counters count it as a denied decision like any other `Deny`. */
+     *  The counters count it as a denied decision like any other `Deny`.
+     *  `cancelled` and `governance_halted` mark a `Deny` a Python framework
+     *  plugin writes after an `Allow` its call did not return (the action did
+     *  not run); the counters never count that marker. */
     readonly reason_code?:
       | "scope_violation"
       | "intent_required"
       | "time_budget_exceeded"
       | "delegation_invalidated"
       | "scope_missing"
-      | "authority_refused";
+      | "authority_refused"
+      | "cancelled"
+      | "governance_halted";
     /** Present with `reason_code` when the scope named the dimensions that
      *  refused the call. Names only, never the scope's contents or the call's
      *  values. */

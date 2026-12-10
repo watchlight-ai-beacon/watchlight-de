@@ -242,6 +242,20 @@ def test_a_failing_sink_never_changes_a_decision(name, tmp_path, capsys):
         assert canary not in err
 
 
+class _FailingEngine:
+    """An engine whose every decision fails, as an engine that cannot
+    evaluate a request does: it raises."""
+
+    def __init__(self, engine):
+        self._engine = engine
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    def authorize(self, _request):
+        raise RuntimeError("authorize failed: the engine cannot evaluate the request")
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_an_engine_refusal_is_recorded_as_a_deny(name, tmp_path):
     module = _plugin_module(name)
@@ -250,11 +264,13 @@ def test_an_engine_refusal_is_recorded_as_a_deny(name, tmp_path):
 
     async def run():
         async with await plugin.start_run("research-agent") as handle:
-            # An empty action is a request the engine cannot evaluate. (An
-            # empty principal is refused before the engine, unrecorded, as on
-            # the direct path: see the name-bounds tests below.)
+            # An engine that raises: a request it cannot evaluate. (An empty
+            # principal is refused before the engine, unrecorded, as on the
+            # direct path: see the name-bounds tests below. A malformed
+            # reference is an invalid-request Deny before the engine.)
+            plugin.apdp._engine = _FailingEngine(plugin.apdp._engine)
             await plugin.apdp.authorize(
-                principal='Agent::"a"', action="", resource="", context={"v": CANARIES[0]},
+                principal='Agent::"a"', action=ALLOWED[0], resource=ALLOWED[1], context={"v": CANARIES[0]},
                 session_id=handle.session_id,
             )
 
@@ -691,11 +707,12 @@ def test_a_record_that_cannot_be_built_never_changes_the_decision(monkeypatch, t
 
     async def run():
         if engine_raises:
-            # An empty action is a request the engine cannot evaluate.
+            # An engine that raises: a request it cannot evaluate.
+            backend._engine = _FailingEngine(backend._engine)
             with pytest.raises(Exception):
-                await backend.authorize('Agent::"a"', "", "")
+                await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')
             with pytest.raises(Exception):
-                await backend.authorize('Agent::"a"', "", "")
+                await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')
         else:
             first = await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')
             second = await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')
@@ -1171,6 +1188,21 @@ def test_a_wrapped_handle_supports_weak_references(name, tmp_path):
 
 # ── the SDK handle surface the wrapper depends on ──────────────────────────
 
+
+def _installed_sdk_release():
+    from importlib.metadata import version
+
+    return tuple(int(part) for part in version("watchlight-agent-sdk").split(".")[:3])
+
+
+#: The governance halt ships in watchlight-agent-sdk 0.12.7. The job that runs
+#: this suite against the releases on PyPI installs the newest published SDK,
+#: so the halt's methods, exits and call sites are checked there once 0.12.7
+#: is published, and the released surface before that; every in-tree run has
+#: the halt and checks all of it.
+SDK_HALT = _installed_sdk_release() >= (0, 12, 7)
+needs_sdk_halt = pytest.mark.skipif(not SDK_HALT, reason="needs watchlight-agent-sdk 0.12.7")
+
 #: Every public method of the SDK's run handles (the base class and each
 #: plugin's subclass), and how the wrapper treats it. A method added in a later
 #: release fails here until it is classified: one that can make or refuse a
@@ -1219,6 +1251,20 @@ HANDLE_METHODS = {
     "callback_handler": "builds a lineage callback handler, not a decision (LangGraph)",
     "detach_callbacks": "releases the callback handler's context, not a decision (LangGraph)",
 }
+
+if SDK_HALT:
+    HANDLE_METHODS.update({
+        # SDK 0.12.7: once governance could not be reached the run tree halts.
+        # `ensure_not_halted` raises GovernanceUnavailable on a halted run and
+        # decides nothing; every governed call on a halted run raises it before
+        # anything is sent, and the wrapper records that refusal
+        # (HANDLE_EXITS). `flush_lineage` waits for the halted run's held
+        # terminal event.
+        "ensure_not_halted": "raises on a halted run, not a decision",
+        "is_halted": "reads the run tree's halt flag, not a decision",
+        "halt": "halts the run tree; every later call is refused and recorded",
+        "flush_lineage": "waits for held lineage, not a decision",
+    })
 
 
 def _handle_classes():
@@ -1304,6 +1350,13 @@ HANDLE_EXITS = {
     ("return", "result"): "the backend's answer, recorded by the backend",
 }
 
+if SDK_HALT:
+    HANDLE_EXITS[("call", "self._raise_if_halted")] = (
+        "short-circuit on a run tree halted because governance could not be "
+        "reached (SDK 0.12.7), at entry and again just before the backend is "
+        "asked: raises GovernanceUnavailable, the wrapper records the Deny"
+    )
+
 #: The refusals the handle makes BEFORE it asks the backend. The backend never
 #: sees them, so only the wrapper can record them.
 LOCAL_EXITS = {
@@ -1314,12 +1367,8 @@ LOCAL_EXITS = {
     ("return", "deny", "intent_refused"),
     ("return", "deny", "reserved_action"),
 }
-
-
-def _installed_sdk_release():
-    from importlib.metadata import version
-
-    return tuple(int(part) for part in version("watchlight-agent-sdk").split(".")[:3])
+if SDK_HALT:
+    LOCAL_EXITS.add(("call", "self._raise_if_halted"))
 
 
 #: Reserved governance action names ship in watchlight-agent-sdk 0.12.7. The
@@ -1383,7 +1432,13 @@ def _handle_exits():
 
     from watchlight_core.run_handle import BaseRunHandle
 
-    tree = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle.authorize_action_detailed)))
+    # From SDK 0.12.7 the public method wraps one call of
+    # `_authorize_action_detailed_once`, which holds every exit
+    # (test_every_handle_decision_path_is_classified).
+    holder = (
+        BaseRunHandle._authorize_action_detailed_once if SDK_HALT else BaseRunHandle.authorize_action_detailed
+    )
+    tree = ast.parse(textwrap.dedent(_inspect.getsource(holder)))
     backend = [
         node.lineno
         for node in ast.walk(tree)
@@ -1416,6 +1471,10 @@ def test_every_handle_decision_path_is_classified():
     for cls in _handle_classes()[1:]:
         assert cls.authorize_action is BaseRunHandle.authorize_action, cls
         assert cls.authorize_action_detailed is BaseRunHandle.authorize_action_detailed, cls
+        if SDK_HALT:
+            assert (
+                cls._authorize_action_detailed_once is BaseRunHandle._authorize_action_detailed_once
+            ), cls
 
     # `authorize_action` only awaits `authorize_action_detailed`, so it has no
     # refusal path of its own.
@@ -1423,6 +1482,29 @@ def test_every_handle_decision_path_is_classified():
     awaited = [ast.unparse(n.value.func) for n in ast.walk(outer) if isinstance(n, ast.Await)]
     assert awaited == ["self.authorize_action_detailed"], awaited
     assert not [n for n in ast.walk(outer) if isinstance(n, ast.Raise)]
+
+    # `authorize_action_detailed` awaits one call and returns its result. On
+    # an unreachable answer it marks the run tree halted; on any other answer
+    # to a tree that halted while the call was in flight it refuses through
+    # `_raise_if_halted` (the wrapper records the Deny, or appends a
+    # value-free governance_halted Deny after the Allow the backend recorded).
+    if SDK_HALT:
+        detailed = ast.parse(textwrap.dedent(_inspect.getsource(BaseRunHandle.authorize_action_detailed)))
+        awaited = [ast.unparse(n.value.func) for n in ast.walk(detailed) if isinstance(n, ast.Await)]
+        assert awaited == ["self._authorize_action_detailed_once"], awaited
+        assert not [n for n in ast.walk(detailed) if isinstance(n, ast.Raise)]
+        returned = [ast.unparse(n.value) for n in ast.walk(detailed) if isinstance(n, ast.Return)]
+        assert returned == ["result"], returned
+        calls = {
+            ast.unparse(n.func)
+            for n in ast.walk(detailed)
+            if isinstance(n, ast.Call) and ast.unparse(n.func).startswith("self._")
+        }
+        assert calls == {
+            "self._authorize_action_detailed_once",
+            "self._halt_run",
+            "self._raise_if_halted",
+        }, calls
 
     exits = _handle_exits()
     found = {key for key, _ in exits}
@@ -1469,9 +1551,13 @@ DECISION_CALL_SITES = {
     ("watchlight_core.run_handle", "BaseRunHandle.authorize_action"): (
         "awaits authorize_action_detailed only (test_every_handle_decision_path_is_classified)"
     ),
-    ("watchlight_core.run_handle", "BaseRunHandle.authorize_action_detailed"): (
-        "the handle's one backend call: recorded by the backend; its own refusals "
-        "are recorded by the wrapper (HANDLE_EXITS)"
+    (
+        "watchlight_core.run_handle",
+        "BaseRunHandle._authorize_action_detailed_once" if SDK_HALT else "BaseRunHandle.authorize_action_detailed",
+    ): (
+        "the handle's one backend call (from SDK 0.12.7 authorize_action_detailed "
+        "wraps it): recorded by the backend; its own refusals are recorded by the "
+        "wrapper (HANDLE_EXITS)"
     ),
     ("watchlight_core.run_handle", "BaseRunHandle._authorize_governance_action_detailed"): (
         "awaits authorize_action_detailed only, for a decision under a reserved "
@@ -1859,10 +1945,12 @@ def test_a_refused_principal_is_a_windowed_denial_of_every_principal(tmp_path):
 
 
 @pytest.mark.parametrize("name", NAMES)
-def test_a_sink_that_raises_a_cancellation_leaves_exactly_one_record(name, tmp_path):
+def test_a_sink_that_raises_a_cancellation_records_the_allow_once_then_a_cancelled_marker(name, tmp_path):
     # A synchronous sink runs after the file line is written. If it raises a
-    # cancellation, the call already has its record: the wrapper must not add
-    # a second one while the cancellation goes on.
+    # cancellation, the call already has its record: the wrapper never
+    # records the call again as a refusal of its own. The call then ends
+    # cancelled without returning the Allow, so the action did not run: the
+    # trail says so with one value-free Deny (reason_code "cancelled").
     module = _plugin_module(name)
     audit = tmp_path / "audit.jsonl"
 
@@ -1878,7 +1966,10 @@ def test_a_sink_that_raises_a_cancellation_leaves_exactly_one_record(name, tmp_p
 
     asyncio.run(run())
     decisions = _decisions(_lines(audit))
-    assert [(r["intent"], r["decision"]) for r in decisions] == [(ALLOWED[0], "Allow")]
+    assert [(r["intent"], r["decision"], r.get("reason_code")) for r in decisions] == [
+        (ALLOWED[0], "Allow", None),
+        (ALLOWED[0], "Deny", "cancelled"),
+    ]
 
 
 def test_a_nested_call_in_a_tool_body_never_stands_in_for_the_tools_record(tmp_path):
@@ -1932,3 +2023,120 @@ def test_a_reserved_action_refused_by_the_handle_is_recorded_once(name, tmp_path
     asyncio.run(run())
     decisions = _decisions(_lines(audit))
     assert [(r["agent"], r["decision"]) for r in decisions] == [("reserved-agent", "Deny")]
+
+
+async def _governance_down(self, *a, **k):
+    """A backend authorize that stands in for a governance outage."""
+    raise ConnectionError("governance is down")
+
+
+@needs_sdk_halt
+def test_a_call_refused_on_a_halted_run_is_recorded_as_a_deny(tmp_path, monkeypatch):
+    # SDK 0.12.7: an outage halts the run tree, and each later governed call
+    # raises GovernanceUnavailable before the backend is asked. The backend
+    # never sees those calls, so the wrapper records each one as a Deny.
+    from watchlight_core import GovernanceUnavailable, InProcessClient
+
+    module = _plugin_module("langgraph")
+    audit = tmp_path / "audit.jsonl"
+    plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
+
+    async def run():
+        async with await plugin.start_run("halt-agent") as handle:
+            assert await handle.authorize_action(*ALLOWED) is True
+            monkeypatch.setattr(InProcessClient, "authorize", _governance_down)
+            result = await handle.authorize_action_detailed(*ALLOWED)
+            assert (result.decision, result.refusal) == ("deny", "unreachable")
+            assert handle.is_halted()
+            with pytest.raises(GovernanceUnavailable):
+                await handle.authorize_action(*ALLOWED)
+
+    asyncio.run(run())
+    verdicts = [record["decision"] for record in _decisions(_lines(audit))]
+    assert verdicts == ["Allow", "Deny", "Deny"], verdicts
+
+
+@needs_sdk_halt
+@pytest.mark.parametrize("halted_on", ["root", "child"])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_plugin_child_shares_the_halt(name, halted_on, tmp_path):
+    # SDK 0.12.7: a child built by the plugin's own spawn (with
+    # parent_handle, or alone and then registered, as Pydantic AI does)
+    # shares its run tree's halt both ways, and refuses every later call.
+    from watchlight_core import GovernanceUnavailable
+
+    module = _plugin_module(name)
+    plugin = module.governed_plugin(POLICIES, audit_path=str(tmp_path / "audit.jsonl"))
+
+    async def run():
+        async with await plugin.start_run("lead-agent") as handle:
+            child = await _spawn(plugin, handle, "research-sub")
+            assert not handle.is_halted() and not child.is_halted()
+            (handle if halted_on == "root" else child)._halt_run("authorize")
+            assert handle.is_halted() and child.is_halted()
+            for h in (handle, child):
+                with pytest.raises(GovernanceUnavailable):
+                    await h.authorize_action(*ALLOWED)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", [pytest.param("halt", marks=needs_sdk_halt), "cancel"])
+@pytest.mark.parametrize("name", NAMES)
+def test_an_allow_refused_after_the_halt_is_followed_by_a_deny(name, ending, tmp_path):
+    # The backend recorded its Allow, then the run tree halted before the
+    # handle acted on it: the handle refuses it, and the trail says so with a
+    # value-free Deny (reason_code governance_halted) after the Allow.
+    from watchlight_core import GovernanceUnavailable
+
+    module = _plugin_module(name)
+    audit = tmp_path / "audit.jsonl"
+    plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
+
+    async def run():
+        async with await plugin.start_run("lead-agent") as handle:
+            backend = handle._wl_inner._plugin.apdp
+            answer = backend.authorize
+            answered, release = asyncio.Event(), asyncio.Event()
+
+            async def held(*args, **kwargs):
+                result = await answer(*args, **kwargs)
+                answered.set()
+                await release.wait()
+                return result
+
+            backend.authorize = held
+            call = asyncio.ensure_future(handle.authorize_action(*ALLOWED, context=_context(), intent=_intent()))
+            await asyncio.wait_for(answered.wait(), 10)
+            if ending == "halt":
+                assert handle.halt("test") is True
+                release.set()
+                with pytest.raises(GovernanceUnavailable):
+                    await asyncio.wait_for(call, 10)
+            else:
+                # The caller cancels the call after the backend's Allow: the
+                # action does not run, and the tree does not halt.
+                call.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(call, 10)
+                if SDK_HALT:
+                    assert not handle.is_halted()
+
+    asyncio.run(run())
+    code = "governance_halted" if ending == "halt" else "cancelled"
+    raw = audit.read_text(encoding="utf-8")
+    for canary in CANARIES:
+        assert canary not in raw
+    decisions = _decisions(_lines(audit))
+    assert [(r["intent"], r["resource"], r["decision"], r.get("reason_code")) for r in decisions] == [
+        (*ALLOWED, "Allow", None),
+        (*ALLOWED, "Deny", code),
+    ]
+    for record in decisions:
+        assert set(record) <= ALLOWED_FIELDS
+    # The Deny is a marker, not a policy decision: the counters never count
+    # it, so a deny count stays a count of decisions. The Allow still counts.
+    principal = decisions[0]["principal"]
+    for outcome, expected in (("denied", 0), ("allowed", 1), ("all", 1)):
+        counted = count_audit_records(audit, principal=principal, window="1h", outcome=outcome)
+        assert (counted["count"], counted["skipped"]) == (expected, 0), outcome

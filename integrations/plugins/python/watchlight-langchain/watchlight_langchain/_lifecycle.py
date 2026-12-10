@@ -69,10 +69,14 @@ class RunNotOpen(GovernanceUnavailable):
     the run was closed, its pause expired, it was opened on another thread,
     or in another process. Nothing ran; start a new invocation."""
 
+    code = "run_not_open"
+
 
 class PausedRunExpired(GovernanceUnavailable):
     """A run paused at an interrupt was not resumed within its TTL; it was
     closed as failed."""
+
+    code = "paused_run_expired"
 
 
 @dataclass(eq=False)
@@ -249,15 +253,21 @@ class RunCutShort(GovernanceUnavailable):
     """The graph stopped the run before it finished (for example a
     cooperative drain on shutdown); the run is closed as failed."""
 
+    code = "run_cut_short"
+
 
 class SubagentTimedOut(GovernanceUnavailable):
     """A sub-agent ran past its granted time budget and was stopped; its
     run is closed as failed."""
 
+    code = "subagent_timed_out"
+
 
 class SubagentInterrupted(GovernanceUnavailable):
     """A sub-agent stopped for human input, which a sub-agent does not
     support; its run is closed as failed."""
+
+    code = "subagent_interrupted"
 
 
 #: The decisions that end a run and, raised in a sub-agent, the whole tree.

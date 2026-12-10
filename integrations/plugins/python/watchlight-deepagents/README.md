@@ -180,7 +180,7 @@ The errors below are raised to your code. Branch on the error class, not on the 
 | `AgentNotRegistered` | The root agent's slug is not registered. |
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |
 | `NestedRunEscapedError` | A governed agent tried to open a root of its own while a governed run was live. `SpawnRefusedRootRunError` is the kind raised for an agent whose `task` spawn was refused. |
-| `DeclaredRootRefused` | A root declared with `root_run()` was not opened. A kind of `GovernanceUnavailable`. |
+| `DeclaredRootRefused` | A root declared with `root_run()` was not opened. A kind of `GovernanceRefused`, from `watchlight-agent-sdk` 0.12.7 not a kind of `GovernanceUnavailable`. |
 | `OtherPluginGoverns` | Another LangChain-governing Watchlight plugin (`watchlight-langgraph`) has a run live in this process, so the root run was refused before it opened. A kind of `GovernanceUnavailable`. |
 | `UngovernedModelCall`, `UngovernedToolCall` | A model or tool call that no governed agent authorized was refused. Both are kinds of `GovernanceUnavailable`. |
 | `HostedToolRefused`, `UnknownModelClassRefused`, `UnmarkedToolBindingRefused` | A model call or provider request was refused before it was sent. See [Provider-hosted tools](#provider-hosted-tools). Kinds of `WatchlightError`. |

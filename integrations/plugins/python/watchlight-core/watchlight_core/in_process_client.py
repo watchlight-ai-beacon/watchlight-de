@@ -91,6 +91,7 @@ from .backend import (
     fire_kill_callback,
     public_session_record,
 )
+from .entity_ref import MALFORMED_ENTITY_REFERENCE, is_well_formed
 from .errors import (
     DECLARED_ROOT_UNSUPPORTED,
     CredentialBindsNoAgent,
@@ -663,6 +664,11 @@ class InProcessClient:
         if _malformed_intent(intent):
             # As the server, which answers 422: an intent is an object.
             return invalid_request_deny(_MALFORMED_INTENT_REASON, details={})
+        if not all(is_well_formed(term) for term in (principal, action, resource)):
+            # As the server, which refuses a malformed entity reference with
+            # 400 before any gate, grant check or engine reads it: the
+            # caller's request, not an engine failure, so never unreachable.
+            return invalid_request_deny(MALFORMED_ENTITY_REFERENCE, details={})
         # A sub-agent's time budget is enforced here, as the server enforces it:
         # once its granted deadline has passed, every call it makes is denied.
         mismatch = self._handle_ownership_refusal(run, context)
@@ -797,6 +803,9 @@ class InProcessClient:
             return {"preflight": invalid_request_deny("unknown or ended run")}
         if _malformed_intent(intent):
             return {"preflight": invalid_request_deny(_MALFORMED_INTENT_REASON)}
+        if not all(is_well_formed(term) for term in (action, resource)):
+            # As authorize: a malformed entity reference is the caller's.
+            return {"preflight": invalid_request_deny(MALFORMED_ENTITY_REFERENCE)}
         mismatch = self._handle_ownership_refusal(run, context)
         if mismatch is not None:
             return {"preflight": {"decision": "Deny", "reason": mismatch}}

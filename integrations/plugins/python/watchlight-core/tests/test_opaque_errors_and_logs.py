@@ -164,6 +164,9 @@ async def test_spawn_response_shape_error_names_fields_not_values() -> None:
     async def missing_field(*args, **kwargs):
         return {"granted_scope": {"max_depth": 0, "time_budget_seconds": 1}}
 
+    # The unreadable answer halted that run tree; a new root reads the next.
+    root = bind_test_run(BaseRunHandle(plugin=plugin, agent_uuid=str(_uuid.uuid4()), session_id="ses_root2"), "sst_root2")
+    root._aentered = True
     plugin.apdp.spawn_subagent = missing_field  # type: ignore[method-assign]
     with pytest.raises(WatchlightError) as info:
         await root.spawn_subagent(str(_uuid.uuid4()), child_intent={"category": "research", "objective": "Delegated sub-task"}, allowed_tools=["t"])
