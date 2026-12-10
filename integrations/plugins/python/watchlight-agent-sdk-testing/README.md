@@ -294,7 +294,7 @@ back to the model and the run continues.
 
 | The run continues (the refusal goes back to the model) | The run ends |
 |---|---|
-| `policy`, `invalid_request`, `scope_violation`, `intent_required` | `unreachable` |
+| `policy`, `invalid_request`, `approval_unavailable`, `scope_violation`, `intent_required` | `unreachable` |
 
 A leg where the policy service stops part way does not match an in-process
 leg, so it is not compared with one. Stop the service from `between_steps`,
@@ -349,6 +349,64 @@ service stopped before the spawn.
 
 `fail_closed_problems(recording, stopped_after=...)` returns the same
 findings as a list.
+
+### Check the greenfield intent rows
+
+`watchlight_core_testing.compat.intent` checks that one greenfield policy
+decides the same calls the same way on both backends. It drives the backend
+directly, with no plugin and no model:
+
+```python
+import asyncio
+
+from watchlight_core.in_process_client import InProcessClient
+from watchlight_core_testing.compat import intent_policies, intent_row_problems, run_intent_rows
+
+results = asyncio.run(run_intent_rows(InProcessClient(intent_policies(), audit_path=None)))
+assert intent_row_problems(results, "in_process") == []
+```
+
+`intent_policies()` is the scenario's policies, a permit for the root agent's
+`Action::"write"` on `write_file`, and `GREENFIELD_POLICY`, the greenfield
+sample exactly as `watchlight_core.greenfield_require_declared_policy()`
+renders it: every action but `watchlight_core.GOVERNANCE_ACTIONS` is refused
+unless the decision's `context.execution.intent_provenance` is `declared`. A
+networked policy service must hold the same policies. The rows:
+
+| Row | Call | Expected |
+|---|---|---|
+| `undeclared_call` | the root agent, no intent | `deny`, `policy` |
+| `undeclared_write` | the root agent, `Action::"write"` on `write_file` (the shape DeepAgents sends for a file write), no intent | `deny`, `policy` |
+| `declared_call` | the root agent, a typed `research` intent | `allow` |
+| `declared_write` | the root agent, `Action::"write"` on `write_file`, a typed `research` intent | `allow` |
+| `sensitive_without_justification` | the root agent, `system_administration` without a justification | `deny`, `policy` |
+| `financial_with_justification` | the root agent, `financial_operation` with a justification | `needs_approval` networked; `deny`, `approval_unavailable` in process |
+| `child_of_declaring_parent` | a sub-agent of a run whose call carried a typed intent before the spawn, no intent | `deny`, `policy` |
+| `child_of_undeclared_parent` | a sub-agent of a run that never declared, no intent | `deny`, `policy` |
+| `child_declares_itself` | a sub-agent of a run that never declared, with a typed intent | `deny`, `policy` |
+| `child_financial_with_justification` | a sub-agent, `financial_operation` with a justification | `needs_approval` networked; `deny`, `approval_unavailable` in process |
+| `child_sensitive_without_justification` | a sub-agent, `system_administration` without a justification | `deny`, `policy` |
+
+`compare_intent_rows(networked, in_process)` reports every row where the two
+legs differ. `LEG_EXCEPTIONS` holds the one way they may differ, a typed
+equivalence, `APPROVAL_EQUIVALENCE`: a networked `needs_approval` is the
+in-process `deny` with `refusal` `approval_unavailable`, because the
+in-process engine has no approver. It applies wherever that pair occurs
+(`financial_with_justification` and `child_financial_with_justification`
+today); a row whose expected result is not `needs_approval` still fails its
+expectation. Any other difference is reported.
+
+A sub-agent's provenance is never `declared`, so the policy refuses every
+sub-agent row on both backends. A sub-agent's own typed intent is still
+validated: in process its call is decided once with the intent and once
+without it, and allowed only when both allow. The provenance values can still differ: the
+in-process engine reports `absent` for every sub-agent, and a policy service
+can report `plugin_derived`. Decisions are compared; values are only
+reported. Pass a dict as `run_intent_rows(backend, provenance)` to collect each
+row's observed `intent_provenance`, then call
+`compare_intent_rows_report(networked, in_process, networked_provenance, in_process_provenance)`.
+Its `problems` are those of `compare_intent_rows`; its `reported_not_gated`
+lists the rows whose provenance values differ and never fails a check.
 
 ### Write an adapter
 
@@ -459,6 +517,26 @@ end allow {}
 In both adapters the backend's scope check refuses the sub-agent's
 `send_report`: its decision has refusal `policy` and scope code
 `scope_attenuation_violation`.
+
+## Check every action a suite sends
+
+`watchlight_core_testing.action_census` is a pytest plugin that records the
+action of every decision a test session sends (through `InProcessClient`,
+`MockApdpClient` or `ApdpClient`) and fails the session when one is neither a
+governance action (`watchlight_core.GOVERNANCE_ACTIONS`) nor a tool action
+(`watchlight_core.greenfield.classify_action`). It keeps the greenfield sample
+right: an action a plugin starts sending is classified before it ships. Load
+it from a suite's `conftest.py`:
+
+```python
+from watchlight_core_testing.action_census import (  # noqa: F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+)
+```
+
+A suite that gives a tool a custom action name names it with
+`register_tool_actions("archive")`; a governance action name is refused there.
 
 ## Moving from `watchlight_core.testing`
 

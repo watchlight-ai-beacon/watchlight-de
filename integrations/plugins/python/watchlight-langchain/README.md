@@ -89,7 +89,7 @@ Use one of them per process: see [Two Watchlight plugins in one process](#two-wa
 Enforced:
 
 - **Every tool call is decided before it runs**, as `Action::"execute"` on `Resource::"<exact tool name>"`. An Allow runs the call once. A Deny, a backend that cannot be reached and a decision that takes longer than 30 seconds each give the model the error `Watchlight refused this action. The tool did not run.`, and the tool never runs.
-- **An action that needs human approval is refused.** This agent cannot pause for an approval yet, so the model gets `Watchlight: this action needs human approval, which this agent does not support yet. The tool did not run. Do not retry it.` The event records the decision as `needs_approval`, not as a denial.
+- **An action that needs human approval is refused.** This agent cannot pause for an approval yet, so the model gets `Watchlight: this action needs human approval, which this agent does not support yet. The tool did not run. Do not retry it.` The event records the decision as `needs_approval`, not as a denial. With `InProcessClient`, which has no approver, such a call is a Deny with `refusal` `approval_unavailable`: the model gets the same approval message, the tool does not run, the run continues, and the event records the decision as `Deny` with `metadata.refused` `approval_unavailable`.
 - **A run opens before the first model call and closes on every exit**: completion, an exception, a cancel, a recursion limit, a stream you stop reading, on the agent or a copy of it (`with_config`, `with_retry`). A run paused at an interrupt stays open for its resume for at most its TTL (`ttl_seconds`, one hour by default). Never resumed, it is closed as failed; a resume after the TTL, from another thread, or in another process is refused with `RunNotOpen` before anything runs. If you read the agent with `astream` and stop at the interrupt, close the stream (`await stream.aclose()`) before you resume: while the old stream is still open, its invocation still holds the run, and the resume is refused with `RunNotOpen`.
 - **Only the async runtime is governed.** `invoke`, `stream`, `batch` and a synchronous resume are refused with `GovernanceUnavailable` before any model call. Use `await agent.ainvoke(...)` or `agent.astream(...)`, or `asyncio.run(...)` from synchronous code.
 - **While a run is live, a tool start or a tool-binding provider request that no governed call authorized is refused** (`UngovernedToolCall`, `UnmarkedToolBindingRefused`), and a quarantined run stops before its next model call.
@@ -162,6 +162,17 @@ The gate holds the innermost tool and model wraps, so it decides on the call you
 ## Intent (greenfield)
 
 With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`) the agent is given a `watchlight.declare_intent` tool. A declaration sets the run's objective and intent category for every later decision. It can only narrow: the goal is set in code with `goal_id=` when the run opens, no tool argument changes it, and the server refuses an action whose declared category the goal does not allow.
+
+Greenfield gives the agent the tool; your policies decide whether a call needs a declaration first. Every decision carries `context.execution.intent_provenance` (`declared` once the run has declared, else `absent`; the Developer Edition produces only these two) and `context.execution.intent_declared`. To refuse every action until the run has declared its intent, add the greenfield sample policy next to your permits. `greenfield_require_declared_policy()` returns its text:
+
+```python
+from watchlight_core import greenfield_require_declared_policy
+
+GREENFIELD = {"name": "greenfield-require-declared-intent", "code": greenfield_require_declared_policy()}
+plugin = WatchlightLangChainPlugin(governance=InProcessClient([*POLICIES, GREENFIELD]), intent_enforcement_mode="greenfield")
+```
+
+The sample, what it leaves alone and what each backend sets are in [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). It refuses every governed sub-agent's tool calls, on both backends, because a sub-agent's provenance is never `declared`. A call made before the declaration gets `Watchlight refused this action. The tool did not run.`; after the agent calls `watchlight.declare_intent`, the same call runs. The recipe [`greenfield_declared_intent.py`](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples/recipes/langchain/greenfield_declared_intent.py) runs it end to end.
 
 ## Provider-hosted tools
 

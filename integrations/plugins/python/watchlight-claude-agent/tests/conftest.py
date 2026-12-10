@@ -37,3 +37,11 @@ def _no_ambient_claude_settings(monkeypatch: pytest.MonkeyPatch, tmp_path) -> No
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
+
+
+# Every action a decision is sent for must be a known governance or tool
+# action (see watchlight_core.greenfield); an unknown one fails the session.
+from watchlight_core_testing.action_census import (  # noqa: E402,F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+)

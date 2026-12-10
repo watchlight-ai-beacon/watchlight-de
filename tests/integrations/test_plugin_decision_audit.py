@@ -1269,6 +1269,10 @@ HANDLE_EXITS = {
     ("return", "deny", "intent_refused"): (
         "a malformed intent refused locally (SDK 0.10.1): the wrapper records the Deny"
     ),
+    ("return", "deny", "reserved_action"): (
+        "a tool decision named with a reserved governance action, refused locally: "
+        "the wrapper records the Deny"
+    ),
     # After the backend is asked.
     ("return", "deny", "governance backend failed"): (
         "the backend raised: it recorded the Deny before raising, or, for a term "
@@ -1308,7 +1312,37 @@ LOCAL_EXITS = {
     ("raise", "SubtreeSeveredError"),
     ("call", "self._raise_if_run_ended"),
     ("return", "deny", "intent_refused"),
+    ("return", "deny", "reserved_action"),
 }
+
+
+def _installed_sdk_release():
+    from importlib.metadata import version
+
+    return tuple(int(part) for part in version("watchlight-agent-sdk").split(".")[:3])
+
+
+#: Reserved governance action names ship in watchlight-agent-sdk 0.12.7. The
+#: job that runs this suite against the releases on PyPI installs the newest
+#: published SDK, so their exit and call site are checked there once 0.12.7 is
+#: published, and the released surface before that; every in-tree run has them
+#: and checks all of it.
+SDK_RESERVED_ACTIONS = _installed_sdk_release() >= (0, 12, 7)
+needs_sdk_reserved_actions = pytest.mark.skipif(
+    not SDK_RESERVED_ACTIONS, reason="needs watchlight-agent-sdk 0.12.7"
+)
+
+#: The entries that exist only from watchlight-agent-sdk 0.12.7.
+RESERVED_ACTION_ONLY = {
+    ("return", "deny", "reserved_action"),
+    ("watchlight_core.run_handle", "BaseRunHandle._authorize_governance_action_detailed"),
+}
+
+
+def _for_installed_sdk(keys):
+    """``keys`` as the installed SDK release has them."""
+    keys = set(keys)
+    return keys if SDK_RESERVED_ACTIONS else keys - RESERVED_ACTION_ONLY
 
 
 def _exit_key(node):
@@ -1392,15 +1426,17 @@ def test_every_handle_decision_path_is_classified():
 
     exits = _handle_exits()
     found = {key for key, _ in exits}
-    assert found == set(HANDLE_EXITS), (
+    expected = _for_installed_sdk(HANDLE_EXITS)
+    assert found == expected, (
         "the SDK handle's authorize changed: classify "
-        f"{sorted(found - set(HANDLE_EXITS))} / drop {sorted(set(HANDLE_EXITS) - found)}"
+        f"{sorted(found - expected)} / drop {sorted(expected - found)}"
     )
     # Before the backend is asked, only the classified local refusals.
     local = {key for key, before in exits if before}
-    assert local == LOCAL_EXITS, (
+    expected_local = _for_installed_sdk(LOCAL_EXITS)
+    assert local == expected_local, (
         "a new path decides before asking the backend: record it, then classify "
-        f"{sorted(local - LOCAL_EXITS)} / drop {sorted(LOCAL_EXITS - local)}"
+        f"{sorted(local - expected_local)} / drop {sorted(expected_local - local)}"
     )
     # Every verdict the handle returns before asking the backend is a deny.
     for key in LOCAL_EXITS:
@@ -1436,6 +1472,10 @@ DECISION_CALL_SITES = {
     ("watchlight_core.run_handle", "BaseRunHandle.authorize_action_detailed"): (
         "the handle's one backend call: recorded by the backend; its own refusals "
         "are recorded by the wrapper (HANDLE_EXITS)"
+    ),
+    ("watchlight_core.run_handle", "BaseRunHandle._authorize_governance_action_detailed"): (
+        "awaits authorize_action_detailed only, for a decision under a reserved "
+        "governance action name the plugin or SDK makes itself"
     ),
     ("watchlight_core.in_process_client", "InProcessClient._decide"): (
         "the engine call inside the backend's authorize: recorded by the override around it"
@@ -1502,9 +1542,10 @@ def _decision_call_sites():
 
 def test_every_decision_call_site_is_classified():
     found = _decision_call_sites()
-    assert found == set(DECISION_CALL_SITES), (
+    expected = _for_installed_sdk(DECISION_CALL_SITES)
+    assert found == expected, (
         "a decision call site changed in the SDK or a plugin: classify "
-        f"{sorted(found - set(DECISION_CALL_SITES))} / drop {sorted(set(DECISION_CALL_SITES) - found)}"
+        f"{sorted(found - expected)} / drop {sorted(expected - found)}"
     )
 
 
@@ -1871,3 +1912,23 @@ def test_a_nested_call_in_a_tool_body_never_stands_in_for_the_tools_record(tmp_p
         ('Tool::"g2"', "Deny"),
         ("body", "Allow"),
     ])
+
+
+@needs_sdk_reserved_actions
+@pytest.mark.parametrize("name", NAMES)
+def test_a_reserved_action_refused_by_the_handle_is_recorded_once(name, tmp_path):
+    # A governance action name is never a tool's action: the handle refuses it
+    # before any request, and the wrapper records that refusal as a Deny.
+    module = _plugin_module(name)
+    audit = tmp_path / "audit.jsonl"
+    plugin = module.governed_plugin(POLICIES, audit_path=str(audit))
+
+    async def run():
+        async with await plugin.start_run("reserved-agent") as handle:
+            detailed = await handle.authorize_action_detailed("chat", ALLOWED[1])
+            assert (detailed.decision, detailed.refusal) == ("deny", "invalid_request")
+            assert detailed.reason.startswith("reserved_action")
+
+    asyncio.run(run())
+    decisions = _decisions(_lines(audit))
+    assert [(r["agent"], r["decision"]) for r in decisions] == [("reserved-agent", "Deny")]

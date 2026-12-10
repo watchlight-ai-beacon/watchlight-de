@@ -152,6 +152,25 @@ _VERSION_NUMBER = re.compile(r"^[1-9][0-9]{0,8}$")
 #: The action a numbered agent version is authorized as, on
 #: ``bedrock://agent/<agentId>/version/<n>``.
 _VERSION_ACTION = "invoke_agent_version"
+
+
+def _governance_decision(handle: Any) -> Any:
+    """How ``handle`` makes the version decision: ``invoke_agent_version`` is
+    a reserved governance action, which a run handle's public authorize
+    methods refuse, so a :class:`watchlight_core.BaseRunHandle` decides it
+    through its governance path. Any other handle object (a test double)
+    is called through ``authorize_action_detailed``."""
+    from watchlight_core.run_handle import BaseRunHandle
+
+    if isinstance(handle, BaseRunHandle):
+        return handle._authorize_governance_action_detailed
+
+    def public(action: str, resource: str) -> Any:
+        return handle.authorize_action_detailed(action=action, resource=resource)
+
+    return public
+
+
 #: The trace part Bedrock sends while a custom orchestration Lambda runs.
 _CUSTOM_ORCHESTRATION_TRACE = "customOrchestrationTrace"
 _CUSTOM_ORCHESTRATION_OBSERVED = "custom_orchestration_observed"
@@ -706,8 +725,8 @@ class GovernedBedrockAgentRuntime:
             if _VERSION_NUMBER.match(version):
                 try:
                     result = await asyncio.wait_for(
-                        self._handle.authorize_action_detailed(
-                            action=_VERSION_ACTION, resource=_version_uri(agent_id, version)
+                        _governance_decision(self._handle)(
+                            _VERSION_ACTION, _version_uri(agent_id, version)
                         ),
                         self._timeout,
                     )

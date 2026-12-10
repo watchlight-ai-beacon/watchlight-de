@@ -55,7 +55,8 @@ from watchlight_core import (
     trust_from_resolved,
     load_default_credential,
 )
-from watchlight_core import provider_sdk_gate
+from watchlight_core import ensure_tool_action, is_reserved_action, provider_sdk_gate
+from watchlight_core.results import invalid_request_deny
 from watchlight_core.backend import RunRef, SessionInfo, egress_binding_for
 
 from .actions import resolve_action
@@ -948,6 +949,10 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
         run_backstop.install()
         self.log_decisions = log_decisions
         self.tenant_id = tenant_id
+        # A tool's action may not be a reserved governance action name
+        # (``chat`` is the model turn's): refused here, never remapped.
+        for tool_name, mapped in (action_map or {}).items():
+            ensure_tool_action(mapped, where=f"action_map[{tool_name!r}]")
         self.action_map = action_map
         self.registry = RegistryClient(registry_url, api_key=registry_api_key) if registry_url else None
 
@@ -2243,10 +2248,24 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         return None  # Allow tool execution
 
-    async def _authorize_checked(self, **kwargs: Any) -> Dict[str, Any]:
+    async def _authorize_checked(self, *, governance: bool = False, **kwargs: Any) -> Dict[str, Any]:
         """The backend's ``authorize``, failing closed: an exception from the
         backend, or an answer that is not a clean decision object, is a
-        Deny (never an exception into ADK, never an Allow)."""
+        Deny (never an exception into ADK, never an Allow).
+
+        A decision named with a reserved governance action
+        (``watchlight_core.GOVERNANCE_ACTIONS``) is refused before the
+        backend (``refusal`` ``invalid_request``) unless it is one the
+        plugin makes itself (``governance=True``: the model turn)."""
+        if not governance and is_reserved_action(kwargs.get("action")):
+            logger.error(
+                "refused a tool decision named with a reserved governance action; "
+                "configure the tool with another action"
+            )
+            return invalid_request_deny(
+                "reserved_action: a reserved governance action name cannot be a tool's action",
+                details={},
+            )
         try:
             answer = await self.apdp.authorize(**kwargs)
         except asyncio.CancelledError:
@@ -2553,6 +2572,7 @@ class WatchlightPlugin(BasePlugin, GovernanceTelemetry):
 
         authz_start = time.monotonic()
         result = await self._authorize_checked(
+            governance=True,
             principal=f'Agent::"{agent_id}"',
             action='Action::"chat"',
             resource='Model::"gemini-chat"',

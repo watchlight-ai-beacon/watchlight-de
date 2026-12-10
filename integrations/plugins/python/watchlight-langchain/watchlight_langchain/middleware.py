@@ -57,7 +57,9 @@ from watchlight_core import (
     root_admission,
     summarize_arg_keys,
 )
+from watchlight_core import is_reserved_action
 from watchlight_core import langchain_tool_backstop as backstop
+from watchlight_core import results as _results
 from watchlight_core.hosted_tools import HostedToolRefused, publish_hosted_tool_observed
 from watchlight_core.langchain_backstop import UnknownModelClassRefused
 from watchlight_core.provider_sdk_gate import UnmarkedToolBindingRefused
@@ -72,6 +74,13 @@ from .traces import (
     redacted_input_summary,
     tool_decision,
     tool_endpoint,
+)
+
+#: The refusal class of a call that needs an approval no one can give
+#: (``watchlight-agent-sdk`` 0.12.7 and later). An older SDK never returns
+#: it, so its value here only has to match.
+REFUSAL_APPROVAL_UNAVAILABLE: str = getattr(
+    _results, "REFUSAL_APPROVAL_UNAVAILABLE", "approval_unavailable"
 )
 
 logger = get_logger("watchlight_langchain.middleware")
@@ -579,6 +588,15 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
             return _tool_message(call_id, name, REFUSED_MESSAGE)
 
         action, resource = self._resolve_tool(name, args)
+        if is_reserved_action(action):
+            # A resolver that names a reserved governance action is refused
+            # here, before any decision, and the tool does not run.
+            logger.error(
+                "resolve_tool returned a reserved governance action for a tool; "
+                "the call was refused"
+            )
+            await _emit_tool(handle, name, args, "Deny", extra={"refused": "reserved_action"})
+            return _tool_message(call_id, name, REFUSED_MESSAGE)
         try:
             result = await asyncio.wait_for(
                 handle.authorize_action_detailed(
@@ -616,6 +634,13 @@ class WatchlightGateMiddleware(AgentMiddleware):  # type: ignore[misc]
                 "needs_approval",
                 extra={"approval_request_id": approval} if approval else None,
             )
+            return _tool_message(call_id, name, APPROVAL_MESSAGE)
+        if result.refusal == REFUSAL_APPROVAL_UNAVAILABLE:
+            # The call needs a human approval no one can give here (the
+            # in-process engine): a Deny, recorded as one, and the model is
+            # told it needs approval. The run continues.
+            await _emit_tool(handle, name, args, "Deny",
+                             extra={"refused": REFUSAL_APPROVAL_UNAVAILABLE})
             return _tool_message(call_id, name, APPROVAL_MESSAGE)
         await _emit_tool(handle, name, args, "Deny")
         return _tool_message(call_id, name, REFUSED_MESSAGE)

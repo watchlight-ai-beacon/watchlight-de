@@ -83,6 +83,26 @@ class WatchlightContractError(WatchlightError):
     """
 
 
+class ReservedActionError(WatchlightContractError, ValueError):
+    """A tool was given a reserved governance action name as its action.
+
+    The names in :data:`watchlight_core.GOVERNANCE_ACTIONS`
+    (``spawn_subagent``, ``open_declared_root``, ``chat``,
+    ``invoke_agent_version``) are the decisions a run needs before it can
+    declare its intent; the greenfield sample policy leaves them alone. A
+    tool decided under one of them would run before the run declares, so
+    the name is refused wherever a tool's action is configured, never
+    remapped."""
+
+    def __init__(self, action: str, where: str) -> None:
+        self.action = action
+        self.where = where
+        super().__init__(
+            f"{where}: {action!r} is a reserved governance action name and "
+            f"cannot be a tool's action"
+        )
+
+
 class AgentNotRegistered(WatchlightError):
     """The agent slug isn't registered with Watchlight.
 

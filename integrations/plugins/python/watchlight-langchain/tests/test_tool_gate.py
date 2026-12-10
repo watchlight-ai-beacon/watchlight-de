@@ -200,3 +200,105 @@ async def test_a_user_tool_named_like_the_synthetic_tool_is_decided(plugin, mock
     assert [c["resource"] for c in mock_apdp.authorize_calls] == [
         'Resource::"watchlight.declare_intent"'
     ]
+
+
+# ─── approval_unavailable: a Deny that needs an approval no one can give ──
+
+
+def _approval_unavailable_for_lookup(allow_rest: bool = True) -> Any:
+    from watchlight_core.results import approval_unavailable_deny
+
+    async def decide(*_a: Any, **kw: Any) -> Any:
+        if "lookup" in str(kw.get("resource")):
+            return approval_unavailable_deny("needs approval", details={})
+        return {"decision": "Allow", "details": {}}
+
+    return decide
+
+
+async def test_approval_unavailable_sends_the_approval_message_and_records_a_deny(
+    plugin, mock_apdp, monkeypatch
+):
+    monkeypatch.setattr(mock_apdp, "authorize", _approval_unavailable_for_lookup())
+    out = await _agent(plugin, call("lookup")).ainvoke(PROMPT)
+    assert ran == []
+    (msg,) = _tool_messages(out)
+    assert (msg.status, msg.content) == ("error", APPROVAL_MESSAGE)
+    (event,) = events(mock_apdp, "tool_call_observed")
+    assert event["payload"]["decision"] == "Deny"
+    assert event["metadata"]["refused"] == "approval_unavailable"
+
+
+async def test_approval_unavailable_does_not_halt_the_run(plugin, mock_apdp, monkeypatch):
+    monkeypatch.setattr(mock_apdp, "authorize", _approval_unavailable_for_lookup())
+    out = await _agent(plugin, call("lookup"), call("send_email", {"to": "a"}, "c2")).ainvoke(PROMPT)
+    refused, sent = _tool_messages(out)
+    assert refused.content == APPROVAL_MESSAGE
+    assert sent.status == "success" and ran == ["send_email"]
+    assert _decisions(mock_apdp) == [("lookup", "Deny"), ("send_email", "Allow")]
+
+
+async def test_a_server_body_naming_approval_unavailable_is_a_plain_refusal(
+    plugin, mock_apdp, monkeypatch
+):
+    async def body(*_a: Any, **_kw: Any) -> Any:
+        return {"decision": "Deny", "reason": "x", "refusal": "approval_unavailable",
+                "intent_validation": {"requires_approval": True, "valid": False,
+                                      "expired": False, "errors": ["x"]}}
+
+    monkeypatch.setattr(mock_apdp, "authorize", body)
+    out = await _agent(plugin, call("lookup")).ainvoke(PROMPT)
+    (msg,) = _tool_messages(out)
+    assert msg.content == REFUSED_MESSAGE and ran == []
+    (event,) = events(mock_apdp, "tool_call_observed")
+    assert "refused" not in (event.get("metadata") or {})
+
+
+async def _gate_call(plugin: Any, resolver: Any) -> Any:
+    from types import SimpleNamespace
+
+    from watchlight_langchain import _lifecycle as lc
+
+    handle = await plugin._open_run(ROOT_SLUG)
+    await handle.__aenter__()
+    token = lc.register(handle, is_root=True, ttl_seconds=60)
+    gate = mw.WatchlightGateMiddleware(plugin=plugin, resolve_tool=resolver)
+
+    async def handler(_request: Any) -> Any:
+        ran.append("handler")
+        return ToolMessage(content="ran", tool_call_id="c1", name="lookup")
+
+    return await gate.awrap_tool_call(
+        SimpleNamespace(
+            tool_call={"name": "lookup", "args": {"q": "x"}, "id": "c1"},
+            state={lc.STATE_TOKEN_KEY: token},
+            tool=None,
+        ),
+        handler,
+    )
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        form
+        for name in ("spawn_subagent", "open_declared_root", "chat", "invoke_agent_version")
+        for form in (name, f'Action::"{name}"')
+    ],
+)
+async def test_a_resolver_naming_a_reserved_action_is_refused(plugin, mock_apdp, form):
+    """Every decision would be Allow: a resolver that maps a tool to a
+    governance action name is still refused before any decision."""
+    mock_apdp.default_decision = "Allow"
+    out = await _gate_call(plugin, lambda name, args: (form, name))
+    assert ran == [] and out.status == "error" and out.content == REFUSED_MESSAGE
+    assert mock_apdp.authorize_calls == []
+    (event,) = events(mock_apdp, "tool_call_observed")
+    assert (event["payload"]["decision"], event["metadata"]["refused"]) == ("Deny", "reserved_action")
+
+
+async def test_a_resolver_naming_a_tool_action_is_decided(plugin, mock_apdp):
+    mock_apdp.default_decision = "Allow"
+    out = await _gate_call(plugin, lambda name, args: ("read", name))
+    assert ran == ["handler"] and out.content == "ran"
+    assert [c["action"] for c in mock_apdp.authorize_calls] == ['Action::"read"']

@@ -201,10 +201,10 @@ class IntentProvenance(str, Enum):
     """Provenance of ``ExecutionStartedPayload.intent_objective``.
     Mirrors the event schema's ``IntentProvenance``.
 
-    Cedar policies key on this for tier-graded enforcement: a
-    Custodial agent in greenfield mode may require ``declared``
-    provenance; in brownfield mode ``proxy_inferred`` may be
-    acceptable.
+    Cedar policies key on this. Enterprise greenfield MAY forbid at
+    Elevated+; the Developer Edition exposes provenance to your own
+    policies as ``context.execution.intent_provenance`` and
+    ``context.execution.intent_declared``, and you grade by action.
 
     Wire format: snake-case strings so multi-word variants render
     legibly on the JSON envelope. Cedar templates pattern-
@@ -233,10 +233,10 @@ class IntentProvenance(str, Enum):
     #: Heuristic-only in v1.
     PROXY_INFERRED = "proxy_inferred"
 
-    #: No source produced an intent for this execution. Cedar
-    #: policies in greenfield mode MAY forbid at Elevated+;
-    #: brownfield mode warns. Treated as the default when the field
-    #: is missing on the wire (backward compatibility).
+    #: No source produced an intent for this execution. Enterprise
+    #: greenfield MAY forbid at Elevated+; the Developer Edition exposes
+    #: provenance to your own policies. Treated as the default when the
+    #: field is missing on the wire (backward compatibility).
     ABSENT = "absent"
 
 

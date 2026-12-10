@@ -9,7 +9,7 @@ and does not enforce, and which Bedrock workloads it covers.
 
 > **Independent third-party plugin.** This is an independent integration built by Watchlight AI. It is **not affiliated with, endorsed by, or sponsored by** Amazon Web Services (AWS). `Amazon Bedrock` and related names are trademarks of Amazon Web Services (AWS), used here nominatively only to describe compatibility.
 
-> **Amazon Bedrock Agents Classic is in maintenance mode** ([AWS documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/agents-classic-maintenance-mode.html)). It closed to new customers on 30 July 2026: only accounts with Agents activity in the past 12 months can call `CreateAgent`, and only accounts that called `InvokeInlineAgent` in the past 12 months can keep calling `InvokeInlineAgent`. Existing agents keep working, and AWS has announced no end-of-life date. This plugin covers Bedrock Agents for accounts that already use it. For new Bedrock agent workloads, AWS recommends Amazon Bedrock AgentCore. AgentCore is not covered by this plugin: code you deploy to AgentCore Runtime with a framework Watchlight supports can use that framework's plugin, and the AgentCore harness, Gateway and Memory are not covered (see [Which Bedrock workloads are covered](#which-bedrock-workloads-are-covered)).
+> **Amazon Bedrock Agents Classic is in maintenance mode** ([AWS documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/agents-classic-maintenance-mode.html)). It closed to new customers on 30 July 2026: only accounts with Agents activity in the past 12 months can call `CreateAgent`, and only accounts that called `InvokeInlineAgent` in the past 12 months can keep calling `InvokeInlineAgent`. Existing agents keep working, and AWS has announced no end-of-life date. This plugin covers Bedrock Agents for accounts that already use it. For new Bedrock agent workloads, AWS recommends Amazon Bedrock AgentCore. This plugin does not cover AgentCore (see [Which Bedrock workloads are covered](#which-bedrock-workloads-are-covered)).
 
 ## Install
 
@@ -336,6 +336,10 @@ Several decorated handlers can run in one process. Handlers given the same `apdp
 
 The decorator bounds each step (opening the run, the decision) by the Lambda's remaining time, `context.get_remaining_time_in_millis()`, less 0.5 s, and by 30 s. A step that does not finish in time is refused, and the body does not run. After the call the decorator closes the run and waits for the close within the same remaining time less 0.5 s, so it is normally sent before Lambda freezes the environment; a close that does not finish in time is not cancelled and completes in the background or at the next thaw. With `WATCHLIGHT_PROXY_URL` set, a new invocation first waits, within its time bound, for the previous invocation's close, and is refused if that run is still closing. With no context (`None`, or an object without that method) each step waits at most 30 s. In unit tests, pass `None` or a context whose `get_remaining_time_in_millis()` returns a number of milliseconds: a `MagicMock()` context returns no number, so every call is refused.
 
+### Require a declared intent (greenfield)
+
+With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`), `plugin.synthetic_action_group_schema()` gives the `watchlight_intent` action group the agent declares its intent with. Every decision carries `context.execution.intent_provenance`: `declared` once the run has declared its intent, else `absent`. To refuse every action until the run declares, load the greenfield sample policy, `watchlight_core.greenfield_require_declared_policy()`, next to your permits; see [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). It leaves alone only the decisions a run needs before it can declare (`watchlight_core.GOVERNANCE_ACTIONS`). An action-group call, decided as `Action::"<action group>/<API path>"`, is refused until the session declares.
+
 ### Attributing runs to an AI application
 
 Every governed run can be attributed to the AI application the agent belongs to. Pass `application_id="<application UUID>"` to `WatchlightBedrockPlugin(...)`, or per run to `start_run(...)`, or set `WATCHLIGHT_APPLICATION_ID` in the environment — an explicit argument wins over the env var. The id is sent on session create and bound to the run credential and to every sub-agent the run spawns; the server refuses the session if the agent is not a member of that application. An agent in exactly one application needs nothing here. The id is explicit configuration, never inferred from prompts or names, and it is an Enterprise feature: the in-process Developer Edition engine refuses it.
@@ -505,7 +509,7 @@ declared intent is never exported. The SDK README describes the
 | Bedrock agent memory (`memoryConfiguration`, `memoryId`) | **Refused** |
 | Return of control (`customControl: RETURN_CONTROL`) | **Refused** (planned) |
 | User confirmation (`requireConfirmation` / `x-requireConfirmation`), Lambda action groups included | **Refused** (planned): the confirmation returns control |
-| Amazon Bedrock AgentCore | Not covered by this plugin. Code you deploy to AgentCore Runtime with a framework Watchlight supports can use that framework's plugin; the AgentCore harness, Gateway and Memory are not covered. |
+| Amazon Bedrock AgentCore | This plugin does not cover AgentCore. |
 | Tool calls your code parses out of free text | Not visible at this layer; not governed |
 | A boto3 client you never wrapped | Not governed: wrap every `bedrock-runtime` client your agent uses |
 

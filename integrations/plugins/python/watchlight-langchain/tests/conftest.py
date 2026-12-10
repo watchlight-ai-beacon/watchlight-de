@@ -99,3 +99,11 @@ def terminals(mock_apdp: MockApdpClient) -> List[str]:
 
 def nothing_open() -> bool:
     return not lc._REGISTRY and not provider_sdk_gate.live()
+
+
+# Every action a decision is sent for must be a known governance or tool
+# action (see watchlight_core.greenfield); an unknown one fails the session.
+from watchlight_core_testing.action_census import (  # noqa: E402,F401
+    pytest_sessionfinish,
+    pytest_sessionstart,
+)

@@ -173,6 +173,7 @@ action was refused, call `authorize_action_detailed` instead. It returns an
 | `"policy"` | A policy or a governance check denied the action. |
 | `"unreachable"` | No decision was made: the backend could not be reached, timed out, or sent an answer the SDK could not read. |
 | `"invalid_request"` | The request was refused before any policy ran, for example an unknown or ended run, or a malformed intent. |
+| `"approval_unavailable"` | The call needs human approval and no one can approve it. `InProcessClient` has no approver, so a call that a policy service would hold for approval (`needs_approval`), such as a `financial_operation` intent with a justification, is refused. |
 | `None` | The result is an Allow or `needs_approval`, or the cause of the Deny is not known. |
 
 Branch on `refusal`, never on the `reason` text. The text is for people and
@@ -498,6 +499,20 @@ What changes when you move:
 
 On either backend the SDK returns a decision and your code, or a plugin, acts
 on it. See [What is and is not enforced](#what-is-and-is-not-enforced).
+
+### Require a declared intent (greenfield)
+
+`greenfield_require_declared_policy()` returns the greenfield sample policy: it forbids every action but the governance actions in `GOVERNANCE_ACTIONS` (`spawn_subagent`, `open_declared_root`, `chat`, `invoke_agent_version`, the decisions a run needs before it can declare) unless the decision's `context.execution.intent_provenance` is `declared`. Load it next to your permits:
+
+```python
+from watchlight_core import InProcessClient, greenfield_require_declared_policy
+
+backend = InProcessClient([*POLICIES, {"name": "greenfield-require-declared-intent", "code": greenfield_require_declared_policy()}])
+```
+
+The four governance action names are reserved: a tool is never decided under one. `ensure_tool_action(action)` raises `ReservedActionError` for one, in any form (`chat`, `Action::"chat"`), and a run handle's `authorize_action` and `authorize_action_detailed` refuse one before any policy is evaluated (`refusal` `invalid_request`).
+
+What it refuses, what it leaves alone and what each backend sets are in [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield).
 
 ## Errors
 

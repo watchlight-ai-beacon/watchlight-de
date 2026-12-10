@@ -265,7 +265,7 @@ the plugin reads. Where both exist, the argument wins.
 | `connect_proxy_url` | `WATCHLIGHT_PROXY_URL` | Enterprise: the Watchlight proxy for governed egress. When it is set, a run starts only if governed egress is set up. |
 | | `WATCHLIGHT_PROXY_CA_CERT` | A PEM CA bundle used to verify an `https://` Watchlight proxy. |
 | `application_id` | `WATCHLIGHT_APPLICATION_ID` | Enterprise: the AI application every run belongs to. `start_run(application_id=...)` sets it for one run. See [Attributing runs to an AI application](#attributing-runs-to-an-ai-application). |
-| `intent_enforcement_mode` | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` (the default) or `greenfield`. In `greenfield`, `handle.bind_tools(model, tools)` adds the `watchlight.declare_intent` tool to the tools it binds. `bind_tools(..., mode=...)` sets it for one call. |
+| `intent_enforcement_mode` | `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` (the default) or `greenfield`. In `greenfield`, `handle.bind_tools(model, tools)` adds the `watchlight.declare_intent` tool to the tools it binds. `bind_tools(..., mode=...)` sets it for one call. To refuse every action until the run declares, load the greenfield sample policy, `watchlight_core.greenfield_require_declared_policy()`; see [Require a declared intent (greenfield)](https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/docs/integrations.md#require-a-declared-intent-greenfield). |
 | `registered_mcp_servers` | | Remote MCP servers a model call may enable: `{"<server URL>": "<name>"}`. |
 | `allowed_model_classes` | | Chat model classes a governed run may use beyond the supported ones: `["package.module:ClassName"]`. |
 | `tenant_id` | | A tenant id stamped on the events the plugin reports. |

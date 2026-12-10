@@ -4,6 +4,9 @@
 
 Requires `watchlight-agent-sdk>=0.12.3,<0.13`.
 
+- A tool resolver given to `WatchlightGateMiddleware(resolve_tool=...)` that returns a reserved governance action name (`watchlight_core.GOVERNANCE_ACTIONS`: `spawn_subagent`, `open_declared_root`, `chat`, `invoke_agent_version`, in any form) is refused at call time: the tool does not run, the model gets `REFUSED_MESSAGE`, no decision is requested, and the call's `tool_call_observed` records `decision` `Deny` with `metadata.refused` `reserved_action`.
+
+- A tool call refused with `refusal` `approval_unavailable` (from `InProcessClient` in `watchlight-agent-sdk` 0.12.7 and later: the call needs a human approval and no one can approve it) returns `APPROVAL_MESSAGE` to the model, not `REFUSED_MESSAGE`. The tool does not run and the run continues. Its `tool_call_observed` records `decision` `Deny` with `metadata.refused` `approval_unavailable`; the OTLP decision label is `Deny`.
 - A sub-agent call that Watchlight stops, while it is running, because a decision in a sibling sub-agent ended the run raises that same decision (for example `ExecutionTerminatedError`) on Python 3.11 and later. So the caller gets the decision, not LangGraph's `NodeCancelledError`, whichever call finishes first. On Python 3.10 the stopped call ends with a cancel. Any other cancel, for example your code cancelling the task that runs the agent, or a cancel that reaches a call after Watchlight's tool gate has returned, stays `asyncio.CancelledError`.
 
 ## 0.2.0 (unreleased)

@@ -191,3 +191,21 @@ async def test_a_trace_without_custom_orchestration_is_passed_through(governed, 
     response = await _invoke(governed)
     assert list(response["completion"]) == events
     assert handle._completed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action", ["invoke_agent_version", "spawn_subagent", "open_declared_root", "chat"]
+)
+async def test_caller_code_cannot_decide_a_tool_under_a_reserved_name(handle, apdp, action):
+    """``invoke_agent_version`` is decided by the runtime wrapper itself.
+    The same name (or any other governance action name) through the run
+    handle's public authorize methods is refused before the backend, even
+    when every decision would be Allow."""
+    apdp.default_decision = "Allow"
+    result = await handle.authorize_action_detailed(
+        action=action, resource=f"bedrock://agent/{AGENT}/version/3"
+    )
+    assert (result.decision, result.refusal) == ("deny", "invalid_request")
+    assert await handle.authorize_action(action, "reply_to_customer") is False
+    assert apdp.authorize_calls == []

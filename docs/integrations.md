@@ -1219,6 +1219,144 @@ run's declared objective is different: from `watchlight` 0.16.0, the run's
 `execution_started` record carries it. See
 [breaking changes, 0.16.0](breaking-changes.md#0160).)
 
+### Require a declared intent (greenfield)
+
+In greenfield mode (`intent_enforcement_mode="greenfield"` or
+`WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`), a plugin gives the agent the
+`watchlight.declare_intent` tool. Whether a tool call needs a declaration
+first is up to your policies. Every decision carries two values you can test
+in a policy:
+
+| Key | Values |
+|---|---|
+| `context.execution.intent_provenance` | `declared` once the run has declared its intent, else `absent`. The Developer Edition produces only `declared` or `absent`; on Enterprise it can also be `plugin_derived` or `proxy_inferred`. |
+| `context.execution.intent_declared` | `true` when the call carries the run's declared intent, else `false`. |
+
+Key a policy on `intent_provenance == "declared"`. Both keys are on every
+decision, and the samples below still test each one with `has` before they
+read it, so a decision without the key keeps the call refused. The values come
+only from the run's own record of a declaration: the
+`watchlight.declare_intent` tool, `handle.record_declared_intent(...)`, or an
+`intent=` your code passes to `authorize_action`. A tool argument never sets
+them, and a context value named `execution` is replaced.
+
+**Sub-agents.** A sub-agent's provenance is never `declared`. On the
+Developer Edition every sub-agent is `absent`, never `plugin_derived`, whether
+or not its parent or the sub-agent itself declared. On Enterprise, a
+sub-agent's provenance is derived from its parent's when it is spawned, and is
+at most `plugin_derived`. Admitting governed sub-agents by their provenance is
+an Enterprise capability for now. A sub-agent's own typed intent is still
+validated on both backends: on the Developer Edition its call is decided once
+with the intent (the justification and approval rules and any policy keyed on
+the intent apply) and once without it (`absent`, the decision that authorizes
+the call), and it is allowed only when both allow.
+
+To refuse every action until the run has declared its intent, load this
+policy next to your permits. It is the one greenfield sample for every
+plugin; `watchlight_core.greenfield_require_declared_policy()` returns the
+same text.
+
+```cedar
+@id("greenfield-require-declared-intent")
+forbid(principal, action, resource)
+when {
+    !(action in [Action::"chat", Action::"invoke_agent_version", Action::"open_declared_root", Action::"spawn_subagent"])
+}
+unless {
+    context has execution &&
+    context.execution has intent_provenance &&
+    context.execution.intent_provenance == "declared"
+};
+```
+
+The `unless` clause allows an action only when the run has declared. The
+policy covers every action a plugin sends for a tool call, whatever its name:
+`execute`, the verbs a plugin derives from a tool name (`read`, `write`,
+`create`, `update`, `delete`, `search` and the others), an AWS Bedrock
+action-group call (`<action group>/<API path>`) and a custom `action=`. It
+leaves alone only the governance actions in
+`watchlight_core.GOVERNANCE_ACTIONS`, the decisions a run needs before it can
+declare:
+
+| Action | Decision |
+|---|---|
+| `spawn_subagent` | Starting a sub-agent. |
+| `open_declared_root` | Opening a declared root run (decided by a networked policy service when the run opens). |
+| `chat` | A model turn, where a plugin authorizes one (Google ADK, before each model call). |
+| `invoke_agent_version` | The run-setup decision before a numbered AWS Bedrock agent version is invoked. |
+
+These four names are reserved: a tool is never decided under one, so the
+policy covers every tool call. A reserved name is refused wherever a tool's
+action is set, in any form (`chat` or `Action::"chat"`), and is never
+replaced by another name:
+
+- Google ADK: an `action_map` value raises `watchlight_core.ReservedActionError`
+  when the plugin is built.
+- Pydantic AI: `guarded_tool(action=...)` raises `ReservedActionError` when
+  the tool is decorated.
+- LangChain: a tool resolver given to `WatchlightGateMiddleware(resolve_tool=...)`
+  that returns one is refused at call time. The tool does not run.
+- Your own code: `authorize_action` and `authorize_action_detailed` on a run
+  handle refuse one before any policy is evaluated. The answer is a deny
+  with `refusal` `invalid_request` (`authorize_action` returns `False`).
+
+Only the plugins and the SDK make the governance decisions themselves.
+`watchlight_core.ensure_tool_action(action)` applies the same check to an
+action your own code configures.
+
+The plugins never send the declare-intent call for a decision, so the policy
+never refuses it.
+
+This policy refuses every governed sub-agent's tool calls, on both backends,
+because a sub-agent's provenance is never `declared`. The sub-agent is still
+started: `spawn_subagent` is a governance action. If your agents delegate to
+governed sub-agents, use the next policy, which requires a declaration only
+for the resources you name.
+
+To require a declaration only for the tools that matter, name their
+resources. This policy is for LangChain, where a tool call is decided on
+`Resource::"<tool name>"`:
+
+```cedar
+forbid(principal, action, resource)
+when {
+    [Resource::"send_email", Resource::"transfer_funds"].contains(resource)
+}
+unless {
+    context has execution &&
+    context.execution has intent_provenance &&
+    context.execution.intent_provenance == "declared"
+};
+```
+
+The resource a tool call is decided on is different for each plugin. Write
+the list in your plugin's form:
+
+| Plugin | Resource of a tool call | The list for `send_email` and `transfer_funds` |
+|---|---|---|
+| LangChain, LangGraph, Pydantic AI, Strands, Claude Agent SDK | `Resource::"<tool name>"` | `[Resource::"send_email", Resource::"transfer_funds"]` |
+| Google ADK | `Tool::"<tool name>"` | `[Tool::"send_email", Tool::"transfer_funds"]` |
+| DeepAgents | `Resource::"deepagents://tool/<tool name>"` (a filesystem tool: `deepagents://fs/<path>`) | `[Resource::"deepagents://tool/send_email", Resource::"deepagents://tool/transfer_funds"]` |
+| AWS Bedrock runtime (Converse) | `Resource::"<tool name>"` | `[Resource::"send_email", Resource::"transfer_funds"]` |
+| AWS Bedrock Agents | `Resource::"bedrock://agent/<agent id>/action/<action group><API path>"` | One entry per action-group call, for example `Resource::"bedrock://agent/AGENT12345/action/payments/transfer"` |
+
+A list in another plugin's form matches nothing, and the tool is then allowed
+without a declaration. Test the policy against one call of each tool before
+you rely on it.
+
+**What a deny looks like.** The call is refused like any other policy denial:
+a LangChain agent gets `Watchlight refused this action. The tool did not run.`,
+and `AuthorizeResult.refusal` is `policy`. After the agent calls
+`watchlight.declare_intent`, the same call is allowed.
+
+**Developer Edition and Enterprise.** Enterprise grades intent enforcement by
+the agent's authority tier, on the server. The Developer Edition has no
+authority tiers: you grade by action, with policies like the two above. The
+same policy text decides a root run's calls the same way on both backends. The
+recipe
+[`examples/recipes/langchain/greenfield_declared_intent.py`](../examples/recipes/langchain/greenfield_declared_intent.py)
+runs the first policy end to end.
+
 ### Framework-created subagents inherit framework tools
 
 Some frameworks automatically create a general-purpose subagent and give it

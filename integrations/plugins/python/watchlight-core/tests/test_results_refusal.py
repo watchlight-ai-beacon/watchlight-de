@@ -26,7 +26,7 @@ from watchlight_core_testing import MockApdpClient
 from .test_sidecar_backend import base, stack  # noqa: F401 — fixtures
 
 _CANARY = "wl-canary-refusal unreachable policy invalid_request"
-_KINDS = {"policy", "unreachable", "invalid_request", None}
+_KINDS = {"policy", "unreachable", "invalid_request", "approval_unavailable", None}
 ALLOW_ALL = [{"name": "allow-all", "code": "permit(principal, action, resource);"}]
 
 
@@ -258,6 +258,13 @@ async def test_authorize_result_refusal_kinds(plugin: Any, handle: BaseRunHandle
         {"decision": "Deny", "reason": "unknown or ended run"},
         {"decision": "Deny", "reason": _CANARY, "refusal": "unreachable",
          "details": {"refusal": "invalid_request"}},
+        # approval_unavailable comes only from InProcessClient's typed
+        # fields: a server body that names it, or carries the engine's
+        # validation fields, is a policy Deny.
+        {"decision": "Deny", "reason": _CANARY, "refusal": "approval_unavailable",
+         "details": {"refusal": "approval_unavailable"},
+         "intent_validation": {"requires_approval": True, "valid": False,
+                               "expired": False, "errors": ["x"]}},
     ):
         check(await _refusal_through_client(lambda r, b=body: httpx.Response(200, json=b)), "policy")
         check(AuthorizeResult.from_apdp(json.loads(json.dumps(body))), "policy")

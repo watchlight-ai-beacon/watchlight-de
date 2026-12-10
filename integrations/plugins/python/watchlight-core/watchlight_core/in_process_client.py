@@ -48,6 +48,11 @@ Developer-Edition semantics (a deliberate subset of the governed platform):
   matched it against any type with that id). Name the type. (This client used
   to strip the type off every term, so nothing discriminated; see
   :mod:`watchlight_core._cedar_entities`.)
+* **Intent provenance.** The engine sets ``context.execution``
+  (``intent_objective``, ``intent_provenance``, ``intent_declared``) on
+  every decision, as the server does, and replaces a caller value for it.
+  A root run's call that carries a typed intent the engine validates is
+  ``declared``; any other call, and every sub-agent call, is ``absent``.
 * **Engine version.** Construction refuses a ``watchlight-engine`` older than
   :data:`REQUIRED_ENGINE_VERSION` with :class:`EngineVersionUnsupported`.
 * **Sub-agent scope attenuation** runs the real strict-subset validator
@@ -95,7 +100,13 @@ from .errors import (
     WatchlightContractError,
 )
 from .otlp import check_env_config as check_otlp_env
-from .results import invalid_request_deny
+from .results import (
+    REFUSAL_APPROVAL_UNAVAILABLE,
+    REFUSAL_INVALID_REQUEST,
+    approval_unavailable_deny,
+    invalid_request_deny,
+    refusal_of,
+)
 from .root_identity import (
     CHILD_IDENTITY_ANONYMOUS,
     CHILD_IDENTITY_MAPPED,
@@ -176,6 +187,76 @@ ENGINE_VERSION_BELOW = "0.3.0"
 #: ASCII digits only, each part at most 6 digits, and a short tail: any
 #: other string is not a version and is refused.
 _ENGINE_VERSION_RE = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:([-+])\S{0,64})?", re.ASCII)
+
+
+#: Intent fields where the caller asserts an approval. The server never
+#: trusts them on the decision path (its approval state comes only from its
+#: approval store), so they are removed before the engine decides.
+_UNTRUSTED_APPROVAL_FIELDS = frozenset({"human_approved", "approved_by"})
+
+
+def _approval_is_the_only_failure(validation: Any) -> bool:
+    """Whether the engine's typed intent validation failed ONLY because the
+    intent needs human approval: ``requires_approval`` is true, the intent
+    is not valid, it has not expired, and exactly one error is listed (the
+    approval requirement itself). Any other failure next to it (a missing
+    justification, for one) lists a second error and is a policy Deny. Read
+    from the typed fields, never from the error text."""
+    if not isinstance(validation, dict):
+        return False
+    errors = validation.get("errors")
+    return (
+        validation.get("requires_approval") is True
+        and validation.get("valid") is False
+        and validation.get("expired") is False
+        and isinstance(errors, list)
+        and len(errors) == 1
+    )
+
+
+#: The reason a call whose ``intent`` is not an object is refused with.
+_MALFORMED_INTENT_REASON = "invalid_intent: intent must be an object"
+
+
+def _malformed_intent(intent: Any) -> bool:
+    """Whether ``intent`` is present but not an object (``None`` is no
+    intent). Such a call is refused as ``invalid_request``, never decided
+    as a call without an intent."""
+    return intent is not None and not isinstance(intent, dict)
+
+
+def _combine_subagent_decisions(
+    validated: Dict[str, Any], authorizing: Dict[str, Any]
+) -> Dict[str, Any]:
+    """One answer for a sub-agent's call that carries a typed intent, from
+    its two decisions.
+
+    ``validated`` was decided with the sub-agent's intent: the engine
+    validated it and applied the policies keyed on it. Its Allow never
+    authorizes anything. ``authorizing`` was decided with no intent, so the
+    call's provenance is ``absent``, as for every sub-agent here; it is the
+    decision that authorizes.
+
+    The call is allowed only when both allow. When ``validated`` refuses,
+    its class, read from its type and never from its text, decides the
+    refusal: an intent that needs approval is ``approval_unavailable``, a
+    malformed one ``invalid_request``, and every other refusal (a missing
+    justification, a sensitive category, a policy) ``policy``. The answer
+    carries the authorizing decision's details, so its
+    ``context.execution`` is the ``absent`` one."""
+    details = authorizing.get("details", {}) if isinstance(authorizing, dict) else {}
+    verdict = validated.get("decision") if isinstance(validated, dict) else None
+    if verdict == "Allow":
+        return authorizing
+    # Anything but Allow refuses the call (fail closed), with the class its
+    # type carries.
+    reason = validated.get("reason", "") if isinstance(validated, dict) else ""
+    cause = refusal_of(validated)
+    if cause == REFUSAL_APPROVAL_UNAVAILABLE:
+        return approval_unavailable_deny(reason, details=details)
+    if cause == REFUSAL_INVALID_REQUEST:
+        return invalid_request_deny(reason, details=details)
+    return {"decision": "Deny", "reason": reason, "details": details}
 
 
 def _parse_engine_version(text: str) -> Optional[tuple]:
@@ -579,6 +660,9 @@ class InProcessClient:
     ) -> Dict[str, Any]:
         if run is not None and not self._live(run):
             return invalid_request_deny("unknown or ended run", details={})
+        if _malformed_intent(intent):
+            # As the server, which answers 422: an intent is an object.
+            return invalid_request_deny(_MALFORMED_INTENT_REASON, details={})
         # A sub-agent's time budget is enforced here, as the server enforces it:
         # once its granted deadline has passed, every call it makes is denied.
         mismatch = self._handle_ownership_refusal(run, context)
@@ -612,7 +696,79 @@ class InProcessClient:
         # `Agent::"u1"`. A typed term now keeps its type and discriminates; a
         # bare term reaches the engine bare, where it gets one fixed type for
         # its position (`User` / `Action` / `Resource`).
-        return self._decide(principal, action, resource, self._run_context(run, context))
+        return self._decide_call(
+            handle_id, principal, action, resource, self._run_context(run, context), intent
+        )
+
+    def _decide_call(
+        self,
+        handle_id: Optional[str],
+        principal: str,
+        action: str,
+        resource: str,
+        context: Dict[str, Any],
+        intent: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Decide one call. A root run's call is one decision, with its
+        intent (:meth:`_engine_intent`).
+
+        A sub-agent's call that carries a typed intent is decided twice: once
+        with that intent, so the engine validates it and applies the
+        policies keyed on it, and once with none, which authorizes the call
+        (:func:`_combine_subagent_decisions`). A sub-agent's call without an
+        intent is one decision, with none."""
+        # TODO: remove the second decision when the engine applies a
+        # sub-agent's derived intent itself.
+        child_intent = self._subagent_intent(handle_id, intent)
+        authorizing = self._decide(
+            principal, action, resource, context,
+            intent=self._engine_intent(handle_id, intent),
+        )
+        if child_intent is None:
+            return authorizing
+        validated = self._decide(principal, action, resource, context, intent=child_intent)
+        return _combine_subagent_decisions(validated, authorizing)
+
+    @staticmethod
+    def _subagent_intent(
+        handle_id: Optional[str], intent: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """The intent a sub-agent's call is validated with: its typed intent,
+        without the caller's approval assertions; ``None`` for a root run's
+        call or a call without an intent."""
+        if handle_id is None or not isinstance(intent, dict) or not intent:
+            return None
+        return {k: v for k, v in intent.items() if k not in _UNTRUSTED_APPROVAL_FIELDS}
+
+    @staticmethod
+    def _engine_intent(
+        handle_id: Optional[str], intent: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """The intent the engine decides with, which sets
+        ``context.execution``.
+
+        The engine builds ``context.execution`` itself on every decision,
+        with ``intent_objective``, ``intent_provenance`` and
+        ``intent_declared`` always present, and replaces any caller value
+        for ``execution``. A typed intent it validates gives ``declared``;
+        no intent gives ``absent``. The run handle sends an intent only
+        after a declaration recorded on the run (the ``declare_intent``
+        tool or ``record_declared_intent``), or when the calling code
+        passes ``intent=`` itself; never from a tool's arguments.
+
+        A sub-agent's call never takes the ``declared`` path, as on the
+        server: its intent is used for its scope check and validated in a
+        decision of its own (:meth:`_decide_call`), and the decision that
+        authorizes it has none (``absent``).
+
+        The caller's approval assertions (:data:`_UNTRUSTED_APPROVAL_FIELDS`)
+        are removed first: the server never trusts them on the decision
+        path, so they never change a decision here either."""
+        if handle_id is not None:
+            return None
+        if not isinstance(intent, dict) or not intent:
+            return None
+        return {k: v for k, v in intent.items() if k not in _UNTRUSTED_APPROVAL_FIELDS}
 
     def _run_context(
         self, run: Optional[RunRef], context: Optional[Dict[str, Any]]
@@ -639,6 +795,8 @@ class InProcessClient:
         # sub-agent whose run has ended cannot skip its deadline check.
         if run is not None and not self._live(run):
             return {"preflight": invalid_request_deny("unknown or ended run")}
+        if _malformed_intent(intent):
+            return {"preflight": invalid_request_deny(_MALFORMED_INTENT_REASON)}
         mismatch = self._handle_ownership_refusal(run, context)
         if mismatch is not None:
             return {"preflight": {"decision": "Deny", "reason": mismatch}}
@@ -665,7 +823,9 @@ class InProcessClient:
         if principal is None:
             # No session agent to decide for: fail closed.
             return {"preflight": invalid_request_deny("unknown or ended run")}
-        result = self._decide(principal, action, resource, self._run_context(run, context))
+        result = self._decide_call(
+            handle_id, principal, action, resource, self._run_context(run, context), intent
+        )
         return {"preflight": {"decision": result["decision"]}}
 
     def _subagent_handle_id(
@@ -834,9 +994,15 @@ class InProcessClient:
             pass
 
     def _decide(
-        self, principal: str, action: str, resource: str, context: Dict[str, Any]
+        self,
+        principal: str,
+        action: str,
+        resource: str,
+        context: Dict[str, Any],
+        *,
+        intent: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        request = {
+        request: Dict[str, Any] = {
             "principal": principal,
             "action": action,
             "resource": resource,
@@ -845,8 +1011,32 @@ class InProcessClient:
             # the networked server tolerates them, so drop nulls to match.
             "context": _strip_nulls(context),
         }
-        raw = json.loads(self._engine.authorize(json.dumps(request)))
+        if intent is not None:
+            # The engine validates it as the server does and sets
+            # ``context.execution`` from it (see ``_engine_intent``).
+            request["intent"] = intent
+        try:
+            answer = self._engine.authorize(json.dumps(request))
+        except ValueError:
+            # The engine refuses a request it cannot read as a typed
+            # authorization request with ``ValueError``. With an intent, that
+            # is an intent the server's type rejects (an unknown risk level
+            # or category, an unreadable expiry): a malformed request,
+            # refused before any evaluation. The engine's text is not echoed.
+            # An engine failure is a ``RuntimeError`` and is raised as before.
+            if intent is None:
+                raise
+            return invalid_request_deny(
+                "invalid_intent: the intent is not a valid intent declaration", details={}
+            )
+        raw = json.loads(answer)
         decision = raw.get("decision", "Deny")
+        if decision == "Deny" and _approval_is_the_only_failure(raw.get("intent_validation")):
+            # A networked policy service holds this call for approval
+            # (``needs_approval``); here no one can approve it.
+            return approval_unavailable_deny(
+                raw.get("reason", ""), details=raw.get("details", {})
+            )
         return {
             "decision": decision,
             "reason": raw.get("reason", ""),

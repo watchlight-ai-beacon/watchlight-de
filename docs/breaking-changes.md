@@ -175,6 +175,73 @@ async with await plugin.start_run("research-agent") as handle:
 
 You see the error the first time the code runs. Nothing changes silently.
 
+### Breaking (security): intent validation now applied on the DE
+
+**Who is affected:** you use `InProcessClient` with a framework plugin or a
+run handle, and the run declares an intent (with `watchlight.declare_intent`,
+`record_declared_intent` or `authorize_action(intent=...)`) in one of the
+three sensitive categories: `system_administration`, `financial_operation` or
+`security_compliance`. It also affects you if your code branches on
+`AuthorizeResult.refusal`. The change comes with `watchlight-agent-sdk`
+0.12.7.
+
+**Before** (`watchlight-agent-sdk` 0.12.6), the in-process engine decided a
+call without the run's intent. A call your policies permitted was allowed
+whatever the declared intent was.
+
+**After** (`watchlight-agent-sdk` 0.12.7), the engine decides a root run's
+call with its declared intent, as the server does:
+
+- *The justification rule.* An intent in `system_administration`,
+  `financial_operation` or `security_compliance` without a `justification` is
+  refused: the call is a `Deny` with `refusal` `policy`, and the reason
+  `Intent validation failed: Category '<category>' requires justification`.
+- *Approval is Deny on the DE.* `financial_operation` with a justification
+  needs human approval. A policy service answers `needs_approval`; the
+  Developer Edition (DE) has no approver, so the call is a `Deny` with the new
+  `refusal` value `approval_unavailable`. An intent's own `human_approved`
+  or `approved_by` never clears the requirement.
+- *A malformed intent.* An intent the engine cannot read as a typed
+  declaration, such as an unknown `risk_level`, is a `Deny` with `refusal`
+  `invalid_request`. So is an `intent` that is not an object (a string or a
+  list, for example), as the server answers 422.
+- *Reserved action names.* `spawn_subagent`, `open_declared_root`, `chat`
+  and `invoke_agent_version` (`watchlight_core.GOVERNANCE_ACTIONS`) are
+  reserved for the decisions the plugins and the SDK make themselves. A
+  Google ADK `action_map` value or a Pydantic AI `guarded_tool(action=...)`
+  that names one raises `watchlight_core.ReservedActionError` (a
+  `WatchlightContractError` and a `ValueError`). A LangChain tool resolver
+  that returns one, or a call to a run handle's `authorize_action` or
+  `authorize_action_detailed` that names one, is a `Deny` with `refusal`
+  `invalid_request`, and the tool does not run. Give the tool another action
+  name.
+- *Every decision carries the provenance.* `context.execution.intent_provenance`
+  is `declared` for a validated intent, else `absent`: the DE produces only
+  `declared` or `absent`, and every sub-agent is `absent`.
+- *A sub-agent's own intent is still validated.* A sub-agent's call that
+  carries a typed intent is decided twice: once with the intent, so the
+  justification and approval rules and any policy keyed on the intent apply,
+  and once without it, which authorizes the call. It is allowed only when both
+  allow. An intent that needs approval gives `approval_unavailable`, and any
+  other refusal of the first decision `policy`.
+  `context.execution.intent_declared` is `true` or `false`. A policy that reads them now decides on the run's declaration. A
+  context value named `execution` is replaced.
+
+A Deny of this kind shows up as a refused tool call, not as an exception.
+
+**What to do:** give a justification when the agent declares one of those
+three categories, or declare another category. On the DE, a call that needs
+approval cannot run. `AuthorizeResult.refusal` is now one of `policy`,
+`invalid_request`, `unreachable`, `approval_unavailable` or `None`. If your
+code treats every `Deny` that is not `unreachable` or `invalid_request` as
+`policy`, add `approval_unavailable`. It is an answer, not an outage: do not
+halt the run on it. To
+get the new release, run:
+
+```bash
+pip install -U watchlight-agent-sdk
+```
+
 ## 0.15.1
 
 The framework extras of `watchlight` 0.15.1 install `watchlight-agent-sdk`

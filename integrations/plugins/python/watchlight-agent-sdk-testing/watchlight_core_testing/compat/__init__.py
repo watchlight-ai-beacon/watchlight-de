@@ -14,6 +14,9 @@ step by step.
   every decision, spawn and ``publish_events`` call.
 * :mod:`.compare`: the equality rules, and :func:`assert_fail_closed` for
   a leg run with the policy service stopped part way.
+* :mod:`.intent`: the greenfield intent rows, one policy that reads
+  ``context.execution.intent_provenance`` decided the same on both
+  backends.
 * :mod:`.adapters`: one adapter per plugin. Each needs its own extra, for
   example ``watchlight-agent-sdk-testing[compat-langchain]``.
 """
@@ -31,6 +34,20 @@ from .compare import (
     fail_closed_problems,
     recording_problems,
 )
+from .intent import (
+    APPROVAL_EQUIVALENCE,
+    GREENFIELD_POLICY,
+    INTENT_ROWS,
+    LEG_EXCEPTIONS,
+    IntentComparison,
+    LegEquivalence,
+    compare_intent_rows,
+    compare_intent_rows_report,
+    intent_policies,
+    intent_row_problems,
+    legs_equivalent,
+    run_intent_rows,
+)
 from .recorder import Recorder, Recording
 from .scenario import (
     STEPS,
@@ -46,6 +63,13 @@ from .scenario import (
 __all__ = [
     "CompareResult",
     "CompatMismatch",
+    "GREENFIELD_POLICY",
+    "INTENT_ROWS",
+    "IntentComparison",
+    "LEG_EXCEPTIONS",
+    "APPROVAL_EQUIVALENCE",
+    "LegEquivalence",
+    "legs_equivalent",
     "PluginAdapter",
     "Recorder",
     "Recording",
@@ -58,10 +82,15 @@ __all__ = [
     "assert_fail_closed",
     "assert_same",
     "compare",
+    "compare_intent_rows",
+    "compare_intent_rows_report",
     "expectation_problems",
     "fail_closed_lineage_problems",
     "fail_closed_problems",
+    "intent_policies",
+    "intent_row_problems",
     "policies",
     "recording_problems",
+    "run_intent_rows",
     "run_scenario",
 ]
