@@ -4886,7 +4886,8 @@ Source: https://github.com/watchlight-ai-beacon/watchlight-de/blob/main/examples
 What it shows, with the Developer Edition engine running in this process (no
 server, no network, no API key):
 
-1. Greenfield mode: the agent is given the ``watchlight.declare_intent`` tool.
+1. Greenfield mode: the agent is given the ``watchlight.declare_intent`` tool,
+   which the model sees as ``watchlight_declare_intent``.
 2. A ``forbid`` policy that reads ``context.execution.intent_provenance``. The
    engine sets it on every decision: ``declared`` once the run has declared
    its intent through the tool, else ``absent``. So a tool call made before a
@@ -4910,7 +4911,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 from watchlight_core import (
-    DECLARE_INTENT_TOOL_NAME,
+    DECLARE_INTENT_PROVIDER_TOOL_NAME,
     InProcessClient,
     greenfield_require_declared_policy,
 )
@@ -4964,7 +4965,7 @@ def scripted(*calls: Dict[str, Any]) -> ScriptedChatModel:
 
 SEARCH = {"name": "search_docs", "args": {"query": "retention policy"}, "id": "c1"}
 DECLARE = {
-    "name": DECLARE_INTENT_TOOL_NAME,
+    "name": DECLARE_INTENT_PROVIDER_TOOL_NAME,
     "args": {"objective": "Find the retention policy", "category": "research"},
     "id": "d1",
 }
