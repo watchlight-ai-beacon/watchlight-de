@@ -235,6 +235,10 @@ with OIDC and mTLS, and your policies stay the same.
 - [Watchlight AI Enclave](https://github.com/watchlight-ai-beacon/watchlight-enclave):
   run an unattended agent in CI behind a recording guard, with a verifiable
   evidence bundle.
+- [Enterprise Agentic IAM Reference Architecture](https://github.com/watchlight-ai-beacon/agentic-iam-reference-architecture):
+  a vendor-neutral working draft on extending existing IAM, PAM and IGA to
+  govern AI agents: agent identity, effective authority per run, delegation,
+  and the evidence that shows the controls worked.
 
 ## Developer Edition and Enterprise
 
