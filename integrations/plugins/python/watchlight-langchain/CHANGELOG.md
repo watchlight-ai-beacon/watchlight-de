@@ -1,12 +1,20 @@
 # Changelog
 
+## 0.2.2 (unreleased)
+
+Requires `watchlight-agent-sdk>=0.12.7,<0.13`.
+
+- Breaking: `WatchlightLangChainPlugin(...)` takes its backend from `governance=`, then `apdp_url=`, then `WATCHLIGHT_APDP_URL`. With none of them, it raises the new `watchlight_langchain.BackendNotConfigured` (a `WatchlightContractError` and a `ValueError`, not a `GovernanceUnavailable`) when it is built, naming `InProcessClient` for the Developer Edition and `WATCHLIGHT_APDP_URL` with the plugin credential for Enterprise; nothing is contacted. A blank `apdp_url` raises the same error, and so does a plugin credential with no server URL. `apdp_url` defaults to `None`. `from_env()` (and `create_governed_agent` without `plugin=`) raises `BackendNotConfigured`, in place of `GovernanceUnavailable`, when `WATCHLIGHT_APDP_URL` is not set or blank.
+- Breaking: an `intent_enforcement_mode` or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` other than `brownfield` or `greenfield` (in any case) raises `ValueError` when the plugin is built, naming the accepted values. An unset or empty variable means `brownfield`.
+- In greenfield mode, the model sees the `watchlight.declare_intent` tool as `watchlight_declare_intent`, a name the Anthropic and OpenAI tool lists accept (`^[a-zA-Z0-9_-]{1,64}$`). The gate recognises the tool by its instance, as before; a tool of your own with that name is refused when the agent is built.
+- The README's "Intent (greenfield)" section states what greenfield changes: the agent gets the tool, and each tool call is decided by the backend. With `InProcessClient`, your Cedar policies, and for a sub-agent its granted scope, decide each call; to require a declaration, add the greenfield sample policy.
+- A tool resolver given to `WatchlightGateMiddleware(resolve_tool=...)` that returns a reserved governance action name (`watchlight_core.GOVERNANCE_ACTIONS`: `spawn_subagent`, `open_declared_root`, `chat`, `invoke_agent_version`, in any form) is refused at call time: the tool does not run, the model gets `REFUSED_MESSAGE`, no decision is requested, and the call's `tool_call_observed` records `decision` `Deny` with `metadata.refused` `reserved_action`.
+- A tool call refused with `refusal` `approval_unavailable` (from `InProcessClient` in `watchlight-agent-sdk` 0.12.7 and later: the call needs a human approval and no one can approve it) returns `APPROVAL_MESSAGE` to the model, not `REFUSED_MESSAGE`. The tool does not run and the run continues. Its `tool_call_observed` records `decision` `Deny` with `metadata.refused` `approval_unavailable`; the OTLP decision label is `Deny`.
+
 ## 0.2.1 (unreleased)
 
 Requires `watchlight-agent-sdk>=0.12.3,<0.13`.
 
-- A tool resolver given to `WatchlightGateMiddleware(resolve_tool=...)` that returns a reserved governance action name (`watchlight_core.GOVERNANCE_ACTIONS`: `spawn_subagent`, `open_declared_root`, `chat`, `invoke_agent_version`, in any form) is refused at call time: the tool does not run, the model gets `REFUSED_MESSAGE`, no decision is requested, and the call's `tool_call_observed` records `decision` `Deny` with `metadata.refused` `reserved_action`.
-
-- A tool call refused with `refusal` `approval_unavailable` (from `InProcessClient` in `watchlight-agent-sdk` 0.12.7 and later: the call needs a human approval and no one can approve it) returns `APPROVAL_MESSAGE` to the model, not `REFUSED_MESSAGE`. The tool does not run and the run continues. Its `tool_call_observed` records `decision` `Deny` with `metadata.refused` `approval_unavailable`; the OTLP decision label is `Deny`.
 - A sub-agent call that Watchlight stops, while it is running, because a decision in a sibling sub-agent ended the run raises that same decision (for example `ExecutionTerminatedError`) on Python 3.11 and later. So the caller gets the decision, not LangGraph's `NodeCancelledError`, whichever call finishes first. On Python 3.10 the stopped call ends with a cancel. Any other cancel, for example your code cancelling the task that runs the agent, or a cancel that reaches a call after Watchlight's tool gate has returned, stays `asyncio.CancelledError`.
 
 ## 0.2.0 (unreleased)

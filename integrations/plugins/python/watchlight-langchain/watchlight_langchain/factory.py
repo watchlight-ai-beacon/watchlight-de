@@ -38,8 +38,8 @@ def create_governed_agent(
         agent_slug: The registered Watchlight agent this agent runs as.
             Configuration only: never taken from a prompt.
         plugin: The plugin. Defaults to
-            :meth:`WatchlightLangChainPlugin.from_env`, which refuses
-            without ``WATCHLIGHT_APDP_URL``.
+            :meth:`WatchlightLangChainPlugin.from_env`, which raises
+            :class:`BackendNotConfigured` without ``WATCHLIGHT_APDP_URL``.
         middleware: Your own middleware. They run between the Watchlight
             lifecycle middleware (first) and the Watchlight gate (last): a
             tool or model call is decided on the request your middleware
