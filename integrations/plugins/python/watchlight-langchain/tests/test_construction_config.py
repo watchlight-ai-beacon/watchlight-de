@@ -129,8 +129,9 @@ def test_an_explicit_server_url_wins_over_the_environment(monkeypatch):
 
 
 def test_from_env_still_requires_the_server_url():
-    with pytest.raises(GovernanceUnavailable, match="WATCHLIGHT_APDP_URL"):
+    with pytest.raises(BackendNotConfigured, match="WATCHLIGHT_APDP_URL") as err:
         WatchlightLangChainPlugin.from_env()
+    assert not isinstance(err.value, GovernanceUnavailable)
 
 
 # ─── The intent-enforcement mode must be one the plugin knows ───────

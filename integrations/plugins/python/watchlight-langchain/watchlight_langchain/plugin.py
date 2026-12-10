@@ -68,9 +68,10 @@ DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
 class BackendNotConfigured(WatchlightContractError, ValueError):
     """The plugin was built with no governance backend.
 
-    A configuration error, raised by the constructor before anything is
-    built or contacted: no ``governance=``, no ``apdp_url=`` and no
-    ``WATCHLIGHT_APDP_URL``. It is a :class:`watchlight_core.WatchlightContractError`
+    A configuration error, raised before anything is built or contacted:
+    by the constructor with no ``governance=``, no ``apdp_url=`` and no
+    ``WATCHLIGHT_APDP_URL``, and by :meth:`WatchlightLangChainPlugin.from_env`
+    with no ``WATCHLIGHT_APDP_URL``. It is a :class:`watchlight_core.WatchlightContractError`
     and a ``ValueError``, never a :class:`GovernanceUnavailable`: no run
     exists, so nothing halts."""
 
@@ -85,6 +86,18 @@ NO_BACKEND_MESSAGE = (
     "InProcessClient from watchlight_core. For Enterprise, pass apdp_url=, or "
     "set WATCHLIGHT_APDP_URL with the plugin credential (WATCHLIGHT_PLUGIN_TOKEN "
     "and WATCHLIGHT_TENANT_ID). Nothing was contacted."
+)
+
+#: Raised as :class:`BackendNotConfigured` by
+#: :meth:`WatchlightLangChainPlugin.from_env` when ``WATCHLIGHT_APDP_URL``
+#: is not set.
+FROM_ENV_NO_URL_MESSAGE = (
+    "WatchlightLangChainPlugin.from_env() needs WATCHLIGHT_APDP_URL, and it is "
+    "not set. For Enterprise, set WATCHLIGHT_APDP_URL with the plugin "
+    "credential (WATCHLIGHT_PLUGIN_TOKEN and WATCHLIGHT_TENANT_ID). For the "
+    "Developer Edition, build the plugin in code instead: "
+    "WatchlightLangChainPlugin(governance=InProcessClient(policies)), with "
+    "InProcessClient from watchlight_core. Nothing was contacted."
 )
 
 
@@ -490,19 +503,14 @@ class WatchlightLangChainPlugin(GovernanceTelemetry):
         """Build the plugin from the environment.
 
         ``WATCHLIGHT_APDP_URL`` (the server URL) is required; a missing one
-        raises :class:`GovernanceUnavailable` rather than defaulting to
-        localhost. ``WATCHLIGHT_TENANT_ID`` and ``WATCHLIGHT_PROXY_URL`` are
+        raises :class:`BackendNotConfigured` (a ``ValueError``) rather than
+        defaulting to localhost. ``WATCHLIGHT_TENANT_ID`` and ``WATCHLIGHT_PROXY_URL`` are
         read when set; the credential, ``WATCHLIGHT_APPLICATION_ID`` and
         ``WATCHLIGHT_INTENT_ENFORCEMENT_MODE`` are read by the constructor.
         """
         apdp_url = os.getenv("WATCHLIGHT_APDP_URL")
-        if not apdp_url:
-            raise GovernanceUnavailable(
-                "WATCHLIGHT_APDP_URL is not set. The LangChain governance plugin "
-                "requires the server URL. Set WATCHLIGHT_APDP_URL (and "
-                "WATCHLIGHT_TENANT_ID in multi-tenant deployments), or pass "
-                "plugin=WatchlightLangChainPlugin(governance=...)."
-            )
+        if not apdp_url or not apdp_url.strip():
+            raise BackendNotConfigured(FROM_ENV_NO_URL_MESSAGE)
         return cls(
             apdp_url=apdp_url,
             tenant_id=os.getenv("WATCHLIGHT_TENANT_ID"),
