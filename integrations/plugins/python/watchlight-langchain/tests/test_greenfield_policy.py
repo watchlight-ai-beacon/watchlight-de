@@ -15,7 +15,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 
 from watchlight_core import (
-    DECLARE_INTENT_TOOL_NAME,
+    DECLARE_INTENT_PROVIDER_TOOL_NAME,
     InProcessClient,
     greenfield_require_declared_policy,
 )
@@ -61,7 +61,7 @@ def _plugin(tmp_path: Any, *codes: str) -> WatchlightLangChainPlugin:
 
 
 def _declare(call_id: str = "d1") -> Any:
-    return call(DECLARE_INTENT_TOOL_NAME, {"objective": "find sources", "category": "research"}, call_id)
+    return call(DECLARE_INTENT_PROVIDER_TOOL_NAME, {"objective": "find sources", "category": "research"}, call_id)
 
 
 async def _run(plugin: Any, *calls: Any) -> List[ToolMessage]:
@@ -91,7 +91,7 @@ async def test_a_tool_argument_never_sets_the_provenance(tmp_path):
 
 
 async def test_a_rejected_declaration_leaves_the_call_refused(tmp_path):
-    bad = call(DECLARE_INTENT_TOOL_NAME, {"objective": "", "category": "research"}, "d1")
+    bad = call(DECLARE_INTENT_PROVIDER_TOOL_NAME, {"objective": "", "category": "research"}, "d1")
     _, looked_up = await _run(_plugin(tmp_path, PERMIT, REQUIRE_DECLARED), bad, call("lookup", call_id="c2"))
     assert looked_up.content == REFUSED and ran == []
 
@@ -105,7 +105,7 @@ async def test_a_call_that_needs_approval_gets_the_approval_message(tmp_path):
     from watchlight_langchain import APPROVAL_MESSAGE
 
     financial = call(
-        DECLARE_INTENT_TOOL_NAME,
+        DECLARE_INTENT_PROVIDER_TOOL_NAME,
         {"objective": "pay the invoice", "category": "financial_operation",
          "justification": "the invoice is due today"},
         "d1",
