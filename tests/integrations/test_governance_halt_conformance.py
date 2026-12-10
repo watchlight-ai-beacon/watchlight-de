@@ -244,12 +244,23 @@ KNOWN_WAIT_FOR_AROUND_A_GOVERNED_CALL = {
 }
 
 GOVERNED_CALLS = frozenset(
-    {"authorize_action", "authorize_action_detailed", "spawn_subagent", "submit_plan", "preflight_step"}
+    {
+        "authorize_action",
+        "authorize_action_detailed",
+        "_authorize_governance_action_detailed",
+        "spawn_subagent",
+        "submit_plan",
+        "preflight_step",
+    }
 )
 
 
 def _callee(call):
     func = call.func
+    # ``pick(handle)(action, resource)``: the call a factory returns is named
+    # by the factory, so a governed call made that way is still seen.
+    while isinstance(func, ast.Call):
+        func = func.func
     if isinstance(func, ast.Attribute):
         return func.attr
     return func.id if isinstance(func, ast.Name) else None

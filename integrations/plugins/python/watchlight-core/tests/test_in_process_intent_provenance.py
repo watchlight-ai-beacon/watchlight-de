@@ -647,3 +647,55 @@ async def test_no_intent_and_an_empty_object_are_decided_without_one(tmp_path, i
     decision = await _decide(client, await _root(client), "report", intent=intent)
     assert decision["decision"] == "Allow"
     assert _execution(decision)["intent_provenance"] == "absent"
+
+
+# ─── Local refusals are answers: they never halt the run ─────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "intent", "refusal"),
+    [
+        ("execute", FINANCIAL, REFUSAL_APPROVAL_UNAVAILABLE),
+        ("execute", MALFORMED[0], REFUSAL_INVALID_REQUEST),
+        ("execute", "research", REFUSAL_INVALID_REQUEST),
+        ("chat", None, REFUSAL_INVALID_REQUEST),
+        ("delete", None, REFUSAL_POLICY),
+    ],
+    ids=["approval_unavailable", "malformed_intent", "intent_not_an_object", "reserved_action", "policy"],
+)
+async def test_a_refusal_that_is_not_unreachable_never_halts(tmp_path, action, intent, refusal):
+    # Only ``refusal == "unreachable"`` halts the run tree. The in-process
+    # refusals are answers: the run goes on and the next call is decided.
+    handle = _handle(_client(tmp_path, PERMIT))
+    result = await handle.authorize_action_detailed(
+        action=action, resource="search_docs", intent=intent
+    )
+    assert (result.decision, result.refusal) == ("deny", refusal)
+    assert not handle.is_halted()
+    handle.ensure_not_halted()
+    after = await handle.authorize_action_detailed(action="execute", resource="search_docs")
+    assert after.decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_engine_halts_the_run(tmp_path):
+    from watchlight_core import GovernanceUnavailable
+
+    client = _client(tmp_path, PERMIT)
+
+    class Broken:
+        def __getattr__(self, name):
+            return getattr(engine, name)
+
+        def authorize(self, _request):
+            raise RuntimeError("authorize failed: engine down")
+
+    engine = client._engine
+    client._engine = Broken()
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action="execute", resource="search_docs")
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
+    assert handle.is_halted()
+    with pytest.raises(GovernanceUnavailable):
+        await handle.authorize_action_detailed(action="execute", resource="search_docs")

@@ -2297,6 +2297,7 @@ class BaseRunHandle:
             context=context,
             principal=principal,
             allow_no_run_handle=allow_no_run_handle,
+            _governance=_governance,
         )
         if result.refusal == REFUSAL_UNREACHABLE:
             # No decision was made: governance is unreachable, so the run
@@ -2320,6 +2321,7 @@ class BaseRunHandle:
         *,
         principal: Optional[str] = None,
         allow_no_run_handle: bool = False,
+        _governance: Optional[_GovernanceGrant] = None,
     ) -> AuthorizeResult:
         """One authorize call (see :meth:`authorize_action_detailed`)."""
         # ── fail-closed lineage contract guard ─────

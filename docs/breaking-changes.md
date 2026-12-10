@@ -286,8 +286,9 @@ watchlight_core.errors.GovernanceUnavailable: governance could not be reached, s
   when the tree halts raises too, even when its answer is an Allow. The halt
   is never cleared, even when the service answers again. Recording still
   works: `publish_observation`, the run's end and `flush_lineage()`.
-- *What does not halt.* A policy deny, an invalid request, a scope refusal
-  (`ScopeAttenuationDenied`), a spawn the server refused
+- *What does not halt.* A policy deny, an invalid request (a reserved
+  governance action name included), an `approval_unavailable` Deny, a scope
+  refusal (`ScopeAttenuationDenied`), a spawn the server refused
   (`GovernanceRefused`), a run refused for its missing credential
   (`RunUncredentialed`) and a missing intent. Report them to the agent; the
   run goes on. A cancelled call never halts either: it ends with

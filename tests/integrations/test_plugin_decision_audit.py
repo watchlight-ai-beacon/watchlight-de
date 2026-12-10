@@ -1172,7 +1172,7 @@ def test_a_wrapped_handle_supports_weak_references(name, tmp_path):
 # ── the SDK handle surface the wrapper depends on ──────────────────────────
 
 
-def _sdk_release():
+def _installed_sdk_release():
     from importlib.metadata import version
 
     return tuple(int(part) for part in version("watchlight-agent-sdk").split(".")[:3])
@@ -1183,7 +1183,7 @@ def _sdk_release():
 #: so the halt's methods, exits and call sites are checked there once 0.12.7
 #: is published, and the released surface before that; every in-tree run has
 #: the halt and checks all of it.
-SDK_HALT = _sdk_release() >= (0, 12, 7)
+SDK_HALT = _installed_sdk_release() >= (0, 12, 7)
 needs_sdk_halt = pytest.mark.skipif(not SDK_HALT, reason="needs watchlight-agent-sdk 0.12.7")
 
 #: Every public method of the SDK's run handles (the base class and each
@@ -1352,12 +1352,6 @@ LOCAL_EXITS = {
 }
 if SDK_HALT:
     LOCAL_EXITS.add(("call", "self._raise_if_halted"))
-
-
-def _installed_sdk_release():
-    from importlib.metadata import version
-
-    return tuple(int(part) for part in version("watchlight-agent-sdk").split(".")[:3])
 
 
 #: Reserved governance action names ship in watchlight-agent-sdk 0.12.7. The
