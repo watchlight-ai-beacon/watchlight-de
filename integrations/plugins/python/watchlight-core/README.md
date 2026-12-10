@@ -174,7 +174,7 @@ action was refused, call `authorize_action_detailed` instead. It returns an
 |---|---|
 | `"policy"` | A policy or a governance check denied the action. |
 | `"unreachable"` | No decision was made: the backend could not be reached, timed out, or sent an answer the SDK could not read. |
-| `"invalid_request"` | The request was refused before any policy ran, for example an unknown or ended run, a malformed intent, a reserved governance action name, or a principal, action or resource the backend refused with a `TypeError`. |
+| `"invalid_request"` | The request was refused before any policy ran, for example an unknown or ended run, a malformed intent, a reserved governance action name, a principal, action or resource the backend refused with a `TypeError`, or a malformed entity reference (reason `malformed_entity_reference`: a typed term that is not a Cedar entity UID in its normal form, or a bare term that is empty or has a quote or a control character). |
 | `"approval_unavailable"` | The call needs human approval and no one can approve it. `InProcessClient` has no approver, so a call that a policy service would hold for approval (`needs_approval`), such as a `financial_operation` intent with a justification, is refused. |
 | `None` | The result is an Allow or `needs_approval`, or the cause of the Deny is not known. |
 

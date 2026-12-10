@@ -242,6 +242,20 @@ def test_a_failing_sink_never_changes_a_decision(name, tmp_path, capsys):
         assert canary not in err
 
 
+class _FailingEngine:
+    """An engine whose every decision fails, as an engine that cannot
+    evaluate a request does: it raises."""
+
+    def __init__(self, engine):
+        self._engine = engine
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    def authorize(self, _request):
+        raise RuntimeError("authorize failed: the engine cannot evaluate the request")
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_an_engine_refusal_is_recorded_as_a_deny(name, tmp_path):
     module = _plugin_module(name)
@@ -250,11 +264,13 @@ def test_an_engine_refusal_is_recorded_as_a_deny(name, tmp_path):
 
     async def run():
         async with await plugin.start_run("research-agent") as handle:
-            # An empty action is a request the engine cannot evaluate. (An
-            # empty principal is refused before the engine, unrecorded, as on
-            # the direct path: see the name-bounds tests below.)
+            # An engine that raises: a request it cannot evaluate. (An empty
+            # principal is refused before the engine, unrecorded, as on the
+            # direct path: see the name-bounds tests below. A malformed
+            # reference is an invalid-request Deny before the engine.)
+            plugin.apdp._engine = _FailingEngine(plugin.apdp._engine)
             await plugin.apdp.authorize(
-                principal='Agent::"a"', action="", resource="", context={"v": CANARIES[0]},
+                principal='Agent::"a"', action=ALLOWED[0], resource=ALLOWED[1], context={"v": CANARIES[0]},
                 session_id=handle.session_id,
             )
 
@@ -691,11 +707,12 @@ def test_a_record_that_cannot_be_built_never_changes_the_decision(monkeypatch, t
 
     async def run():
         if engine_raises:
-            # An empty action is a request the engine cannot evaluate.
+            # An engine that raises: a request it cannot evaluate.
+            backend._engine = _FailingEngine(backend._engine)
             with pytest.raises(Exception):
-                await backend.authorize('Agent::"a"', "", "")
+                await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')
             with pytest.raises(Exception):
-                await backend.authorize('Agent::"a"', "", "")
+                await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')
         else:
             first = await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')
             second = await backend.authorize('Agent::"a"', 'Action::"read"', 'Tool::"x"')

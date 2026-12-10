@@ -652,30 +652,82 @@ async def test_no_intent_and_an_empty_object_are_decided_without_one(tmp_path, i
 # ─── Local refusals are answers: they never halt the run ─────────────
 
 
+#: Entity references the policy service refuses with
+#: ``malformed_entity_reference`` (``400``), as a tool name a model may send.
+MALFORMED_REFERENCES = {
+    "quote": 'evil"tool',
+    "stray_separator": 'Foo::"bar',
+    "untyped_id": "Foo::bar",
+    "control_character": "search\x01docs",
+    "id_not_in_normal_form": 'Tool::"\\u{41}"',
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("action", "intent", "refusal"),
+    ("action", "resource", "intent", "refusal"),
     [
-        ("execute", FINANCIAL, REFUSAL_APPROVAL_UNAVAILABLE),
-        ("execute", MALFORMED[0], REFUSAL_INVALID_REQUEST),
-        ("execute", "research", REFUSAL_INVALID_REQUEST),
-        ("chat", None, REFUSAL_INVALID_REQUEST),
-        ("delete", None, REFUSAL_POLICY),
+        ("execute", "search_docs", FINANCIAL, REFUSAL_APPROVAL_UNAVAILABLE),
+        ("execute", "search_docs", MALFORMED[0], REFUSAL_INVALID_REQUEST),
+        ("execute", "search_docs", "research", REFUSAL_INVALID_REQUEST),
+        ("chat", "search_docs", None, REFUSAL_INVALID_REQUEST),
+        ("delete", "search_docs", None, REFUSAL_POLICY),
+        *(("execute", ref, None, REFUSAL_INVALID_REQUEST) for ref in MALFORMED_REFERENCES.values()),
+        ('execute"', "search_docs", None, REFUSAL_INVALID_REQUEST),
     ],
-    ids=["approval_unavailable", "malformed_intent", "intent_not_an_object", "reserved_action", "policy"],
+    ids=[
+        "approval_unavailable", "malformed_intent", "intent_not_an_object", "reserved_action", "policy",
+        *(f"malformed_resource_{k}" for k in MALFORMED_REFERENCES),
+        "malformed_action",
+    ],
 )
-async def test_a_refusal_that_is_not_unreachable_never_halts(tmp_path, action, intent, refusal):
+async def test_a_refusal_that_is_not_unreachable_never_halts(tmp_path, action, resource, intent, refusal):
     # Only ``refusal == "unreachable"`` halts the run tree. The in-process
     # refusals are answers: the run goes on and the next call is decided.
     handle = _handle(_client(tmp_path, PERMIT))
-    result = await handle.authorize_action_detailed(
-        action=action, resource="search_docs", intent=intent
-    )
+    result = await handle.authorize_action_detailed(action=action, resource=resource, intent=intent)
     assert (result.decision, result.refusal) == ("deny", refusal)
     assert not handle.is_halted()
     handle.ensure_not_halted()
     after = await handle.authorize_action_detailed(action="execute", resource="search_docs")
     assert after.decision == "allow"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ref", list(MALFORMED_REFERENCES.values()), ids=list(MALFORMED_REFERENCES))
+async def test_a_malformed_reference_is_refused_with_the_server_reason(tmp_path, ref):
+    client = _client(tmp_path, PERMIT)
+    run = await _root(client)
+    decision = await _decide(client, run, ref)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal, result.reason) == (
+        "deny", REFUSAL_INVALID_REQUEST, "malformed_entity_reference"
+    )
+    preflight = await client.preflight_step(run=run, action="execute", resource=ref)
+    assert AuthorizeResult.from_apdp(preflight["preflight"]).refusal == REFUSAL_INVALID_REQUEST
+
+
+@pytest.mark.asyncio
+async def test_an_empty_resource_is_refused_without_a_halt(tmp_path):
+    # The run handle refuses an empty resource before the backend; the
+    # backend refuses it too, as the server does.
+    client = _client(tmp_path, PERMIT)
+    decision = await _decide(client, await _root(client), "")
+    assert AuthorizeResult.from_apdp(decision).refusal == REFUSAL_INVALID_REQUEST
+
+
+@pytest.mark.asyncio
+async def test_without_the_reference_rule_the_engine_failure_halts(tmp_path, monkeypatch):
+    # Positive control: the engine itself refuses these references by
+    # raising, which the run handle reads as no answer (``unreachable``)
+    # and which halts the tree. The rule above keeps them from reaching it.
+    import watchlight_core.in_process_client as ipc
+
+    monkeypatch.setattr(ipc, "is_well_formed", lambda _term: True)
+    handle = _handle(_client(tmp_path, PERMIT))
+    result = await handle.authorize_action_detailed(action="execute", resource='evil"tool')
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
+    assert handle.is_halted()
 
 
 @pytest.mark.asyncio
