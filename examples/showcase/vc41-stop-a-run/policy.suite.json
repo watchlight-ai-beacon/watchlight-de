@@ -1,0 +1,24 @@
+{
+  "policies": [
+    { "name": "invoice-work-is-permitted-while-the-run-is-live",
+      "code": "permit(principal, action in [Action::\"read_invoices\", Action::\"prepare_payment\", Action::\"start_child\"], resource) when { context.run_stopped == false };" },
+    { "name": "a-stopped-run-is-forbidden-everything",
+      "code": "forbid(principal, action, resource) when { context.run_stopped == true };" }
+  ],
+  "tests": [
+    { "name": "a live run reads invoices", "action": "read_invoices",
+      "resource": "tool/read_invoices", "context": { "run_stopped": false }, "expect": "Allow" },
+    { "name": "a live run starts a child", "action": "start_child",
+      "resource": "tool/start_child", "context": { "run_stopped": false }, "expect": "Allow" },
+    { "name": "a stopped run cannot read", "action": "read_invoices",
+      "resource": "tool/read_invoices", "context": { "run_stopped": true }, "expect": "Deny" },
+    { "name": "a stopped run cannot start queued work", "action": "start_child",
+      "resource": "tool/start_child", "context": { "run_stopped": true }, "expect": "Deny" },
+    { "name": "a stopped run cannot prepare a payment", "action": "prepare_payment",
+      "resource": "tool/prepare_payment", "context": { "run_stopped": true }, "expect": "Deny" },
+    { "name": "a call without the stop flag is denied (fail-closed)", "action": "read_invoices",
+      "resource": "tool/read_invoices", "context": {}, "expect": "Deny" },
+    { "name": "an unlisted action is denied (fail-closed)", "action": "send_wire",
+      "resource": "tool/send_wire", "context": { "run_stopped": false }, "expect": "Deny" }
+  ]
+}
