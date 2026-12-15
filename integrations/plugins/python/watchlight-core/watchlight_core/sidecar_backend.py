@@ -1504,7 +1504,7 @@ class SidecarBackend:
 
     async def _io_manifest(
         self, run: str
-    ) -> "Optional[Dict[str, Any]] | GovernanceUnavailable":
+    ) -> "Optional[Dict[str, Any]] | GovernanceUnavailable | GovernanceRefused":
         try:
             response, _o, _c = await self._call("get_manifest", {"run": run})
         except wire.InvalidRequest:

@@ -22,6 +22,13 @@ What counts (identical in the TypeScript package):
   plugin for a call whose principal broke a name rule — counts as a denied
   decision of every principal, inside its window like any other: it never
   counts as allowed, and a marker field matches every filter on that field.
+* a ``Deny`` whose ``reason_code`` is ``cancelled`` or ``governance_halted``
+  is a marker, not a decision: a framework plugin writes it after an
+  ``Allow`` its call did not return (the call was cancelled, or the run
+  halted), so the action did not run. It never counts, in any outcome, and is
+  counted in ``records``; the ``Allow`` before it still counts as allowed. A
+  marker ``reason_code`` on anything but a ``Deny`` is not what the SDK writes
+  and counts like a line that cannot be read.
 * a ``Deny`` marked ``"refused_term": true`` — written by a framework plugin
   for a call whose action, resource or execution id broke a name rule, with a
   value-free marker in place of the refused term — is a denied decision of its
@@ -55,7 +62,7 @@ line the scan cannot fully read can never LOWER a count:
   be the one a query matches on;
 * a decision marked ``"refused_term": true`` or ``"refused_principal": true``
   that is not what the SDK writes (see ``_malformed_refusal``) counts the same
-  way.
+  way, and so does a marker ``reason_code`` on anything but a ``Deny``.
 
 All four are counted in ``unreadable`` (so ``count`` minus ``unreadable`` is the
 number of well-formed matching decisions) and in ``skipped``. A well-formed
@@ -370,14 +377,26 @@ def _classify(raw: Optional[bytes]) -> tuple[str, Optional[dict]]:
     return "record", rec
 
 
+#: The ``reason_code`` of the value-free ``Deny`` a framework plugin writes
+#: after an ``Allow`` its call did not return. A marker, not a decision.
+MARKER_REASON_CODES = frozenset({"cancelled", "governance_halted"})
+
+
+def _is_marker(rec: dict) -> bool:
+    return rec.get("reason_code") in MARKER_REASON_CODES
+
+
 def _malformed_refusal(rec: dict) -> bool:
     """A decision marked as a refusal the SDK recorded that is not what the SDK
     writes. ``"refused_term": true`` must be a ``Deny`` whose principal is a
     string; ``"refused_principal": true`` must be a ``Deny`` whose principal is
-    a value-free marker (an object); a record never carries both. Such a record
-    counts like a line that cannot be read."""
+    a value-free marker (an object); a record never carries both; a marker
+    ``reason_code`` (``cancelled``, ``governance_halted``) is only ever on a
+    ``Deny``. Such a record counts like a line that cannot be read."""
     if rec.get("event", "decision") != "decision":
         return False
+    if _is_marker(rec) and rec.get("decision") != "Deny":
+        return True
     term = rec.get("refused_term") is True
     principal = rec.get("refused_principal") is True
     if not (term or principal):
@@ -483,6 +502,11 @@ def _tally_line(raw: Optional[bytes], f: dict, t: _Tally) -> None:
         # Decision-shaped but with no verdict to count: not a well-formed
         # record. Never counts.
         t.skipped += 1
+        return
+    if _is_marker(rec):
+        # The Deny written after an Allow the call did not return: a marker,
+        # not a policy decision, so it never counts.
+        t.records += 1
         return
     outcome = f["outcome"]
     allowed = decision == "Allow"

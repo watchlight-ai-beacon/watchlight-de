@@ -53,6 +53,7 @@ __all__ = [
     # Enum types
     "EventType",
     "PlanKind",
+    "ExecutionFailedReasonCode",
     # Intent provenance enum
     "IntentProvenance",
     # Reference types
@@ -182,6 +183,18 @@ class EventType(str, Enum):
     PLAN_OBSERVED = "plan_observed"
     EXECUTION_QUARANTINED = "execution_quarantined"
     EXECUTION_RESUMED = "execution_resumed"
+
+
+class ExecutionFailedReasonCode(str, Enum):
+    """Why a run failed, as a closed set: ``execution_failed``'s
+    ``payload.reason_code``. Absent for a failure that has no code here
+    (an exception in the agent, a manual ``terminate``).
+
+    * ``governance_unavailable``: governance could not be reached, so the
+      run halted (see ``BaseRunHandle.ensure_not_halted``).
+    """
+
+    GOVERNANCE_UNAVAILABLE = "governance_unavailable"
 
 
 class PlanKind(str, Enum):
@@ -532,6 +545,8 @@ class ExecutionFailedPayload(BaseModel):
     error: str = Field(..., max_length=ERROR_MESSAGE_MAX_CHARS)
     duration_ms: Optional[int] = None
     error_type: Optional[str] = None
+    #: Closed-set reason the run failed; see :class:`ExecutionFailedReasonCode`.
+    reason_code: Optional[ExecutionFailedReasonCode] = None
     policy_denied: bool = False
     determining_policy: Optional[str] = None
     #: Same response-scrubber accounting as

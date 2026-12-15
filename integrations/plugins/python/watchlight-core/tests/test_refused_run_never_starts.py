@@ -23,7 +23,7 @@ from typing import Any, Dict, Optional
 import httpx
 import pytest
 
-from watchlight_core import GovernanceRefused, GovernanceUnavailable
+from watchlight_core import GovernanceHalt, GovernanceRefused, GovernanceUnavailable, WatchlightError
 from watchlight_core import _wl_local as wire
 from watchlight_core.apdp_client import ApdpClient
 from watchlight_core.env import require_manifest
@@ -75,7 +75,7 @@ async def test_a_refused_manifest_refuses_the_run_in_every_mode(base, monkeypatc
         assert gated is False
         assert exc.value.code == code
         assert exc.value.reason == code
-        assert isinstance(exc.value, GovernanceUnavailable)
+        assert isinstance(exc.value, WatchlightError) and not isinstance(exc.value, GovernanceHalt)
     finally:
         await backend.close()
         await connector.stop()

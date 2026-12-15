@@ -54,6 +54,8 @@ class MiddlewareDrift(GovernanceUnavailable):
     """Strands' invoke-model middleware does not have the shape this plugin
     governs model calls through; the model call is refused."""
 
+    code = "middleware_drift"
+
 
 def _stage_modules() -> list[Any]:
     """The Strands modules that may hold ``InvokeModelStage``, in order:

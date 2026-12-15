@@ -152,7 +152,12 @@ class DecisionRecord(_DecisionRequired, total=False):
     #: refused against its delegated scope, before the policy was consulted:
     #: ``scope_violation``, ``intent_required``, ``time_budget_exceeded``,
     #: ``delegation_invalidated`` or ``scope_missing``. ``counters()`` counts it
-    #: as a denied decision like any other ``Deny``.
+    #: as a denied decision like any other ``Deny``. A framework plugin adds a
+    #: ``Deny`` after a backend ``Allow`` its call did not return, so the action
+    #: did not run: ``governance_halted`` when the handle refused it because
+    #: the run tree halted, ``cancelled`` when the call was cancelled. That
+    #: ``Deny`` is a marker, not a policy decision: ``counters()`` never counts
+    #: it, and the ``Allow`` before it still counts as allowed.
     reason_code: str
     #: Present with ``reason_code`` when the scope named the dimensions that
     #: refused the call: a subset of ``AllowedTools``, ``AllowedResources``,

@@ -61,6 +61,8 @@ class UngovernedModelCall(GovernanceUnavailable):
     """A model call the plugin cannot put a governance decision in front
     of; the invocation was refused before any model call."""
 
+    code = "ungoverned_model_call"
+
 
 def calling_deprecated_structured_output(agent: Any) -> bool:
     """True when this ``BeforeInvocationEvent`` comes from the deprecated

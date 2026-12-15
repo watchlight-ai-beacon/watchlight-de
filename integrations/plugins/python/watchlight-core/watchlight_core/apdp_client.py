@@ -66,6 +66,7 @@ from ._lineage_retry import (
     SendOutcome,
     direct_attempt_in_context,
     on_decision_path,
+    record_direct_refusal,
 )
 from .backend import (
     EgressBinding,
@@ -521,6 +522,14 @@ class _RunCredentials:
 
     __str__ = __repr__
 
+
+
+def _definitive_refusal(status_code: int) -> bool:
+    """Whether a status answering an event publish says the events can
+    never be accepted as sent: a client error (``401``, ``403``, ``409``,
+    a ``400``), except a timeout (``408``) or a rate limit (``429``). A
+    server error (``5xx``) is transient."""
+    return 400 <= status_code < 500 and status_code not in (408, 429)
 
 class ApdpClient:
     """Lightweight async client for the server.
@@ -1997,6 +2006,9 @@ class ApdpClient:
                 "(run-credential-only emission)",
                 len(events),
             )
+            # A direct attempt (a halted run's terminal event) learns that
+            # this can never be sent: the run's credential is gone.
+            record_direct_refusal("run_uncredentialed")
             return False
         await self._ensure_probed()
         event_types = sorted(
@@ -2018,6 +2030,13 @@ class ApdpClient:
                         lane, key, session_token, events, delay=outcome.retry_delay
                     )
                     return False
+                resp = outcome.response
+                if resp is not None and _definitive_refusal(resp.status_code):
+                    # The server's definitive answer (a 401 for a refused
+                    # credential, a 403, a 409, say): sending it again
+                    # cannot succeed. A 5xx is the server failing, not
+                    # refusing: the event is sent again.
+                    record_direct_refusal(f"http_{resp.status_code}")
                 return self._publish_result(outcome, events, event_types, lane)
             if on_decision_path() or lane.degraded:
                 # Never wait. The decision path (and a degraded run) gets

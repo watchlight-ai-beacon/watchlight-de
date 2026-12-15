@@ -124,8 +124,41 @@ _direct_attempt: contextvars.ContextVar[bool] = contextvars.ContextVar(
 )
 
 
+class DirectAttempt:
+    """What a direct attempt learned besides accepted or not.
+
+    ``refused`` is set (by the backend, through
+    :func:`record_direct_refusal`) when the event can never be accepted
+    as sent: the run's credential is gone (``"run_uncredentialed"``) or
+    the server refused it (``"http_<status>"``, a definitive non-2xx such
+    as ``401``). ``None`` means it was accepted, or the failure was
+    transient, or the backend does not say. An attempt made inside
+    another one records on both."""
+
+    __slots__ = ("refused", "_outer")
+
+    def __init__(self, outer: "Optional[DirectAttempt]" = None) -> None:
+        self.refused: Optional[str] = None
+        self._outer = outer
+
+
+_direct_record: "contextvars.ContextVar[Optional[DirectAttempt]]" = contextvars.ContextVar(
+    "watchlight_lineage_direct_record", default=None
+)
+
+
+def record_direct_refusal(reason: str) -> None:
+    """Record, on the direct attempt in this context, that the publish
+    can never be accepted as sent (see :class:`DirectAttempt`)."""
+    attempt = _direct_record.get()
+    while attempt is not None:
+        if attempt.refused is None:
+            attempt.refused = reason
+        attempt = attempt._outer
+
+
 @contextlib.contextmanager
-def lineage_direct_attempt() -> Iterator[None]:
+def lineage_direct_attempt() -> Iterator[DirectAttempt]:
     """Make publishes in this context one direct attempt.
 
     Used for the ``execution_started`` mint in front of ``authorize``,
@@ -137,10 +170,13 @@ def lineage_direct_attempt() -> Iterator[None]:
     ``event_id``), but the publish still returns ``False`` so the caller
     fails closed.
     """
+    attempt = DirectAttempt(_direct_record.get())
     token = _direct_attempt.set(True)
+    record = _direct_record.set(attempt)
     try:
-        yield
+        yield attempt
     finally:
+        _direct_record.reset(record)
         _direct_attempt.reset(token)
 
 

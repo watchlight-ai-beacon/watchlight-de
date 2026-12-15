@@ -323,7 +323,7 @@ async def test_authorize_result_refusal_kinds(plugin: Any, handle: BaseRunHandle
 
 
 @pytest.mark.asyncio
-async def test_failing_answers_through_the_handle_are_unreachable(plugin: Any, handle: BaseRunHandle) -> None:
+async def test_failing_answers_through_the_handle_are_unreachable(plugin: Any) -> None:
     async def malformed(**_kw: Any) -> Any:
         return {"decision": "Allow", "error": _CANARY}
 
@@ -335,5 +335,9 @@ async def test_failing_answers_through_the_handle_are_unreachable(plugin: Any, h
 
     for authorize in (malformed, raising, not_an_object):
         plugin.apdp.authorize = authorize
-        result = await handle.authorize_action_detailed("execute", "Tool::scanner")
+        # A fresh run each time: the first unreachable answer halts a run.
+        run = BaseRunHandle(plugin=plugin, agent_uuid="uuid-x", session_id="ses_x")
+        run._aentered = True
+        result = await run.authorize_action_detailed("execute", "Tool::scanner")
         assert result.is_deny() and result.refusal == "unreachable"
+        assert run.is_halted()

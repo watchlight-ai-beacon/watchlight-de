@@ -29,9 +29,11 @@ import pytest
 from watchlight_core import (
     ApdpClient,
     BaseRunHandle,
+    GovernanceHalt,
     GovernanceUnavailable,
     ParentRunUncredentialed,
     SessionInfo,
+    WatchlightError,
 )
 from watchlight_core import apdp_client as apdp_client_module
 from watchlight_core.backend import PUBLIC_SESSION_KEYS, public_session_record
@@ -396,7 +398,8 @@ async def test_spawn_from_an_uncredentialed_parent_is_refused_locally():
             info.run,
             {"parent_agent_id": AGENT, "child_agent_id": CHILD_AGENT, "requested_scope": {}},
         )
-    assert isinstance(exc.value, GovernanceUnavailable)
+    # A refusal, not a halt: still a WatchlightError, never a GovernanceHalt.
+    assert isinstance(exc.value, WatchlightError) and not isinstance(exc.value, GovernanceHalt)
     assert "credential" in str(exc.value)
     # No spawn request left the client: not under the shared bearer, not
     # under any credential.
@@ -496,7 +499,8 @@ async def test_a_session_without_a_run_credential_is_refused_at_registration():
     apdp = _client(wire)
     with pytest.raises(RunUncredentialed) as exc:
         await apdp.create_session(AGENT)
-    assert isinstance(exc.value, GovernanceUnavailable)
+    # A refusal, not a halt: still a WatchlightError, never a GovernanceHalt.
+    assert isinstance(exc.value, WatchlightError) and not isinstance(exc.value, GovernanceHalt)
     assert "credential" in str(exc.value)
     assert apdp._runs == {}
     # Registration itself refuses, whatever the caller.

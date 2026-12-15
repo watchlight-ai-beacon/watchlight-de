@@ -159,8 +159,10 @@ A deny is a value your code gets back, not an exception:
 
 Your code must not act on a deny, and must not retry it. With `ApdpClient`, a
 server that cannot be reached, a timeout, an HTTP error or an answer the SDK
-cannot read is also a `Deny`. A decision that ends the run raises instead; see
-[Errors](#errors).
+cannot read is also a `Deny`. A Deny with no decision behind it (`refusal` is
+`"unreachable"`) also halts the run; see
+[When governance cannot be reached, the run halts](#when-governance-cannot-be-reached-the-run-halts).
+A decision that ends the run raises instead; see [Errors](#errors).
 
 ### Telling an outage from a policy deny
 
@@ -172,7 +174,7 @@ action was refused, call `authorize_action_detailed` instead. It returns an
 |---|---|
 | `"policy"` | A policy or a governance check denied the action. |
 | `"unreachable"` | No decision was made: the backend could not be reached, timed out, or sent an answer the SDK could not read. |
-| `"invalid_request"` | The request was refused before any policy ran, for example an unknown or ended run, or a malformed intent. |
+| `"invalid_request"` | The request was refused before any policy ran, for example an unknown or ended run, a malformed intent, a reserved governance action name, a principal, action or resource the backend refused with a `TypeError`, or a malformed entity reference (reason `malformed_entity_reference`: a typed term that is not a Cedar entity UID in its normal form, or a bare term that is empty or has a quote or a control character). |
 | `"approval_unavailable"` | The call needs human approval and no one can approve it. `InProcessClient` has no approver, so a call that a policy service would hold for approval (`needs_approval`), such as a `financial_operation` intent with a justification, is refused. |
 | `None` | The result is an Allow or `needs_approval`, or the cause of the Deny is not known. |
 
@@ -228,6 +230,142 @@ denied: delete on dataset: deny (policy)
 When the backend cannot be reached, the same call prints
 `outage: delete on dataset: no decision was made`. In both cases `guarded`
 raises, so the action never runs. Do not retry a policy deny.
+
+## When governance cannot be reached, the run halts
+
+A policy deny and an outage end differently:
+
+| Refusal | What happens to the run |
+|---|---|
+| `refusal` is `"policy"`, `"invalid_request"` or `None`, a `needs_approval`, a sub-agent refused for its scope (`ScopeAttenuationDenied`) or intent, a spawn the server refused (`GovernanceRefused`), or a run refused for its missing credential (`RunUncredentialed`) | The action does not run. Report the refusal to the agent; the run goes on. Never retry it. |
+| Governance gave no answer: `refusal` is `"unreachable"` (a backend `authorize` that raises counts too), the provider-hosted tool gate got no decision in time, the run's start record was not accepted, `submit_plan` or `preflight_step` got no answer, or a sub-agent spawn got no answer or one the SDK refuses (`GovernanceUnavailable`) | The run **halts**. The agent makes no further model call and no tool call. |
+
+A halt covers the whole run tree: the root run and every sub-agent, whichever
+of them got the refusal. It is never cleared, even when governance answers
+again. Start a new run instead.
+
+What a halted run does:
+
+- `handle.is_halted()` returns `True` on every handle of the tree. It is the
+  test for "the run halted". A plugin's own `GovernanceHalt` subclass (with a
+  `code` of its own) names a refusal of another kind, and does not halt the
+  run by itself.
+- `handle.ensure_not_halted()` raises `GovernanceUnavailable`. A plugin calls it
+  before every model call, so the run ends at the next turn.
+- `handle.halt(reason)` halts the tree. A plugin calls it when a call it
+  bounded itself got no decision. It is idempotent and returns `True` only
+  for the call that halted the tree; `reason` is a short value-free name,
+  only logged.
+- `authorize_action`, `authorize_action_detailed`, `spawn_subagent`,
+  `submit_plan` and `preflight_step` raise `GovernanceUnavailable` before
+  anything is sent. The call that found governance unreachable returns its
+  Deny; only the calls after it raise. A call already in flight when the
+  tree halts raises too, even when its answer is an Allow.
+- Recording what happened still works: `publish_observation`, the run's end and
+  `flush_lineage()`.
+- The run ends with one terminal `execution_failed` event whose
+  `payload.reason_code` is `governance_unavailable`. It never also writes
+  `execution_completed`. When the run ended on an exception (it left
+  `async with` on one), `payload.error_type` names the exception's type.
+
+`GovernanceUnavailable` is a kind of `GovernanceHalt`. Its `code` is
+`"governance_unavailable"`, and a run handle raises it only once the tree has
+halted. Branch on the class or on `code`, never on the message.
+`GovernanceRefused` and `RunUncredentialed` are kinds of `WatchlightError`,
+not of `GovernanceHalt`.
+
+This example uses the LangGraph plugin and the in-process engine, and makes
+the engine unreachable halfway through the run:
+
+```python
+import asyncio
+from watchlight_core import GovernanceUnavailable, InProcessClient
+from watchlight_langgraph import WatchlightLangGraphPlugin
+
+POLICIES = [{"name": "reader", "code": 'permit(principal is Agent, action == Action::"read", resource) when { principal.name == "research-agent" };'}]
+
+
+async def main():
+    backend = InProcessClient(POLICIES)
+    plugin = WatchlightLangGraphPlugin(governance=backend)
+    try:
+        async with await plugin.start_run("research-agent") as handle:
+            denied = await handle.authorize_action_detailed("delete", "dataset")
+            print("policy deny:", denied.refusal, "halted:", handle.is_halted())
+
+            async def down(**_kw):
+                # Stands in for a governance service that cannot be reached.
+                raise ConnectionError("governance is down")
+
+            backend.authorize = down
+            result = await handle.authorize_action_detailed("read", "dataset")
+            print("outage:", result.refusal, "halted:", handle.is_halted())
+            handle.ensure_not_halted()  # call this before every model call
+            print("never printed")
+    except GovernanceUnavailable as e:
+        print("run ended:", e.code)
+
+asyncio.run(main())
+```
+
+```text
+policy deny: policy halted: False
+outage: unreachable halted: True
+run ended: governance_unavailable
+```
+
+The policy deny leaves the run going. The outage halts it, and
+`ensure_not_halted()` ends it with `GovernanceUnavailable`.
+
+### The halted run's terminal event
+
+The terminal `execution_failed` event is held from the run's end until the
+governance service accepts it. The SDK sends the same event (same `event_id`)
+again, with a growing wait of up to 30 seconds, and closes the run's session
+once it is accepted. The event is not dropped while the process runs.
+
+The run's end waits up to 5 seconds for it. To wait longer, for example
+before the process exits, call `flush_lineage()`:
+
+```python
+# A fragment: `handle` is the run handle of a run that has ended.
+delivered = await handle.flush_lineage(timeout_s=60)  # None waits until accepted
+```
+
+It returns `True` once nothing is held, and `False` when the wait ended first
+(the event stays held and is sent again). With `ApdpClient` the event is sent
+under the run's own credential, so it can be delivered until that credential
+expires. The run's session stays open until then, and is closed once the event
+is accepted.
+
+An event that can never be accepted is not sent again. When the run's
+credential is gone, or the server refuses the event (a `401`, `403` or `409`,
+or another client error), the SDK stops, logs an ERROR with the reason
+(`run_uncredentialed`, `http_401`), closes the session and `flush_lineage()`
+returns `False`. A server error (`5xx`), a timeout or a rate limit is
+transient: the event is sent again. A process that exits while
+an event is still held logs an ERROR for each one at exit.
+
+### Bound the wait with `timeout_s`
+
+`authorize_action`, `authorize_action_detailed`, `spawn_subagent`,
+`submit_plan` and `preflight_step` take `timeout_s`, in seconds. When no
+answer comes in time, the run tree halts and the call raises
+`GovernanceUnavailable`:
+
+```python
+# A fragment: `handle` is an open run handle.
+result = await handle.authorize_action_detailed("read", "dataset", timeout_s=10)
+```
+
+Only the `timeout_s` deadline halts the tree. A cancellation never does:
+your own `asyncio.wait_for`, a sibling branch that finished first, or an
+interrupt cancels the call, it ends with `CancelledError`, the action does
+not run, and the run goes on (and can end normally). So pass `timeout_s`
+instead of wrapping the call in `asyncio.wait_for`. A plugin that bounds a
+call some other way calls `handle.halt("authorize_timeout")` from its own
+timeout handler. When the deadline and a cancellation land at the same
+moment, the tree halts and the call still ends with `CancelledError`.
 
 ## Sub-agents: install once at the root
 
@@ -522,8 +660,9 @@ Branch on the error class and its attributes, not on the message text.
 
 | Error | Meaning |
 |---|---|
-| `GovernanceUnavailable` | The backend did not open the run or could not be reached. Do not proceed. |
-| `GovernanceRefused` | The server answered `401` or `403`. `status_code`, `error`, `reason` and `code` carry its refusal code. A kind of `GovernanceUnavailable`. |
+| `GovernanceUnavailable` | The backend did not open the run or could not be reached, or the run has halted because governance could not be reached (see [When governance cannot be reached, the run halts](#when-governance-cannot-be-reached-the-run-halts)). `code` is `"governance_unavailable"`. Do not proceed. A kind of `GovernanceHalt`. |
+| `GovernanceHalt` | The base class of every error that ends a run because governance gave no decision. `code` names the kind. |
+| `GovernanceRefused` | The server answered `401` or `403`. `status_code`, `error`, `reason` and `code` carry its refusal code. A kind of `WatchlightError`, not of `GovernanceUnavailable`: the server decided, so the run does not halt. |
 | `CredentialBindsNoAgent` | A root run was opened without naming an agent, and the credential is not bound to one agent. |
 | `DeclaredRootRefused` | A declared root run was not opened. |
 | `AgentNotRegistered` | The agent slug is not registered. Not transient; do not retry. |

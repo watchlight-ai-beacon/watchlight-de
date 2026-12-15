@@ -102,6 +102,8 @@ class SiblingSubagentLive(GovernanceUnavailable):
     that sub-agent's later work there would be made with the new child's
     authority, so the spawn is refused."""
 
+    code = "sibling_subagent_live"
+
 
 class _Run:
     """An open run: its handle and the loop it was opened on."""
@@ -332,6 +334,8 @@ def _decide_sync(run: _Run, request: Any) -> Tuple[str, Optional[str]]:
 
 class _UnreadableCall(GovernanceUnavailable):
     """A tool call the gate could not read (no tool name)."""
+
+    code = "unreadable_call"
 
 
 def _refusal_kind(exc: BaseException) -> Optional[str]:

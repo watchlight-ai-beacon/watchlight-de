@@ -79,10 +79,14 @@ class UngovernedModelUse(GovernanceUnavailable):
     """A model the agent can call could not be read or governed; the
     invocation was refused."""
 
+    code = "ungoverned_model_use"
+
 
 class MemoryWriteRefused(GovernanceUnavailable):
     """A memory store write the agent makes after its run was not allowed;
     the invocation was refused."""
+
+    code = "memory_write_refused"
 
 
 def _strands_types() -> Tuple[Any, Any, Any]:
