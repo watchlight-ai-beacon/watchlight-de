@@ -15,7 +15,31 @@ The policy service refuses any other reference with
 ``malformed_entity_reference`` before anything reads it, and answers ``400``.
 :class:`~watchlight_core.InProcessClient` applies the same rule before the
 engine, so such a reference is an ``invalid_request`` Deny on both backends,
-never a failure of the engine."""
+never a failure of the engine.
+
+**Unicode versions.** Whether a character is printable comes from the
+Unicode tables of the Python running this module (``str.isprintable`` and
+:mod:`unicodedata`: Unicode 15.0 on Python 3.12, 15.1 on 3.13, 16.0 on
+3.14). The engine uses the Unicode tables of the Rust toolchain it was
+built with, so its version follows that toolchain, not Python. For a
+character assigned in one version and not in the other,
+the two can disagree, in either direction:
+
+- A character the engine's tables know and Python's do not (``U+1CC3C`` on
+  Python 3.12, for one) must be escaped here (``Resource::"\\u{1cc3c}"``),
+  while the engine writes it as itself and so refuses the escaped form. The
+  engine then refuses the reference with its typed ``EngineRequestError``,
+  which :class:`~watchlight_core.InProcessClient` reads as the same
+  ``invalid_request`` Deny, so the call is refused and the run does not
+  halt.
+- The same character written as itself is refused here and accepted by the
+  engine and the policy service. That refuses a reference the server would
+  read: it fails closed.
+
+A code point no version assigns is not printable in either, so both escape
+it. The differential test in ``tests/test_entity_ref.py`` runs newer and
+unassigned code points against the engine and allows a disagreement only
+for them."""
 
 from __future__ import annotations
 

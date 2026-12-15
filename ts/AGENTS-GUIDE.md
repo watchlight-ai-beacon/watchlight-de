@@ -152,7 +152,10 @@ pip install watchlight-langgraph "watchlight-engine>=0.2.5,<0.3"
 
 - The plugins need `watchlight-engine` 0.2.5 or later. It is the first engine
   that takes the agent's name from the plugin, so a policy on
-  `principal.name` decides as it does on the server. The `watchlight` package
+  `principal.name` decides as it does on the server. With 0.2.6 or later, a
+  request that does not conform to the engine's schema (a tool named
+  `Foo::"bar"`, for one) is an invalid request and the run goes on, as on
+  the server; with 0.2.5 such a request halts the run. The `watchlight` package
   on its own needs 0.2.4 or later and installs it for you.
 - Install a plugin by its own name. The `watchlight[...]` extras hold each
   plugin to the release line that `watchlight` release names. With

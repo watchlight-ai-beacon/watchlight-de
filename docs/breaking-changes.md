@@ -287,7 +287,9 @@ watchlight_core.errors.GovernanceUnavailable: governance could not be reached, s
   is never cleared, even when the service answers again. Recording still
   works: `publish_observation`, the run's end and `flush_lineage()`.
 - *What does not halt.* A policy deny, an invalid request (a reserved
-  governance action name included), an `approval_unavailable` Deny, a scope
+  governance action name, a malformed entity reference and a request that
+  does not conform to the engine's schema, such as a tool named
+  `Foo::"bar"`, included), an `approval_unavailable` Deny, a scope
   refusal (`ScopeAttenuationDenied`), a spawn the server refused
   (`GovernanceRefused`), a run refused for its missing credential
   (`RunUncredentialed`) and a missing intent. Report them to the agent; the
@@ -295,6 +297,16 @@ watchlight_core.errors.GovernanceUnavailable: governance could not be reached, s
   `CancelledError` and the action does not run. The in-process backend of
   `watchlight` answers a principal, action or resource that breaks a naming rule with an invalid-request Deny
   (in 0.15.1 it raised `TypeError`, which the SDK read as `"unreachable"`).
+  In process, `watchlight-engine` 0.2.6 or later refuses a malformed request
+  (one that does not conform to its schema, for one) with
+  `EngineRequestError`, which `InProcessClient` answers as an invalid-request
+  Deny; any other engine exception is no answer and halts the run. With
+  `watchlight-engine` 0.2.5, which has no `EngineRequestError`, a request
+  that does not conform to the schema raises an engine exception and halts
+  the run. Over the
+  network, a refusal is an invalid request only when the policy service
+  answers `400` with `"reason_code": "invalid_request"` in the error body; a
+  status alone, or the code on any other status, is no answer.
 - *The terminal event.* A halted run ends with one `execution_failed` whose
   `payload.reason_code` is `governance_unavailable`, never
   `execution_completed`, whichever way it ends. When the run left

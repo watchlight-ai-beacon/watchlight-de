@@ -26,6 +26,10 @@ REFUSAL_INVALID_REQUEST = "invalid_request"
 #: approver, so a call a networked policy service would hold for approval
 #: (``needs_approval``) is refused.
 REFUSAL_APPROVAL_UNAVAILABLE = "approval_unavailable"
+
+#: The server's stable codes for an agent it refuses to run. A refusal with
+#: one of these codes is a policy refusal on every backend.
+TRUST_REFUSAL_CODES = frozenset({"agent_trust_revoked", "agent_quarantined", "agent_unverified"})
 _REFUSALS = frozenset(
     {REFUSAL_POLICY, REFUSAL_UNREACHABLE, REFUSAL_INVALID_REQUEST, REFUSAL_APPROVAL_UNAVAILABLE}
 )

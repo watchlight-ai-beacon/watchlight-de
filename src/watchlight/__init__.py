@@ -434,6 +434,15 @@ def _compile_detail(cause: BaseException) -> str:
 #: (``watchlight-engine`` >= 0.2.3).
 _ENGINE_ANNOTATION_ERROR: type = getattr(_engine, "PolicyAnnotationError", type(None))
 
+#: The engine's typed refusal of a malformed request, such as an entity that
+#: does not conform to its schema
+#: (``EngineRequestError``, a ``ValueError``; ``watchlight-engine`` >= 0.2.6),
+#: as a tuple for ``except``. Empty (it catches nothing) on an older engine.
+_ENGINE_REQUEST_ERROR: tuple = tuple(
+    t for t in (getattr(_engine, "EngineRequestError", None),)
+    if isinstance(t, type) and issubclass(t, BaseException)
+)
+
 
 def _compile_into(engine: Any, name: str, code: str, source: Optional[str]) -> None:
     """Add one policy to ``engine``. Raises :class:`PolicyError` when the
