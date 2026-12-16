@@ -27,7 +27,7 @@ Watchlight authorization for LangChain `create_agent` tool calls and model calls
 pip install watchlight-langchain "watchlight-engine>=0.2.5,<0.3"
 ```
 
-`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.10 or later, `langchain` 1.4.5 or later (below 2) and `watchlight-agent-sdk` 0.12.3 or later (below 0.13); `pip` installs both with it. The quickstart model needs `langchain-anthropic` and `ANTHROPIC_API_KEY`.
+`watchlight-engine` is the compiled Developer Edition engine that `InProcessClient` uses. The plugin needs Python 3.10 or later, `langchain` 1.4.5 or later (below 2) and `watchlight-agent-sdk` 0.12.7 or later (below 0.13); `pip` installs both with it. The quickstart model needs `langchain-anthropic` and `ANTHROPIC_API_KEY`.
 
 ## Quickstart
 
@@ -161,7 +161,16 @@ The gate holds the innermost tool and model wraps, so it decides on the call you
 
 ## Intent (greenfield)
 
-With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`) the agent is given a `watchlight.declare_intent` tool. A declaration sets the run's objective and intent category for every later decision. It can only narrow: the goal is set in code with `goal_id=` when the run opens, no tool argument changes it, and the server refuses an action whose declared category the goal does not allow.
+With `intent_enforcement_mode="greenfield"` (or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE=greenfield`) the agent is given the `watchlight.declare_intent` tool. The model sees it as `watchlight_declare_intent`, because the Anthropic and OpenAI tool lists accept only letters, digits, `_` and `-` in a tool name. A tool of your own with that name is refused when the agent is built, as two tools with one name are.
+
+A declaration sets the run's objective and intent category, and the plugin sends them with every later decision of the run. It can only narrow: the goal is set in code with `goal_id=` when the run opens, no tool argument changes it, and the server refuses an action whose declared category the goal does not allow.
+
+What greenfield changes is the tool the agent is given. Each tool call is still decided by the backend:
+
+- **Developer Edition (`InProcessClient`).** Your Cedar policies, and for a sub-agent the scope its spawn granted, decide each tool call. Unless a policy reads the declaration, a call that a policy permits runs with no declaration, and a call that no policy permits is refused with one. To require a declaration, add the greenfield sample policy below.
+- **Enterprise.** The policy service decides whether a call made without a declared intent is refused. That is set on the server, not by this argument.
+
+The mode must be `brownfield` or `greenfield`, in any case. Any other value, such as `greenfeild`, raises `ValueError` when the plugin is built, naming the accepted values. The same holds for `WATCHLIGHT_INTENT_ENFORCEMENT_MODE`; an unset or empty variable means `brownfield`.
 
 Greenfield gives the agent the tool; your policies decide whether a call needs a declaration first. Every decision carries `context.execution.intent_provenance` (`declared` once the run has declared, else `absent`; the Developer Edition produces only these two) and `context.execution.intent_declared`. To refuse every action until the run has declared its intent, add the greenfield sample policy next to your permits. `greenfield_require_declared_policy()` returns its text:
 
@@ -193,13 +202,28 @@ A provider can run a tool on its own servers inside a model call (web search, co
 | `goal_id` | The run's goal, set in code. |
 | `ttl_seconds` | The session TTL, and how long a paused run waits for its resume. Default 3600. |
 
-`WatchlightLangChainPlugin(...)` takes `governance=` (a backend such as `InProcessClient`), or `apdp_url=` for the Enterprise server, and:
+`WatchlightLangChainPlugin(...)` needs a backend, and takes it from the first of these that is set:
+
+1. `governance=`: a backend object, such as `InProcessClient(policies)` for the Developer Edition engine in your process.
+2. `apdp_url=`: the Enterprise server URL.
+3. `WATCHLIGHT_APDP_URL`: the Enterprise server URL, from the environment.
+
+With none of them, building the plugin raises `BackendNotConfigured`, a configuration error (a `WatchlightContractError` and a `ValueError`), and nothing is contacted:
+
+```python
+from watchlight_langchain import WatchlightLangChainPlugin
+
+WatchlightLangChainPlugin()
+# watchlight_langchain.plugin.BackendNotConfigured: WatchlightLangChainPlugin needs a governance backend, and none is configured. ...
+```
+
+The message names `InProcessClient` for the Developer Edition and the variables for Enterprise. A credential such as `WATCHLIGHT_PLUGIN_TOKEN` without a server URL is not a backend. It also takes:
 
 | Argument | What it sets |
 |---|---|
 | `registered_mcp_servers` | Remote MCP servers a model call may enable: `{"<server URL>": "<name>"}`. Policy sees a server as `Resource::"mcp://<name>/"`. |
 | `allowed_model_classes` | Chat model classes a governed run may use beyond the supported ones: `["package.module:ClassName"]`. A malformed entry raises `ValueError` when the plugin is built. |
-| `intent_enforcement_mode` | `brownfield` (the default) or `greenfield`. |
+| `intent_enforcement_mode` | `brownfield` (the default) or `greenfield`. Any other value raises `ValueError`. See [Intent (greenfield)](#intent-greenfield). |
 | `application_id` | The AI application the runs belong to (Enterprise). |
 | `child_intent_category` | The intent category of a sub-agent whose `plugin.subagent` names none and whose scope pins none. |
 | `subagent_timeout_seconds` | The timer of a sub-agent whose grant names no budget and no deadline. Default 600; below 1 raises `ValueError`. Never sent to the server. |
@@ -211,12 +235,12 @@ It reads these variables:
 
 | Variable | What it sets |
 |---|---|
-| `WATCHLIGHT_APDP_URL` | Enterprise: the server URL. `from_env()` requires it and raises `GovernanceUnavailable` when it is not set. |
+| `WATCHLIGHT_APDP_URL` | Enterprise: the server URL. The constructor uses it when neither `governance=` nor `apdp_url=` is passed. `from_env()` requires it and raises `BackendNotConfigured` without it. Either raises `GovernanceUnavailable` when no backend is set. |
 | `WATCHLIGHT_TENANT_ID` | Enterprise: the tenant, read by `from_env()`. Required with `WATCHLIGHT_PLUGIN_TOKEN`. |
 | `WATCHLIGHT_PLUGIN_TOKEN` | Enterprise: the plugin credential. |
 | `WATCHLIGHT_PROXY_URL` | The Watchlight proxy that egress goes through. The same as `connect_proxy_url=`. |
 | `WATCHLIGHT_APPLICATION_ID` | The AI application the runs belong to. An explicit argument wins. |
-| `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` or `greenfield`. |
+| `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` | `brownfield` or `greenfield`. Any other value raises `ValueError` when the plugin is built. |
 | `WL_OTLP_*` | OpenTelemetry export. See [OpenTelemetry export](#opentelemetry-export). |
 
 ## OpenTelemetry export
@@ -359,7 +383,9 @@ A refused tool call is not an exception: the model gets an error tool message an
 
 | Error | Meaning |
 |---|---|
-| `GovernanceUnavailable` | A governed run could not be opened or kept: `from_env()` without `WATCHLIGHT_APDP_URL`, a backend that did not open the run, a synchronous `invoke`, `stream` or `batch`, Watchlight middleware used outside `create_governed_agent`, or a sub-agent that is refused when it is built or called without its spawn. |
+| `BackendNotConfigured` | When the plugin is built with no backend: no `governance=`, `apdp_url=` or `WATCHLIGHT_APDP_URL` (a blank URL, or a credential without a URL, counts as none), and `from_env()` (or `create_governed_agent` without `plugin=`) with no `WATCHLIGHT_APDP_URL`. A configuration error: a `WatchlightContractError` and a `ValueError`. |
+| `GovernanceUnavailable` | A governed run could not be opened or kept: a backend that did not open the run, a synchronous `invoke`, `stream` or `batch`, Watchlight middleware used outside `create_governed_agent`, or a sub-agent that is refused when it is built or called without its spawn. |
+| `ValueError` | When the plugin is built: an `intent_enforcement_mode` or `WATCHLIGHT_INTENT_ENFORCEMENT_MODE` other than `brownfield` or `greenfield`, a malformed `allowed_model_classes` entry, or a `subagent_timeout_seconds` below 1. |
 | `RunNotOpen` | A hook found no open run: the run was closed, its pause expired, or it was opened on another thread or in another process. A kind of `GovernanceUnavailable`. |
 | `AgentNotRegistered` | The agent's slug is not registered. |
 | `SidecarRunActive` | Another run in this process owns the egress proxy. A kind of `GovernanceUnavailable`. |

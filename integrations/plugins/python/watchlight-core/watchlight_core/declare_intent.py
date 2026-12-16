@@ -74,6 +74,7 @@ logger = get_logger("watchlight_core.declare_intent")
 __all__ = [
     "WATCHLIGHT_DECLARE_INTENT_TOOL",
     "DECLARE_INTENT_TOOL_NAME",
+    "DECLARE_INTENT_PROVIDER_TOOL_NAME",
     "DECLARE_INTENT_TOOL_DESCRIPTION",
     "DECLARE_INTENT_RESPONSE_STATUS",
     "INTENT_ENFORCEMENT_MODE_ENV_VAR",
@@ -103,6 +104,13 @@ INTENT_JUSTIFICATION_MAX_BYTES: int = 1024
 #: scanning their tool list for the synthetic tool key on the exact
 #: literal here.
 DECLARE_INTENT_TOOL_NAME: str = "watchlight.declare_intent"
+
+#: The synthetic tool's name in a provider tool list. Anthropic and OpenAI
+#: accept a tool name only when it matches ``^[a-zA-Z0-9_-]{1,64}$``, which
+#: the dotted canonical name does not, so a plugin that hands the tool to
+#: the model through a provider's tool list names it this way. It is the
+#: same tool: the canonical name above stays the contract name.
+DECLARE_INTENT_PROVIDER_TOOL_NAME: str = "watchlight_declare_intent"
 
 #: Operator-facing description rendered into the LLM's tool-list view.
 #: Phrasing emphasises the BEFORE-other-tools ordering — the gate is
@@ -419,12 +427,13 @@ def should_inject_synthetic_tool(mode: Optional[str]) -> bool:
     the brownfield Cedar matrix accepts inferred provenance at every
     tier and the synthetic-tool gate would be inert there anyway.
 
-    Unrecognised modes ("strict", typos, ``None``) fall through to
-    ``False`` — fail-safe in the sense that the agent keeps running
-    with no synthetic tool but a misconfigured greenfield deployment
-    would also miss the gate. The PR body documents this trade-off;
-    the alternative (raising on unknown mode) would break customers
-    whose ``WATCHLIGHT_INTENT_ENFORCEMENT_MODE`` env var has a typo.
+    This is a predicate on an already resolved mode: any other value
+    (``None``, an empty string, an unknown spelling) returns ``False``.
+    Plugins resolve the configured mode with
+    :func:`resolve_intent_enforcement_mode`, which raises
+    ``ValueError`` for a value that is not ``brownfield`` or
+    ``greenfield``, so an unknown spelling never reaches this predicate
+    from a plugin's configuration.
     """
     if not isinstance(mode, str):
         return False
@@ -441,29 +450,42 @@ def resolve_intent_enforcement_mode(
     1. ``explicit`` argument — the plugin's constructor kwarg (operator
        opted into the wiring explicitly).
     2. ``WATCHLIGHT_INTENT_ENFORCEMENT_MODE`` env var — the
-       deployment-level knob.
+       deployment-level knob. Unset, empty or whitespace-only counts as
+       not set.
     3. ``"brownfield"`` — the locked default (chosen for safety and
        low onboarding friction).
 
-    Returns the canonical lowercase wire string. Unrecognised values
-    log a warning and fall back to ``"brownfield"`` — see the rationale
-    on :func:`should_inject_synthetic_tool`.
-    """
-    if isinstance(explicit, str) and explicit.strip():
-        candidate = explicit.strip().lower()
-    else:
-        raw = os.environ.get(INTENT_ENFORCEMENT_MODE_ENV_VAR, "").strip()
-        candidate = raw.lower() if raw else BROWNFIELD
+    Returns the canonical lowercase wire string. Case and surrounding
+    whitespace are ignored.
 
+    Raises:
+        ValueError: ``explicit`` is not ``None`` and is not
+            ``brownfield`` or ``greenfield`` (an empty string and a
+            value that is not a string included), or the environment
+            variable is set to any other value. A misspelt mode is
+            refused, never replaced by another mode. The message names
+            the setting and the accepted values; it does not echo the
+            value.
+    """
+    accepted = f"{BROWNFIELD!r} or {GREENFIELD!r}"
+    if explicit is not None:
+        candidate = explicit.strip().lower() if isinstance(explicit, str) else None
+        if candidate in (BROWNFIELD, GREENFIELD):
+            return candidate
+        raise ValueError(
+            f"intent_enforcement_mode must be {accepted}; "
+            "refusing to choose a mode for an unknown value"
+        )
+    raw = os.environ.get(INTENT_ENFORCEMENT_MODE_ENV_VAR, "").strip()
+    if not raw:
+        return BROWNFIELD
+    candidate = raw.lower()
     if candidate in (BROWNFIELD, GREENFIELD):
         return candidate
-
-    logger.warning(
-        "Unrecognised intent-enforcement mode %r; defaulting to %r",
-        candidate,
-        BROWNFIELD,
+    raise ValueError(
+        f"{INTENT_ENFORCEMENT_MODE_ENV_VAR} must be {accepted}; "
+        "refusing to choose a mode for an unknown value"
     )
-    return BROWNFIELD
 
 
 def handle_declare_intent_call(

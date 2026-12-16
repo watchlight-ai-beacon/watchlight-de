@@ -157,7 +157,6 @@ KNOWN_BARE_GOVERNANCE_UNAVAILABLE = {
     ("watchlight-langchain/watchlight_langchain/middleware.py", "abefore_agent"): 1,
     ("watchlight-langchain/watchlight_langchain/plugin.py", "_count_live_for_hosted_gate"): 1,
     ("watchlight-langchain/watchlight_langchain/plugin.py", "_open_run"): 3,
-    ("watchlight-langchain/watchlight_langchain/plugin.py", "from_env"): 1,
     ("watchlight-langchain/watchlight_langchain/plugin.py", "spawn_subagent"): 1,
     ("watchlight-langchain/watchlight_langchain/subagents.py", "prepare_tools"): 1,
     ("watchlight-langgraph/watchlight_langgraph/plugin.py", "_open_run"): 1,

@@ -109,7 +109,7 @@ def _allow(mock_apdp: Any) -> None:
 
 
 def _other_plugin(mock_apdp: Any) -> WatchlightLangChainPlugin:
-    p = WatchlightLangChainPlugin(log_decisions=False, allowed_model_classes=[SCRIPTED_CHAT_MODEL])
+    p = WatchlightLangChainPlugin(apdp_url="http://localhost", log_decisions=False, allowed_model_classes=[SCRIPTED_CHAT_MODEL])
     p.apdp = mock_apdp
     return p
 

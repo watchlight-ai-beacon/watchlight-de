@@ -144,9 +144,9 @@ def test_brownfield_mode_does_not_inject_synthetic_tool():
 
 
 def test_unknown_mode_does_not_inject_synthetic_tool():
-    """A typo'd env var must NOT auto-inject — it would surprise the
-    operator (who set the wrong value) with the synthetic tool in
-    their agent's tool list."""
+    """The predicate on a resolved mode: anything but ``greenfield`` adds
+    no tool. Plugins never pass it an unknown spelling, because
+    ``resolve_intent_enforcement_mode`` refuses one."""
     assert should_inject_synthetic_tool("greefield") is False  # typo
     assert should_inject_synthetic_tool(None) is False
     assert should_inject_synthetic_tool("") is False
@@ -175,12 +175,37 @@ def test_resolve_mode_handles_whitespace(monkeypatch):
     assert resolve_intent_enforcement_mode() == "greenfield"
 
 
-def test_resolve_mode_falls_back_on_typo(monkeypatch):
-    """Unrecognised env values warn and fall back to brownfield —
-    breaking a customer's deployment on an env-var typo would be
-    worse than running brownfield with the warn-only matrix."""
-    monkeypatch.setenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, "stict")
+@pytest.mark.parametrize("value", ["stict", "greenfeild", "Strict", "brown field"])
+def test_resolve_mode_refuses_an_unknown_env_value(monkeypatch, value):
+    """An unknown env value raises: a misspelt mode is never replaced by
+    another mode. The message names the variable and the accepted values,
+    not the value."""
+    monkeypatch.setenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, value)
+    with pytest.raises(ValueError) as err:
+        resolve_intent_enforcement_mode()
+    message = str(err.value)
+    assert INTENT_ENFORCEMENT_MODE_ENV_VAR in message
+    assert "'brownfield'" in message and "'greenfield'" in message
+    assert value not in message
+
+
+@pytest.mark.parametrize("value", ["greenfeild", "strict", "", "   ", 1, True, ["greenfield"]])
+def test_resolve_mode_refuses_an_unknown_explicit_value(monkeypatch, value):
+    """An explicit value that is not a mode raises, even when the env var
+    names a valid one: the explicit setting is never skipped."""
+    monkeypatch.setenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, "greenfield")
+    with pytest.raises(ValueError, match="intent_enforcement_mode must be 'brownfield' or 'greenfield'"):
+        resolve_intent_enforcement_mode(value)
+
+
+def test_resolve_mode_treats_an_empty_env_value_as_unset(monkeypatch):
+    monkeypatch.setenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, "  ")
     assert resolve_intent_enforcement_mode() == "brownfield"
+
+
+def test_resolve_mode_accepts_any_case_of_an_explicit_mode(monkeypatch):
+    monkeypatch.delenv(INTENT_ENFORCEMENT_MODE_ENV_VAR, raising=False)
+    assert resolve_intent_enforcement_mode(" GreenField ") == "greenfield"
 
 
 # ─── Truncation ───────────────────────────────────────────────────────
