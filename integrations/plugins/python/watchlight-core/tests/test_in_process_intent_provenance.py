@@ -15,14 +15,16 @@ so one greenfield policy decides the same on both backends:
   authorizes) and once without (``absent``, the authorizing decision).
 """
 
+import json
 from uuid import uuid4
 
 import pytest
 
-pytest.importorskip("watchlight_engine")
+watchlight_engine = pytest.importorskip("watchlight_engine")
 
 from watchlight_core.greenfield import greenfield_require_declared_policy  # noqa: E402
 from watchlight_core.in_process_client import (  # noqa: E402
+    ENGINE_REFUSED_REQUEST,
     InProcessClient,
     _approval_is_the_only_failure,
 )
@@ -32,6 +34,7 @@ from watchlight_core.results import (  # noqa: E402
     REFUSAL_POLICY,
     REFUSAL_UNREACHABLE,
     AuthorizeResult,
+    refusal_of,
 )
 from watchlight_core.scope import (  # noqa: E402
     ChildIntent,
@@ -662,6 +665,25 @@ MALFORMED_REFERENCES = {
     "id_not_in_normal_form": 'Tool::"\\u{41}"',
 }
 
+#: Well-formed references whose entity type the engine's schema does not
+#: know: the engine refuses them with ``EngineRequestError`` (a malformed
+#: request), as a tool name a model may send.
+SCHEMA_INVALID_REFERENCES = {
+    "unknown_type": 'Foo::"bar"',
+    "namespaced_unknown_type": 'Ns::Tool::"x"',
+}
+
+#: Whether the installed engine raises the typed ``EngineRequestError``
+#: (``watchlight-engine`` 0.2.6 and later). An engine without it raises a
+#: plain exception for a malformed request, which halts the run.
+TYPED_ENGINE = hasattr(watchlight_engine, "EngineRequestError")
+needs_typed_engine = pytest.mark.skipif(
+    not TYPED_ENGINE, reason="the engine has no EngineRequestError (watchlight-engine < 0.2.6)"
+)
+untyped_engine_only = pytest.mark.skipif(
+    TYPED_ENGINE, reason="the engine raises EngineRequestError (watchlight-engine >= 0.2.6)"
+)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -674,11 +696,16 @@ MALFORMED_REFERENCES = {
         ("delete", "search_docs", None, REFUSAL_POLICY),
         *(("execute", ref, None, REFUSAL_INVALID_REQUEST) for ref in MALFORMED_REFERENCES.values()),
         ('execute"', "search_docs", None, REFUSAL_INVALID_REQUEST),
+        *(
+            pytest.param("execute", ref, None, REFUSAL_INVALID_REQUEST, marks=needs_typed_engine)
+            for ref in SCHEMA_INVALID_REFERENCES.values()
+        ),
     ],
     ids=[
         "approval_unavailable", "malformed_intent", "intent_not_an_object", "reserved_action", "policy",
         *(f"malformed_resource_{k}" for k in MALFORMED_REFERENCES),
         "malformed_action",
+        *(f"schema_invalid_resource_{k}" for k in SCHEMA_INVALID_REFERENCES),
     ],
 )
 async def test_a_refusal_that_is_not_unreachable_never_halts(tmp_path, action, resource, intent, refusal):
@@ -716,18 +743,263 @@ async def test_an_empty_resource_is_refused_without_a_halt(tmp_path):
     assert AuthorizeResult.from_apdp(decision).refusal == REFUSAL_INVALID_REQUEST
 
 
+@needs_typed_engine
 @pytest.mark.asyncio
-async def test_without_the_reference_rule_the_engine_failure_halts(tmp_path, monkeypatch):
-    # Positive control: the engine itself refuses these references by
-    # raising, which the run handle reads as no answer (``unreachable``)
-    # and which halts the tree. The rule above keeps them from reaching it.
+@pytest.mark.parametrize("ref", list(SCHEMA_INVALID_REFERENCES.values()), ids=list(SCHEMA_INVALID_REFERENCES))
+async def test_a_schema_invalid_reference_is_an_invalid_request(tmp_path, ref):
+    # The engine refuses it with its typed EngineRequestError (a malformed
+    # request): an invalid_request Deny, with a constant reason, never the
+    # engine's text.
+    client = _client(tmp_path, PERMIT)
+    decision = await _decide(client, await _root(client), ref)
+    result = AuthorizeResult.from_apdp(decision)
+    assert (result.decision, result.refusal, result.reason) == (
+        "deny", REFUSAL_INVALID_REQUEST, ENGINE_REFUSED_REQUEST
+    )
+
+
+@needs_typed_engine
+@pytest.mark.asyncio
+async def test_without_the_reference_rule_the_engine_refuses_without_a_halt(tmp_path, monkeypatch):
+    # The engine itself refuses a malformed reference with its typed
+    # EngineRequestError, so even past the rule above the call is an
+    # invalid request and the run goes on.
     import watchlight_core.in_process_client as ipc
 
     monkeypatch.setattr(ipc, "is_well_formed", lambda _term: True)
     handle = _handle(_client(tmp_path, PERMIT))
     result = await handle.authorize_action_detailed(action="execute", resource='evil"tool')
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+    assert not handle.is_halted()
+
+
+@needs_typed_engine
+@pytest.mark.asyncio
+async def test_an_engine_without_engine_request_error_halts_on_a_refused_request(tmp_path, monkeypatch):
+    # Positive control: an engine without the typed refusal raises a plain
+    # exception, which reads as no answer (``unreachable``) and halts the
+    # tree: an older engine fails closed.
+    import watchlight_core.in_process_client as ipc
+
+    monkeypatch.setattr(ipc, "is_well_formed", lambda _term: True)
+    client = _client(tmp_path, PERMIT)
+    engine = client._engine
+    request_error = client._engine_request_error
+
+    class OldEngine:
+        def __getattr__(self, name):
+            return getattr(engine, name)
+
+        def authorize(self, request):
+            try:
+                return engine.authorize(request)
+            except request_error as exc:
+                raise RuntimeError(str(exc)) from None
+
+    client._engine = OldEngine()
+    client._engine_request_error = None
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action="execute", resource='Foo::"bar"')
     assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
     assert handle.is_halted()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError, ValueError, KeyError], ids=lambda e: e.__name__)
+async def test_any_other_engine_exception_halts_the_run(tmp_path, error):
+    # Only EngineRequestError is an answer. Any other exception from the
+    # engine, a plain ValueError included, is no answer and halts the tree.
+    client = _client(tmp_path, PERMIT)
+    engine = client._engine
+
+    class Failing:
+        def __getattr__(self, name):
+            return getattr(engine, name)
+
+        def authorize(self, _request):
+            raise error("internal engine failure")
+
+    client._engine = Failing()
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action="execute", resource="search_docs")
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
+    assert handle.is_halted()
+
+
+def _network_answer(status, body):
+    """What a networked client answers for this HTTP error body."""
+    import httpx
+
+    from watchlight_core.apdp_client import _http_error_deny
+
+    return _http_error_deny(httpx.Response(status, json=body))
+
+
+#: Each containment code, with the error body the server answers the same
+#: refusal with. A trust refusal carries its code; the run-ended and budget
+#: bodies carry none.
+CONTAINMENT_ON_THE_NETWORK = {
+    "agent_quarantined": (403, {"error": {"code": "agent_quarantined", "status": 403}}),
+    "agent_trust_revoked": (403, {"error": {"code": "agent_trust_revoked", "status": 403}}),
+    "agent_unverified": (403, {"error": {"code": "agent_unverified", "status": 403}}),
+    "session_terminated": (
+        403,
+        {"error": {"type": "Session terminated: x", "message": "x", "status": 403}},
+    ),
+    "session_budget_exhausted": (
+        403,
+        {"error": {"type": "Session budget exhausted", "message": "x", "status": 403}},
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", sorted(CONTAINMENT_ON_THE_NETWORK))
+async def test_a_containment_refusal_is_answered_as_on_the_network(tmp_path, code):
+    # The engine raises its typed containment error with the code; core
+    # answers it exactly as a networked client answers the server's error
+    # for the same refusal. Never an invalid request.
+    import watchlight_engine
+
+    containment = getattr(watchlight_engine, "EngineContainmentError", None)
+    if containment is None:
+        pytest.skip("engine predates EngineContainmentError")
+    client = _client(tmp_path, PERMIT)
+    engine = client._engine
+
+    class Contained:
+        def __getattr__(self, name):
+            return getattr(engine, name)
+
+        def authorize(self, _request):
+            err = containment("authorize failed: contained")
+            err.code = code
+            raise err
+
+    client._engine = Contained()
+    in_process = await client.authorize("agent-1", "execute", "search_docs")
+    network = _network_answer(*CONTAINMENT_ON_THE_NETWORK[code])
+    assert refusal_of(in_process) == refusal_of(network) != REFUSAL_INVALID_REQUEST
+    assert in_process["decision"] == network["decision"] == "Deny"
+
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action="execute", resource="search_docs")
+    if code in ("agent_quarantined", "agent_trust_revoked", "agent_unverified"):
+        assert (result.refusal, result.reason) == (REFUSAL_POLICY, code)
+        assert not handle.is_halted()
+    else:
+        assert result.refusal == REFUSAL_UNREACHABLE
+        assert handle.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_a_containment_error_without_a_code_halts_the_run(tmp_path):
+    import watchlight_engine
+
+    containment = getattr(watchlight_engine, "EngineContainmentError", None)
+    if containment is None:
+        pytest.skip("engine predates EngineContainmentError")
+    client = _client(tmp_path, PERMIT)
+    engine = client._engine
+
+    class Contained:
+        def __getattr__(self, name):
+            return getattr(engine, name)
+
+        def authorize(self, _request):
+            raise containment("authorize failed: contained")
+
+    client._engine = Contained()
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action="execute", resource="search_docs")
+    assert result.refusal == REFUSAL_UNREACHABLE
+    assert handle.is_halted()
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_that_is_not_a_malformed_request_halts_the_run(tmp_path):
+    # A caller-set enforcement point is refused by the engine with a plain
+    # RuntimeError (the server's 403 carries no reason_code): no answer, so
+    # the run halts, on both backends.
+    client = _client(tmp_path, PERMIT)
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(
+        action="execute", resource="search_docs", context={"enforcement_point": "gateway"}
+    )
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
+    assert handle.is_halted()
+
+
+@needs_typed_engine
+@pytest.mark.asyncio
+async def test_a_malformed_request_body_is_an_invalid_request_on_both_legs(tmp_path):
+    # In process: request JSON the engine cannot read into the request type
+    # (a principal that is not a string) is EngineRequestError, an
+    # invalid_request Deny with no halt.
+    client = _client(tmp_path, PERMIT)
+    engine = client._engine
+
+    class BadBody:
+        def __getattr__(self, name):
+            return getattr(engine, name)
+
+        def authorize(self, request):
+            body = json.loads(request)
+            body["principal"] = 7
+            return engine.authorize(json.dumps(body))
+
+    client._engine = BadBody()
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action="execute", resource="search_docs")
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+    assert not handle.is_halted()
+    # On the network: the server's 400 for the same body carries the code.
+    network = _network_answer(
+        400,
+        {"error": {"type": "Invalid request body: x", "message": "x", "status": 400},
+         "reason_code": "invalid_request"},
+    )
+    assert refusal_of(network) == REFUSAL_INVALID_REQUEST
+
+
+@pytest.mark.asyncio
+async def test_a_serialization_failure_past_request_parsing_halts_on_both_legs(tmp_path):
+    # In process the engine raises a plain RuntimeError (SerializationError
+    # is an engine failure); over the network the server answers a 500 with
+    # no code. Both are no answer, and the run halts.
+    client = _client(tmp_path, PERMIT)
+    engine = client._engine
+
+    class Failing:
+        def __getattr__(self, name):
+            return getattr(engine, name)
+
+        def authorize(self, _request):
+            raise RuntimeError("authorize failed: JSON serialization error: x")
+
+    client._engine = Failing()
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(action="execute", resource="search_docs")
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
+    assert handle.is_halted()
+    network = _network_answer(
+        500, {"error": {"type": "internal_error", "message": "Internal server error", "status": 500}}
+    )
+    assert refusal_of(network) == REFUSAL_UNREACHABLE
+
+
+@needs_typed_engine
+@pytest.mark.asyncio
+async def test_a_caller_supplied_delegation_chain_is_an_invalid_request(tmp_path):
+    client = _client(tmp_path, PERMIT)
+    handle = _handle(client)
+    result = await handle.authorize_action_detailed(
+        action="execute",
+        resource="search_docs",
+        context={"delegation_chain": [{"delegator": 'User::"a"'}]},
+    )
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_INVALID_REQUEST)
+    assert not handle.is_halted()
 
 
 @pytest.mark.asyncio
@@ -751,3 +1023,25 @@ async def test_an_unreachable_engine_halts_the_run(tmp_path):
     assert handle.is_halted()
     with pytest.raises(GovernanceUnavailable):
         await handle.authorize_action_detailed(action="execute", resource="search_docs")
+
+
+@untyped_engine_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "context"),
+    [
+        *((ref, None) for ref in SCHEMA_INVALID_REFERENCES.values()),
+        ("search_docs", {"delegation_chain": [{"delegator": 'User::"a"'}]}),
+    ],
+    ids=[*(f"schema_invalid_{k}" for k in SCHEMA_INVALID_REFERENCES), "delegation_chain"],
+)
+async def test_on_an_engine_without_typed_errors_a_malformed_request_halts(tmp_path, resource, context):
+    # watchlight-engine 0.2.5 raises a plain exception for a request it
+    # refuses: no answer, so the call is a Deny with refusal "unreachable"
+    # and the run halts. Never an Allow.
+    handle = _handle(_client(tmp_path, PERMIT))
+    result = await handle.authorize_action_detailed(
+        action="execute", resource=resource, context=context
+    )
+    assert (result.decision, result.refusal) == ("deny", REFUSAL_UNREACHABLE)
+    assert handle.is_halted()

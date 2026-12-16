@@ -280,6 +280,58 @@ async def test_authorize_result_refusal_kinds(plugin: Any, handle: BaseRunHandle
         check(await _refusal_through_client(handler), "unreachable")
     check(AuthorizeResult.deny_transport_failure(), "unreachable")
 
+    # ── invalid_request: only the server's reason_code says the request
+    # was malformed ──
+    for handler in (
+        lambda r: httpx.Response(
+            400,
+            json={"error": {"type": "Cedar entity creation error: " + _CANARY,
+                            "message": _CANARY, "status": 400},
+                  "reason_code": "invalid_request"},
+        ),
+        lambda r: httpx.Response(400, json={"reason_code": "invalid_request"}),
+    ):
+        check(await _refusal_through_client(handler), "invalid_request")
+    # A status alone never means a malformed request: a bare 400 or 422, an
+    # HTML 400 page, an empty 400, a 400 with another reason_code, and every
+    # other status with no code are unreachable, and the run halts.
+    for handler in (
+        lambda r: httpx.Response(400),
+        lambda r: httpx.Response(400, content=b""),
+        lambda r: httpx.Response(422),
+        lambda r: httpx.Response(
+            400, json={"error": {"message": _CANARY, "status": 400}}
+        ),
+        lambda r: httpx.Response(422, json={"error": {"message": _CANARY, "status": 422}}),
+        lambda r: httpx.Response(
+            400,
+            content=b"<html><body><h1>400 Bad Request</h1></body></html>",
+            headers={"content-type": "text/html"},
+        ),
+        lambda r: httpx.Response(400, json={"reason_code": "Invalid_Request"}),
+        lambda r: httpx.Response(400, json={"error": {"reason_code": "invalid_request"}}),
+        # The server's SerializationError: a 500 with no code. No answer.
+        lambda r: httpx.Response(
+            500,
+            json={"error": {"type": "internal_error", "message": "Internal server error",
+                            "status": 500, "request_id": "r"}},
+        ),
+    ):
+        check(await _refusal_through_client(handler), "unreachable")
+    # The code is read only on a 400: on any other status it is no answer.
+    for status in (401, 403, 404, 409, 413, 415, 422, 429, 500, 502, 503):
+        check(
+            await _refusal_through_client(
+                lambda r, s=status: httpx.Response(s, json={"reason_code": "invalid_request"})
+            ),
+            "unreachable",
+        )
+    for status in (401, 403, 404, 409, 429, 500, 502, 503):
+        check(
+            await _refusal_through_client(lambda r, s=status: httpx.Response(s)),
+            "unreachable",
+        )
+
     # ── a typed HTTP error code ──
     check(
         await _refusal_through_client(

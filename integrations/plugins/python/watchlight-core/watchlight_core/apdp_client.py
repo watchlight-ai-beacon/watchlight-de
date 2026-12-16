@@ -100,6 +100,7 @@ from .errors import (
 from .log import get_logger
 from .otlp import check_env_config as check_otlp_env
 from .results import (
+    TRUST_REFUSAL_CODES,
     authorize_response_problem,
     invalid_request_deny,
     policy_deny,
@@ -113,7 +114,11 @@ logger = get_logger("watchlight_core.apdp_client")
 _REFUSAL_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 #: The server's stable codes for an agent it refuses to run.
-_TRUST_REFUSAL_CODES = frozenset({"agent_trust_revoked", "agent_quarantined", "agent_unverified"})
+_TRUST_REFUSAL_CODES = TRUST_REFUSAL_CODES
+
+#: The ``reason_code`` the server's error body carries when it refuses the
+#: request itself as malformed.
+_MALFORMED_REQUEST_REASON_CODE = "invalid_request"
 
 
 def _code(value: Any) -> Optional[str]:
@@ -143,17 +148,27 @@ def typed_refusal(body: Any) -> Tuple[Optional[str], Optional[str]]:
 
 
 def _http_error_deny(resp: httpx.Response) -> Dict[str, Any]:
-    """The Deny for an HTTP error with no decision body. A trust refusal
-    code core knows is a policy refusal; any other typed code has a cause
-    core cannot state; no code at all (an opaque error) is unreachable.
-    Only the typed code is read, never text."""
+    """The Deny for an HTTP error with no decision body. A ``400`` whose
+    body has the top-level ``reason_code`` ``invalid_request`` is the server
+    refusing the request itself as malformed: an invalid request. The same
+    code on any other status is not read. A trust refusal code
+    core knows is a policy refusal; any other typed code has a cause core
+    cannot state. With no code at all, the error is unreachable, whatever
+    the status: a status alone never says the request was malformed. Only
+    the status and the typed codes are read, never text."""
     try:
         body = resp.json() if resp.content else None
     except Exception:  # noqa: BLE001 - an unreadable body carries no code
         body = None
+    status = f"server error: {resp.status_code}"
+    if (
+        resp.status_code == 400
+        and isinstance(body, dict)
+        and body.get("reason_code") == _MALFORMED_REQUEST_REASON_CODE
+    ):
+        return invalid_request_deny(status)
     error, reason = typed_refusal(body)
     code = error or reason
-    status = f"server error: {resp.status_code}"
     if code is None:
         return unreachable_deny(status)
     if code in _TRUST_REFUSAL_CODES:

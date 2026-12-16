@@ -104,9 +104,12 @@ from .otlp import check_env_config as check_otlp_env
 from .results import (
     REFUSAL_APPROVAL_UNAVAILABLE,
     REFUSAL_INVALID_REQUEST,
+    TRUST_REFUSAL_CODES,
     approval_unavailable_deny,
     invalid_request_deny,
+    policy_deny,
     refusal_of,
+    unreachable_deny,
 )
 from .root_identity import (
     CHILD_IDENTITY_ANONYMOUS,
@@ -172,7 +175,11 @@ DEFAULT_SUBAGENT_TIME_BUDGET_THRESHOLD_SECONDS = 3600
 _MAX_BUDGET_SECONDS = 2**32 - 1
 
 
-#: The lowest ``watchlight-engine`` this SDK runs against. 0.2.5 is the first
+#: The lowest ``watchlight-engine`` this SDK runs against. 0.2.6 adds
+#: ``EngineRequestError`` for a malformed request (an entity that does not
+#: conform to the schema), read as an ``invalid_request`` Deny that does not
+#: halt the run, and ``EngineContainmentError`` for a containment refusal;
+#: both are looked up, and on 0.2.5 such an error halts the run. 0.2.5 is the first
 #: engine with ``set_principal_attributes``: it takes the agent's name from
 #: the host, so a policy scoped by ``principal.name`` decides as it does on
 #: the server; an older engine would leave a name-scoped ``forbid`` silently
@@ -214,6 +221,36 @@ def _approval_is_the_only_failure(validation: Any) -> bool:
         and len(errors) == 1
     )
 
+
+def _containment_deny(code: Any) -> Dict[str, Any]:
+    """The Deny for the engine's containment refusal with ``code``: the
+    same answer a networked client gives for that refusal. A trust code
+    (quarantined, trust revoked, unverified) is a policy refusal; any other
+    code (the run has ended, its budget is spent) or no readable code is no
+    answer, and the run halts. Never an invalid request."""
+    if isinstance(code, str) and code in TRUST_REFUSAL_CODES:
+        return policy_deny(code)
+    return unreachable_deny(ENGINE_RUN_ENDED)
+
+
+#: The reason a call is refused with when the engine refuses the request
+#: itself (``EngineRequestError``): an entity that does not conform to the
+#: engine's schema, for one. The engine's own text is never echoed.
+ENGINE_REFUSED_REQUEST = "invalid_request: the engine refused the request"
+
+#: The reason a call is refused with when the engine reports that the run
+#: has ended or is out of budget (``EngineContainmentError``). The server's
+#: error body for these carries no typed code, so a networked client reads
+#: it as no answer and halts; so does this one.
+ENGINE_RUN_ENDED = "engine refused: the run has ended"
+
+#: ``EngineRequestError.code`` for request JSON the engine could not read
+#: into the request type.
+_ENGINE_REQUEST_BODY = "request_body"
+
+#: The reason a call is refused with when its intent is not a valid intent
+#: declaration.
+_INVALID_INTENT_REASON = "invalid_intent: the intent is not a valid intent declaration"
 
 #: The reason a call whose ``intent`` is not an object is refused with.
 _MALFORMED_INTENT_REASON = "invalid_intent: intent must be an object"
@@ -392,6 +429,17 @@ class InProcessClient:
         _require_engine_version(watchlight_engine)
 
         self._engine = watchlight_engine.PolicyEngine()
+        # The engine's typed refusal of a malformed request.
+        # Looked up, not imported: an engine without it has none, and then
+        # every engine exception reads as no answer (fail closed).
+        self._engine_request_error: Optional[type] = getattr(
+            watchlight_engine, "EngineRequestError", None
+        )
+        # The engine's typed containment refusal, with its ``.code``. An
+        # engine without it raises a plain ``RuntimeError``: the run halts.
+        self._engine_containment_error: Optional[type] = getattr(
+            watchlight_engine, "EngineContainmentError", None
+        )
         for policy in _load_policies(policies):
             self._engine.add_policy(json.dumps(policy))
         for slug in configured_slugs:
@@ -1026,18 +1074,39 @@ class InProcessClient:
             request["intent"] = intent
         try:
             answer = self._engine.authorize(json.dumps(request))
-        except ValueError:
+        except ValueError as exc:
+            # A malformed request (an entity that does not conform to the
+            # engine's schema, such as a tool named ``Foo::"bar"`` or a
+            # resource ``Ns::Tool::"x"``) raises the engine's typed
+            # ``EngineRequestError``, raised for an explicit list of the
+            # engine's error variants: the caller's request, refused as
+            # ``invalid_request``, which never halts the run. The engine's
+            # text is not echoed.
+            if self._engine_request_error is not None and isinstance(
+                exc, self._engine_request_error
+            ):
+                # Request JSON the engine could not read into the request
+                # type: with an intent, that is the intent (an unknown risk
+                # level or category, an unreadable expiry).
+                if intent is not None and getattr(exc, "code", None) == _ENGINE_REQUEST_BODY:
+                    return invalid_request_deny(_INVALID_INTENT_REASON, details={})
+                return invalid_request_deny(ENGINE_REFUSED_REQUEST, details={})
             # The engine refuses a request it cannot read as a typed
-            # authorization request with ``ValueError``. With an intent, that
-            # is an intent the server's type rejects (an unknown risk level
-            # or category, an unreadable expiry): a malformed request,
-            # refused before any evaluation. The engine's text is not echoed.
-            # An engine failure is a ``RuntimeError`` and is raised as before.
+            # authorization request with a plain ``ValueError``. With an
+            # intent, that is an intent the server's type rejects (an
+            # unknown risk level or category, an unreadable expiry): a
+            # malformed request, refused before any evaluation. Any other
+            # engine exception (a ``RuntimeError`` for an engine failure)
+            # is raised, so the call reads as no answer and the run halts.
             if intent is None:
                 raise
-            return invalid_request_deny(
-                "invalid_intent: the intent is not a valid intent declaration", details={}
-            )
+            return invalid_request_deny(_INVALID_INTENT_REASON, details={})
+        except RuntimeError as exc:
+            if self._engine_containment_error is not None and isinstance(
+                exc, self._engine_containment_error
+            ):
+                return _containment_deny(getattr(exc, "code", None))
+            raise
         raw = json.loads(answer)
         decision = raw.get("decision", "Deny")
         if decision == "Deny" and _approval_is_the_only_failure(raw.get("intent_validation")):

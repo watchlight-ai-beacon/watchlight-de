@@ -178,8 +178,15 @@ def _run_suites(cfg: CiConfig, run: _Run) -> None:
                     pass
         gov = suite_governor(file, suite)
         tests = suite.get("tests") or []
+        from . import _ENGINE_REQUEST_ERROR
+
         try:
             report = gov.test(tests)
+        except _ENGINE_REQUEST_ERROR:  # the engine refused a fixture's request
+            raise SuiteError(
+                f"suite '{suite_rel}': the engine could not decide a fixture "
+                "(EngineRequestError)"
+            ) from None
         except ValueError as exc:  # malformed fixture
             raise SuiteError(f"suite '{suite_rel}': {exc}") from None
         except (RuntimeError, TypeError) as exc:  # the engine refused a fixture's request
